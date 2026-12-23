@@ -340,7 +340,9 @@ struct Config {
   string output = "a.out", chroot, interp, rpath, dependencyFile, entry = "_start";
   std::vector<string> searchPaths;
   bool pie = false, gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
-       relrPack = false, tagAll = false, time = false, printGcSections = false;
+       relrPack = false, tagAll = false, time = false, printGcSections = false, demangle = true,
+       emulation = false; // -m is given
+  int threads = 0;
 };
 
 struct StringTable {
@@ -496,7 +498,7 @@ constexpr u32 symChunkSize = 4096;
 template <class F> void parallelForSymbols(Ctx &ctx, F &&f) {
   parallelFor(ctx, ctx.symVector.n, [&](size_t i) { f(ctx.symVector[i]); }, symChunkSize);
 }
-string demangle(string_view name);
+string demangle(Ctx &ctx, string_view name); // as it is with --no-demangle
 
 inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; } // of a KShared symbol
 
@@ -510,7 +512,6 @@ string_view className(Ctx &ctx, u32 c);
 u32 intern(Ctx &ctx, string_view name);
 u32 insertSymbol(Ctx &ctx, string_view name); // interns and appends to symVector
 u32 findSymbol(Ctx &ctx, string_view name);   // 0 if there is none
-void readFiles(Ctx &ctx, int argc, char **argv);
 void resolveSymbols(Ctx &ctx);
 void addSymbolsOfLinker(Ctx &ctx);
 void writeDependencyFile(Ctx &ctx);

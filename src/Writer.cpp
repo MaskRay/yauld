@@ -75,9 +75,9 @@ static u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
 
 [[gnu::cold, gnu::noinline]] static void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, i64 v,
                                                     i64 min, u64 max) {
-  string to = r.sym >= f.firstGlobal                ? "'" + demangle(symName(ctx, f.symId[r.sym - f.firstGlobal])) + "'"
+  string to = r.sym >= f.firstGlobal ? "'" + demangle(ctx, symName(ctx, f.symId[r.sym - f.firstGlobal])) + "'"
               : f.syms[r.sym].type() == STT_SECTION ? "a section"
-                                                    : "'" + demangle(f.strtab + f.syms[r.sym].name) + "'";
+                                                    : "'" + demangle(ctx, f.strtab + f.syms[r.sym].name) + "'";
   diag(ctx, u64(f.pos) << 32 | u32(s.off + r.offset),
        locationOf(f, &s, r.offset) + ": relocation " + relocName(r.type) + " out of range: " + std::to_string(v) +
            " is not in [" + std::to_string(min) + ", " + std::to_string(max) + "]; references " + to);

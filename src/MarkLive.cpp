@@ -127,7 +127,7 @@ void Binder::bindFile(u32 pos) {
       return;
     SymDef d = ctx.symDef[id];
     diag(ctx, u64(pos) << 32 | i,
-         "TLS attribute mismatch: " + demangle(symName(ctx, id)) + "\n>>> in " +
+         "TLS attribute mismatch: " + demangle(ctx, symName(ctx, id)) + "\n>>> in " +
              (d.file & dsoBit ? dsoOf(ctx, id).name() : ctx.objs[d.file]->name()) + "\n>>> in " + f.name());
   };
   for (u32 i = 0; i < n; ++i) {
@@ -156,7 +156,7 @@ void Binder::bindFile(u32 pos) {
         return "\n>>> defined at " + (s < firstSec ? f.name() : locationOf(f, &f.secs[s], sym.value));
       };
       diag(ctx, u64(pos) << 32 | i,
-           "duplicate symbol: " + demangle(symName(ctx, id)) +
+           "duplicate symbol: " + demangle(ctx, symName(ctx, id)) +
                (d.file ? at(*ctx.objs[d.file], elfSym(ctx, id)) : "\n>>> defined at <internal>") +
                at(f, f.syms[first + i]));
     }
@@ -602,7 +602,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     if (r.offset >= s->size)
       fatal(ctx, locationOf(f, s, r.offset) + ": relocation is past the end of the section");
     Target t = targetOf(ctx, f, r.sym);
-    auto name = [&] { return t.id ? "symbol '" + demangle(symName(ctx, t.id)) + "'" : string("local symbol"); };
+    auto name = [&] { return t.id ? "symbol '" + demangle(ctx, symName(ctx, t.id)) + "'" : string("local symbol"); };
     auto where = [&] { return "\n>>> referenced by " + locationOf(f, s, r.offset); };
     auto error = [&](const string &msg) { diag(ctx, u64(f.pos) << 32 | u32(s->off + r.offset), msg + where()); };
     auto needPic = [&] {
@@ -767,7 +767,7 @@ void ExactScanner::reportUndefined() {
       const char *vis[] = {"", "internal ", "hidden ", "protected "};
       order.push_back({symbol, 0});
       msgs.push_back(string("undefined ") + vis[r.id ? visOf(ctx, r.id) : 0] +
-                     "symbol: " + demangle(r.id ? symName(ctx, r.id) : r.file->strtab + r.file->syms[r.sym].name));
+                     "symbol: " + demangle(ctx, r.id ? symName(ctx, r.id) : r.file->strtab + r.file->syms[r.sym].name));
     }
     if (++order[k].second <= 3)
       msgs[k] += "\n>>> referenced by " + locationOf(*r.file, r.sec, r.off);

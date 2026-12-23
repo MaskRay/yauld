@@ -201,13 +201,16 @@ struct Mutex {
 // Diagnostics. fatal() ends the link. diag() collects errors of parallel loops, which checkErrors() prints in the order
 // of their keys.
 struct ErrorHandler {
-  bool color = false;
-  string tempFile; // removed if the link fails
+  bool color = false, fatalWarnings = false, suppressWarnings = false;
+  bool separate = false;     // the last message had several lines: a blank line follows it
+  u64 count = 0, limit = 20; // of errors; limit 0: none
+  string tempFile;           // removed if the link fails
   Mutex mutex;
   std::vector<std::pair<u64, string>> diags;
   atomic<bool> dying{false};
 };
 [[noreturn]] void fatal(Ctx &ctx, const string &msg);
+void error(Ctx &ctx, const string &msg); // checkErrors() or fatal() ends the link
 [[noreturn]] void unsupported(Ctx &ctx, const string &what);
 void warn(Ctx &ctx, const string &msg);
 void diag(Ctx &ctx, u64 key, const string &msg);

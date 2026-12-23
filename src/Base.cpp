@@ -150,7 +150,9 @@ void ThreadPool::run(void (*f)(void *), void *arg) {
 // Diagnostics
 
 static void print(Ctx &ctx, const char *color, const char *kind, const string &msg) {
-  string s = string("bold: ") + (ctx.e.color ? color : "") + kind + ": " + (ctx.e.color ? "\033[0m" : "") + msg + "\n";
+  string s = string(ctx.e.separate ? "\n" : "") + "bold: " + (ctx.e.color ? color : "") + kind + ": " +
+             (ctx.e.color ? "\033[0m" : "") + msg + "\n";
+  ctx.e.separate = msg.find('\n') != string::npos;
   fwrite(s.data(), 1, s.size(), stderr);
 }
 
@@ -161,15 +163,29 @@ static void print(Ctx &ctx, const char *color, const char *kind, const string &m
   _exit(1);
 }
 
+void error(Ctx &ctx, const string &msg) {
+  bool tooMany = ctx.e.count++ == ctx.e.limit && ctx.e.limit;
+  print(ctx, "\033[0;31m", "error",
+        tooMany ? "too many errors emitted, stopping now (use --error-limit=0 to see all errors)" : msg);
+  if (tooMany)
+    quit(ctx);
+}
+
+void warn(Ctx &ctx, const string &msg) {
+  if (ctx.e.fatalWarnings)
+    error(ctx, msg);
+  else if (!ctx.e.suppressWarnings)
+    print(ctx, "\033[0;35m", "warning", msg);
+}
+
 void fatal(Ctx &ctx, const string &msg) {
   if (ctx.e.dying.exchange(true))
     for (;;)
       pause();
-  print(ctx, "\033[0;31m", "error", msg);
+  error(ctx, msg);
   quit(ctx);
 }
 void unsupported(Ctx &ctx, const string &what) { fatal(ctx, what + " is not supported yet"); }
-void warn(Ctx &ctx, const string &msg) { print(ctx, "\033[0;35m", "warning", msg); }
 
 void diag(Ctx &ctx, u64 key, const string &msg) {
   ctx.e.mutex.lock();
@@ -178,19 +194,11 @@ void diag(Ctx &ctx, u64 key, const string &msg) {
 }
 
 void checkErrors(Ctx &ctx) {
-  auto &diags = ctx.e.diags;
-  if (diags.empty())
-    return;
-  std::sort(diags.begin(), diags.end());
-  size_t n = 0;
-  for (auto &[key, msg] : diags) {
-    print(ctx, "\033[0;31m", "error", msg);
-    if (++n == 20 && diags.size() > 20) {
-      print(ctx, "\033[0;31m", "error", "too many errors emitted, stopping now");
-      break;
-    }
-  }
-  quit(ctx);
+  std::sort(ctx.e.diags.begin(), ctx.e.diags.end());
+  for (auto &[key, msg] : ctx.e.diags)
+    error(ctx, msg);
+  if (ctx.e.count)
+    quit(ctx);
 }
 
 string hex(u64 v) {

@@ -1,0 +1,500 @@
+// The command line: the options of lld, from the table that tools/make-options.py generates.
+#include "InputFiles.h"
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+
+namespace {
+enum OptId : u16 {
+#define OPTION_ID(id) OPT_##id,
+#include "Options.inc"
+#undef OPTION_ID
+  OPT_ignored,
+  OPT_input,
+};
+enum OptKind : u8 { Flag, Joined, JoinedOrSeparate, Separate, SeparateOrEq };
+struct Option {
+  OptId id;
+  u8 prefixes; // 1: "-", 2: "--"
+  const char *name;
+  OptKind kind;
+  const char *aliasValue, *help, *valueName;
+};
+struct OptArg {
+  OptId id;
+  string text, spelling, value; // --o=v: --o=v, --o, v
+  bool handled = false;
+};
+} // namespace
+
+// If a name starts with another, it precedes it: the first match is the longest.
+static const Option options[] = {
+#define OPTION(id, prefixes, name, kind, aliasValue, help, valueName)                                                  \
+  {OPT_##id, prefixes, name, kind, aliasValue, help, valueName},
+#include "Options.inc"
+#undef OPTION
+};
+
+static std::vector<string> tokenize(const string &s) {
+  std::vector<string> v;
+  string cur;
+  bool in = false;
+  char quote = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (c == '\\' && i + 1 < s.size()) {
+      cur += s[++i];
+      in = true;
+    } else if (quote) {
+      if (c == quote)
+        quote = 0;
+      else
+        cur += c;
+    } else if (c == '\'' || c == '"') {
+      quote = c;
+      in = true;
+    } else if (isspace((unsigned char)c)) {
+      if (in)
+        v.push_back(cur);
+      cur.clear();
+      in = false;
+    } else {
+      cur += c;
+      in = true;
+    }
+  }
+  if (in)
+    v.push_back(cur);
+  return v;
+}
+
+// active: the response files that are being expanded
+static void expand(Ctx &ctx, const string &a, std::vector<string> &out, std::vector<string> &active) {
+  Mapped m{a.starts_with('@') ? a.substr(1) : ""};
+  if (a.starts_with('@'))
+    mapFile(m);
+  if (!a.starts_with('@') || m.error == ENOENT) {
+    out.push_back(a);
+    return;
+  }
+  if (m.error)
+    fatal(ctx, "cannot open " + m.path + ": " + strerror(m.error));
+  char *real = realpath(m.path.c_str(), nullptr);
+  active.push_back(real ? real : m.path);
+  free(real);
+  if (std::count(active.begin(), active.end(), active.back()) > 1)
+    fatal(ctx, "recursive expansion of: '" + m.path + "'");
+  for (const string &t : tokenize(string((const char *)m.data, m.size)))
+    expand(ctx, t, out, active);
+  active.pop_back();
+}
+
+static u32 editDistance(string_view a, string_view b) {
+  std::vector<u32> row(b.size() + 1);
+  for (u32 j = 0; j <= b.size(); ++j)
+    row[j] = j;
+  for (u32 i = 0; i < a.size(); ++i) {
+    u32 diagonal = std::exchange(row[0], i + 1);
+    for (u32 j = 0; j < b.size(); ++j)
+      diagonal = std::exchange(row[j + 1], std::min({row[j] + 1, row[j + 1] + 1, diagonal + (a[i] != b[j])}));
+  }
+  return row.back();
+}
+
+// The option whose distance from the argument is at most 1, with the value of the argument, or an empty string.
+static string findNearest(const string &arg) {
+  string nearest;
+  u32 best = 2;
+  for (const Option &o : options) {
+    string_view name = o.name;
+    if (name.size() < 4)
+      continue;
+    string given = arg;
+    size_t eq = arg.find('=');
+    bool delimiter = name.back() == '=', noValue = eq == string::npos || eq + 1 == arg.size();
+    if (delimiter || o.kind == SeparateOrEq)
+      given = arg.substr(0, eq == string::npos ? eq : eq + delimiter);
+    for (const char *prefix : {"--", "-"})
+      if (o.prefixes & strlen(prefix)) {
+        string candidate = prefix + str(name);
+        u32 d = editDistance(candidate, given) + (delimiter && noValue);
+        if (d < best) {
+          best = d;
+          nearest = candidate + arg.substr(given.size());
+        }
+      }
+  }
+  return nearest;
+}
+
+static std::vector<OptArg> parse(const std::vector<string> &av, std::vector<string> &errors) {
+  std::vector<OptArg> args;
+  args.reserve(av.size());
+  // Returns the number of arguments that are used, or 0.
+  auto match = [&](size_t i, const Option &o) {
+    const string &a = av[i];
+    for (size_t dashes : {2, 1}) {
+      size_t n = dashes + strlen(o.name);
+      if (!(o.prefixes & dashes) || a.compare(0, dashes, "--", dashes) || a.compare(dashes, n - dashes, o.name))
+        continue;
+      string spelling = a.substr(0, n), rest = a.substr(n);
+      if (o.kind == Joined || (o.kind == JoinedOrSeparate && !rest.empty()))
+        args.push_back({o.id, a, spelling, rest});
+      else if (o.kind == SeparateOrEq && rest[0] == '=')
+        args.push_back({o.id, a, spelling, rest.substr(1)});
+      else if (!rest.empty())
+        return 0;
+      else if (o.kind == Flag)
+        args.push_back({o.id, a, spelling, o.aliasValue ? o.aliasValue : ""});
+      else {
+        if (i + 1 < av.size())
+          args.push_back({o.id, a + " " + av[i + 1], spelling, av[i + 1]});
+        else
+          errors.insert(errors.begin(), a + ": missing argument");
+        return 2;
+      }
+      return 1;
+    }
+    return 0;
+  };
+  for (size_t i = 0; i < av.size();) {
+    int used = 0;
+    if (av[i].empty())
+      used = 1;
+    else if (av[i][0] != '-' || av[i].size() == 1) {
+      args.push_back({OPT_input, "", "", av[i]});
+      used = 1;
+    }
+    for (const Option &o : options)
+      if (used || (used = match(i, o)))
+        break;
+    if (!used) {
+      string nearest = findNearest(av[i]);
+      errors.push_back("unknown argument '" + av[i] + "'" +
+                       (nearest.empty() ? "" : ", did you mean '" + nearest + "'"));
+    }
+    i += std::max(used, 1);
+  }
+  return args;
+}
+
+static void printHelp(const char *program) {
+  printf("OVERVIEW: lld\n\nUSAGE: %s [options] file...\n\nOPTIONS:\n", program);
+  constexpr int width = 23;
+  for (const Option &o : options) {
+    if (!o.help)
+      continue;
+    string s = string(o.prefixes & 2 ? "--" : "-") + o.name;
+    if (o.kind != Flag)
+      s += string(o.kind == SeparateOrEq ? "=" : o.kind == Joined ? "" : " ") + (o.valueName ? o.valueName : "<value>");
+    if (s.size() > width)
+      s += "\n" + string(width + 2, ' ');
+    printf("  %-*s %s\n", width, s.c_str(), o.help);
+  }
+  printf("\n%s: supported targets: elf\n", program);
+}
+
+static bool toInteger(const string &s, u64 &v, int base = 0) {
+  char *end;
+  errno = 0;
+  v = strtoull(s.c_str(), &end, base);
+  return !s.empty() && isdigit((unsigned char)s[0]) && !*end && !errno;
+}
+
+// An option that is not supported yet, and the default that cancels it. The last one of the two wins.
+static constexpr OptId unsupportedOr[][2] = {
+    {OPT_Bsymbolic, OPT_Bno_symbolic},
+    {OPT_Bsymbolic_functions, OPT_Bno_symbolic},
+    {OPT_Bsymbolic_non_weak, OPT_Bno_symbolic},
+    {OPT_Bsymbolic_non_weak_functions, OPT_Bno_symbolic},
+    {OPT_allow_multiple_definition, OPT_no_allow_multiple_definition},
+    {OPT_allow_shlib_undefined, OPT_no_allow_shlib_undefined},
+    {OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs},
+    {OPT_branch_to_branch, OPT_no_branch_to_branch},
+    {OPT_debug_names, OPT_no_debug_names},
+    {OPT_disable_new_dtags, OPT_enable_new_dtags},
+    {OPT_execute_only, OPT_no_execute_only},
+    {OPT_export_dynamic, OPT_no_export_dynamic},
+    {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
+    {OPT_gdb_index, OPT_no_gdb_index},
+    {OPT_icf_all, OPT_icf_none},
+    {OPT_icf_safe, OPT_icf_none},
+    {OPT_nmagic, OPT_no_nmagic},
+    {OPT_no_check_sections, OPT_check_sections},
+    {OPT_no_dependent_libraries, OPT_dependent_libraries},
+    {OPT_no_gnu_unique, OPT_gnu_unique},
+    {OPT_no_relax, OPT_relax},
+    {OPT_no_rosegment, OPT_rosegment},
+    {OPT_no_warn_symbol_ordering, OPT_warn_symbol_ordering},
+    {OPT_omagic, OPT_no_omagic},
+    {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
+    {OPT_print_icf_sections, OPT_no_print_icf_sections},
+    {OPT_relax_gp, OPT_no_relax_gp},
+    {OPT_undefined_version, OPT_no_undefined_version},
+    {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
+    {OPT_warn_backrefs, OPT_no_warn_backrefs},
+    {OPT_warn_common, OPT_no_warn_common},
+    {OPT_warn_unresolved_symbols, OPT_error_unresolved_symbols},
+    {OPT_xosegment, OPT_no_xosegment},
+};
+// The same for the keywords of -z.
+static constexpr const char *unsupportedZOr[][2] = {
+    {"norelro", "relro"},
+    {"now", "lazy"},
+    {"execstack", "noexecstack"},
+    {"nognustack", "noexecstack"},
+    {"nocombreloc", "combreloc"},
+    {"nocopyreloc", "copyreloc"},
+    {"keep-data-section-prefix", "nokeep-data-section-prefix"},
+    {"keep-text-section-prefix", "nokeep-text-section-prefix"},
+    {"nolrodata-after-bss", "lrodata-after-bss"},
+    {"mark-plt", "nomark-plt"},
+    {"separate-code", "noseparate-code"},
+    {"separate-loadable-segments", "noseparate-code"},
+    {"nostart-stop-gc", "start-stop-gc"},
+    {"notext", "text"},
+    {"nosectionheader", "sectionheader"},
+    {"rel", "rela"},
+    {"undefs", "defs"},
+    {"pac-plt", "nopac-plt"},
+};
+static constexpr string_view unsupportedZ[] = {"dynamic-undefined-weak",
+                                               "nodynamic-undefined-weak",
+                                               "force-bti",
+                                               "force-ibt",
+                                               "global",
+                                               "hazardplt",
+                                               "ifunc-noplt",
+                                               "initfirst",
+                                               "interpose",
+                                               "memtag-heap",
+                                               "memtag-stack",
+                                               "muldefs",
+                                               "nobtcfi",
+                                               "nodefaultlib",
+                                               "nodelete",
+                                               "nodlopen",
+                                               "origin",
+                                               "retpolineplt",
+                                               "rodynamic",
+                                               "shstk",
+                                               "wxneeded",
+                                               "max-page-size",
+                                               "common-page-size",
+                                               "stack-size",
+                                               "start-stop-visibility",
+                                               "dead-reloc-in-nonalloc",
+                                               "zicfilp",
+                                               "zicfiss",
+                                               "gcs",
+                                               "memtag-mode",
+                                               "bti-report",
+                                               "cet-report",
+                                               "execute-only-report",
+                                               "gcs-report",
+                                               "gcs-report-dynamic",
+                                               "pauth-report",
+                                               "zicfilp-unlabeled-report",
+                                               "zicfilp-func-sig-report",
+                                               "zicfiss-report"};
+// Options without any effect on the links that are supported.
+static constexpr OptId noEffect[] = {
+    OPT_ignored,  OPT_plugin,       OPT_merge_exidx_entries, OPT_no_merge_exidx_entries, OPT_mmap_output_file,
+    OPT_nostdlib, OPT_no_undefined, OPT_no_mmap_output_file, OPT_warn_ifunc_textrel,     OPT_no_warn_ifunc_textrel,
+};
+// Values that are the default.
+static constexpr std::pair<OptId, const char *> defaultValues[] = {
+    {OPT_build_id, "none"},
+    {OPT_compress_debug_sections, "none"},
+    {OPT_pack_dyn_relocs, "none"},
+    {OPT_orphan_handling, "place"},
+    {OPT_rsp_quoting, "posix"},
+    {OPT_unresolved_symbols, "report-all"},
+    {OPT_O, "1"},
+};
+
+std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
+  std::vector<string> av, active, errors;
+  for (int i = 1; i < argc; ++i)
+    expand(ctx, argv[i], av, active);
+  for (size_t i = 0; i + 1 < av.size(); ++i)
+    if (av[i] == "-plugin-opt" || av[i] == "--plugin-opt") {
+      av[i] += "=" + av[i + 1];
+      av.erase(av.begin() + i + 1);
+    }
+  ctx.e.color = isatty(2);
+  std::vector<OptArg> opts = parse(av, errors);
+  std::vector<OptArg *> named; // without the many input files
+  for (OptArg &a : opts)
+    if (a.id != OPT_input)
+      named.push_back(&a);
+
+  auto lastOf = [&](auto matches) {
+    OptArg *r = nullptr;
+    for (OptArg *a : named)
+      if (matches(*a)) {
+        a->handled = true;
+        r = a;
+      }
+    return r;
+  };
+  auto last = [&](std::initializer_list<OptId> ids) {
+    return lastOf([&](const OptArg &a) { return std::count(ids.begin(), ids.end(), a.id); });
+  };
+  auto lastZ = [&](std::initializer_list<string_view> values) {
+    return lastOf([&](const OptArg &a) { return a.id == OPT_z && std::count(values.begin(), values.end(), a.value); });
+  };
+  auto flag = [&](OptId on, OptId off, bool value) {
+    const OptArg *a = last({on, off});
+    return a ? a->id == on : value;
+  };
+
+  if (OptArg *a = last({OPT_color_diagnostics})) {
+    if (a->value == "always" || a->value == "never")
+      ctx.e.color = a->value == "always";
+    else if (a->value != "auto")
+      error(ctx, "unknown option: --color-diagnostics=" + a->value);
+  }
+  for (const string &message : errors)
+    error(ctx, message);
+  if (OptArg *a = last({OPT_error_limit}); a && !toInteger(a->value, ctx.e.limit, 10))
+    error(ctx, a->text + ": number expected, but got '" + a->value + "'");
+  ctx.e.suppressWarnings = last({OPT_no_warnings});
+  ctx.e.fatalWarnings = flag(OPT_fatal_warnings, OPT_no_fatal_warnings, false) && !ctx.e.suppressWarnings;
+  bool help = last({OPT_help}), version = last({OPT_version}), v = last({OPT_v});
+  if (help)
+    printHelp(argv[0]);
+  else if (version || v)
+    puts("LLD 24.0.0 (compatible with GNU linkers)");
+  fflush(stdout);
+
+  Config &c = ctx.arg;
+  c.demangle = flag(OPT_demangle, OPT_no_demangle, true);
+  if (OptArg *a = last({OPT_dependency_file}))
+    c.dependencyFile = a->value;
+  if (OptArg *a = last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
+    c.interp = a->value;
+  if (OptArg *a = last({OPT_chroot}))
+    c.chroot = a->value;
+  if (OptArg *a = last({OPT_o}); a && !a->value.empty())
+    c.output = a->value;
+  c.ehFrameHdr = flag(OPT_eh_frame_hdr, OPT_no_eh_frame_hdr, false);
+  c.gcSections = flag(OPT_gc_sections, OPT_no_gc_sections, false);
+  c.pie = flag(OPT_pie, OPT_no_pie, false);
+  if (OptArg *a = last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq})) {
+    c.printGcSections = a->id != OPT_no_print_gc_sections;
+    a->handled = a->id != OPT_print_gc_sections_eq || a->value == "-";
+  }
+  c.trace = last({OPT_trace});
+  c.tagAll = last({OPT_tag_all_sections});
+  for (OptArg &a : opts)
+    if (a.id == OPT_rpath)
+      c.rpath += (c.rpath.empty() ? "" : ":") + a.value;
+    else if (a.id == OPT_library_path)
+      c.searchPaths.push_back(a.value.starts_with('=') ? a.value.substr(1) : a.value); // =: relative to --sysroot
+  last({OPT_rpath, OPT_library_path});
+  for (OptArg &a : opts)
+    if (a.id == OPT_plugin_opt_eq) {
+      a.handled = true;
+      if (!a.value.ends_with("lto-wrapper") && !a.value.ends_with("lto-wrapper.exe"))
+        error(ctx, a.spelling + ": unknown plugin option '" + a.value + "'");
+    }
+  if (OptArg *a = last({OPT_threads})) {
+    u64 n = 0;
+    if (!toInteger(a->value, n) || !n || n > ~0u)
+      error(ctx, a->spelling + ": expected a positive integer, but got '" + a->value + "'");
+    if (!toInteger(a->value, n, 10)) // the default of the option
+      error(ctx, "--thinlto-jobs: invalid job count: " + a->value);
+    c.threads = std::min<u64>(n, INT32_MAX);
+  } else
+    c.threads = std::min(16u, std::thread::hardware_concurrency());
+  if (OptArg *a = last({OPT_m})) {
+    c.emulation = true;
+    a->handled = a->value == "elf_x86_64" || a->value == "elf_amd64";
+  }
+  if (OptArg *a = last({OPT_hash_style})) {
+    if (a->value != "sysv" && a->value != "gnu" && a->value != "both")
+      error(ctx, "unknown --hash-style: " + a->value);
+    c.gnuHash = a->value != "sysv";
+    c.sysvHash = a->value != "gnu";
+  }
+  if (OptArg *a = lastZ({"pack-relative-relocs", "nopack-relative-relocs"}))
+    c.relrPack = a->value[0] == 'p';
+
+  for (auto [option, byDefault] : unsupportedOr)
+    if (OptArg *a = last({option, byDefault}))
+      a->handled = a->id == byDefault;
+  for (auto [option, byDefault] : unsupportedZOr)
+    if (OptArg *a = lastZ({option, byDefault}))
+      a->handled = a->value == byDefault;
+  for (OptId id : noEffect)
+    last({id});
+  for (auto [id, value] : defaultValues)
+    if (OptArg *a = last({id}))
+      a->handled = a->value == value;
+  for (OptArg &a : opts) {
+    if (a.id != OPT_z || a.handled)
+      continue;
+    string key = a.value.substr(0, a.value.find('='));
+    a.handled =
+        std::none_of(std::begin(unsupportedZOr), std::end(unsupportedZOr), [&](auto &z) { return z[0] == a.value; }) &&
+        std::find(std::begin(unsupportedZ), std::end(unsupportedZ), key) == std::end(unsupportedZ);
+    if (a.handled)
+      warn(ctx, "unknown -z value '" + a.value + "'");
+  }
+
+  bool hasInput = std::any_of(opts.begin(), opts.end(), [](const OptArg &a) { return a.id == OPT_input; });
+  if (help || version || (v && !hasInput)) {
+    checkErrors(ctx);
+    _exit(0);
+  }
+
+  std::vector<Arg> args;
+  args.reserve(opts.size());
+  auto positionalError = [&](const char *message) { args.push_back({.name = "", .error = message}); };
+  std::vector<InputState> states;
+  InputState state;
+  bool inGroup = false;
+  for (OptArg &a : opts)
+    switch (a.id) {
+    case OPT_input:
+    case OPT_library:
+      args.push_back({std::move(a.value), a.id == OPT_library, state});
+      break;
+    case OPT_as_needed:
+    case OPT_no_as_needed:
+      state.asNeeded = a.id == OPT_as_needed;
+      break;
+    case OPT_whole_archive:
+    case OPT_no_whole_archive:
+      state.wholeArchive = a.id == OPT_whole_archive;
+      break;
+    case OPT_Bstatic:
+    case OPT_Bdynamic:
+      state.isStatic = a.id == OPT_Bstatic;
+      break;
+    case OPT_push_state:
+      states.push_back(state);
+      break;
+    case OPT_pop_state:
+      if (states.empty()) {
+        positionalError("unbalanced --push-state/--pop-state");
+        break;
+      }
+      state = states.back();
+      states.pop_back();
+      break;
+    case OPT_start_group:
+    case OPT_end_group:
+      if (inGroup == (a.id == OPT_start_group))
+        positionalError(inGroup ? "nested --start-group" : "stray --end-group");
+      inGroup = a.id == OPT_start_group;
+      break;
+    default:
+      if (!a.handled)
+        unsupported(ctx, "option " + a.text);
+    }
+  return args;
+}

@@ -1,4 +1,4 @@
-#include "Link.h"
+#include "InputFiles.h"
 #include <ctime>
 
 void phase(Ctx &ctx, const char *name) {
@@ -17,7 +17,8 @@ int main(int argc, char **argv) {
   Ctx &ctx = *new Ctx;
   ctx.arg.time = getenv("BOLD_TIME");
   phase(ctx, "");
-  readFiles(ctx, argc, argv);
+  std::vector<Arg> &args = *new std::vector<Arg>(parseCommandLine(ctx, argc, argv));
+  readFiles(ctx, args);
   phase(ctx, "open");
   resolveSymbols(ctx);
   phase(ctx, "resolve");

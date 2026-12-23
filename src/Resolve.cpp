@@ -227,6 +227,14 @@ void checkSharedReferences(Ctx &ctx) {
   auto known = [&](string_view soname) {
     return std::any_of(ctx.liveDsos.begin(), ctx.liveDsos.end(), [&](DsoFile *d) { return d->soname == soname; });
   };
+  auto definedByDso = [&](string_view name) {
+    for (DsoFile *e : ctx.liveDsos)
+      for (u32 i = e->firstGlobal; i < e->numSyms; ++i)
+        if (e->syms[i].shndx != SHN_UNDEF && e->versionOf(i) && !(e->versionOf(i) & 0x8000) &&
+            name == e->strtab + e->syms[i].name)
+          return true;
+    return false;
+  };
   parallelFor(ctx, ctx.liveDsos.n, [&](size_t k) {
     DsoFile &d = *ctx.liveDsos[k];
     if (!std::all_of(d.dtNeeded.begin(), d.dtNeeded.end(), [&](const char *s) { return known(s); }))
@@ -254,18 +262,21 @@ void checkSharedReferences(Ctx &ctx) {
             ok = defines(*e, j);
         if (!ok)
           diag(ctx, u64(k) << 32 | i,
-               "undefined reference: " + demangle(name) + "@" + want + "\n>>> referenced by " + str(d.path) +
+               "undefined reference: " + demangle(ctx, name) + "@" + want + "\n>>> referenced by " + str(d.path) +
                    " (disallowed by --no-allow-shlib-undefined)");
         continue;
       }
       u32 id = d.symId[i - d.firstGlobal], st = ctx.symState[id], kind = st & KindMask;
-      if (kind == KUndef && !(st & Weak))
+      bool undefined = kind == KUndef && !(st & Weak);
+      if ((!undefined && !(kind == KDefined && isHidden(st))) || definedByDso(name))
+        continue;
+      if (undefined)
         diag(ctx, u64(k) << 32 | i,
-             "undefined reference: " + demangle(name) + "\n>>> referenced by " + str(d.path) +
+             "undefined reference: " + demangle(ctx, name) + "\n>>> referenced by " + str(d.path) +
                  " (disallowed by --no-allow-shlib-undefined)");
-      else if (kind == KDefined && isHidden(st))
+      else
         diag(ctx, u64(k) << 32 | i,
-             "non-exported symbol '" + demangle(name) + "' in '" +
+             "non-exported symbol '" + demangle(ctx, name) + "' in '" +
                  (ctx.symDef[id].file ? ctx.objs[ctx.symDef[id].file]->name() : "<internal>") +
                  "' is referenced by DSO '" + str(d.path) + "'");
     }
