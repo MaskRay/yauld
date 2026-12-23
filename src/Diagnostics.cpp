@@ -2,6 +2,7 @@
 #include "DWARF.h"
 #include "MarkLive.h"
 #include <algorithm>
+#include <llvm/Demangle/Demangle.h>
 #include <span>
 #include <spawn.h>
 #include <strings.h>
@@ -139,6 +140,15 @@ static string discardedMessage(Ctx &ctx, const ObjFile &f, u32 sym) {
   return msg;
 }
 
+// The demangled name of a function without its parameters.
+static string functionName(string_view mangled) {
+  llvm::ItaniumPartialDemangler d;
+  char *s = d.partialDemangle(str(mangled).c_str()) ? nullptr : d.getFunctionName(nullptr, nullptr);
+  string name = s ? s : "";
+  free(s);
+  return name;
+}
+
 // The line that suggests another symbol for the undefined one of f, or an empty string.
 static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
   std::unordered_map<string_view, u32> locals;
@@ -203,13 +213,9 @@ static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
         return describe(demangle(ctx, d->strtab + d->syms[i].name) + "@" + d->verdefs[v & 0x7fff], d->name(), ": ", "");
 
   // A missing extern "C", on either side.
-  if (name.starts_with("_Z")) {
-    string d = demangle(name);
-    return find(d.substr(0, d.find('(')), ": extern \"C\" ");
-  }
-  auto isFunction = [&](string_view s) {
-    return s.starts_with("_Z") && s.find(name) != string_view::npos && demangle(s).starts_with(str(name) + "(");
-  };
+  if (name.starts_with("_Z"))
+    return find(functionName(name), ": extern \"C\" ");
+  auto isFunction = [&](string_view s) { return s.find(name) != string_view::npos && functionName(s) == name; };
   const char *before = " to declare ", *after = " as extern \"C\"?";
   for (auto [s, sym] : locals)
     if (isFunction(s))

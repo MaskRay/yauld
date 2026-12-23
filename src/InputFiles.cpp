@@ -4,8 +4,8 @@
 #include "Arch.h"
 #include <algorithm>
 #include <cstdlib>
-#include <cxxabi.h>
 #include <fcntl.h>
+#include <llvm/Demangle/Demangle.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -196,21 +196,7 @@ static void internBatch(Ctx &ctx, Name *b, u32 n) {
   }
 }
 
-// lld: llvm::demangle. No Rust and D names; the C++ runtime spells lambdas and nested templates differently.
-string demangle(string_view name) {
-  string s(name);
-  size_t start = s.starts_with('.');
-  start += s.compare(start, 3, "__Z") == 0;
-  int status;
-  if (s.compare(start, 2, "_Z"))
-    return s;
-  if (char *d = abi::__cxa_demangle(s.c_str() + start, nullptr, nullptr, &status)) {
-    s = (s[0] == '.' ? "." : "") + string(d);
-    free(d);
-  }
-  return s;
-}
-string demangle(Ctx &ctx, string_view name) { return ctx.arg.demangle ? demangle(name) : str(name); }
+string demangle(Ctx &ctx, string_view name) { return ctx.arg.demangle ? llvm::demangle(name) : str(name); }
 
 // Files
 

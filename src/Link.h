@@ -547,7 +547,6 @@ template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &f, const char *
 }
 string fileName(Ctx &ctx, u32 file); // of SymDef
 string fileOf(Ctx &ctx, u32 id);     // that defines the symbol, or the first one that refers to it
-string demangle(string_view name);
 void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name); // for --error-handling-script
 string demangle(Ctx &ctx, string_view name);                                            // as it is with --no-demangle
 

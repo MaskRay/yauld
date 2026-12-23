@@ -232,6 +232,13 @@ c: .long 1f-.-4, 0
 .p2align 2
 2:
 """], ["1.o 2.o", "2.o 1.o", "1.o 2.o --gc-sections", "1.o 2.o --noinhibit-exec"]),
+    # Lambdas, nested templates, Rust and D names
+    "demangle": ([START + "".join(f"call {s}\n" for s in (
+        "_ZZ4mainENKUlvE_clEv", "_Z1fSt6vectorIS_IiEE", "_RNvC1a4main", "_D8demangle4testFZv", "__Z1gv", "._Z1gv")),
+                  "nop\n"], ["1.o", "1.o --no-demangle"]),
+    # A definition or a reference lacks extern "C". Only the first two messages have a suggestion.
+    "extern-c": ([START + 'call _ZN1n2cfEi\ncall h\n.globl _Z1hv, "n::cf"\n_Z1hv:\n"n::cf":\n',
+                  START + "call _Z1fIiE\ncall fn\n.globl f, _ZN1a2fnEv\nf:\n_ZN1a2fnEv:\n", "nop\n"], ["1.o", "2.o"]),
     # The debug section of a live group keeps sections.
     "nonalloc-group": ([START + """call g
 .section .text.g,"axG",@progbits,g,comdat

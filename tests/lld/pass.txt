@@ -151,6 +151,7 @@ ELF/undef-not-suggest.test
 ELF/undef-start.s
 ELF/undef-suggest-extern-c.s
 ELF/undef-suggest-extern-c2.s
+ELF/undef.s
 ELF/version.test
 ELF/vs-diagnostics-duplicate.s
 ELF/vs-diagnostics-undefined-symbol-1.s

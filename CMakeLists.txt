@@ -12,8 +12,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_FLAGS_RELEASE "-O3")
 set(SANITIZE "" CACHE STRING "Sanitizers, for example address,undefined or thread")
 
+# llvm/lib/Demangle, unmodified
+file(GLOB DEMANGLE third_party/llvm/lib/Demangle/*.cpp)
+set_source_files_properties(${DEMANGLE} PROPERTIES COMPILE_OPTIONS -w)
 file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/Arch/*.cpp)
-add_executable(bold ${SOURCES})
+add_executable(bold ${SOURCES} ${DEMANGLE})
+target_include_directories(bold SYSTEM PRIVATE third_party/llvm/include)
 target_compile_options(bold PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 if(SANITIZE)
   target_compile_options(bold PRIVATE -O1 -g -fsanitize=${SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer)
