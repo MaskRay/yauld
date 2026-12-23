@@ -12,17 +12,18 @@ protected:
   enum State : u8 { Script, Expression, Version };
   struct Buffer {
     string_view path, all, rest;
-    u32 line = 1; // of rest
+    u32 line = 1;             // of rest
+    string_view prevTok = {}; // that next() has returned
+    u32 prevLine = 1;
   };
   Ctx &ctx;
-  Buffer cur; // INCLUDE replaces it for a while
-  string_view tok /* that peek() has read */, prevTok /* that next() has returned */;
-  u32 prevLine = 1;
+  Buffer cur;      // INCLUDE replaces it for a while
+  string_view tok; // that peek() has read
   State state = Script;
   bool eof = false;
 
   void setError(const string &msg); // reports the first one only
-  string location() const { return str(cur.path) + ":" + std::to_string(prevLine); }
+  string location() const { return str(cur.path) + ":" + std::to_string(cur.prevLine); }
   bool atEnd() const { return eof || ctx.e.count; }
   string_view peek();
   string_view next();

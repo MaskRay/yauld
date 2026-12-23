@@ -357,8 +357,8 @@ struct OutSec {
 struct OutPhdr {
   u32 type, flags;
   u64 align;
-  int first, last;        // indices into outs, or -1: the ELF header, -2: the program headers, -3: empty
-  u64 lmaOffset = 0;      // PT_LOAD: load address minus address
+  int first, last;   // indices into outs, or -1: the ELF header, -2: the program headers, -3: empty, -4: to be removed
+  u64 lmaOffset = 0; // PT_LOAD: load address minus address
   std::optional<u64> lma; // p_paddr if PHDRS has AT
 };
 
@@ -445,7 +445,7 @@ struct LinkerSym {
   } kind;
   int cls;                 // see Base, below
   string_view script = {}; // Assigned: where
-  bool isAbsolute = true;  // Assigned: before there are addresses. This decides about relocations.
+  bool isAbsolute = false; // Assigned: before there are addresses. This decides about relocations.
   int syn = -1;            // a Synthetic
   bool end = false;        // at the end of the section
   u64 offset = 0;          // otherwise, from its start

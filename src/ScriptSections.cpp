@@ -9,17 +9,6 @@
 
 using namespace yauld;
 
-template <class F> static void forEachOutput(LinkerScript &script, F fn) {
-  for (Command c : script.commands)
-    if (auto *o = getAs<OutputDesc>(c))
-      fn(*o);
-}
-template <class F> static void forEachInput(OutputDesc &o, F fn) {
-  for (auto &c : o.commands)
-    if (auto *in = getAs<InputDesc>(c))
-      fn(*in);
-}
-
 // Matching
 
 static bool matchesAny(const std::vector<NamePattern> &patterns, string_view s) {
@@ -41,11 +30,10 @@ static bool matchesFlags(const InputDesc &in, u64 flags) {
 
 void yauld::collectPatterns(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
-  script.hasDescriptions = script.hasSections || !script.insertions.empty() || !script.phdrs.empty() ||
-                           !script.regions.empty() || ctx.arg.unique;
+  script.hasDescriptions = script.hasSections || !script.phdrs.empty() || !script.regions.empty() || ctx.arg.unique;
   auto collect = [&](OutputDesc &o) {
     script.hasDescriptions = true;
-    forEachInput(o, [&](InputDesc &in) {
+    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
       script.keeps |= in.keep && ctx.arg.gcSections;
       for (const SectionPattern &p : in.patterns)
         script.patterns.push_back({&in, &p});
@@ -53,13 +41,13 @@ void yauld::collectPatterns(Ctx &ctx) {
   };
   for (OutputDesc *o : script.overwrites)
     collect(*o);
-  forEachOutput(script, [&](OutputDesc &o) {
+  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &o) {
     auto by = std::find_if(script.overwrites.begin(), script.overwrites.end(),
                            [&](OutputDesc *p) { return p->name == o.name && p->when == OutputDesc::Always; });
     if (o.name != "/DISCARD/" && by != script.overwrites.end()) {
       if (o.cls < (*by)->cls) // is that of expressions
         std::swap(o.cls, (*by)->cls);
-      forEachInput(o, [](InputDesc &in) { in.isOverwritten = true; });
+      forEachOf<InputDesc>(o.commands, [](InputDesc &in) { in.isOverwritten = true; });
     }
     collect(o);
   });
@@ -136,31 +124,25 @@ static void sortMatches(Ctx &ctx, std::vector<Match>::iterator begin, std::vecto
 }
 
 // lld: computeInputSections. Between the patterns with SORT_*, those without have the order of the input.
-static std::vector<Match> orderMatches(Ctx &ctx, std::vector<Match> v) {
-  auto patternOf = [&](const Match &m) -> const SectionPattern & { return *ctx.script->patterns[m.pattern].second; };
-  auto group = [&](const Match &m) { return patternOf(m).outer != SortBy::Default ? m.pattern : noPattern; };
-  std::sort(v.begin(), v.end(), [](const Match &a, const Match &b) {
-    return a.pattern != b.pattern ? a.pattern < b.pattern : a.pos < b.pos;
-  });
-  for (auto begin = v.begin(); begin != v.end();) {
-    // A pattern with SORT_* that matches nothing separates its neighbors, too.
-    auto end = begin + 1;
-    while (end != v.end() && group(*end) == group(*begin)) {
-      bool separated = false;
-      for (u32 i = end[-1].pattern + 1; i < end->pattern; ++i)
-        separated |= ctx.script->patterns[i].second->outer != SortBy::Default;
-      if (separated)
-        break;
-      ++end;
-    }
-    if (const SectionPattern &p = patternOf(*begin); p.outer != SortBy::Default)
-      sortMatches(ctx, begin, end, p.outer, p.inner);
-    else {
-      std::sort(begin, end, [](const Match &a, const Match &b) { return a.pos < b.pos; });
-      sortMatches(ctx, begin, end, ctx.arg.sortSection, SortBy::None);
-    }
-    begin = end;
+static std::vector<Match> orderMatches(Ctx &ctx, const InputDesc &in,
+                                       const std::vector<Match> *found /* by pattern */) {
+  std::vector<Match> v;
+  size_t begin = 0;
+  auto sortRest = [&](SortBy outer, SortBy inner) {
+    std::sort(v.begin() + begin, v.end(), [](const Match &a, const Match &b) { return a.pos < b.pos; });
+    sortMatches(ctx, v.begin() + begin, v.end(), outer, inner);
+    begin = v.size();
+  };
+  for (const SectionPattern &p : in.patterns) {
+    const bool isSorted = p.outer != SortBy::Default;
+    if (isSorted)
+      sortRest(ctx.arg.sortSection, SortBy::None);
+    v.insert(v.end(), found->begin(), found->end());
+    ++found;
+    if (isSorted)
+      sortRest(p.outer, p.inner);
   }
+  sortRest(ctx.arg.sortSection, SortBy::None);
   return v;
 }
 
@@ -183,9 +165,8 @@ static void discard(Ctx &ctx, ObjFile &f, u32 i) {
         for (const EhSec &eh : obj->ehs)
           discard(ctx, *obj, obj->indexOf(eh.sec));
   }
-  for (const Dependent &d : f.dependents)
-    if (d.on == i)
-      discard(ctx, f, d.sec);
+  for (const Dependent &d : dependentsOf(f, i))
+    discard(ctx, f, d.sec);
 }
 
 // Calls fn(index, name) for the live sections that descriptions may match.
@@ -241,12 +222,11 @@ void yauld::matchSections(Ctx &ctx) {
     for (const Match &m : v)
       assign(m);
 
-  u32 next = 0; // pattern
-  bool anyDiscarded = false;
+  u32 next = 0;                               // pattern
   ctx.outOfClass.assign(numClasses(ctx), -1); // for expressions
   auto process = [&](OutputDesc &o) {
     const u32 first = next;
-    forEachInput(o, [&](InputDesc &in) { next += in.patterns.size(); });
+    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) { next += in.patterns.size(); });
     auto forEachMatch = [&](auto fn) {
       for (u32 p = first; p < next; ++p)
         for (Match &m : of[p])
@@ -255,10 +235,9 @@ void yauld::matchSections(Ctx &ctx) {
     if (o.name == "/DISCARD/") {
       forEachMatch([&](Match &m) {
         discard(ctx, *m.file, m.sec);
-        anyDiscarded = true;
+        ctx.rescan = true;
       });
       o.commands.clear();
-      o.isOrphan = true;
       return;
     }
     if (o.when != OutputDesc::Always) {
@@ -270,7 +249,6 @@ void yauld::matchSections(Ctx &ctx) {
           assign(m);
         });
         o.commands.clear();
-        o.isOrphan = true;
         return;
       }
     }
@@ -278,15 +256,13 @@ void yauld::matchSections(Ctx &ctx) {
       const u8 p2align = std::countr_zero(valueOf(ctx, o.subalign()));
       forEachMatch([&](Match &m) { m.section().p2align = p2align; });
     }
-    u32 p = first;
-    forEachInput(o, [&](InputDesc &in) {
-      std::vector<Match> v;
-      for (u32 end = p + in.patterns.size(); p < end; ++p)
-        v.insert(v.end(), of[p].begin(), of[p].end());
-      for (const Match &m : orderMatches(ctx, std::move(v))) {
+    const std::vector<Match> *matches = of.data() + first;
+    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
+      for (const Match &m : orderMatches(ctx, in, matches)) {
         m.section().osec = o.cls;
         in.sections.push_back({m.file, 0, m.sec, m.sec});
       }
+      matches += in.patterns.size();
     });
     o.isOrphan = false;
   };
@@ -316,7 +292,7 @@ void yauld::matchSections(Ctx &ctx) {
 
   // The others
   std::unordered_map<int, OutputDesc *> descOf;
-  forEachOutput(script, [&](OutputDesc &o) { descOf.try_emplace(o.cls, &o); });
+  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &o) { descOf.try_emplace(o.cls, &o); });
   std::sort(orphans.begin(), orphans.end(), [](const Match &a, const Match &b) { return a.pos < b.pos; });
   std::vector<Command> added;
   for (const Match &m : orphans) {
@@ -332,7 +308,6 @@ void yauld::matchSections(Ctx &ctx) {
     if (!o) {
       o = new OutputDesc{name, "<internal>", cls, {}, {}, {}, {}, {}, {}, {}};
       added.push_back(o);
-      script.describedClasses.insert(cls);
     }
     addToLast(*o, {m.file, 0, m.sec, m.sec});
     if (ctx.arg.orphanHandling != Config::PlaceOrphans && script.hasSections)
@@ -352,11 +327,9 @@ void yauld::matchSections(Ctx &ctx) {
       m.key = mergeKey(*m.sec);
     }
   });
-  if (anyDiscarded)
-    ctx.rescan = true;
   ctx.outOfClass.assign(numClasses(ctx), -1);
   ctx.classRuns.resize(numClasses(ctx));
-  forEachOutput(script, [&](OutputDesc &o) {
+  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &o) {
     ctx.outOfClass[o.cls] = ctx.outs.size();
     OutSec &out = ctx.outs.emplace_back();
     out.name = o.name;
@@ -369,8 +342,8 @@ void yauld::matchSections(Ctx &ctx) {
 
 std::vector<Merge *> yauld::mergesInOrder(Ctx &ctx) {
   std::vector<Merge *> v;
-  forEachOutput(*ctx.script, [&](OutputDesc &o) {
-    forEachInput(o, [&](InputDesc &in) {
+  forEachOf<OutputDesc>(ctx.script->commands, [&](OutputDesc &o) {
+    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
       for (const RunRef &r : in.sections)
         if (const Sec &s = r.file->secs[r.first]; s.flags & SPieces && r.file->stateOf(&s) & Live)
           v.push_back(&r.file->merges[s.relOff]);
@@ -437,16 +410,12 @@ static void commit(Ctx &ctx, OutSec &o, const ObjFile &f, const Sec &s) {
     o.entsize = 0;
 }
 
-static void eraseUnplaced(Ctx &ctx, InputDesc &in) {
-  std::erase_if(in.sections, [&](const RunRef &r) { return !hasPlace(ctx, *r.file, r.first); });
-}
-
 void yauld::commitSections(Ctx &ctx) {
   for (OutSec &o : ctx.outs)
-    forEachInput(*o.desc, [&](InputDesc &in) {
-      eraseUnplaced(ctx, in);
+    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
       for (const RunRef &r : in.sections)
-        commit(ctx, o, *r.file, r.file->secs[r.first]);
+        if (hasPlace(ctx, *r.file, r.first))
+          commit(ctx, o, *r.file, r.file->secs[r.first]);
     });
   for (u32 i = firstSec; i < ctx.synFile->numSecs; ++i)
     ctx.synFile->state[i].fetch_and(u8(~Live), relaxed);
@@ -475,7 +444,7 @@ static bool isRemovable(Ctx &ctx, const OutputDesc &o) {
 
 static bool isEmpty(OutputDesc &o) {
   bool empty = true;
-  forEachInput(o, [&](InputDesc &in) { empty &= in.sections.empty(); });
+  forEachOf<InputDesc>(o.commands, [&](InputDesc &in) { empty &= in.sections.empty(); });
   return empty;
 }
 
@@ -521,7 +490,7 @@ void Orderer::sort() {
       const string name = r.file->secName(&r.file->secs[r.first]);
       return isCtors ? ctorsPriority(*r.file, name) : priority(name);
     };
-    forEachInput(*o.desc, [&](InputDesc &in) {
+    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
       std::stable_sort(in.sections.begin(), in.sections.end(),
                        [&](const RunRef &a, const RunRef &b) { return key(a) < key(b); });
     });
@@ -705,7 +674,9 @@ static void assignRegionsAndPhdrs(Ctx &ctx) {
 
 void yauld::orderOutputs(Ctx &ctx) {
   for (OutSec &o : ctx.outs)
-    forEachInput(*o.desc, [&](InputDesc &in) { eraseUnplaced(ctx, in); });
+    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
+      std::erase_if(in.sections, [&](const RunRef &r) { return !hasPlace(ctx, *r.file, r.first); });
+    });
   reportOrphans(ctx);
   Orderer orderer(ctx);
   if (!ctx.script->hasSections)
@@ -716,10 +687,10 @@ void yauld::orderOutputs(Ctx &ctx) {
     orderer.placeOrphans();
 
   std::vector<OutSec> outs;
-  forEachOutput(*ctx.script, [&](OutputDesc &o) {
+  forEachOf<OutputDesc>(ctx.script->commands, [&](OutputDesc &o) {
     outs.push_back(std::move(ctx.outs[ctx.outOfClass[o.cls]]));
     Vec<RunRef> &runs = ctx.classRuns[o.cls];
-    forEachInput(o, [&](InputDesc &in) {
+    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
       in.first = runs.n;
       in.num = in.sections.size();
       for (RunRef &r : in.sections) {
@@ -767,26 +738,6 @@ void yauld::createDescribedPhdrs(Ctx &ctx) {
 
 // Addresses
 
-// lld: LinkerScript::setDot
-static void setDot(Ctx &ctx, const Expr &e, string_view loc, OutSec *in) {
-  LinkerScript &script = *ctx.script;
-  const u64 v = valueOf(ctx, e());
-  if (in && v < script.dot)
-    script.recordedErrors.push_back(str(loc) + ": unable to move location counter (" + hex(script.dot) +
-                                    ") backward to " + hex(v) + " for section '" + str(in->name) + "'");
-  script.dot = v;
-}
-
-static void assign(Ctx &ctx, Assignment &a, OutSec *in) {
-  u64 &dot = ctx.script->dot;
-  a.addr = dot;
-  if (a.name == ".")
-    setDot(ctx, a.expr, a.loc, in);
-  else if (a.id)
-    assignSymbol(ctx, a);
-  a.size = dot - a.addr;
-}
-
 namespace {
 struct AddressState {
   u64 tbss = 0, lmaOffset = 0, overlaySize = 0;
@@ -808,8 +759,7 @@ static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o) {
   u64 &dot = script.dot;
   const u64 saved = dot;
   // Without SECTIONS, a segment starts where it does by default.
-  const bool startsLoad =
-      !script.hasSections && !o.startVA && !desc.addr && o.load >= 0 && ctx.phdrs[o.load].first == &o - ctx.outs.data();
+  const bool startsLoad = !script.hasSections && o.load >= 0 && ctx.phdrs[o.load].first == &o - ctx.outs.data();
   const bool isTbss = o.flags & SHF_TLS && o.type == SHT_NOBITS, hasAddress = o.startVA || desc.addr || startsLoad;
   const bool sameRegion = desc.region == state.region, hadLmaRegion = state.lmaRegion;
   MemoryRegion *region = state.region = desc.region;
@@ -824,7 +774,7 @@ static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o) {
     if (o.startVA)
       dot = *o.startVA;
     else if (desc.addr)
-      setDot(ctx, desc.addr, desc.loc, nullptr);
+      dot = valueOf(ctx, desc.addr());
     else if (startsLoad)
       dot = loadStart(ctx, ctx.phdrs[o.load], dot);
     if (region)
@@ -939,13 +889,9 @@ void yauld::allocateHeaders(Ctx &ctx) {
   const int load = first - ctx.phdrs.begin();
   auto o = std::find_if(ctx.outs.begin(), ctx.outs.end(), [&](const OutSec &o) { return o.load == load; });
   first->first = o == ctx.outs.end() ? -3 : o - ctx.outs.begin();
-  std::vector<int> index;
-  int kept = 0;
-  for (const OutPhdr &p : ctx.phdrs)
-    index.push_back(p.type == PT_PHDR ? -1 : kept++);
-  std::erase_if(ctx.phdrs, [](const OutPhdr &p) { return p.type == PT_PHDR; });
-  for (OutSec &o : ctx.outs)
-    o.load = o.load < 0 ? -1 : index[o.load];
+  for (OutPhdr &p : ctx.phdrs)
+    if (p.type == PT_PHDR)
+      p.first = -4;
 }
 
 void yauld::checkRegions(Ctx &ctx) {

@@ -113,7 +113,7 @@ static void define(Ctx &ctx, Assignment &a, u32 id) {
     ctx.script->definedAt.try_emplace(id, a.order);
   if (!isDefined || ctx.symDef[id].file) {
     ctx.symDef[id] = {0, u32(ctx.linkerSyms.size())};
-    ctx.linkerSyms.push_back({id, LinkerSym::Assigned, absoluteBase});
+    ctx.linkerSyms.push_back({id, LinkerSym::Assigned, absoluteBase, "", true});
   }
   ctx.symState[id] =
       (mergeVisibility(st, a.hidden ? STV_HIDDEN : STV_DEFAULT) & ~(KindMask | BindingMask | TypeMask | IsCommon)) |
@@ -128,9 +128,7 @@ template <class F> static void forEachAssignment(LinkerScript &script, bool all,
     if (auto *a = getAs<Assignment>(c))
       fn(*a);
     else if (OutputDesc &o = *std::get<OutputDesc *>(c); all || o.when == OutputDesc::Always)
-      for (auto &command : o.commands)
-        if (auto *a = getAs<Assignment>(command))
-          fn(*a);
+      forEachOf<Assignment>(o.commands, fn);
 }
 
 // Defines the symbols, whose values are not known yet.
@@ -143,12 +141,27 @@ void yauld::declareSymbols(Ctx &ctx) {
   });
 }
 
-void yauld::assignSymbol(Ctx &ctx, const Assignment &a) {
+static void assignSymbol(Ctx &ctx, const Assignment &a) {
   const ExprValue v = a.expr();
   LinkerSym &s = linkerSymOf(ctx, a);
   s.cls = v.isAbsolute() ? absoluteBase : v.base;
   s.offset = v.isAbsolute() ? valueOf(ctx, v) : offsetIn(ctx, v);
   ctx.symState[a.id] = withType(ctx.symState[a.id], v.type);
+}
+
+// lld: LinkerScript::assignSymbol, setDot
+void yauld::assign(Ctx &ctx, Assignment &a, const OutSec *in) {
+  LinkerScript &script = *ctx.script;
+  a.addr = script.dot;
+  if (a.name == ".") {
+    const u64 v = valueOf(ctx, a.expr());
+    if (in && v < script.dot)
+      script.recordedErrors.push_back(str(a.loc) + ": unable to move location counter (" + hex(script.dot) +
+                                      ") backward to " + hex(v) + " for section '" + str(in->name) + "'");
+    script.dot = v;
+  } else if (a.id)
+    assignSymbol(ctx, a);
+  a.size = script.dot - a.addr;
 }
 
 // lld: processSymbolAssignments
@@ -201,14 +214,7 @@ u32 yauld::assignSymbols(Ctx &ctx, u64 dot) {
   script.dot = dot;
   script.dotBase = ctx.outs.empty() ? betweenSections : ctx.outs.back().cls;
   const SymbolValues old = linkerSymValues(ctx);
-  forEachAssignment(script, true, [&](Assignment &a) {
-    a.addr = script.dot;
-    if (a.name == ".")
-      script.dot = valueOf(ctx, a.expr());
-    else if (a.id)
-      assignSymbol(ctx, a);
-    a.size = script.dot - a.addr;
-  });
+  forEachAssignment(script, true, [&](Assignment &a) { assign(ctx, a, nullptr); });
   return changedSymbol(ctx, old);
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "Arch.h"
+#include <span>
 
 namespace yauld {
 // What a relocation refers to.
@@ -15,6 +16,7 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym);
 
 u32 pieceAt(const Merge &m, u64 off);
 void scanExact(Ctx &ctx);
+std::span<Dependent> dependentsOf(ObjFile &f, u32 s);
 
 // Diagnostics
 inline DiagKey scanKey(const ObjFile &f, const Sec *s, u32 rel) { // as lld with one thread: .eh_frame first

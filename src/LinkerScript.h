@@ -106,6 +106,11 @@ template <class T, class... Ts> T *getAs(const std::variant<Ts...> &c) { // or n
   auto *p = std::get_if<T *>(&c);
   return p ? *p : nullptr;
 }
+template <class T, class V, class F> void forEachOf(const V &commands, F fn) {
+  for (auto &c : commands)
+    if (auto *p = getAs<T>(c))
+      fn(*p);
+}
 
 // SECTIONS { ... } INSERT AFTER .text;
 struct Insertion {
@@ -151,7 +156,6 @@ void readLinkerScript(Ctx &ctx, const Arg &a);
 void readDefsym(Ctx &ctx, string_view text);
 void collectPatterns(Ctx &ctx);                       // after the last script
 MemoryRegion *findRegion(Ctx &ctx, string_view name); // or null
-u64 alignmentOf(Ctx &ctx, const Expr &e, string_view loc);
 
 u64 valueOf(Ctx &ctx, const ExprValue &v);
 u64 offsetIn(Ctx &ctx, const ExprValue &v); // in its section
@@ -159,11 +163,11 @@ ExprValue symbolValue(Ctx &ctx, string_view name, string_view loc);
 
 void addReferencedSymbols(Ctx &ctx);
 void declareSymbols(Ctx &ctx);
-void defineSymbols(Ctx &ctx); // decides which of them are absolute
-void assignSymbol(Ctx &ctx, const Assignment &a);
-u32 assignSymbols(Ctx &ctx, u64 dot);                  // returns a symbol that has got another value than before, or 0
-void checkScriptConditions(Ctx &ctx);                  // reports recordedErrors
-using SymbolValues = std::vector<std::pair<int, u64>>; // LinkerSym::cls, offset
+void defineSymbols(Ctx &ctx);                           // decides which of them are absolute
+void assign(Ctx &ctx, Assignment &a, const OutSec *in); // in: the output section whose braces it is in, or null
+u32 assignSymbols(Ctx &ctx, u64 dot);                   // returns a symbol that has got another value than before, or 0
+void checkScriptConditions(Ctx &ctx);                   // reports recordedErrors
+using SymbolValues = std::vector<std::pair<int, u64>>;  // LinkerSym::cls, offset
 SymbolValues linkerSymValues(Ctx &ctx);
 u32 changedSymbol(Ctx &ctx, const SymbolValues &old); // the first one by name, or 0
 

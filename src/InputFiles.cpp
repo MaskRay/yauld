@@ -3,7 +3,6 @@
 #include "Arch.h"
 #include "Compress.h"
 #include "LinkerScript.h"
-#include "ScriptLexer.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fcntl.h>
@@ -293,7 +292,13 @@ static void mapThin(Ctx &ctx, ObjFile &f) {
 
 // Digest
 
-u32 ObjFile::headerOf(const Sec *s) const { return std::find(secIdx, secIdx + numShdrs, indexOf(s)) - secIdx; }
+u32 ObjFile::headerOf(const Sec *s) const {
+  const u32 i = indexOf(s);
+  u32 h = 1;
+  while (secIdx[h] != i) // The indices of sections increase with those of their headers.
+    h += secIdx[h] < firstSec ? 1 : i - secIdx[h];
+  return h;
+}
 string ObjFile::secName(const Sec *s) const {
   return shdrs ? shstrtab + shdrs[headerOf(s)].name : str(names[indexOf(s)]);
 }

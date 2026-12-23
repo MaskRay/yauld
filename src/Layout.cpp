@@ -415,9 +415,9 @@ static u64 placeOrdered(Ctx &ctx, u32 cls) {
 // say in the attributes of the output section.
 static void append(Ctx &ctx, ObjFile &f, u32 i, bool needed = true) {
   const Sec &s = f.secs[i];
+  if (needed)
+    f.state[i].store(Live, relaxed);
   if (ctx.script->hasDescriptions) { // which has a place for those of synFile already
-    if (needed)
-      f.state[i].store(Live, relaxed);
     if (&f == ctx.copyFile)
       addSection(ctx, f, i);
     return;
@@ -1407,9 +1407,7 @@ static void resolveLinkOrder(Ctx &ctx) {
     if (!o.desc)
       sort(o, runs);
     else
-      for (auto &c : o.desc->commands)
-        if (auto *in = getAs<InputDesc>(c))
-          sort(o, runs.subspan(in->first, in->num));
+      forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) { sort(o, runs.subspan(in.first, in.num)); });
   }
   checkErrorsBeforeMap(ctx);
   for (OutSec *o : outs)
@@ -1466,7 +1464,8 @@ static void removeEmptyLoads(Ctx &ctx) {
   for (OutPhdr &p : ctx.phdrs) {
     const OutSec &last = ctx.outs[std::max(p.last, 0)];
     bool empty =
-        p.type == PT_LOAD && (p.first == -3 || (p.first >= 0 && last.addr + last.size == ctx.outs[p.first].addr));
+        p.first == -4 ||
+        (p.type == PT_LOAD && (p.first == -3 || (p.first >= 0 && last.addr + last.size == ctx.outs[p.first].addr)));
     index.push_back(empty ? -1 : kept);
     if (!empty)
       ctx.phdrs[kept++] = p;
@@ -1629,18 +1628,17 @@ static void collectRelative(Ctx &ctx) {
 
 // In the order of the addresses
 static void orderRelative(Ctx &ctx) {
+  auto byOffset = [&](auto &a, auto &b) { return offsetOf(ctx, *a.sec) < offsetOf(ctx, *b.sec); };
   for (RelativePart &p : ctx.relativeParts) {
     p.out = ctx.outOfClass[p.cls];
     if (ctx.outs[p.out].flags & SHF_LINK_ORDER || ctx.script->hasDescriptions) // Their order was not known before.
-      std::sort(ctx.relativeWords.begin() + p.first, ctx.relativeWords.begin() + p.last,
-                [&](auto &a, auto &b) { return offsetOf(ctx, *a.sec) < offsetOf(ctx, *b.sec); });
+      if (auto b = ctx.relativeWords.begin() + p.first, e = ctx.relativeWords.begin() + p.last;
+          !std::is_sorted(b, e, byOffset))
+        std::sort(b, e, byOffset);
   }
-  std::stable_sort(ctx.relativeParts.begin(), ctx.relativeParts.end(),
-                   [&](const RelativePart &a, const RelativePart &b) {
-                     if (ctx.script->hasDescriptions)
-                       return ctx.outs[a.out].addr < ctx.outs[b.out].addr;
-                     return a.out < b.out;
-                   });
+  std::stable_sort(
+      ctx.relativeParts.begin(), ctx.relativeParts.end(),
+      [&](const RelativePart &a, const RelativePart &b) { return ctx.outs[a.out].addr < ctx.outs[b.out].addr; });
   u32 n = 0;
   for (RelativePart &p : ctx.relativeParts)
     for (u32 k = p.first; k < p.last && ctx.numRelative; ++k) {
@@ -2009,49 +2007,15 @@ static void assignEntry(Ctx &ctx) {
     warn(ctx, "cannot find entry symbol " + ctx.arg.entry + "; not setting start address");
 }
 
-static const string_view synNames[] = {".interp",
-                                       ".bss",
-                                       ".bss.rel.ro",
-                                       ".note.gnu.build-id",
-                                       ".dynsym",
-                                       ".gnu.version",
-                                       ".gnu.version_d",
-                                       ".gnu.version_r",
-                                       ".gnu.hash",
-                                       ".hash",
-                                       ".dynamic",
-                                       ".dynstr",
-                                       ".rela.dyn",
-                                       ".relr.dyn",
-                                       ".eh_frame_hdr",
-                                       ".eh_frame",
-                                       ".note.package",
-                                       ".got",
-                                       ".got.plt",
-                                       ".relro_padding",
-                                       ".rela.plt",
-                                       ".plt",
-                                       ".plt.sec",
-                                       ".iplt",
-                                       ".note.gnu.property",
-                                       ".symtab",
-                                       ".shstrtab",
-                                       ".strtab"};
-static_assert(std::size(synNames) == numSynthetics);
-
 // As in lld, these depend on the options only. That a section is not needed turns out later.
 static void createSyntheticSections(Ctx &ctx) {
   ObjFile &f = *(ctx.synFile = addInternalObj(ctx, numSynthetics));
-  for (int i = 0; i < numSynthetics; ++i) {
-    f.names[firstSec + i] = synNames[i];
-    f.secs[firstSec + i].osec = internClass(ctx, synNames[i]);
-    f.secs[firstSec + i].file = f.id;
-  }
   const LinkerScript &script = *ctx.script;
-  if (script.hasSections && script.describedClasses.contains(ODataRelRo)) // It is to be next to .data.rel.ro.
-    f.names[firstSec + SynBssRelRo] = ".data.rel.ro.bss";
-  auto create = [&](bool condition, Synthetic s, u32 type, u16 flags, u8 p2align, u16 entsize) {
+  auto create = [&](bool condition, Synthetic s, string_view name, u32 type, u16 flags, u8 p2align, u16 entsize) {
     Sec &sec = synSec(ctx, s);
+    f.names[firstSec + s] = name;
+    sec.osec = internClass(ctx, name);
+    sec.file = f.id;
     sec.type = condition ? u8(type) : 0;
     sec.flags = flags;
     sec.p2align = p2align;
@@ -2062,35 +2026,37 @@ static void createSyntheticSections(Ctx &ctx) {
   const bool dyn = ctx.hasDynsym;
   const bool interpHasPhdr = script.phdrs.empty() || std::any_of(script.phdrs.begin(), script.phdrs.end(),
                                                                  [](auto &p) { return p.type == PT_INTERP; });
-  create(!c.shared && !c.interp.empty() && interpHasPhdr, SynInterp, SHT_PROGBITS, A, 0, 0);
-  create(true, SynBss, SHT_NOBITS, AW, 0, 0);
-  create(true, SynBssRelRo, SHT_NOBITS, AW, 0, 0);
-  create(c.buildId.has_value(), SynBuildId, SHT_NOTE, A, 2, 0);
-  create(dyn, SynDynsym, SHT_DYNSYM, A, 3, 24);
-  create(dyn, SynVersym, SHT_GNU_versym, A, 1, 2);
-  create(dyn && c.versions.size() > 2, SynVerdef, SHT_GNU_verdef, A, 2, 0);
-  create(dyn, SynVerneed, SHT_GNU_verneed, A, 2, 0);
-  create(dyn && c.gnuHash, SynGnuHash, SHT_GNU_HASH, A, 3, 0);
-  create(dyn && c.sysvHash, SynHash, SHT_HASH, A, 2, 4);
-  create(dyn, SynDynamic, SHT_DYNAMIC, c.zRodynamic ? A : AW, 3, 16);
-  create(dyn, SynDynstr, SHT_STRTAB, A, 0, 0);
-  create(true, SynRelaDyn, SHT_RELA, A, 3, 24);
-  create(c.relrPack, SynRelrDyn, 19 /*SHT_RELR*/, A, 3, 8);
-  create(c.ehFrameHdr, SynEhFrameHdr, SHT_PROGBITS, A, 2, 0);
-  create(true, SynEhFrame, SHT_PROGBITS, A, 0, 0);
-  create(!c.packageMetadata.empty(), SynPackageNote, SHT_NOTE, A, 2, 0);
-  create(true, SynGot, SHT_PROGBITS, AW, 3, 0);
-  create(true, SynGotPlt, SHT_PROGBITS, AW, 3, 0);
+  create(!c.shared && !c.interp.empty() && interpHasPhdr, SynInterp, ".interp", SHT_PROGBITS, A, 0, 0);
+  create(true, SynBss, ".bss", SHT_NOBITS, AW, 0, 0);
+  create(true, SynBssRelRo, ".bss.rel.ro", SHT_NOBITS, AW, 0, 0);
+  create(c.buildId.has_value(), SynBuildId, ".note.gnu.build-id", SHT_NOTE, A, 2, 0);
+  create(dyn, SynDynsym, ".dynsym", SHT_DYNSYM, A, 3, 24);
+  create(dyn, SynVersym, ".gnu.version", SHT_GNU_versym, A, 1, 2);
+  create(dyn && c.versions.size() > 2, SynVerdef, ".gnu.version_d", SHT_GNU_verdef, A, 2, 0);
+  create(dyn, SynVerneed, ".gnu.version_r", SHT_GNU_verneed, A, 2, 0);
+  create(dyn && c.gnuHash, SynGnuHash, ".gnu.hash", SHT_GNU_HASH, A, 3, 0);
+  create(dyn && c.sysvHash, SynHash, ".hash", SHT_HASH, A, 2, 4);
+  create(dyn, SynDynamic, ".dynamic", SHT_DYNAMIC, c.zRodynamic ? A : AW, 3, 16);
+  create(dyn, SynDynstr, ".dynstr", SHT_STRTAB, A, 0, 0);
+  create(true, SynRelaDyn, ".rela.dyn", SHT_RELA, A, 3, 24);
+  create(c.relrPack, SynRelrDyn, ".relr.dyn", 19 /*SHT_RELR*/, A, 3, 8);
+  create(c.ehFrameHdr, SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 2, 0);
+  create(true, SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 0, 0);
+  create(!c.packageMetadata.empty(), SynPackageNote, ".note.package", SHT_NOTE, A, 2, 0);
+  create(true, SynGot, ".got", SHT_PROGBITS, AW, 3, 0);
+  create(true, SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 3, 0);
   create(c.zRelro && ((!script.hasSections && script.phdrs.empty()) || script.seenRelroEnd), SynRelroPadding,
-         SHT_NOBITS, AW, 0, 0);
-  create(true, SynRelaPlt, SHT_RELA, A, 3, 24);
-  create(true, SynPlt, SHT_PROGBITS, AX, 4, 0);
-  create(ctx.arch->pltSec, SynPltSec, SHT_PROGBITS, AX, 4, 0);
-  create(true, SynIplt, SHT_PROGBITS, AX, 4, 0);
-  create(ctx.features, SynGnuProperty, SHT_NOTE, A, 3, 0);
-  create(!c.stripAll, SynSymtab, SHT_SYMTAB, 0, 3, 24);
-  create(c.sectionHeader, SynShstrtab, SHT_STRTAB, 0, 0, 0);
-  create(!c.stripAll, SynStrtab, SHT_STRTAB, 0, 0, 0);
+         ".relro_padding", SHT_NOBITS, AW, 0, 0);
+  create(true, SynRelaPlt, ".rela.plt", SHT_RELA, A, 3, 24);
+  create(true, SynPlt, ".plt", SHT_PROGBITS, AX, 4, 0);
+  create(ctx.arch->pltSec, SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 4, 0);
+  create(true, SynIplt, ".iplt", SHT_PROGBITS, AX, 4, 0);
+  create(ctx.features, SynGnuProperty, ".note.gnu.property", SHT_NOTE, A, 3, 0);
+  create(!c.stripAll, SynSymtab, ".symtab", SHT_SYMTAB, 0, 3, 24);
+  create(c.sectionHeader, SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 0, 0);
+  create(!c.stripAll, SynStrtab, ".strtab", SHT_STRTAB, 0, 0, 0);
+  if (script.hasSections && script.describedClasses.contains(ODataRelRo)) // It is to be next to .data.rel.ro.
+    f.names[firstSec + SynBssRelRo] = ".data.rel.ro.bss";
 }
 
 // The map is also written if symbols are undefined, and SECTIONS may make sections overlap in addition.

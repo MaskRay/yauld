@@ -7,8 +7,8 @@ void ScriptLexer::setError(const string &msg) {
   if (ctx.e.count)
     return;
   string s = location() + ": " + msg;
-  if (!prevTok.empty()) {
-    size_t at = prevTok.data() - cur.all.data(), begin = at ? cur.all.rfind('\n', at - 1) + 1 : 0;
+  if (!cur.prevTok.empty()) {
+    size_t at = cur.prevTok.data() - cur.all.data(), begin = at ? cur.all.rfind('\n', at - 1) + 1 : 0;
     s += "\n>>> " + str(cur.all.substr(begin, cur.all.find_first_of("\r\n", begin) - begin)) + "\n>>> " +
          string(at - begin, ' ') + "^";
   }
@@ -76,11 +76,11 @@ string_view ScriptLexer::peek() {
 }
 
 string_view ScriptLexer::next() {
-  prevTok = peek();
-  if (!prevTok.empty())
-    prevLine = cur.line;
+  cur.prevTok = peek();
+  if (!cur.prevTok.empty())
+    cur.prevLine = cur.line;
   tok = {};
-  return prevTok;
+  return cur.prevTok;
 }
 
 bool ScriptLexer::consume(string_view want) {
@@ -102,7 +102,7 @@ bool ScriptLexer::until(string_view end, string_view &tok) {
   if (tok == end)
     return false;
   if (atEnd()) {
-    prevTok = {};
+    cur.prevTok = {};
     setError("unexpected EOF");
   }
   return !ctx.e.count;

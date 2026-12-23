@@ -287,7 +287,7 @@ static inline bool markTarget(ObjFile &f, u32 s, u64 off, bool section, Vec<Sec 
         markSection(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), stack);
 }
 
-static std::span<Dependent> dependentsOf(ObjFile &f, u32 s) {
+std::span<Dependent> yauld::dependentsOf(ObjFile &f, u32 s) {
   auto [begin, end] = std::equal_range(f.dependents.begin(), f.dependents.end(), Dependent{s, 0},
                                        [](Dependent a, Dependent b) { return a.on < b.on; });
   return {begin, end};
@@ -642,9 +642,7 @@ Target yauld::targetOf(Ctx &ctx, u32 id) {
   t.undef = kind != KDefined && kind != KShared;
   t.tls = type == STT_TLS;
   t.absolute = t.undef || (kind == KDefined && !isOfDso(ctx, id) &&
-                           (ctx.symDef[id].file ? !ctx.symSec[id]
-                                                : ctx.linkerSyms[ctx.symDef[id].sym].kind == LinkerSym::Assigned &&
-                                                      ctx.linkerSyms[ctx.symDef[id].sym].isAbsolute));
+                           (ctx.symDef[id].file ? !ctx.symSec[id] : ctx.linkerSyms[ctx.symDef[id].sym].isAbsolute));
   t.ifunc = type == STT_GNU_IFUNC && !t.preempt && !t.absolute;
   return t;
 }

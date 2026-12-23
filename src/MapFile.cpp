@@ -51,13 +51,15 @@ static std::vector<MapSym> symbolsOf(Ctx &ctx, const ObjFile &f) {
   return v;
 }
 
-static void writeCopy(Ctx &ctx, Text &t, u32 sec);
+using CopyOrder = std::unordered_map<u32, u32>; // of the symbols of shared libraries, by id
+static void writeCopy(Ctx &ctx, Text &t, u32 sec, const CopyOrder &order);
 static void writeSynthetic(Ctx &ctx, Text &t, Synthetic s, u32 align);
 
-static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, const std::vector<MapSym> &syms) {
+static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, const std::vector<MapSym> &syms,
+                     const CopyOrder &order) {
   const ObjFile &f = *run.file;
   if (&f == ctx.copyFile)
-    return writeCopy(ctx, t, run.first);
+    return writeCopy(ctx, t, run.first, order);
   if (&f == ctx.synFile)
     return writeSynthetic(ctx, t, Synthetic(run.first - firstSec), 1u << f.secs[run.first].p2align);
   for (u32 i = run.first; i <= run.last; ++i) {
@@ -81,12 +83,7 @@ static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, cons
 }
 
 // A section for a copy relocation. Aliases are in the order in which the objects refer to them.
-static void writeCopy(Ctx &ctx, Text &t, u32 sec) {
-  std::unordered_map<u32, u32> order; // by symbol id
-  for (ObjFile *f : ctx.liveObjs)
-    for (u32 i = f->firstGlobal; i < f->numSyms; ++i)
-      if (u32 id = f->symId[i - f->firstGlobal]; isOfDso(ctx, id))
-        order.try_emplace(id, order.size());
+static void writeCopy(Ctx &ctx, Text &t, u32 sec, const CopyOrder &order) {
   std::vector<std::pair<u32, u32>> ids;
   for (const CopiedSym &c : ctx.copiedSyms)
     if (auto it = order.find(c.id); c.sec == sec && it != order.end())
@@ -161,6 +158,11 @@ static void writeSynthetic(Ctx &ctx, Text &t, Synthetic s, u32 align) {
 static void writeMap(Ctx &ctx, FILE *file) {
   std::vector<std::vector<MapSym>> syms(ctx.liveObjs.n); // by position in liveObjs
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { syms[i] = symbolsOf(ctx, *ctx.liveObjs[i]); });
+  CopyOrder order;
+  for (ObjFile *f : ctx.liveObjs)
+    for (u32 i = f->firstGlobal; ctx.copiedSyms.n && i < f->numSyms; ++i)
+      if (u32 id = f->symId[i - f->firstGlobal]; isOfDso(ctx, id))
+        order.try_emplace(id, order.size());
 
   struct Part {
     const OutSec *out;
@@ -206,7 +208,7 @@ static void writeMap(Ctx &ctx, FILE *file) {
       ctx, parts.size(),
       [&](size_t i) {
         if (Part &p = parts[i]; p.run)
-          writeRun(ctx, p.text, *p.out, *p.run, syms[p.run->file->pos]);
+          writeRun(ctx, p.text, *p.out, *p.run, syms[p.run->file->pos], order);
       },
       16);
   fputs("             VMA              LMA     Size Align Out     In      Symbol\n", file);
