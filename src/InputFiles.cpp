@@ -49,6 +49,11 @@ u32 yauld::internClass(Ctx &ctx, string_view name) {
   return cached->second;
 }
 
+u32 yauld::newClass(Ctx &ctx, string_view name) {
+  ctx.classNames.push_back(name);
+  return ctx.classNames.size() - 1;
+}
+
 // The names of sections are followed by at least 16 readable bytes.
 template <size_t N> static bool startsWith(const char *s, const char (&p)[N]) { return !memcmp(s, p, N - 1); }
 template <size_t N> static bool isPrefix(const char *s, const char (&p)[N]) {
@@ -371,6 +376,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
   u32 n = f.numShdrs, numGroups = 0, numMerges = 0;
   u64 extra = 0; // size of compressed sections with SHF_ALLOC
   bool hasLinkOrder = false;
+  const bool keeps = ctx.script->keeps;
   const char *names = f.shstrtab;
   f.secIdx = alloc<u32>(n);
   f.secs = alloc<Sec>(n + firstSec);
@@ -508,6 +514,8 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         setFlag(ctx.hasStartStop);
       }
     }
+    if (unlikely(keeps) && isKept(ctx, f, name, outFlags(flags)))
+      flags |= SRoot;
     s.flags = flags;
     f.secIdx[i] = num++;
   }
@@ -1282,6 +1290,7 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   }
   if (defaultScript && !script)
     addFile(ctx, *defaultScript);
+  collectPatterns(ctx);
   if (ctx.items.empty() && !hasInput && !ctx.e.count)
     error(ctx, "no input files");
   checkErrors(ctx);

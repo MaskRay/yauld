@@ -1,7 +1,9 @@
 // Linker scripts and --defsym: what ScriptParser.cpp reads and LinkerScript.cpp evaluates.
 #pragma once
 #include "InputFiles.h"
+#include <array>
 #include <functional>
+#include <variant>
 
 namespace yauld {
 // The value of an expression. A forward reference to a symbol or a section is resolved when it is evaluated.
@@ -26,12 +28,71 @@ struct Assignment {
   u32 order;             // among all assignments and DEFINED(), for the latter
   string_view loc, text; // text: for the map file
   bool provide = false, hidden = false;
-  u32 id = 0;             // of the symbol, or 0: `.`, or a PROVIDE without a use
-  u64 addr = 0, size = 0; // of `.` before the assignment, and by how much it moves
+  bool isRelroEnd = false; // has DATA_SEGMENT_RELRO_END
+  u32 id = 0;              // of the symbol, or 0: `.`, or a PROVIDE without a use
+  u64 addr = 0, size = 0;  // of `.` before the assignment, and by how much it moves
 };
 
+// BYTE(expr), SHORT(expr), LONG(expr) or QUAD(expr)
+struct DataCommand {
+  Expr expr;
+  u32 size;
+  string_view text; // for the map file
+  u64 offset = 0;   // in the output section
+};
+
+struct NamePattern {
+  string_view text;
+  bool isExact; // in quotes
+  GlobPattern glob;
+  bool match(string_view s) const { return isExact ? s == text : glob.match(s); }
+};
+// EXCLUDE_FILE(a.o) .text .text.*
+struct SectionPattern {
+  std::vector<NamePattern> excludedFiles, names;
+  SortBy outer = SortBy::Default, inner = SortBy::Default;
+};
+// *(.text .text.*), in an output section
+struct InputDesc {
+  enum { AnyFile, Archive /* a.a: */, NoArchive /* :a.o */ } fileKind = AnyFile;
+  NamePattern file;
+  u64 withFlags = 0, withoutFlags = 0; // SHF_*
+  bool keep = false;
+  std::vector<SectionPattern> patterns;
+  std::vector<RunRef> sections; // before the order of the output sections is known, then in Ctx::classRuns
+  u32 first = 0, num = 0;       // elements of Ctx::classRuns
+};
+
+// .text : { *(.text) }, or what holds input sections that no description matches
+struct OutputDesc {
+  string_view name, loc;
+  int cls;
+  Expr addr, lma, align, subalign;
+  std::optional<u32> type;
+  bool nonAlloc = false;                                 // (COPY), (INFO), (OVERLAY)
+  enum { Always, IfReadOnly, IfWritable } when = Always; // ONLY_IF_RO, ONLY_IF_RW
+  std::optional<std::array<u8, 4>> filler;
+  bool mayBeRelro = false; // between DATA_SEGMENT_ALIGN and DATA_SEGMENT_RELRO_END
+  bool usesSymbols = false, inOverlay = false;
+  std::vector<std::variant<Assignment *, InputDesc *, DataCommand *>> commands;
+  bool isOrphan = true;   // no command that is in effect describes it
+  bool hasInputs = false; // as in lld, also if the linker does not need them
+};
+using Command = std::variant<Assignment *, OutputDesc *>;
+template <class T, class... Ts> T *getAs(const std::variant<Ts...> &c) { // or null
+  auto *p = std::get_if<T *>(&c);
+  return p ? *p : nullptr;
+}
+
 struct LinkerScript {
-  std::vector<Assignment *> commands;
+  std::vector<Command> commands;
+  bool hasSections = false; // SECTIONS
+  bool keeps = false;       // has KEEP, which matters
+  bool seenDataAlign = false, seenRelroEnd = false;
+  std::unordered_set<int> describedClasses, usedClasses; // of OutputDesc::cls; used: in an expression, by a symbol
+  std::vector<std::pair<InputDesc *, const SectionPattern *>> patterns;    // all, in the order in which they are tried
+  PerThread<std::unordered_map<string_view, std::vector<u32>>> patternsOf; // indices in patterns, by section name
+  std::vector<std::pair<const Sec *, string>> orphans;                     // with the message of --orphan-handling
   std::vector<string_view> referencedSymbols;
   std::vector<std::pair<string_view, string_view>> provides; // a symbol of a PROVIDE, one that its value refers to
   std::unordered_set<u32> unusedProvides;                    // the inputs define the symbol
@@ -47,6 +108,8 @@ struct LinkerScript {
 
 void readLinkerScript(Ctx &ctx, const Arg &a);
 void readDefsym(Ctx &ctx, string_view text);
+void collectPatterns(Ctx &ctx); // after the last script
+u64 alignmentOf(Ctx &ctx, const Expr &e, string_view loc);
 
 u64 valueOf(Ctx &ctx, const ExprValue &v);
 u64 offsetIn(Ctx &ctx, const ExprValue &v); // in its section
@@ -54,7 +117,20 @@ ExprValue symbolValue(Ctx &ctx, string_view name, string_view loc);
 
 void addReferencedSymbols(Ctx &ctx);
 void declareSymbols(Ctx &ctx);
-void defineSymbols(Ctx &ctx);         // decides which of them are absolute
-u32 assignSymbols(Ctx &ctx, u64 dot); // returns a symbol that has got another value than before, or 0
-void checkScriptConditions(Ctx &ctx); // reports recordedErrors
+void defineSymbols(Ctx &ctx); // decides which of them are absolute
+void assignSymbol(Ctx &ctx, const Assignment &a);
+u32 assignSymbols(Ctx &ctx, u64 dot);                  // returns a symbol that has got another value than before, or 0
+void checkScriptConditions(Ctx &ctx);                  // reports recordedErrors
+using SymbolValues = std::vector<std::pair<int, u64>>; // LinkerSym::cls, offset
+SymbolValues linkerSymValues(Ctx &ctx);
+u32 changedSymbol(Ctx &ctx, const SymbolValues &old); // the first one by name, or 0
+
+// The layout with SECTIONS, in ScriptSections.cpp
+bool isKept(Ctx &ctx, const ObjFile &f, string_view name, u64 flags); // by KEEP
+void matchSections(Ctx &ctx);                 // sets the classes of all input sections, and Ctx::outs
+void commitSections(Ctx &ctx);                // sets the attributes of Ctx::outs, after merging
+void addSection(Ctx &ctx, ObjFile &f, u32 i); // for a copy relocation
+void orderOutputs(Ctx &ctx);
+std::pair<int, u32> assignScriptAddresses(Ctx &ctx); // see assignAddresses()
+void allocateHeaders(Ctx &ctx);
 } // namespace yauld

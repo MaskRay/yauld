@@ -1281,6 +1281,230 @@ ASSERT(. > 1, "dot"); t = ALIGN(., 32);
         'p1 = 1; p5 = 1; late = 1; ASSERT(0, "first"); ASSERT(d < b, "not shown"); ASSERT(p1 == 2, "second");', "moving.t":
         "p1 = p5 + 1; p5 = p1 + 1; late = p1;", "bad-constant.t": "p1 = CONSTANT(FOO);", "bad-name.t": "p1 = @;",
         "bad-end.t": "p1 = 1; p5 = 1; late = 1; /* no end"}),
+    "sections": ([START + """.cfi_startproc
+call f
+call g
+mov d@gotpcrel(%rip), %rax
+mov lib_v@gotpcrel(%rip), %rbx
+mov lib_w(%rip), %rax
+call lib_f@plt
+mov t1@gottpoff(%rip), %rax
+.cfi_endproc
+.section .text.b,"ax",@progbits
+.globl tb
+tb: nop
+.section .text.a,"ax",@progbits
+.p2align 4
+ta: int3
+.data
+.globl d
+.p2align 3
+d: .quad f, tb, __start_names
+.weak __start_names
+.section .data.x2,"aw"
+.p2align 5
+.quad 2
+.section .data.x1,"aw"
+.byte 1
+.section names,"a"
+.long 1
+.section .init_array.7,"aw",@init_array
+.quad ta
+.section .init_array,"aw",@init_array
+.quad tb
+.section .ctors.7,"aw"
+.quad ta
+.section .rodata.str,"aMS",@progbits,1
+.asciz "abc"
+.asciz "bc"
+.section .tdata,"awT"
+t1: .quad 1
+.section .tbss,"awT",@nobits
+.zero 8
+.section other,"a"
+.byte 9
+.section .note.x,"a",@note
+.long 4, 0, 1, 0x58
+.section nonalloc
+.long 5
+.bss
+.zero 5
+.comm c1,8,8
+""", """.globl f
+f: .cfi_startproc
+ret
+.cfi_endproc
+.section .text.b,"ax",@progbits
+.byte 0x91
+.section .text.c,"ax",@progbits
+.byte 0x92
+.section .data.x1,"aw"
+.byte 2
+.section .data.x3,"aw"
+.p2align 2
+.byte 3
+.section .init_array.7,"aw",@init_array
+.quad f
+.section .init_array.100,"aw",@init_array
+.quad f
+.section .ctors,"aw"
+.quad f
+.section .rodata.str,"aMS",@progbits,1
+.asciz "bc"
+.asciz "z"
+.section names,"a"
+.long 2
+.section link,"ao",@progbits,.text.b
+.byte 1
+.section link,"ao",@progbits,.text
+.byte 2
+.section .data.rel.ro,"aw"
+.quad f
+.section nonalloc
+.long 6
+.comm c2,4,4
+.bss
+.zero 3
+""", """.globl g
+g: ret
+.globl lib_f, lib_v, lib_w
+.type lib_f,@function
+lib_f: ret
+.type lib_w,@object
+.size lib_w,8
+.section .rodata.w,"a"
+.p2align 3
+lib_v: lib_w: .quad 5
+.section .text.a,"ax",@progbits
+.byte 0x93
+.data
+.byte 7
+.section .bss.y,"aw",@nobits
+.zero 9
+"""], [
+        f"{o} -T {t}.t 1.o 2.o {files}" for t in (
+            "empty", "patterns", "sort", "orphans", "address", "fill", "discard", "discard-syn", "overlay", "relro", "only-if",
+            "headers", "no-headers", "used", "merge-all", "types")
+        for o, files in (("-pie", "3.o"), ("-no-pie --threads=1 -Map=- --cref", "lib2.so"),
+                         ("-shared -Bsymbolic --gc-sections --print-gc-sections -z notext -z separate-code", "root/lib/liba.a"))] + [
+        f"-T {t}.t 1.o 2.o lib2.so {o}" for t in ("orphans", "relro") for o in (
+            "--orphan-handling=warn", "--orphan-handling=error", "--sort-section=name", "--sort-section=alignment",
+            "--section-start=.data=0x500000", "-Ttext=0x600000 -Tbss=0x100", "--image-base=0x10000", "-z noseparate-code -N",
+            "-n", "-z norelro", "-z now -z relro", "-s", "--no-rosegment", "-z nosectionheader", "-z max-page-size=65536",
+            "--build-id=md5 --package-metadata={}", "--compress-sections nonalloc=zlib", "--no-eh-frame-hdr",
+            "--no-check-sections -Tdata=0", "-O0", "-e tb", "-z keep-text-section-prefix")] + [
+        f"--threads=1 {o} -T {t}.t 1.o 2.o 3.o" for o in ("", "--noinhibit-exec")
+        for t in ("overlap", "mismatch", "unaligned", "moving", "assert")] + [
+        "--threads=1 -T backward.t 1.o 2.o 3.o"] + [
+        f"--threads=1 -T bad{n}.t 1.o 2.o 3.o" for n in range(1, 25)],
+        {"empty.t": "SECTIONS {}", "patterns.t": """SECTIONS {
+  .text : { 2.o(.text .text.*) KEEP(*(EXCLUDE_FILE(3.o *2.o) .text.a .text.b)) *liba.a:(.text.a) :3.o(.text) *(.te?t* "names") }
+  .d1 : { *(.data.x[12]) "1.o"(.data) } .d2 : { INPUT_SECTION_FLAGS(SHF_WRITE & !SHF_EXECINSTR) *(.data .data.* .ctors) }
+  .b : { 2.o(COMMON) *(.bss) *(EXCLUDE_FILE(*1.o) COMMON .bss.*) }
+  .r : { INPUT_SECTION_FLAGS(SHF_ALLOC & 0x30) *(*) }
+}
+""", "sort.t": """SECTIONS {
+  .text : { *(SORT(.text.*)) *(.text) }
+  .init_array : { KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*))) *(.init_array .ctors) }
+  .data : { *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.data.*)) .data) }
+  .bss : { *(SORT_NONE(.bss.* .bss) COMMON) }
+  a : { *(REVERSE(names)) *(SORT_BY_NAME(SORT_BY_ALIGNMENT(.note.*))) }
+}
+""", "orphans.t": """SECTIONS {
+  first = .;
+  .text : { *(.text .text.*) }
+  after_text = .;
+  .data : { *(.data) }
+  after_data = .;
+  .bss : { *(.bss) }
+  _end = .;
+}
+""", "address.t": """BASE = 0x200000;
+SECTIONS {
+  . = BASE + SIZEOF_HEADERS;
+  .rodata : AT(0x900000) { ro = .; *(.rodata .rodata.*) }
+  .text ALIGN(0x1000) : AT(ADDR(.text) + 0x10000) ALIGN(64) { *(.text) . = ALIGN(32); *(.text.*) . += 5; }
+  lma = LOADADDR(.text);
+  .data 0x400008 : { *(.data .data.*) d_end = .; }
+  .sub : SUBALIGN(16) { *(names other) }
+  .bss (0x500000 + 7) : { *(.bss COMMON) }
+  size = SIZEOF(.sub) + ALIGNOF(.text);
+  . = . + 0x1000;
+  .late : AT(lma + 0x1000000) { *(.ctors) }
+}
+""", "fill.t": """SECTIONS {
+  .text : { *(.text) . = ALIGN(16); BYTE(1) SHORT(SIZEOF(.text)) LONG(f) QUAD(d) *(.text.*) . += 3; } =0x90ab
+  .data : { BYTE(0x11) FILL(0x01020304) *(.data) . += 7; CONSTRUCTORS LONG(late) *(.data.*) SORT(CONSTRUCTORS) }
+  .bss : { *(.bss) QUAD(1) }
+  .z : { . += 9; } =0xcc
+  .n 0 : { *(nonalloc) BYTE(3) . = ALIGN(8); }
+  late = 77;
+}
+""", "discard.t": """SECTIONS {
+  /DISCARD/ : { *(.text.a .note.* .comment other) 2.o(.data.*) *(nonalloc) }
+  .text : { *(.text .text.*) }
+  /DISCARD/ : { *(.ctors .ctors.* .init_array .init_array.* link) }
+  .data : { *(.data .data.*) }
+}
+""", "discard-syn.t": """SECTIONS {
+  .text : { *(.text .text.*) }
+  /DISCARD/ : { *(.eh_frame .eh_frame_hdr .gnu.hash .relr.dyn .interp) }
+}
+""", "overlay.t": """SECTIONS {
+  .text : { *(.text .text.*) }
+  OVERLAY 0x800000 : AT(0x4000) { .o1 { *(.data) } .o2 { *(.data.x1) BYTE(1) } .o3 { *(.none) } }
+  after = .;
+  OVERLAY : { .p1 { *(names) } .p2 { *(other) } }
+  .data : { *(.data.*) }
+}
+""", "relro.t": """SECTIONS {
+  . = SEGMENT_START("text-segment", 0x10000) + SIZEOF_HEADERS;
+  .text : { *(.text .text.*) }
+  . = DATA_SEGMENT_ALIGN(CONSTANT(MAXPAGESIZE), CONSTANT(COMMONPAGESIZE));
+  .init_array : { *(.init_array .init_array.* .ctors .ctors.*) }
+  .early : { *(.data.x1) }
+  .data.rel.ro : { *(.data.rel.ro) }
+  .dynamic : { *(.dynamic) } .got : { *(.got) }
+  . = DATA_SEGMENT_RELRO_END(0, .);
+  .got.plt : { *(.got.plt) }
+  .data : { *(.data .data.*) }
+  .bss : { *(.dynbss .bss .bss.* COMMON) }
+  . = DATA_SEGMENT_END(.);
+}
+""", "only-if.t": """SECTIONS {
+  .a : ONLY_IF_RO { s1 = .; *(.data.* names) } .a : ONLY_IF_RW { s2 = .; *(.data.* names) BYTE(1) }
+  .b : ONLY_IF_RW { s3 = .; *(other) } .b : ONLY_IF_RO { s4 = .; *(other) PROVIDE(f = 1); }
+  .a : { *(.data) } .a : { *(.bss) }
+}
+""", "headers.t": "SECTIONS { . = 0x10000 + SIZEOF_HEADERS; .text : { *(.text .text.*) } . = 0x20000; .data : { *(.data*) } }",
+         "no-headers.t": "SECTIONS { . = 0x10000; .data : { *(.data*) } . = 0x10; .text : { *(.text .text.*) } }",
+         "used.t": """SECTIONS {
+  .e1 : { *(.none) } .e2 : { e2 = .; } .e3 : { . = .; } .e4 : { . = ALIGN(16); } .e5 : { BYTE(1) } .e6 : { PROVIDE(no = .); }
+  .e7 : { *(.none2) } .e8 : { *(.none3) } a = SIZEOF(.e1) + ALIGNOF(.e1); b = ADDR(.e7); .e9 : ALIGN(64) {} .e10 ADDR(.e8) : {}
+  names : { *(none4) } .init_array : {} .preinit_array : { PROVIDE_HIDDEN(p = .); *(.preinit_array) } .fini_array : { x = .; }
+  .text : { *(.text .text.*) }
+}
+""", "merge-all.t": "SECTIONS { .tdata : { *(.tdata) } .tbss : { *(.tbss) } all : { *(.eh_frame_hdr) *(.got*) *(.data* .rodata* .eh_frame .ctors* names other nonalloc .bss* COMMON) } }", "types.t": """SECTIONS {
+  .t1 (NOLOAD) : { *(.data) } .t2 (INFO) : { *(.data.x*) } .t3 (TYPE=SHT_NOTE) : { *(.note.x) } .t4 0x700000 (TYPE = 0x70000005) : { BYTE(1) }
+  .t5 (COPY) : { BYTE(1) } .t6 (OVERLAY) : { *(.none) } .n (TYPE=SHT_PROGBITS) : { *(names) }
+}
+""", "backward.t": "SECTIONS { .text : { *(.text) . = 1; *(.text.*) } .data : { *(.data) . = . - 1; } }",
+         "overlap.t": "SECTIONS { .text 0x10000 : { *(.text .text.*) } .data 0x10004 : AT(0x20000) { *(.data) } .x : AT(0x20004) { *(.data.*) } }",
+         "mismatch.t": "SECTIONS { .x : { *(.tdata) *(.data) } .y (TYPE=SHT_NOTE) : { *(.data.x1) } .z : { *(.init_array) *(.note.x) } .bss (TYPE=SHT_PROGBITS) : { *(.bss COMMON) } }",
+         "unaligned.t": "SECTIONS { .data 0x10001 : { *(.data) } .text 0x20003 : ALIGN(8) { *(.text .text.*) } }",
+         "moving.t": "SECTIONS { .text ADDR(.data) + 0x10 : { *(.text) } .data : { *(.data) } }",
+         "assert.t": """SECTIONS { ASSERT(1, "no") .text : { *(.text) ASSERT(. < ADDR(.text), "in"); } ASSERT(SIZEOF(.text) == 1, "out") }""",
+         **{f"bad{i + 1}.t": text for i, text in enumerate((
+             "SECTIONS { .text { } }", "SECTIONS { .text : { *(.text }", "SECTIONS { .text : { *(.text) } ", "SECTIONS .text",
+             "SECTIONS { .text : { *(SORT(.text) } }", "SECTIONS { .text : { *(EXCLUDE_FILE(1.o)) } }",
+             "SECTIONS { .text : { KEEP(*(.text) } }", "SECTIONS { .text (FOO) : { } }", "SECTIONS { .text (TYPE=SHT_FOO) : { } }",
+             "SECTIONS { .text : { INPUT_SECTION_FLAGS(SHF_FOO) *(.text) } }", "SECTIONS { .text : { BYTE 1 } }",
+             "SECTIONS { .text : { FILL 1 } }", "SECTIONS { .text : { *(.text) } =0x123456789 }", "SECTIONS { .text : { ( } }",
+             "SECTIONS { .text : ALIGN(3) { } }", "SECTIONS { .text : SUBALIGN(5) { *(.text) } }", "SECTIONS { .text : { *([a) } }",
+             "SECTIONS { OVERLAY : { .a { *(.data) } ", "SECTIONS { x = ADDR(.none); }", "SECTIONS { .text nosuch : { } }",
+             "SECTIONS { /DISCARD/ : { *(.shstrtab) } }", "SECTIONS { .text : { *(.text) } =nosuch }",
+             "SECTIONS { . = DATA_SEGMENT_END(1); }",
+             "SECTIONS { .text : { *(.text) BYTE(.) } }"))}}),
     "script-commands": ([START + "call f\ncall g\n", ".globl f\nf: ret\n", ".globl g, main\ng: ret\nmain: ret\n"], [
         "input.t", "comma.t", "-T input.t", "1.o group.t", "1.o 2.o entry.t 3.o", "1.o 2.o 3.o entry.t -e g", "1.o 2.o 3.o extern.t",
         "--start-lib 2.o 3.o --end-lib 1.o -T extern.t", "1.o 2.o 3.o include.t", "1.o 2.o 3.o include-none.t",
@@ -1312,6 +1536,10 @@ SCRIPTS = {"extracted": "INPUT(1.o)", "archive-group": "GROUP(root/lib/liba.a 5.
            "root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", "s1": "INPUT(=lib/liba.a)",
            "format": FORMAT, "endian": "OUTPUT_FORMAT(elf64-big, elf64-x86-64, elf64-x86-64-freebsd)", "exit1": "#!/bin/sh\necho $*\nexit 1\n", "exit0": "#!/bin/sh\necho $*\n",
            "crash": "#!/bin/sh\nkill -9 $$\n"}
+
+
+# A crash of ld.lld would start llvm-symbolizer, which needs gigabytes.
+ENV = {**os.environ, "LLVM_DISABLE_SYMBOLIZATION": "1"}
 
 
 def patch(path, edits):
@@ -1373,7 +1601,7 @@ def check(a, name, files, lines, scripts={}):
             for ld in a.reference, os.path.abspath(a.linker):
                 cmd = [ld, *(a.extra if ld != a.reference else []), "--hash-style=gnu", "--eh-frame-hdr", "-z", "pack-relative-relocs", "-o", "out",
                        *shlex.split(line)]
-                r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=20)
+                r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=20, env=ENV)
                 output = None
                 if os.path.exists(d + "/out"):
                     with open(d + "/out", "rb") as f:

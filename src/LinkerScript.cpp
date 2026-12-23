@@ -10,10 +10,10 @@ using namespace yauld;
 static u64 baseAddress(Ctx &ctx, int base) {
   if (!ctx.script->hasAddresses || base == absoluteBase || base == betweenSections)
     return 0;
-  if (base < 0)
-    return ctx.imageBase;
-  const int out = ctx.outOfClass[base];
-  return out < 0 ? 0 : ctx.outs[out].addr;
+  if (base < 0) // As in lld, with SECTIONS the headers get their addresses last.
+    return ctx.script->hasSections ? 0 : ctx.imageBase;
+  const OutSec *o = outOf(ctx, base);
+  return o ? o->addr : 0;
 }
 u64 yauld::valueOf(Ctx &ctx, const ExprValue &v) { return alignTo(baseAddress(ctx, v.base) + v.offset, v.align); }
 u64 yauld::offsetIn(Ctx &ctx, const ExprValue &v) { return valueOf(ctx, v) - baseAddress(ctx, v.base); }
@@ -26,7 +26,7 @@ ExprValue yauld::symbolValue(Ctx &ctx, string_view name, string_view loc) {
     error(ctx, str(loc) + ": unable to get location counter value");
     return 0;
   }
-  const u32 id = findSymbol(ctx, name);
+  const u32 id = ctx.symBuckets ? findSymbol(ctx, name) : 0; // Operands of FILL and TYPE are evaluated at once.
   const Kind kind = id ? kindOf(ctx, id) : KNone;
   if (kind != KDefined) {
     if (kind != KShared || script.hasAddresses)
@@ -46,8 +46,10 @@ ExprValue yauld::symbolValue(Ctx &ctx, string_view name, string_view loc) {
       const Sec &plt = synSec(ctx, ctx.arch->pltSec ? SynPltSec : SynPlt);
       v = {plt.osec, pltEntryVA(ctx, ctx.slots[id].plt) - baseAddress(ctx, plt.osec), loc};
       v.type = STT_FUNC;
-    } else
+    } else {
       v = {s->osec, offsetOf(ctx, *s), loc};
+      v.type = typeOf(ctx, id);
+    }
   } else if (!s)
     v.offset = elfSym(ctx, id).value;
   else {
@@ -120,16 +122,28 @@ static void define(Ctx &ctx, Assignment &a, u32 id) {
   ctx.symFlags[id].store(0, relaxed);
 }
 
-// Defines the symbols, whose values are not known yet.
-void yauld::declareSymbols(Ctx &ctx) {
-  for (Assignment *a : ctx.script->commands)
-    if (a->name != "." && !(a->provide && !isProvided(ctx, a->name))) {
-      define(ctx, *a, insertSymbol(ctx, a->name));
-      traceSymbol(ctx, a->id, ctx.symState[a->id], 0, "definition of");
-    }
+// all: also those in the braces of an output section with ONLY_IF_RO or ONLY_IF_RW
+template <class F> static void forEachAssignment(LinkerScript &script, bool all, F fn) {
+  for (Command c : script.commands)
+    if (auto *a = getAs<Assignment>(c))
+      fn(*a);
+    else if (OutputDesc &o = *std::get<OutputDesc *>(c); all || o.when == OutputDesc::Always)
+      for (auto &command : o.commands)
+        if (auto *a = getAs<Assignment>(command))
+          fn(*a);
 }
 
-static void assign(Ctx &ctx, const Assignment &a) {
+// Defines the symbols, whose values are not known yet.
+void yauld::declareSymbols(Ctx &ctx) {
+  forEachAssignment(*ctx.script, false, [&](Assignment &a) {
+    if (a.name != "." && !(a.provide && !isProvided(ctx, a.name))) {
+      define(ctx, a, insertSymbol(ctx, a.name));
+      traceSymbol(ctx, a.id, ctx.symState[a.id], 0, "definition of");
+    }
+  });
+}
+
+void yauld::assignSymbol(Ctx &ctx, const Assignment &a) {
   const ExprValue v = a.expr();
   LinkerSym &s = linkerSymOf(ctx, a);
   s.cls = v.isAbsolute() ? absoluteBase : v.base;
@@ -141,15 +155,40 @@ static void assign(Ctx &ctx, const Assignment &a) {
 void yauld::defineSymbols(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
   script.dotBase = betweenSections;
-  for (Assignment *a : script.commands)
-    if (a->id) {
-      if (u32 id = findSymbol(ctx, a->name); id != a->id) // as in lld, --wrap=foo changes foo to __wrap_foo
-        define(ctx, *a, id);
-      assign(ctx, *a);
-      linkerSymOf(ctx, *a).script = a->loc;
-      if (unlikely(ctx.symState[a->id] & Traced))
-        puts((str(a->loc) + ": definition of " + str(fullName(ctx, a->id))).c_str());
+  forEachAssignment(script, true, [&](Assignment &a) {
+    if (!a.id && a.name != "." && !(a.provide && !isProvided(ctx, a.name))) { // ONLY_IF_RO or ONLY_IF_RW is true
+      define(ctx, a, insertSymbol(ctx, a.name));
+      ctx.rescan = true;
     }
+    if (!a.id)
+      return;
+    if (u32 id = findSymbol(ctx, a.name); id != a.id) // as in lld, --wrap=foo changes foo to __wrap_foo
+      define(ctx, a, id);
+    assignSymbol(ctx, a);
+    LinkerSym &s = linkerSymOf(ctx, a);
+    s.script = a.loc;
+    s.isAbsolute = s.cls == absoluteBase;
+    if (!s.isAbsolute)
+      s.offset = 0; // unknown, as in lld
+    if (unlikely(ctx.symState[a.id] & Traced))
+      puts((str(a.loc) + ": definition of " + str(fullName(ctx, a.id))).c_str());
+  });
+}
+
+SymbolValues yauld::linkerSymValues(Ctx &ctx) {
+  SymbolValues v;
+  for (const LinkerSym &s : ctx.linkerSyms)
+    v.push_back({s.cls, s.offset});
+  return v;
+}
+
+u32 yauld::changedSymbol(Ctx &ctx, const SymbolValues &old) {
+  u32 changed = 0;
+  for (size_t i = 0; i < old.size(); ++i)
+    if (const LinkerSym &s = ctx.linkerSyms[i];
+        old[i] != std::pair(s.cls, s.offset) && (!changed || symName(ctx, s.id) < symName(ctx, changed)))
+      changed = s.id;
+  return changed;
 }
 
 // The addresses of all sections, which precede the assignments, are known.
@@ -161,23 +200,16 @@ u32 yauld::assignSymbols(Ctx &ctx, u64 dot) {
   script.recordedErrors.clear();
   script.dot = dot;
   script.dotBase = ctx.outs.empty() ? betweenSections : ctx.outs.back().cls;
-  std::vector<std::pair<int, u64>> old;
-  for (const LinkerSym &s : ctx.linkerSyms)
-    old.push_back({s.cls, s.offset});
-  for (Assignment *a : script.commands) {
-    a->addr = script.dot;
-    if (a->name == ".")
-      script.dot = valueOf(ctx, a->expr());
-    else if (a->id)
-      assign(ctx, *a);
-    a->size = script.dot - a->addr;
-  }
-  u32 changed = 0;
-  for (size_t i = 0; i < old.size(); ++i)
-    if (const LinkerSym &s = ctx.linkerSyms[i];
-        old[i] != std::pair(s.cls, s.offset) && (!changed || symName(ctx, s.id) < symName(ctx, changed)))
-      changed = s.id;
-  return changed;
+  const SymbolValues old = linkerSymValues(ctx);
+  forEachAssignment(script, true, [&](Assignment &a) {
+    a.addr = script.dot;
+    if (a.name == ".")
+      script.dot = valueOf(ctx, a.expr());
+    else if (a.id)
+      assignSymbol(ctx, a);
+    a.size = script.dot - a.addr;
+  });
+  return changedSymbol(ctx, old);
 }
 
 void yauld::checkScriptConditions(Ctx &ctx) {

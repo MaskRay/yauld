@@ -10,9 +10,9 @@ struct OutputFile {
   void open(Ctx &ctx, u64 size);
   void close(Ctx &ctx);
   // Must precede the first write to the range.
-  void prepare(u64 off, u64 size) {
-    if (blockState && size)
-      for (u64 b = off / blockSize; b <= (off + size - 1) / blockSize; ++b)
+  void prepare(u64 off, u64 n) {
+    if (blockState && n && off < size) // not for SynPlace::discarded
+      for (u64 b = off / blockSize; b <= (off + n - 1) / blockSize; ++b)
         if (unlikely(blockState[b].load(acquire) != 2))
           prepareBlock(b);
   }

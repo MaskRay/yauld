@@ -297,6 +297,8 @@ struct LocalNeed {
 
 enum Synthetic {
   SynInterp,
+  SynBss, // SynBss and SynBssRelRo tell where copy relocations go, and are never needed
+  SynBssRelRo,
   SynBuildId,
   SynDynsym,
   SynVersym,
@@ -328,6 +330,7 @@ enum Synthetic {
 struct SynPlace {
   int out = -1; // index into outs; -1: is not needed
   u64 va = 0, off = 0;
+  u8 *discarded = nullptr; // what to write to if SECTIONS discards it
 };
 
 struct Compression {
@@ -338,19 +341,23 @@ struct Redirect {
   u32 index, file; // file: the object whose symbols rela refers to
   Rela rela;
 };
+struct OutputDesc;
 struct OutSec {
   string_view name;
   int cls = -1; // of its input sections
   u32 type = 0, align = 1, rank = 0, link = 0, info = 0, shName = 0;
   u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
   int load = -1;                       // index into phdrs
+  bool relro = false;                  // see isRelro()
+  OutputDesc *desc = nullptr;          // with SECTIONS
   const u64 *startVA = nullptr;        // from --section-start
   std::vector<string_view> compressed; // the contents, if it has SHF_COMPRESSED
 };
 struct OutPhdr {
   u32 type, flags;
   u64 align;
-  int first, last; // indices into outs; first -1: starts at the ELF header, -2: only the program headers, -3: empty
+  int first, last;   // indices into outs; first -1: starts at the ELF header, -2: only the program headers, -3: empty
+  u64 lmaOffset = 0; // PT_LOAD: load address minus address
 };
 
 // The sections of one file in one output section. Its size depends on where it starts only until the largest alignment
@@ -436,6 +443,7 @@ struct LinkerSym {
   } kind;
   int cls;                 // see Base, below
   string_view script = {}; // Assigned: where
+  bool isAbsolute = true;  // Assigned: before there are addresses. This decides about relocations.
   int syn = -1;            // a Synthetic
   bool end = false;        // at the end of the section
   u64 offset = 0;          // otherwise, from its start
@@ -465,6 +473,7 @@ struct InputState {
 struct Arg;
 struct LinkerScript;
 
+enum class SortBy : u8 { Default, None, Alignment, Name, Priority, Reverse }; // of SECTIONS, --sort-section
 enum class Unresolved : u8 { Error, Warn, Ignore };
 // Matches the names of symbols, in a version script or a dynamic list.
 struct SymbolPattern {
@@ -495,7 +504,9 @@ struct Config {
   bool symbolicList = false; // --dynamic-list: as All for symbols that are not in the list
   // The layout
   std::vector<std::pair<string, u64>> sectionStarts; // --section-start
-  std::optional<string> imageBase;                   // null: the default of the target, also of the page sizes
+  SortBy sortSection = SortBy::Default;
+  enum : u8 { PlaceOrphans, WarnOrphans, RejectOrphans } orphanHandling = PlaceOrphans;
+  std::optional<string> imageBase; // null: the default of the target, also of the page sizes
   std::optional<u64> maxPageSize, commonPageSize;
   u64 stackSize = 0;
   u8 startStopVisibility = STV_PROTECTED;
@@ -644,6 +655,7 @@ struct Ctx {
   atomic<bool> needsTlsLd{false}, definesShared{false}, needsGotBase{false};
   atomic<bool> gotRelaxed{false};                        // some CGotRelaxed relocation does not use its GOT slot
   atomic<bool> hasStartStop{false}, hasLinkOrder{false}; // some file has ObjFile::startStop, dependents
+  bool rescan = false;                                   // sections or symbols have changed since the scan
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 
@@ -685,7 +697,6 @@ struct Ctx {
   atomic<u32> numRelative{0}; // in .rela.dyn
   Vec<u64> relr;
   // .eh_frame
-  u8 ehP2align = 0;
   u32 numFdes = 0;
   Vec<u32> firstFde; // by position in liveObjs
   FdeEntry *fdeEntries = nullptr;
@@ -775,6 +786,17 @@ inline u32 typeOf(Ctx &ctx, u32 id) {
 u32 numClasses(Ctx &ctx);
 string_view className(Ctx &ctx, u32 c);
 u32 internClass(Ctx &ctx, string_view name);
+u32 newClass(Ctx &ctx, string_view name); // another one of the name
+inline u64 mergeKey(const Sec &s) {
+  return u64(s.osec) << 48 | u64(s.entsize) << 32 |
+         (s.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain)) << 8 | (s.flags & SStrings ? s.p2align : 0);
+}
+inline u64 outFlags(u16 flags) { // SHF_*
+  return (flags & SAlloc ? SHF_ALLOC : 0) | (flags & SWrite ? SHF_WRITE : 0) | (flags & SExec ? SHF_EXECINSTR : 0) |
+         (flags & STls ? SHF_TLS : 0) | (flags & SMerge ? SHF_MERGE : 0) | (flags & SStrings ? SHF_STRINGS : 0) |
+         (flags & SRetain ? SHF_GNU_RETAIN : 0) | (flags & SLarge ? shfLarge : 0) |
+         (flags & SLinkOrder ? SHF_LINK_ORDER : 0);
+}
 inline void setSize(Ctx &ctx, Sec &s, u64 size) { // of a section in a file of the linker
   s.size = std::min<u64>(size, UINT32_MAX);
   if (unlikely(s.size == UINT32_MAX))
@@ -810,11 +832,7 @@ void writeMapAndCref(Ctx &ctx);
 FILE *openReport(Ctx &ctx, const string &path, const char *cannotOpen = "cannot open ");
 void closeReport(Ctx &ctx, FILE *f, const string &path);
 void reportExtractions(Ctx &ctx); // for --warn-backrefs, --print-archive-stats and --why-extract
-// The map is also written if symbols are undefined.
-inline void checkErrorsBeforeMap(Ctx &ctx) {
-  if (ctx.arg.mapFile.empty() && !ctx.arg.cref)
-    checkErrors(ctx);
-}
+void checkErrorsBeforeMap(Ctx &ctx);
 
 void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call
 } // namespace yauld

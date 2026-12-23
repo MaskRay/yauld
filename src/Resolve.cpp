@@ -345,6 +345,8 @@ void yauld::addCommonSections(Ctx &ctx) {
     s.osec = OBss;
     f->names[firstSec + i] = "COMMON";
     s.flags = SAlloc | SWrite | SNobits;
+    if (ctx.script->keeps && isKept(ctx, *ctx.objs[ctx.symDef[id].file], "COMMON", SHF_ALLOC | SHF_WRITE))
+      s.flags |= SRoot;
     s.type = SHT_NOBITS;
     s.p2align = c.align & (c.align - 1) ? 0 : __builtin_ctzll(c.align | 1ull << 32);
     ctx.symSec[id] = &s;

@@ -3,10 +3,16 @@
 
 namespace yauld {
 inline Sec &synSec(Ctx &ctx, Synthetic s) { return ctx.synFile->secs[firstSec + s]; }
+inline OutSec *outOf(Ctx &ctx, u32 cls) { // or null
+  return cls >= ctx.outOfClass.size() || ctx.outOfClass[cls] < 0 ? nullptr : &ctx.outs[ctx.outOfClass[cls]];
+}
+inline u64 loadAddress(Ctx &ctx, const OutSec &o) { return o.addr + (o.load < 0 ? 0 : ctx.phdrs[o.load].lmaOffset); }
 inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.syn[s].out < 0 ? nullptr : &ctx.outs[ctx.syn[s].out]; }
 inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.syn[s].va; }
 constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
-inline u8 *synAt(Ctx &ctx, Synthetic s) { return ctx.syn[s].out < 0 ? nullptr : ctx.out.buf + ctx.syn[s].off; }
+inline u8 *synAt(Ctx &ctx, Synthetic s) {
+  return ctx.syn[s].out < 0 ? ctx.syn[s].discarded : ctx.out.buf + ctx.syn[s].off;
+}
 // As in lld, what -z nosectionheader leaves out has no section index.
 inline u32 shndxOf(Ctx &ctx, int out) {
   return !ctx.arg.sectionHeader && out >= 0 && !(ctx.outs[out].flags & SHF_ALLOC) ? u32(SHN_XINDEX) : out + 1;
@@ -124,6 +130,13 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
     return NotInSymtab;
   return isLocalized(st) ? Localized : Global;
 }
+
+// For ScriptSections.cpp
+int priority(string_view name);
+u32 rankOf(Ctx &ctx, OutSec &o);
+bool precedes(const OutSec &a, const OutSec &b); // by rank
+void placeSynthetics(Ctx &ctx);                  // sets their addresses
+std::vector<Merge *> mergesInOrder(Ctx &ctx);    // with SECTIONS
 
 bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym); // the address of an ifunc is its PLT entry
 inline u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {

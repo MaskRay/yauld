@@ -14,6 +14,11 @@ VARIANTS = {
     "pie": ["-pie", "--hash-style=gnu", "--eh-frame-hdr", *RELR],
     "no-pie": ["-no-pie", "--hash-style=sysv", "--eh-frame-hdr", *RELR],
 }
+# Links whose output differs for a reason
+KNOWN = {
+    "linkerscript/discard-plt.s": "",  # calls the PLT that it discards
+    "linkerscript/overlapping-sections.s": "--noinhibit-exec",  # two sections written to the same bytes at once
+}
 BAD = ("DIFFERENT", "DIFFERENT REPLACED", "WRONGLY ACCEPTED", "WRONGLY REJECTED", "CRASHED")
 
 
@@ -121,14 +126,18 @@ def main():
         # A link that ld.lld rejects counts, whatever its machine is.
         results = [(rec, rec["results"][v]) for rec in records if v in rec["results"]]
         results = [(rec, x) for rec, x in results if x["machine"] or x["status"]]
+        for rec, x in results:
+            rec["test"] = re.sub(r"\.dir(/.*)?$", "", rec["cwd"].split("/obj/test/")[-1])
+            known = KNOWN.get(rec["test"].removeprefix("ELF/"))
+            if x["kind"].startswith("DIFFERENT") and known is not None and known in " ".join(rec["args"]):
+                x["kind"] = "known to differ"
         count = collections.Counter(x["kind"] for _, x in results)
         print(f"{v:7} {len(results)} links:", ", ".join(f"{k} {n}" for k, n in sorted(count.items())))
         for rec, x in sorted(results, key=lambda r: (r[1]["kind"], r[0]["cwd"])):
             bad |= x["kind"] in BAD
             if x["kind"] in BAD or x["kind"] in a.list:
-                test = re.sub(r"\.dir(/.*)?$", "", rec["cwd"].split("/obj/test/")[-1])
                 args = " ".join(re.sub(r"^/\S*/", "", s) for s in rec["args"])
-                print(f"  {x['kind']}: {test}: {args[:160]}")
+                print(f"  {x['kind']}: {rec['test']}: {args[:160]}")
                 want, got = (x[who].splitlines() for who in ("want", "got"))
                 n = next((i for i, (w, g) in enumerate(zip(want, got)) if w != g), min(len(want), len(got)))
                 for who, lines in ("want", want), ("got", got):

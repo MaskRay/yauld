@@ -68,8 +68,7 @@ static bool splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
   memcpy((void *)m.hash, hash.p, off.n * 4);
   m.out = alloc<u32>(off.n);
   m.p2align = s.p2align;
-  m.key = u64(s.osec) << 48 | u64(s.entsize) << 32 |
-          (s.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain)) << 8 | (s.flags & SStrings ? s.p2align : 0);
+  m.key = mergeKey(s);
   return terminated;
 }
 
@@ -645,7 +644,7 @@ Target yauld::targetOf(Ctx &ctx, u32 id) {
   t.absolute = t.undef || (kind == KDefined && !isOfDso(ctx, id) &&
                            (ctx.symDef[id].file ? !ctx.symSec[id]
                                                 : ctx.linkerSyms[ctx.symDef[id].sym].kind == LinkerSym::Assigned &&
-                                                      ctx.linkerSyms[ctx.symDef[id].sym].cls == absoluteBase));
+                                                      ctx.linkerSyms[ctx.symDef[id].sym].isAbsolute));
   t.ifunc = type == STT_GNU_IFUNC && !t.preempt && !t.absolute;
   return t;
 }
@@ -901,8 +900,14 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
 }
 
 void yauld::scanExact(Ctx &ctx) {
-  if (ctx.arg.tagAll) {
-    // Checks the fast loop against this one: forget what it found.
+  if (ctx.rescan)
+    ctx.tagged.each([](Vec<Sec *> &v) { v.n = 0; });
+  for (ObjFile *f : ctx.liveObjs)
+    for (u32 i = firstSec; ctx.rescan && i < f->numSecs; ++i)
+      if (const Sec &s = f->secs[i];
+          f->state[i].load(relaxed) & Live && s.numRel && (s.flags & (SAlloc | SEh)) == SAlloc)
+        (*ctx.tagged).push(&f->secs[i]);
+  if (ctx.arg.tagAll || ctx.rescan) { // Forget what the fast loop has found. --tag-all-sections checks it.
     for (u32 id : ctx.symVector)
       ctx.symFlags[id].fetch_and(~NeedMask, relaxed);
     ctx.relativeSections.n = 0;

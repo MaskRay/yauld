@@ -583,9 +583,18 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.optimize = std::min<u64>(v, 2);
   }
   c.branchToBranch = flag(OPT_branch_to_branch, OPT_no_branch_to_branch, c.optimize == 2);
-  // It is about sections that SECTIONS does not mention.
-  if (OptArg *a = last({OPT_orphan_handling}); a && a->value != "place" && a->value != "warn" && a->value != "error")
-    error(ctx, "unknown --orphan-handling mode: " + a->value);
+  if (OptArg *a = last({OPT_orphan_handling})) {
+    c.orphanHandling = a->value == "warn"    ? Config::WarnOrphans
+                       : a->value == "error" ? Config::RejectOrphans
+                                             : Config::PlaceOrphans;
+    if (c.orphanHandling == Config::PlaceOrphans && a->value != "place")
+      error(ctx, "unknown --orphan-handling mode: " + a->value);
+  }
+  if (OptArg *a = last({OPT_sort_section})) {
+    c.sortSection = a->value == "alignment" ? SortBy::Alignment : a->value == "name" ? SortBy::Name : SortBy::Default;
+    if (c.sortSection == SortBy::Default)
+      error(ctx, "unknown --sort-section rule: " + a->value);
+  }
   c.ignoreFunctionAddress = last({OPT_ignore_function_address_equality});
   c.ignoreDataAddress = last({OPT_ignore_data_address_equality});
   if (OptArg *a = last({OPT_eb, OPT_el}))

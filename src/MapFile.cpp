@@ -14,9 +14,10 @@ struct MapSym {
 };
 struct Text {
   string s;
+  u64 lmaOffset = 0; // load address minus address
   void line(u64 va, u64 size, u64 align, const char *indent, string_view what) {
     char buf[80];
-    s.append(buf, snprintf(buf, sizeof buf, "%16lx %16lx %8lx %5lu %s", va, va, size, align, indent));
+    s.append(buf, snprintf(buf, sizeof buf, "%16lx %16lx %8lx %5lu %s", va, va + lmaOffset, size, align, indent));
     (s += what) += '\n';
   }
   void section(u64 va, u64 size, u64 align, const string &file, string_view name) {
@@ -100,13 +101,13 @@ static void writeCopy(Ctx &ctx, Text &t, u32 sec) {
 
 // Adjacent pieces are one line.
 static void writeEhPieces(Ctx &ctx, Text &t) {
+  const u64 addr = outOf(ctx, synSec(ctx, SynEhFrame).osec)->addr; // As in lld, that of the output section.
   const ObjFile *file = nullptr;
   const EhSec *sec = nullptr;
   EhPiece last{};
   auto flush = [&] {
     if (sec)
-      t.section(synAddr(ctx, SynEhFrame) + last.out, last.size, 1, file->name(),
-                file->secName(sec->sec) + "+" + hex(last.off));
+      t.section(addr + last.out, last.size, 1, file->name(), file->secName(sec->sec) + "+" + hex(last.off));
   };
   for (auto pieces : {&EhSec::cies, &EhSec::fdes})
     for (const ObjFile *f : ctx.liveObjs)
@@ -167,11 +168,39 @@ static void writeMap(Ctx &ctx, FILE *file) {
     Text text;
   };
   std::vector<Part> parts;
+  auto add = [&](const OutSec *o, const RunRef *run, u64 addr = 0) -> Text & { // addr: used if o is null
+    parts.push_back({o, run, {"", o ? loadAddress(ctx, *o) - o->addr : -addr}});
+    return parts.back().text;
+  };
   for (const OutSec &o : ctx.outs) {
-    parts.push_back({&o, nullptr, {}});
-    parts.back().text.line(o.addr, o.size, o.align, "", o.name);
+    if (o.desc)
+      break;
+    add(&o, nullptr).line(o.addr, o.size, o.align, "", o.name);
     for (const RunRef &r : ctx.classRuns[o.cls])
-      parts.push_back({&o, &r, {}});
+      add(&o, &r);
+  }
+  // Commands of linker scripts
+  const OutSec *last = ctx.script->hasSections || ctx.outs.empty() ? nullptr : &ctx.outs.back();
+  auto addAssignment = [&](const Assignment &a, const char *indent) {
+    if (!a.provide || a.id)
+      add(last, nullptr, a.addr).line(a.addr, a.size, 1, indent, a.text);
+  };
+  for (Command c : ctx.script->commands) {
+    if (auto *a = getAs<Assignment>(c)) {
+      addAssignment(*a, "");
+      continue;
+    }
+    const OutputDesc &desc = *std::get<OutputDesc *>(c);
+    const OutSec &o = *(last = outOf(ctx, desc.cls));
+    add(&o, nullptr).line(o.addr, o.size, o.align, "", o.name);
+    for (auto &command : desc.commands)
+      if (auto *in = getAs<InputDesc>(command))
+        for (u32 i = 0; i < in->num; ++i)
+          add(&o, &ctx.classRuns[o.cls][in->first + i]);
+      else if (auto *a = getAs<Assignment>(command))
+        addAssignment(*a, "        ");
+      else if (auto *d = getAs<DataCommand>(command))
+        add(&o, nullptr).line(o.addr + d->offset, d->size, 1, "        ", d->text);
   }
   parallelFor(
       ctx, parts.size(),
@@ -183,11 +212,6 @@ static void writeMap(Ctx &ctx, FILE *file) {
   fputs("             VMA              LMA     Size Align Out     In      Symbol\n", file);
   for (const Part &p : parts)
     fwrite(p.text.s.data(), 1, p.text.s.size(), file);
-  Text t;
-  for (const Assignment *a : ctx.script->commands)
-    if (a->id || !a->provide)
-      t.line(a->addr, a->size, 1, "", a->text);
-  fwrite(t.s.data(), 1, t.s.size(), file);
 }
 
 // For each global symbol the file that defines it and the others that refer to it

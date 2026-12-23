@@ -39,6 +39,8 @@ void yauld::addSymbolsOfLinker(Ctx &ctx) {
   }
   for (const char *s : {"__ehdr_start", "__executable_start", "__dso_handle"})
     define(ctx, s, STV_HIDDEN, LinkerSym::Header);
+  if (ctx.script->hasSections)
+    return;
   define(ctx, "__bss_start", STV_DEFAULT, LinkerSym::Bss);
   for (const char *s : {"end", "_end"})
     define(ctx, s, STV_DEFAULT, LinkerSym::End);
@@ -49,18 +51,20 @@ void yauld::addSymbolsOfLinker(Ctx &ctx) {
 }
 
 static void addSymbolsOfSections(Ctx &ctx) {
+  auto addRange = [&](const string &start, const string &end, u32 vis, int cls) {
+    if (bool a = define(ctx, start, vis, LinkerSym::ClassStart, cls),
+        b = define(ctx, end, vis, LinkerSym::ClassEnd, cls);
+        a || b)
+      ctx.script->usedClasses.insert(cls);
+  };
   for (auto [cls, start, end] : {std::tuple(OPreinitArray, "__preinit_array_start", "__preinit_array_end"),
                                  std::tuple(OInitArray, "__init_array_start", "__init_array_end"),
-                                 std::tuple(OFiniArray, "__fini_array_start", "__fini_array_end")}) {
-    define(ctx, start, STV_HIDDEN, LinkerSym::ClassStart, cls);
-    define(ctx, end, STV_HIDDEN, LinkerSym::ClassEnd, cls);
-  }
+                                 std::tuple(OFiniArray, "__fini_array_start", "__fini_array_end")})
+    addRange(start, end, STV_HIDDEN, cls);
   for (OutSec &o : ctx.outs)
-    if (o.cls >= numKnownClasses && isCIdentifier(o.name)) {
-      define(ctx, "__start_" + str(o.name), ctx.arg.startStopVisibility, LinkerSym::ClassStart, o.cls);
-      define(ctx, "__stop_" + str(o.name), ctx.arg.startStopVisibility, LinkerSym::ClassEnd, o.cls);
-    }
-  if (ctx.hasDynsym) {
+    if (o.cls >= numKnownClasses && isCIdentifier(o.name))
+      addRange("__start_" + str(o.name), "__stop_" + str(o.name), ctx.arg.startStopVisibility, o.cls);
+  if (synSec(ctx, SynDynamic).type) {
     u32 id = insertSymbol(ctx, "_DYNAMIC");
     if (define(ctx, "_DYNAMIC", STV_HIDDEN, LinkerSym::Dynamic))
       ctx.symState[id] |= Weak;
@@ -197,20 +201,25 @@ static Shard *mergeTails(Ctx &ctx, Merged &g) {
 
 static void mergeSections(Ctx &ctx) {
   std::unordered_map<u64, u32> parents; // Merge::key -> index into mergedSecs
-  for (ObjFile *f : ctx.liveObjs)
-    for (Merge &m : f->merges) {
-      if (!(f->stateOf(m.sec) & Live))
-        continue;
-      auto [it, inserted] = parents.try_emplace(m.key, ctx.mergedSecs.n);
-      m.parent = it->second;
-      if (inserted) {
-        ctx.mergedSecs.push(new (alloc<Merged>()) Merged{});
-        ctx.mergedSecs.back()->leader = m.sec;
-      }
-      Merged &g = *ctx.mergedSecs[m.parent];
-      g.p2align = std::max(g.p2align, m.p2align);
-      g.members.push(&m);
+  auto addMember = [&](Merge &m) {
+    auto [it, inserted] = parents.try_emplace(m.key, ctx.mergedSecs.n);
+    m.parent = it->second;
+    if (inserted) {
+      ctx.mergedSecs.push(new (alloc<Merged>()) Merged{});
+      ctx.mergedSecs.back()->leader = m.sec;
     }
+    Merged &g = *ctx.mergedSecs[m.parent];
+    g.p2align = std::max(g.p2align, m.p2align);
+    g.members.push(&m);
+  };
+  if (ctx.script->hasSections)
+    for (Merge *m : mergesInOrder(ctx))
+      addMember(*m);
+  else
+    for (ObjFile *f : ctx.liveObjs)
+      for (Merge &m : f->merges)
+        if (f->stateOf(m.sec) & Live)
+          addMember(m);
 
   // Sort the live pieces into shards, a chunk of members at a time, so that the lists of a shard are in input order.
   struct Ref {
@@ -360,13 +369,13 @@ static u64 place(const Run &r, u64 pos) {
   return pos;
 }
 
-// The N of .init_array.N or 65536
-static int priority(string_view name) {
+// lld: getPriority. The N of .init_array.N, 65535 - N for .ctors.N, or 65536
+int yauld::priority(string_view name) {
   size_t pos = name.rfind('.');
   int v = 65536;
   const char *b = name.data() + pos + 1, *e = name.data() + name.size();
   if (int n; pos != string::npos && std::from_chars(b, e, n).ptr == e && b != e)
-    v = n;
+    v = pos == strlen(".ctors") && (name.starts_with(".ctors") || name.starts_with(".dtors")) ? 65535 - n : n;
   return v;
 }
 
@@ -383,10 +392,7 @@ static i64 ctorsPriority(const ObjFile &f, string_view name) {
       return t.substr(strlen("clang_rt.")).starts_with(which);
     return t.starts_with(which) && t.size() <= which.size() + 1;
   };
-  int n = priority(name);
-  if (n != 65536 && name.rfind('.') == strlen(".ctors"))
-    n = 65535 - n;
-  return (isCrt("crtbegin") ? -1ll << 40 : isCrt("crtend") ? 1ll << 40 : 0) - n;
+  return (isCrt("crtbegin") ? -1ll << 40 : isCrt("crtend") ? 1ll << 40 : 0) - priority(name);
 }
 
 // Returns the size of the output section.
@@ -401,13 +407,6 @@ static u64 placeOrdered(Ctx &ctx, u32 cls) {
   return at;
 }
 
-static u64 outFlags(u16 flags) {
-  return (flags & SAlloc ? SHF_ALLOC : 0) | (flags & SWrite ? SHF_WRITE : 0) | (flags & SExec ? SHF_EXECINSTR : 0) |
-         (flags & STls ? SHF_TLS : 0) | (flags & SMerge ? SHF_MERGE : 0) | (flags & SStrings ? SHF_STRINGS : 0) |
-         (flags & SRetain ? SHF_GNU_RETAIN : 0) | (flags & SLarge ? shfLarge : 0) |
-         (flags & SLinkOrder ? SHF_LINK_ORDER : 0);
-}
-
 [[noreturn]] static void failTypes(Ctx &ctx, u32 cls) {
   fatal(ctx, withoutRecovery(ctx, "incompatible types or flags of input sections for " + str(className(ctx, cls))));
 }
@@ -416,6 +415,13 @@ static u64 outFlags(u16 flags) {
 // say in the attributes of the output section.
 static void append(Ctx &ctx, ObjFile &f, u32 i, bool needed = true) {
   const Sec &s = f.secs[i];
+  if (ctx.script->hasSections) { // which has a place for those of synFile already
+    if (needed)
+      f.state[i].store(Live, relaxed);
+    if (&f == ctx.copyFile)
+      addSection(ctx, f, i);
+    return;
+  }
   int &out = ctx.outOfClass[s.osec];
   const bool isNew = out < 0;
   if (isNew && !needed)
@@ -453,10 +459,12 @@ static u32 checkedSize(Ctx &ctx, u64 size, string_view name) {
   return size;
 }
 
-// It is the last section of its output section.
+// Without SECTIONS it is the last section of its output section.
 static void resize(Ctx &ctx, Synthetic s, u64 size) {
   Sec &sec = synSec(ctx, s);
   sec.size = checkedSize(ctx, size, ctx.synFile->names[firstSec + s]);
+  if (ctx.script->hasSections)
+    return;
   u64 end = ctx.synFile->secOff[firstSec + s] + size;
   ctx.classRuns[sec.osec].back().end = synOut(ctx, s)->size = end;
 }
@@ -655,7 +663,15 @@ static bool isReadOnly(const DsoFile &d, u64 va) {
   return false;
 }
 
-static void copySymbol(Ctx &ctx, u32 id, Vec<Sec> &secs, Vec<u64> &sizes) {
+namespace {
+struct CopySlot {
+  Sec sec;
+  u64 size;
+  string_view name;
+};
+} // namespace
+
+static void copySymbol(Ctx &ctx, u32 id, Vec<CopySlot> &secs) {
   const DsoFile &d = dsoOf(ctx, id);
   const ElfSym &sym = elfSym(ctx, id);
   const Ehdr &eh = *(const Ehdr *)d.data;
@@ -668,13 +684,13 @@ static void copySymbol(Ctx &ctx, u32 id, Vec<Sec> &secs, Vec<u64> &sizes) {
       fatal(ctx, withoutRecovery(ctx, msg));
     diag(ctx, {ctx.copiedSyms.n}, msg);
   }
+  const Synthetic place = isReadOnly(d, sym.value) ? SynBssRelRo : SynBss;
   Sec s{};
-  s.osec = isReadOnly(d, sym.value) ? OBssRelRo : OBss;
+  s.osec = synSec(ctx, place).osec;
   s.flags = SAlloc | SWrite | SNobits;
   s.p2align = __builtin_ctzll(align | 1ull << 32);
   s.type = SHT_NOBITS;
-  secs.push(s);
-  sizes.push(sym.size);
+  secs.push({s, sym.size, place == SynBss ? ".bss" : ".bss.rel.ro"});
   auto define = [&](u32 id, bool alias) {
     ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined | UsedInObj;
     if (ctx.symFlags[id].load(relaxed) & NeedPlt)
@@ -697,21 +713,20 @@ static void copySymbol(Ctx &ctx, u32 id, Vec<Sec> &secs, Vec<u64> &sizes) {
 
 // Defines the symbols of shared libraries that the code of an executable refers to as if it had them.
 static void defineSharedSymbols(Ctx &ctx) {
-  Vec<Sec> secs;
-  Vec<u64> sizes;
+  Vec<CopySlot> secs;
   for (u32 id : ctx.symVector)
     if (u16 fl = ctx.symFlags[id].load(relaxed); fl & (NeedCopy | NeedAddress) && kindOf(ctx, id) == KShared) {
       if (fl & NeedCopy)
-        copySymbol(ctx, id, secs, sizes);
+        copySymbol(ctx, id, secs);
       else
         ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined;
     }
   ObjFile &f = *(ctx.copyFile = addInternalObj(ctx, secs.n));
   for (u32 i = 0; i < secs.n; ++i) {
-    Sec &s = f.secs[firstSec + i] = secs[i];
+    Sec &s = f.secs[firstSec + i] = secs[i].sec;
     s.file = f.id;
-    setSize(ctx, s, sizes[i]);
-    f.names[firstSec + i] = className(ctx, s.osec);
+    setSize(ctx, s, secs[i].size);
+    f.names[firstSec + i] = secs[i].name;
     append(ctx, f, firstSec + i);
   }
   for (const CopiedSym &c : ctx.copiedSyms)
@@ -1051,12 +1066,13 @@ static u64 layoutEhFrame(Ctx &ctx) {
   };
   std::unordered_map<Key, u32, Hash> cies;
   u32 off = 0;
+  u8 p2align = 0;
   auto layoutCies = [&] {
     for (ObjFile *f : ctx.liveObjs)
       for (EhSec &eh : f->ehs) {
         if (!(f->stateOf(eh.sec) & Live))
           continue;
-        ctx.ehP2align = std::max(ctx.ehP2align, eh.sec->p2align);
+        p2align = std::max(p2align, eh.sec->p2align);
         for (EhPiece &c : eh.cies) {
           string_view bytes((const char *)f->data + eh.sec->off + c.off, c.size);
           u64 personality = 0;
@@ -1078,6 +1094,8 @@ static u64 layoutEhFrame(Ctx &ctx) {
       }
   };
   parallelFor(ctx, 2, [&](size_t i) { i ? layoutCies() : sortRelative(ctx); });
+  if (!ctx.script->hasSections) // which may have SUBALIGN
+    synSec(ctx, SynEhFrame).p2align = p2align;
   u64 at = off;
   std::vector<u64> starts;
   for (ObjFile *f : ctx.liveObjs) {
@@ -1146,12 +1164,16 @@ static const u64 *startOf(Ctx &ctx, string_view name) {
 }
 
 static bool isRelro(Ctx &ctx, const OutSec &o) {
-  if (!ctx.arg.zRelro || (o.flags & (SHF_ALLOC | SHF_WRITE)) != (SHF_ALLOC | SHF_WRITE))
+  if (!ctx.arg.zRelro)
+    return false;
+  if (o.relro)
+    return true;
+  if ((o.flags & (SHF_ALLOC | SHF_WRITE)) != (SHF_ALLOC | SHF_WRITE))
     return false;
   if (o.flags & SHF_TLS || o.type == SHT_INIT_ARRAY || o.type == SHT_FINI_ARRAY || o.type == SHT_PREINIT_ARRAY)
     return true;
   for (Synthetic s : {SynGot, SynDynamic, SynRelroPadding, SynGotPlt})
-    if (ctx.syn[s].out >= 0 && synSec(ctx, s).osec == o.cls && (s != SynGotPlt || ctx.arg.zNow))
+    if (synSec(ctx, s).type && synSec(ctx, s).osec == o.cls && (s != SynGotPlt || ctx.arg.zNow))
       return true;
   for (const char *s : {".data.rel.ro", ".bss.rel.ro", ".jcr", ".eh_frame", ".fini_array", ".init_array",
                         ".preinit_array", ".toc", ".ctors", ".dtors"})
@@ -1161,7 +1183,7 @@ static bool isRelro(Ctx &ctx, const OutSec &o) {
 }
 
 // Large sections are away from the small ones, after .bss by default.
-static u32 rankOf(Ctx &ctx, OutSec &o) {
+u32 yauld::rankOf(Ctx &ctx, OutSec &o) {
   if (o.startVA)
     return 0;
   if (!(o.flags & SHF_ALLOC))
@@ -1177,11 +1199,17 @@ static u32 rankOf(Ctx &ctx, OutSec &o) {
     rank |= !large ? (write ? RankExecWrite : RankExec)
                    : (write ? RankLargeExecWrite : RankLargeExec) | (afterBss ? RankLargeAlt : 0);
   } else {
-    rank |= RankWrite | (o.flags & SHF_TLS ? 0 : RankNotTls) | (isRelro(ctx, o) ? 0 : RankNotRelro);
+    const bool relro = isRelro(ctx, o);
+    o.relro |= relro;
+    rank |= RankWrite | (o.flags & SHF_TLS ? 0 : RankNotTls) | (relro ? 0 : RankNotRelro);
     if (large)
       rank |= afterBss ? RankLargeAlt : RankLarge;
   }
   return rank | (o.type == SHT_NOBITS ? RankBss : 0);
+}
+
+bool yauld::precedes(const OutSec &a, const OutSec &b) {
+  return a.rank != b.rank ? a.rank < b.rank : a.startVA && *a.startVA < *b.startVA;
 }
 
 static u32 phdrFlags(const OutSec &o) {
@@ -1242,8 +1270,9 @@ static void createPhdrs(Ctx &ctx) {
     if (!c.roSegment && !(f & PF_W))
       incompatible &= ~PF_X;
     int last = load < 0 ? -1 : ctx.phdrs[load].last;
-    if (load < 0 || incompatible || followsRelro[i] ||
-        (last >= 0 && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS)) {
+    // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
+    if (load < 0 || incompatible || followsRelro[i] || (last >= 0 && o.desc && o.desc->lma) ||
+        (last >= 0 && !o.desc && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS)) {
       load = ctx.phdrs.size();
       add(PT_LOAD, flags = f);
     }
@@ -1270,7 +1299,8 @@ static void createPhdrs(Ctx &ctx) {
       note = -1;
       continue;
     }
-    if (note < 0 || ctx.outs[ctx.phdrs[note].last].align != ctx.outs[i].align) {
+    if (note < 0 || ctx.outs[ctx.phdrs[note].last].align != ctx.outs[i].align ||
+        (ctx.outs[i].desc && ctx.outs[i].desc->lma)) {
       note = ctx.phdrs.size();
       add(PT_NOTE, PF_R);
     }
@@ -1290,8 +1320,16 @@ static u64 loadStart(Ctx &ctx, const OutPhdr *load, const OutPhdr *tls, u64 dot)
   return alignTo(dot, page) + (tls && tls->first == load->first ? alignTo(dot % page, tls->align) : dot % page);
 }
 
+void yauld::placeSynthetics(Ctx &ctx) {
+  for (int s = 0; s < numSynthetics; ++s)
+    if (SynPlace &p = ctx.syn[s]; p.out >= 0)
+      p.va = ctx.outs[p.out].addr + ctx.synFile->secOff[firstSec + s];
+}
+
 // Returns the output section and the symbol that have changed, or -1 and 0.
 static std::pair<int, u32> assignAddresses(Ctx &ctx) {
+  if (ctx.script->hasSections)
+    return assignScriptAddresses(ctx);
   u64 dot = ctx.imageBase + ctx.headerSize, tbss = 0;
   int changed = -1;
   const OutPhdr *tls = nullptr;
@@ -1322,9 +1360,7 @@ static std::pair<int, u32> assignAddresses(Ctx &ctx) {
     if (isTbss)
       tbss = std::exchange(dot, saved);
   }
-  for (int s = 0; s < numSynthetics; ++s)
-    if (SynPlace &p = ctx.syn[s]; p.out >= 0)
-      p.va = ctx.outs[p.out].addr + ctx.synFile->secOff[firstSec + s];
+  placeSynthetics(ctx);
   return {changed, assignSymbols(ctx, dot)};
 }
 
@@ -1332,13 +1368,11 @@ static std::pair<int, u32> assignAddresses(Ctx &ctx) {
 // precede others.
 static void resolveLinkOrder(Ctx &ctx) {
   std::vector<OutSec *> outs;
-  for (OutSec &o : ctx.outs) {
-    if (!(o.flags & SHF_LINK_ORDER) || !(ctx.arg.sectionHeader || o.flags & SHF_ALLOC))
-      continue;
-    Vec<RunRef> &runs = ctx.classRuns[o.cls];
+  auto sort = [&](OutSec &o, std::span<RunRef> runs) {
     if (std::none_of(runs.begin(), runs.end(), [](const RunRef &r) { return r.linkedTo; }))
-      continue;
-    outs.push_back(&o);
+      return;
+    if (!o.desc)
+      outs.push_back(&o);
     using Key = std::tuple<bool, u64, int, u64>;
     std::vector<std::pair<Key, RunRef>> v;
     for (const RunRef &r : runs) {
@@ -1358,42 +1392,55 @@ static void resolveLinkOrder(Ctx &ctx) {
     std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first < b.first; });
     for (size_t i = 0; i < v.size() && !ctx.e.count; ++i) // lld's map has them unsorted after an error
       runs[i] = v[i].second;
-    if (!std::get<0>(v[0].first))
+    if (!std::get<0>(v[0].first) && runs.data() == ctx.classRuns[o.cls].p) // as in lld, the first section counts
       o.link = std::get<2>(v[0].first) + 1;
+  };
+  for (OutSec &o : ctx.outs) {
+    if (!(o.flags & SHF_LINK_ORDER) || !(ctx.arg.sectionHeader || o.flags & SHF_ALLOC))
+      continue;
+    std::span<RunRef> runs{ctx.classRuns[o.cls].p, ctx.classRuns[o.cls].n};
+    if (!o.desc)
+      sort(o, runs);
+    else
+      for (auto &c : o.desc->commands)
+        if (auto *in = getAs<InputDesc>(c))
+          sort(o, runs.subspan(in->first, in->num));
   }
   checkErrorsBeforeMap(ctx);
   for (OutSec *o : outs)
     o->size = placeOrdered(ctx, o->cls);
 }
 
-// lld: Writer::checkSections. The load addresses are the virtual ones.
+static string rangeToString(u64 start, u64 size) {
+  char buf[60];
+  snprintf(buf, sizeof buf, "[0x%lX, 0x%lX]", start, start + size - 1);
+  return buf;
+}
+
+// lld: Writer::checkSections
 static void checkSections(Ctx &ctx) {
-  auto range = [](u64 start, u64 size) {
-    char buf[60];
-    snprintf(buf, sizeof buf, "[0x%lX, 0x%lX]", start, start + size - 1);
-    return string(buf);
-  };
-  auto check = [&](const char *what, u64 OutSec::*start, bool isFile, bool nobits) {
-    std::vector<const OutSec *> v;
+  auto check = [&](const char *what, auto startOf, bool isFile, bool nobits) {
+    std::vector<std::pair<u64, const OutSec *>> v;
     for (const OutSec &o : ctx.outs)
       if (o.size && (nobits || o.type != SHT_NOBITS) && (isFile || (o.flags & SHF_ALLOC && !(o.flags & SHF_TLS))))
-        v.push_back(&o);
-    std::sort(v.begin(), v.end(), [&](auto *a, auto *b) { return a->*start < b->*start; });
+        v.push_back({startOf(o), &o});
+    std::sort(v.begin(), v.end(), [&](auto &a, auto &b) { return a.first < b.first; });
     for (size_t i = 1; i < v.size(); ++i) {
-      const OutSec &a = *v[i - 1], &b = *v[i];
-      if (b.*start < a.*start + a.size)
-        errorOrWarn(ctx, "section " + str(a.name) + " " + what + " range overlaps with " + str(b.name) + "\n>>> " +
-                             str(a.name) + " range is " + range(a.*start, a.size) + "\n>>> " + str(b.name) +
-                             " range is " + range(b.*start, b.size));
+      auto [start, a] = v[i - 1];
+      auto [next, b] = v[i];
+      if (next < start + a->size && !(nobits && a->desc && a->desc->inOverlay && b->desc->inOverlay))
+        errorOrWarn(ctx, "section " + str(a->name) + " " + what + " range overlaps with " + str(b->name) + "\n>>> " +
+                             str(a->name) + " range is " + rangeToString(start, a->size) + "\n>>> " + str(b->name) +
+                             " range is " + rangeToString(next, b->size));
     }
   };
   for (const OutSec &o : ctx.outs)
     if (o.flags & SHF_ALLOC && o.addr + o.size < o.addr)
       errorOrWarn(ctx, "section " + str(o.name) + " at " + hex(o.addr) + " of size " + hex(o.size) +
                            " exceeds available address space");
-  check("file", &OutSec::off, true, false);
-  check("virtual address", &OutSec::addr, false, true);
-  check("load address", &OutSec::addr, false, false);
+  check("file", [](const OutSec &o) { return o.off; }, true, false);
+  check("virtual address", [](const OutSec &o) { return o.addr; }, false, true);
+  check("load address", [&](const OutSec &o) { return loadAddress(ctx, o); }, false, false);
 }
 
 static void checkSupported(Ctx &ctx) {
@@ -1413,7 +1460,8 @@ static void removeEmptyLoads(Ctx &ctx) {
   int kept = 0;
   for (OutPhdr &p : ctx.phdrs) {
     const OutSec &last = ctx.outs[std::max(p.last, 0)];
-    bool empty = p.type == PT_LOAD && p.first >= 0 && last.addr + last.size == ctx.outs[p.first].addr;
+    bool empty =
+        p.type == PT_LOAD && (p.first == -3 || (p.first >= 0 && last.addr + last.size == ctx.outs[p.first].addr));
     index.push_back(empty ? -1 : kept);
     if (!empty)
       ctx.phdrs[kept++] = p;
@@ -1471,6 +1519,11 @@ static void assignFileOffsets(Ctx &ctx) {
       p.off = ctx.outs[p.out].off + ctx.synFile->secOff[firstSec + s];
   ctx.shdrOff = alignTo(off, 8);
   ctx.fileSize = ctx.shdrOff + num * sizeof(Shdr); // as in lld also with -z nosectionheader
+  // The location counter of SECTIONS may have gone back.
+  for (const OutSec &o : ctx.outs)
+    if (o.type != SHT_NOBITS && (o.off > ctx.fileSize || o.off + o.size > ctx.fileSize))
+      error(ctx, "unable to place section " + str(o.name) + " at file offset " + rangeToString(o.off, o.size) +
+                     "; check your linker script for overflows");
 }
 
 // Relative relocations
@@ -1573,12 +1626,16 @@ static void collectRelative(Ctx &ctx) {
 static void orderRelative(Ctx &ctx) {
   for (RelativePart &p : ctx.relativeParts) {
     p.out = ctx.outOfClass[p.cls];
-    if (ctx.outs[p.out].flags & SHF_LINK_ORDER) // resolveLinkOrder() has moved its sections
+    if (ctx.outs[p.out].flags & SHF_LINK_ORDER || ctx.script->hasSections) // Their order was not known before.
       std::sort(ctx.relativeWords.begin() + p.first, ctx.relativeWords.begin() + p.last,
                 [&](auto &a, auto &b) { return offsetOf(ctx, *a.sec) < offsetOf(ctx, *b.sec); });
   }
   std::stable_sort(ctx.relativeParts.begin(), ctx.relativeParts.end(),
-                   [](const RelativePart &a, const RelativePart &b) { return a.out < b.out; });
+                   [&](const RelativePart &a, const RelativePart &b) {
+                     if (ctx.script->hasSections)
+                       return ctx.outs[a.out].addr < ctx.outs[b.out].addr;
+                     return a.out < b.out;
+                   });
   u32 n = 0;
   for (RelativePart &p : ctx.relativeParts)
     for (u32 k = p.first; k < p.last && ctx.numRelative; ++k) {
@@ -1591,7 +1648,7 @@ static void orderRelative(Ctx &ctx) {
 static bool encodeRelr(Ctx &ctx) {
   u32 old = ctx.relr.n;
   u64 moved = 0;
-  bool together = old;
+  bool together = old && !ctx.script->hasSections; // whose offsets in output sections may change
   for (RelativePart &p : ctx.relativeParts) {
     u64 addr = ctx.outs[p.out].addr, by = addr - p.addr;
     together &= &p == &ctx.relativeParts[0] || by == moved;
@@ -1717,21 +1774,27 @@ u64 yauld::offsetInOutput(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off) {
 // lld: Writer::finalizeAddressDependentContent
 static void finalizeAddresses(Ctx &ctx) {
   assignAddresses(ctx);
-  if (ctx.hasLinkOrder) {
+  if (ctx.hasLinkOrder)
     resolveLinkOrder(ctx);
-    assignAddresses(ctx);
-  }
-  orderRelative(ctx);
+  const bool hasSections = ctx.script->hasSections;
+  if (!hasSections)
+    orderRelative(ctx);
   int passes = 0;
+  bool isMoved = hasSections && ctx.hasLinkOrder; // resolveLinkOrder() has moved sections: no new offsets yet
   do {
+    if (hasSections)
+      orderRelative(ctx);
     const bool resized = synOut(ctx, SynRelrDyn) && encodeRelr(ctx);
     if (resized)
       resize(ctx, SynRelrDyn, 8 * ctx.relr.n);
     auto [section, symbol] = assignAddresses(ctx);
     if (resized)
       continue;
-    if (section < 0 && !symbol)
+    if (section < 0 && !symbol) {
+      if (std::exchange(isMoved, false))
+        continue;
       break;
+    }
     if (++passes == 5) {
       if (section >= 0)
         errorOrWarn(ctx, "address (" + hex(ctx.outs[section].addr) + ") of section '" + str(ctx.outs[section].name) +
@@ -1742,7 +1805,11 @@ static void finalizeAddresses(Ctx &ctx) {
     }
   } while (!ctx.e.count);
   for (OutSec &o : ctx.outs)
-    if (o.flags & SHF_ALLOC && o.addr < ctx.imageBase)
+    if (o.desc) {
+      if (o.addr % o.align)
+        warn(ctx, "address (" + hex(o.addr) + ") of section " + str(o.name) + " is not a multiple of alignment (" +
+                      std::to_string(o.align) + ")");
+    } else if (o.flags & SHF_ALLOC && o.addr < ctx.imageBase)
       errorOrWarn(ctx, "section '" + str(o.name) + "' address (" + hex(o.addr) + ") is smaller than image base (" +
                            hex(ctx.imageBase) + "); specify --image-base");
   checkErrorsBeforeMap(ctx);
@@ -1773,18 +1840,19 @@ static void computeDynamic(Ctx &ctx) {
   if (!ctx.arg.shared && !ctx.arg.zRodynamic)
     add(DT_DEBUG, 0);
   auto range = [&](Synthetic s, i64 tag, i64 sizeTag) {
-    if (!synOut(ctx, s) || !synSec(ctx, s).size)
+    if ((!synOut(ctx, s) && !ctx.syn[s].discarded) || !synSec(ctx, s).size)
       return false;
     add(tag, synAddr(ctx, s));
-    add(sizeTag, synSec(ctx, s).size);
+    const bool hasPlt = s == SynRelaDyn && synOut(ctx, s) && synOut(ctx, s) == synOut(ctx, SynRelaPlt);
+    add(sizeTag, synSec(ctx, s).size + (hasPlt ? synSec(ctx, SynRelaPlt).size : 0));
     return true;
   };
   if (range(SynRelaDyn, DT_RELA, DT_RELASZ)) {
     add(DT_RELAENT, 24);
-    if (ctx.arg.zCombreloc && ctx.numRelative)
+    if (ctx.arg.zCombreloc && ctx.numRelative && synOut(ctx, SynRelaDyn))
       add(DT_RELACOUNT, ctx.numRelative);
   }
-  if (ctx.hasRelr) {
+  if (ctx.hasRelr && synOut(ctx, SynRelrDyn)) {
     add(36 /*DT_RELR*/, synAddr(ctx, SynRelrDyn));
     add(35 /*DT_RELRSZ*/, synSec(ctx, SynRelrDyn).size);
     add(37 /*DT_RELRENT*/, 8);
@@ -1799,16 +1867,17 @@ static void computeDynamic(Ctx &ctx) {
   add(DT_STRSZ, synSec(ctx, SynDynstr).size);
   if (!ctx.arg.zText)
     add(DT_TEXTREL, 0);
-  if (ctx.arg.gnuHash)
+  if (synOut(ctx, SynGnuHash))
     add(DT_GNU_HASH, synAddr(ctx, SynGnuHash));
-  if (ctx.arg.sysvHash)
+  if (synOut(ctx, SynHash))
     add(DT_HASH, synAddr(ctx, SynHash));
   for (auto [cls, tag, sizeTag] :
        {std::tuple(OPreinitArray, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ),
         std::tuple(OInitArray, DT_INIT_ARRAY, DT_INIT_ARRAYSZ), std::tuple(OFiniArray, DT_FINI_ARRAY, DT_FINI_ARRAYSZ)})
-    if (int o = ctx.outOfClass[cls]; o >= 0) {
-      add(tag, ctx.outs[o].addr);
-      add(sizeTag, ctx.outs[o].size);
+    // As in lld, an output section that SECTIONS describes counts even if it is removed.
+    if (const OutSec *o = outOf(ctx, cls); o || ctx.script->describedClasses.contains(cls)) {
+      add(tag, o ? o->addr : 0);
+      add(sizeTag, o ? o->size : 0);
     }
   for (auto [name, tag] : {std::pair(ctx.arg.init, DT_INIT), std::pair(ctx.arg.fini, DT_FINI)})
     if (u32 id = findSymbol(ctx, name); id && kindOf(ctx, id) == KDefined)
@@ -1877,7 +1946,8 @@ static void assignValues(Ctx &ctx) {
   });
   for (u32 i = 0; i < ctx.commonSyms.n; ++i)
     if (kindOf(ctx, ctx.commonSyms[i]) == KDefined)
-      ctx.symVA[ctx.commonSyms[i]] = classAddr[OBss] + ctx.liveObjs[0]->secOff[firstSec + i];
+      ctx.symVA[ctx.commonSyms[i]] =
+          classAddr[ctx.liveObjs[0]->secs[firstSec + i].osec] + ctx.liveObjs[0]->secOff[firstSec + i];
   const bool mayPreempt = ctx.arg.shared || ctx.definesShared;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 kind = kindOf(ctx, id);
@@ -1929,6 +1999,8 @@ static void assignEntry(Ctx &ctx) {
 }
 
 static const string_view synNames[] = {".interp",
+                                       ".bss",
+                                       ".bss.rel.ro",
                                        ".note.gnu.build-id",
                                        ".dynsym",
                                        ".gnu.version",
@@ -1956,6 +2028,7 @@ static const string_view synNames[] = {".interp",
                                        ".strtab"};
 static_assert(std::size(synNames) == numSynthetics);
 
+// As in lld, these depend on the options only. That a section is not needed turns out later.
 static void createSyntheticSections(Ctx &ctx) {
   ObjFile &f = *(ctx.synFile = addInternalObj(ctx, numSynthetics));
   for (int i = 0; i < numSynthetics; ++i) {
@@ -1963,13 +2036,65 @@ static void createSyntheticSections(Ctx &ctx) {
     f.secs[firstSec + i].osec = internClass(ctx, synNames[i]);
     f.secs[firstSec + i].file = f.id;
   }
+  const LinkerScript &script = *ctx.script;
+  if (script.hasSections && script.describedClasses.contains(ODataRelRo)) // It is to be next to .data.rel.ro.
+    f.names[firstSec + SynBssRelRo] = ".data.rel.ro.bss";
+  auto create = [&](bool condition, Synthetic s, u32 type, u16 flags, u8 p2align, u16 entsize) {
+    Sec &sec = synSec(ctx, s);
+    sec.type = condition ? u8(type) : 0;
+    sec.flags = flags;
+    sec.p2align = p2align;
+    sec.entsize = entsize;
+  };
+  constexpr u16 A = SAlloc, AW = SAlloc | SWrite, AX = SAlloc | SExec;
+  const Config &c = ctx.arg;
+  const bool dyn = ctx.hasDynsym;
+  create(!c.shared && !c.interp.empty(), SynInterp, SHT_PROGBITS, A, 0, 0);
+  create(true, SynBss, SHT_NOBITS, AW, 0, 0);
+  create(true, SynBssRelRo, SHT_NOBITS, AW, 0, 0);
+  create(c.buildId.has_value(), SynBuildId, SHT_NOTE, A, 2, 0);
+  create(dyn, SynDynsym, SHT_DYNSYM, A, 3, 24);
+  create(dyn, SynVersym, SHT_GNU_versym, A, 1, 2);
+  create(dyn && c.versions.size() > 2, SynVerdef, SHT_GNU_verdef, A, 2, 0);
+  create(dyn, SynVerneed, SHT_GNU_verneed, A, 2, 0);
+  create(dyn && c.gnuHash, SynGnuHash, SHT_GNU_HASH, A, 3, 0);
+  create(dyn && c.sysvHash, SynHash, SHT_HASH, A, 2, 4);
+  create(dyn, SynDynamic, SHT_DYNAMIC, c.zRodynamic ? A : AW, 3, 16);
+  create(dyn, SynDynstr, SHT_STRTAB, A, 0, 0);
+  create(true, SynRelaDyn, SHT_RELA, A, 3, 24);
+  create(c.relrPack, SynRelrDyn, 19 /*SHT_RELR*/, A, 3, 8);
+  create(c.ehFrameHdr, SynEhFrameHdr, SHT_PROGBITS, A, 2, 0);
+  create(true, SynEhFrame, SHT_PROGBITS, A, 0, 0);
+  create(!c.packageMetadata.empty(), SynPackageNote, SHT_NOTE, A, 2, 0);
+  create(true, SynGot, SHT_PROGBITS, AW, 3, 0);
+  create(true, SynGotPlt, SHT_PROGBITS, AW, 3, 0);
+  create(c.zRelro && (!script.hasSections || script.seenRelroEnd), SynRelroPadding, SHT_NOBITS, AW, 0, 0);
+  create(true, SynRelaPlt, SHT_RELA, A, 3, 24);
+  create(true, SynPlt, SHT_PROGBITS, AX, 4, 0);
+  create(ctx.arch->pltSec, SynPltSec, SHT_PROGBITS, AX, 4, 0);
+  create(true, SynIplt, SHT_PROGBITS, AX, 4, 0);
+  create(ctx.features, SynGnuProperty, SHT_NOTE, A, 3, 0);
+  create(!c.stripAll, SynSymtab, SHT_SYMTAB, 0, 3, 24);
+  create(c.sectionHeader, SynShstrtab, SHT_STRTAB, 0, 0, 0);
+  create(!c.stripAll, SynStrtab, SHT_STRTAB, 0, 0, 0);
+}
+
+// The map is also written if symbols are undefined, and SECTIONS may make sections overlap in addition.
+void yauld::checkErrorsBeforeMap(Ctx &ctx) {
+  if (ctx.arg.mapFile.empty() && !ctx.arg.cref && !ctx.script->hasSections)
+    checkErrors(ctx);
 }
 
 void yauld::layoutOutput(Ctx &ctx) {
   createSyntheticSections(ctx);
+  if (ctx.script->hasSections)
+    matchSections(ctx);
   mergeSections(ctx);
   phase(ctx, "merge");
-  layoutInputs(ctx);
+  if (ctx.script->hasSections)
+    commitSections(ctx);
+  else
+    layoutInputs(ctx);
   phase(ctx, "runs");
   addSymbolsOfSections(ctx);
   demoteSymbols(ctx);
@@ -1994,7 +2119,8 @@ void yauld::layoutOutput(Ctx &ctx) {
   bool usesGotSym = ctx.needsGotBase;
   for (LinkerSym &s : ctx.linkerSyms)
     usesGotSym |= s.kind == LinkerSym::GotPlt;
-  bool anyEh = std::any_of(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return f->ehs.n; });
+  bool anyEh = synSec(ctx, SynEhFrame).type &&
+               std::any_of(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return f->ehs.n; });
   u64 numGotRels = 0; // not relative
   for (GotEntry &g : ctx.gotEntries) {
     u32 type = gotRelType(ctx, g);
@@ -2010,59 +2136,56 @@ void yauld::layoutOutput(Ctx &ctx) {
   ctx.numGotPlt = numPlt || usesGotSym ? 3 + numPlt : 0;
   for (const CopiedSym &c : ctx.copiedSyms)
     numRela += !c.alias;
-  auto add = [&](Synthetic s, u32 type, u16 flags, u8 p2align, u16 entsize, u64 size, bool created,
-                 bool needed = true) {
-    if (!created)
-      return;
+  auto add = [&](Synthetic s, u64 size, bool needed = true) {
     Sec &sec = synSec(ctx, s);
-    sec.type = u8(type);
-    sec.flags = flags;
-    sec.p2align = p2align;
-    sec.entsize = entsize;
-    sec.size = checkedSize(ctx, size, synNames[s]);
+    sec.size = checkedSize(ctx, size, ctx.synFile->names[firstSec + s]);
+    if (!sec.type) {
+      if (ctx.synFile->stateOf(&sec) & Discarded)
+        ctx.syn[s].discarded = alloc<u8>(size);
+      return;
+    }
     append(ctx, *ctx.synFile, firstSec + s, needed);
     if (needed)
       ctx.syn[s].out = 0; // set below
   };
   // Sections of the same rank keep this order. Sizes of 0 are set below.
-  constexpr u16 A = SAlloc, AW = SAlloc | SWrite, AX = SAlloc | SExec;
-  const bool dyn = ctx.hasDynsym;
   const u32 numDyn = ctx.dynSyms.n + 1;
   const Config &c = ctx.arg;
-  add(SynInterp, SHT_PROGBITS, A, 0, 0, c.interp.size() + 1, !c.shared && !c.interp.empty());
-  add(SynBuildId, SHT_NOTE, A, 2, 0, c.buildId ? buildIdOffset + c.buildId->size() : 0, c.buildId.has_value());
-  add(SynDynsym, SHT_DYNSYM, A, 3, 24, 24 * u64(numDyn), dyn);
-  add(SynVersym, SHT_GNU_versym, A, 1, 2, 2 * u64(numDyn), dyn, ctx.verdef.n || ctx.verneed.n);
-  add(SynVerdef, SHT_GNU_verdef, A, 2, 0, ctx.verdef.n, ctx.verdef.n);
-  add(SynVerneed, SHT_GNU_verneed, A, 2, 0, ctx.verneed.n, dyn, ctx.verneed.n);
-  add(SynGnuHash, SHT_GNU_HASH, A, 3, 0, 4 * u64(ctx.gnuHash.n), ctx.gnuHash.n);
-  add(SynHash, SHT_HASH, A, 2, 4, 4 * u64(ctx.sysvHash.n), ctx.sysvHash.n);
-  add(SynDynamic, SHT_DYNAMIC, c.zRodynamic ? A : AW, 3, 16, 0, dyn);
-  add(SynDynstr, SHT_STRTAB, A, 0, 0, 0, dyn);
-  add(SynRelaDyn, SHT_RELA, A, 3, 24, 24 * numRela, true, numRela || (c.pic && !c.relrPack && ctx.gotRelaxed));
-  add(SynRelrDyn, 19 /*SHT_RELR*/, A, 3, 8, 0, c.relrPack, c.pic && (ctx.hasRelr || ctx.gotRelaxed));
-  add(SynEhFrameHdr, SHT_PROGBITS, A, 2, 0, 12 + 8 * u64(ctx.numFdes), c.ehFrameHdr, anyEh);
-  add(SynEhFrame, SHT_PROGBITS, A, ctx.ehP2align, 0, ehSize, true, anyEh);
-  add(SynPackageNote, SHT_NOTE, A, 2, 0, 16 + alignTo(c.packageMetadata.size() + 1, 4), !c.packageMetadata.empty());
-  add(SynGot, SHT_PROGBITS, AW, 3, 0, 8 * u64(ctx.gotEntries.n), true, ctx.gotEntries.n || ctx.gotRelaxed);
-  add(SynGotPlt, SHT_PROGBITS, AW, 3, 0, 8 * u64(ctx.numGotPlt + ctx.ifuncs.n), true, ctx.numGotPlt || ctx.ifuncs.n);
-  add(SynRelaPlt, SHT_RELA, A, 3, 24, 24 * u64(numPlt), true, numPlt);
+  add(SynInterp, c.interp.size() + 1);
+  add(SynBss, 0, false);
+  add(SynBssRelRo, 0, false);
+  add(SynBuildId, c.buildId ? buildIdOffset + c.buildId->size() : 0);
+  add(SynDynsym, 24 * u64(numDyn));
+  add(SynVersym, 2 * u64(numDyn), ctx.verdef.n || ctx.verneed.n);
+  add(SynVerdef, ctx.verdef.n);
+  add(SynVerneed, ctx.verneed.n, ctx.verneed.n);
+  add(SynGnuHash, 4 * u64(ctx.gnuHash.n));
+  add(SynHash, 4 * u64(ctx.sysvHash.n));
+  add(SynDynamic, 0);
+  add(SynDynstr, 0);
+  add(SynRelaDyn, 24 * numRela, numRela || (c.pic && !c.relrPack && ctx.gotRelaxed));
+  add(SynRelrDyn, 0, c.pic && (ctx.hasRelr || ctx.gotRelaxed));
+  add(SynEhFrameHdr, 12 + 8 * u64(ctx.numFdes), anyEh);
+  add(SynEhFrame, ehSize, anyEh);
+  add(SynPackageNote, 16 + alignTo(c.packageMetadata.size() + 1, 4));
+  add(SynGot, 8 * u64(ctx.gotEntries.n), ctx.gotEntries.n || ctx.gotRelaxed);
+  add(SynGotPlt, 8 * u64(ctx.numGotPlt + ctx.ifuncs.n), ctx.numGotPlt || ctx.ifuncs.n);
+  add(SynRelaPlt, 24 * u64(numPlt), numPlt);
   const bool usesHeader = numPlt || (arch.pltSecHeaderSize && ctx.ifuncs.n);
-  add(SynPlt, SHT_PROGBITS, AX, 4, 0, arch.pltHeaderSize + arch.pltEntrySize * u64(numPlt), true,
-      arch.pltSec ? numPlt : usesHeader);
-  add(SynPltSec, SHT_PROGBITS, AX, 4, 0, arch.pltSecHeaderSize + arch.pltEntrySize * u64(numPlt), arch.pltSec,
-      usesHeader);
-  add(SynIplt, SHT_PROGBITS, AX, 4, 0, arch.pltEntrySize * u64(ctx.ifuncs.n), true, ctx.ifuncs.n);
-  add(SynGnuProperty, SHT_NOTE, A, 3, 0, 32, ctx.features);
-  add(SynSymtab, SHT_SYMTAB, 0, 3, 24, 24 * u64(ctx.numSymtab), !c.stripAll);
-  add(SynShstrtab, SHT_STRTAB, 0, 0, 0, 0, c.sectionHeader);
-  add(SynStrtab, SHT_STRTAB, 0, 0, 0, ctx.strtabSize, !c.stripAll);
+  add(SynPlt, arch.pltHeaderSize + arch.pltEntrySize * u64(numPlt), arch.pltSec ? numPlt : usesHeader);
+  add(SynPltSec, arch.pltSecHeaderSize + arch.pltEntrySize * u64(numPlt), usesHeader);
+  add(SynIplt, arch.pltEntrySize * u64(ctx.ifuncs.n), ctx.ifuncs.n);
+  add(SynGnuProperty, 32);
+  add(SynSymtab, 24 * u64(ctx.numSymtab));
+  add(SynShstrtab, 0);
+  add(SynStrtab, ctx.strtabSize);
   // As in lld, --section-start takes a section out of what the padding is for.
   auto needsRelro = [&](const OutSec &o) {
     return isRelro(ctx, o) && !(o.type == SHT_NOBITS && o.flags & SHF_TLS) && !startOf(ctx, o.name);
   };
-  add(SynRelroPadding, SHT_NOBITS, AW, 0, 0, 0, c.zRelro,
-      std::any_of(ctx.outs.begin(), ctx.outs.end(), needsRelro) && !startOf(ctx, ".relro_padding"));
+  add(SynRelroPadding, 0,
+      ctx.script->hasSections ||
+          (std::any_of(ctx.outs.begin(), ctx.outs.end(), needsRelro) && !startOf(ctx, ".relro_padding")));
 
   for (OutSec &o : ctx.outs) {
     if (!ctx.arg.sectionHeader && !(o.flags & SHF_ALLOC))
@@ -2070,9 +2193,10 @@ void yauld::layoutOutput(Ctx &ctx) {
     o.startVA = startOf(ctx, o.name);
     o.rank = rankOf(ctx, o);
   }
-  std::stable_sort(ctx.outs.begin(), ctx.outs.end(), [](const OutSec &a, const OutSec &b) {
-    return a.rank != b.rank ? a.rank < b.rank : a.startVA && *a.startVA < *b.startVA;
-  });
+  if (ctx.script->hasSections)
+    orderOutputs(ctx);
+  else
+    std::stable_sort(ctx.outs.begin(), ctx.outs.end(), precedes);
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     OutSec &o = ctx.outs[i];
     ctx.outOfClass[o.cls] = i;
@@ -2101,6 +2225,9 @@ void yauld::layoutOutput(Ctx &ctx) {
     link(SynRelaDyn, SynDynsym);
   link(SynRelaPlt, SynDynsym);
   link(SynSymtab, SynStrtab);
+  for (OutSec &o : ctx.outs)
+    if (o.type == SHT_GROUP) // TYPE=SHT_GROUP
+      o.link = ctx.syn[SynSymtab].out + 1;
   if (OutSec *o = synOut(ctx, SynDynsym))
     o->info = 1;
   if (OutSec *o = synOut(ctx, SynVerdef))
@@ -2109,7 +2236,7 @@ void yauld::layoutOutput(Ctx &ctx) {
     o->info = ctx.numVerneed;
   if (OutSec *o = synOut(ctx, SynSymtab))
     o->info = ctx.numLocalSyms;
-  if (OutSec *o = synOut(ctx, SynRelaPlt)) {
+  if (OutSec *o = synOut(ctx, SynRelaPlt); o && synOut(ctx, SynGotPlt)) {
     o->info = ctx.syn[SynGotPlt].out + 1;
     o->flags |= SHF_INFO_LINK;
   }
@@ -2123,6 +2250,8 @@ void yauld::layoutOutput(Ctx &ctx) {
   }
   placeLinkerSyms(ctx);
   finalizeAddresses(ctx);
+  if (ctx.script->hasSections)
+    allocateHeaders(ctx);
   removeEmptyLoads(ctx);
   phase(ctx, "addresses");
   assignValues(ctx);

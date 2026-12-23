@@ -1,6 +1,7 @@
 // Writes the output file.
 #include "Compress.h"
 #include "Layout.h"
+#include "LinkerScript.h"
 #include "OutputFile.h"
 #include <algorithm>
 #include <cerrno>
@@ -214,6 +215,14 @@ static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 v
   ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
 }
 
+// For =fillexp
+static void fillWith(Ctx &ctx, u64 off, u64 end, const std::array<u8, 4> &filler) {
+  if (off < end)
+    ctx.out.prepare(off, end - off);
+  for (u64 i = off; i < end; ++i)
+    ctx.out.buf[i] = filler[(i - off) % 4];
+}
+
 // Writes the sections of an output section that start in [begin, end) and the gaps after them.
 static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
   u8 *base = ctx.out.buf + o.off;
@@ -221,8 +230,14 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
   Vec<RunRef> &runs = ctx.classRuns[o.cls];
   // Sections of the run before may be empty and start where it ends.
   RunRef *run = std::partition_point(runs.begin(), runs.end(), [&](const RunRef &r) { return r.end < begin; });
-  bool started = false;
+  bool started = !begin;
   u64 pos = 0;
+  auto fillGap = [&](u64 from, u64 to) {
+    if (o.desc && o.desc->filler)
+      fillWith(ctx, o.off + from, o.off + to, *o.desc->filler);
+    else
+      ctx.out.fillGap(o.off + from, o.off + to, filler);
+  };
   for (; run != runs.end(); ++run) {
     const ObjFile &f = *run->file;
     for (u32 i = run->first; i <= run->last; ++i) {
@@ -233,7 +248,7 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
       if (off < begin)
         continue;
       if (started)
-        ctx.out.fillGap(o.off + pos, o.off + off, filler);
+        fillGap(pos, off);
       if (off >= end)
         return;
       started = true;
@@ -245,7 +260,7 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
     }
   }
   if (started)
-    ctx.out.fillGap(o.off + pos, o.off + o.size, filler);
+    fillGap(pos, o.size);
 }
 
 static void writeShard(Ctx &ctx, const Merged &m, const Shard &shard) {
@@ -267,6 +282,7 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
   const ObjFile &f = *ctx.liveObjs[pos];
   u8 *base = synAt(ctx, SynEhFrame);
   u64 va = synAddr(ctx, SynEhFrame), hdr = synAddr(ctx, SynEhFrameHdr);
+  const bool hasHeader = synOut(ctx, SynEhFrameHdr);
   FdeEntry *entry = ctx.fdeEntries + ctx.firstFde[pos];
   for (const EhSec &eh : f.ehs) {
     const Sec &s = *eh.sec;
@@ -293,7 +309,7 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
         continue;
       copy(d);
       write<u32>(base + d.out + 4, d.out + 4 - eh.cies[d.cie].cie);
-      if (!hdr)
+      if (!hasHeader)
         continue;
       if (d.cie != lastCie) {
         lastCie = d.cie;
@@ -306,7 +322,7 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
       }
       const Rela &r = rels[d.rel];
       u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym];
-      i64 pc = addressOf(sva) + r.addend - hdr, fde = va + d.out - hdr;
+      i64 pc = addressOf(sva) + r.addend - hdr, fde = synOut(ctx, SynEhFrame)->addr + d.out - hdr;
       if (unlikely(pc != i32(pc) || fde != i32(fde)))
         unsupported(ctx, ".eh_frame_hdr with addresses 2 GiB away");
       *entry++ = {i32(pc), i32(fde)};
@@ -342,7 +358,7 @@ static void writeEhFrameHdr(Ctx &ctx) {
   u8 *p = ctx.out.buf + off;
   ctx.out.prepare(off, size);
   write<u32>(p, 0x3b031b01); // version 1; pcrel sdata4, udata4, datarel sdata4
-  write<u32>(p + 4, u32(synAddr(ctx, SynEhFrame) - synAddr(ctx, SynEhFrameHdr) - 4));
+  write<u32>(p + 4, u32(synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4));
   write<u32>(p + 8, u32(end - from));
   memcpy(p + 12, from, (end - from) * sizeof(FdeEntry));
   ctx.out.fillGap(off + 12 + (end - from) * sizeof(FdeEntry), off + size);
@@ -351,7 +367,7 @@ static void writeEhFrameHdr(Ctx &ctx) {
 // Symbol tables
 
 static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
-  if (!ctx.tlsBase)
+  if (!ctx.threadPointer)
     diag(ctx, {f.pos}, f.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
   return ctx.tlsBase;
 }
@@ -482,6 +498,10 @@ static void writeHeaders(Ctx &ctx) {
   write<Ehdr>(ctx.out.buf, h);
   Phdr *p = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
   Phdr *lastLoad = nullptr;
+  int headerLoad = -1;
+  for (const OutPhdr &q : ctx.phdrs)
+    if (q.type == PT_LOAD && q.first == -1)
+      headerLoad = &q - ctx.phdrs.data();
   for (const OutPhdr &q : ctx.phdrs) {
     Phdr d{q.type, q.flags, 0, 0, 0, 0, 0, q.align};
     if (q.first == -2) {
@@ -504,7 +524,8 @@ static void writeHeaders(Ctx &ctx) {
     }
     if (q.type == PT_GNU_STACK)
       d.memsz = ctx.arg.stackSize;
-    d.paddr = d.vaddr;
+    const int load = q.type == PT_LOAD ? &q - ctx.phdrs.data() : q.first >= 0 ? ctx.outs[q.first].load : headerLoad;
+    d.paddr = d.vaddr + (load < 0 || q.first == -3 ? 0 : ctx.phdrs[load].lmaOffset);
     if (q.type == PT_LOAD)
       lastLoad = p;
     *p++ = d;
@@ -620,11 +641,15 @@ static void writeSmall(Ctx &ctx) {
   ctx.out.prepare(0, ctx.headerSize);
   ctx.out.prepare(ctx.shdrOff, ctx.fileSize - ctx.shdrOff);
   u64 end = ctx.headerSize;
-  for (const OutSec &o : ctx.outs) {
-    if (o.type == SHT_NOBITS)
-      continue;
-    fillGap(end, o.off);
-    end = o.off + o.size;
+  std::vector<const OutSec *> outs;
+  for (const OutSec &o : ctx.outs)
+    if (o.type != SHT_NOBITS)
+      outs.push_back(&o);
+  if (ctx.script->hasSections) // which may have others between sections without SHF_ALLOC
+    std::stable_sort(outs.begin(), outs.end(), [](auto *a, auto *b) { return a->off < b->off; });
+  for (const OutSec *o : outs) {
+    fillGap(end, o->off);
+    end = std::max(end, o->off + o->size);
   }
   fillGap(end, ctx.arg.sectionHeader ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
   for (int i = 0; i < numSynthetics; ++i) {
@@ -741,7 +766,7 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
     const OutSec &o = ctx.outs[i];
     const Vec<RunRef> &runs = ctx.classRuns[o.cls];
-    if (o.type == SHT_NOBITS || (only && only != &o) || (runs.n == 1 && runs[0].file == ctx.synFile))
+    if (o.type == SHT_NOBITS || (only && only != &o) || (!o.desc && runs.n == 1 && runs[0].file == ctx.synFile))
       continue;
     u64 off = o.off;
     for (u32 k = 0; k < o.compressed.size(); off += o.compressed[k++].size())
@@ -843,6 +868,16 @@ static void groupLocals(Ctx &ctx) {
     out = std::copy(g.begin(), g.end(), out);
 }
 
+// BYTE and others, over the gaps that they are in
+static void writeData(Ctx &ctx, const OutSec &o) {
+  for (size_t i = 0; o.desc && o.type != SHT_NOBITS && o.compressed.empty() && i < o.desc->commands.size(); ++i)
+    if (auto *d = getAs<DataCommand>(o.desc->commands[i])) {
+      ctx.script->dotBase = absoluteBase; // As in lld, `.` has no value here.
+      const u64 v = valueOf(ctx, d->expr());
+      memcpy(ctx.out.buf + o.off + d->offset, &v, d->size);
+    }
+}
+
 static void writeContents(Ctx &ctx, const Task &t) {
   if (t.kind == Task::Range)
     writeRange(ctx, ctx.outs[t.a], t.begin, t.end);
@@ -878,6 +913,7 @@ void yauld::compressSections(Ctx &ctx) {
     Vec<Task> tasks;
     addSectionTasks(ctx, tasks, &o);
     parallelFor(ctx, tasks.n, [&](size_t i) { writeContents(ctx, tasks[i]); });
+    writeData(ctx, o);
     o.compressed = compress(ctx, {(char *)ctx.out.buf, o.size}, c);
     munmap(ctx.out.buf, o.size + 1);
     if (o.compressed.empty())
@@ -892,6 +928,14 @@ void yauld::compressSections(Ctx &ctx) {
 }
 
 void yauld::writeOutput(Ctx &ctx) {
+  // If SECTIONS moves the location counter back, a size may be below zero.
+  auto isTooLarge = [&](const OutSec &o) { return o.type != SHT_NOBITS && o.size > ctx.fileSize; };
+  if (ctx.fileSize > INT64_MAX || std::any_of(ctx.outs.begin(), ctx.outs.end(), isTooLarge)) {
+    string s = "output file too large: " + std::to_string(ctx.fileSize) + " bytes\nsection sizes:\n";
+    for (const OutSec &o : ctx.outs)
+      s += str(o.name) + " " + std::to_string(o.size) + "\n";
+    fatal(ctx, s);
+  }
   ctx.out.open(ctx, ctx.fileSize);
   Vec<Task> tasks = makeTasks(ctx);
   ctx.fdeEntries = alloc<FdeEntry>(ctx.numFdes);
@@ -938,6 +982,8 @@ void yauld::writeOutput(Ctx &ctx) {
       break;
     }
   });
+  for (const OutSec &o : ctx.outs)
+    writeData(ctx, o);
   checkErrors(ctx);
   if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers))
     groupLocals(ctx);
