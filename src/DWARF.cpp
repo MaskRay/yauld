@@ -1,8 +1,11 @@
 #include "DWARF.h"
+#include "Compress.h"
 #include <algorithm>
 #include <cinttypes>
 #include <cstdarg>
 #include <tuple>
+
+using namespace yauld;
 
 namespace dwarf {
 string format(const char *fmt, ...) {
@@ -65,6 +68,11 @@ DWARFObject::DWARFObject(Ctx &ctx, const ObjFile &file) : ctx(ctx), file(file) {
     if (file.secIdx[i] < firstSec || file.stateOf(&s) & Discarded)
       continue;
     string_view name = file.shstrtab + file.shdrs[i].name, data((const char *)file.data + s.off, file.shdrs[i].size);
+    if (file.shdrs[i].flags & SHF_COMPRESSED && name.starts_with(".debug_")) {
+      u64 size = decompressedSize(file, i);
+      u8 *out = alloc<u8>(size);
+      data = decompress(file, i, out) ? string_view() : string_view((const char *)out, size);
+    }
     if (name == ".debug_abbrev")
       abbrevSection = data;
     else if (name == ".debug_str")

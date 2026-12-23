@@ -1,9 +1,11 @@
 // Writes the output file.
+#include "Compress.h"
 #include "Layout.h"
 #include "OutputFile.h"
 #include <algorithm>
 #include <cerrno>
 #include <span>
+#include <sys/mman.h>
 #include <unordered_map>
 
 using namespace yauld;
@@ -178,7 +180,13 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
 }
 
 static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
-  memcpy(at, f.data + s.off, s.size);
+  if (likely(!(s.flags & SCompressed)))
+    memcpy(at, f.data + s.off, s.size);
+  else if (const char *e = decompress(f, f.headerOf(&s), at)) {
+    memset(at, 0, s.size); // of the file that is overwritten
+    decompress(f, f.headerOf(&s), at);
+    diag(ctx, {u64(at - ctx.out.buf)}, f.name() + ":(" + f.secName(&s) + "): decompress failed: " + e);
+  }
   if (!(s.flags & SAlloc))
     return relocateNonAlloc(ctx, f, s, at);
   const Rela *r = f.rels(&s);
@@ -713,17 +721,24 @@ static void writeSmall(Ctx &ctx) {
 
 struct Task {
   u64 off; // in the file
-  enum Kind { Range, ShardOf, Eh, Locals, Globals, Relative } kind;
+  enum Kind { Range, ShardOf, Compressed, Eh, Locals, Globals, Relative } kind;
   u32 a;
   u64 begin, end;
 };
 
-static Vec<Task> makeTasks(Ctx &ctx) {
-  constexpr u64 block = 2 << 20, small = 64 << 10;
-  Vec<Task> v;
+constexpr u64 block = 2 << 20;
+// The contents of one or all sections with input sections
+static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
     const OutSec &o = ctx.outs[i];
-    if (o.cls < 0 || o.type == SHT_NOBITS)
+    if (o.cls < 0 || o.type == SHT_NOBITS || (only && only != &o))
+      continue;
+    u64 off = o.off;
+    for (string_view &part : ctx.outs[i].compressed) {
+      v.push({off, Task::Compressed, i, u64(&part - o.compressed.data()), 0});
+      off += part.size();
+    }
+    if (!o.compressed.empty())
       continue;
     for (u64 b = 0; b < o.size || !b;) {
       u64 e = alignTo(o.off + b + 1, block) - o.off;
@@ -733,12 +748,19 @@ static Vec<Task> makeTasks(Ctx &ctx) {
   }
   for (u32 i = 0; i < ctx.mergedSecs.n; ++i) {
     const Merged &m = *ctx.mergedSecs[i];
-    if (ctx.outs[ctx.outOfClass[m.leader->osec]].type == SHT_NOBITS) // -z nosectionheader
+    const OutSec &o = ctx.outs[ctx.outOfClass[m.leader->osec]];
+    if (o.type == SHT_NOBITS /* -z nosectionheader */ || !o.compressed.empty() || (only && only != &o))
       continue;
     for (u32 s = 0; s < 32; ++s)
       if (m.shards[s].size)
         v.push({fileOffset(ctx, m) + m.shards[s].off, Task::ShardOf, i, s, 0});
   }
+}
+
+static Vec<Task> makeTasks(Ctx &ctx) {
+  constexpr u64 small = 64 << 10;
+  Vec<Task> v;
+  addSectionTasks(ctx, v, nullptr);
   auto perFile = [&](Task::Kind kind, u64 limit, auto size) {
     u64 sum = 0, off = 0;
     for (u32 i = 0, first = 0; i < ctx.liveObjs.n; ++i) {
@@ -812,6 +834,53 @@ static void groupLocals(Ctx &ctx) {
     out = std::copy(g.begin(), g.end(), out);
 }
 
+static void writeContents(Ctx &ctx, const Task &t) {
+  if (t.kind == Task::Range)
+    writeRange(ctx, ctx.outs[t.a], t.begin, t.end);
+  else
+    writeShard(ctx, *ctx.mergedSecs[t.a], ctx.mergedSecs[t.a]->shards[t.begin]);
+}
+
+void yauld::compressSections(Ctx &ctx) {
+  for (OutSec &o : ctx.outs) {
+    Compression c{};
+    if (!(o.flags & SHF_ALLOC) && o.name.starts_with(".debug_"))
+      c = ctx.arg.debugCompression;
+    for (auto &[glob, compression] : ctx.arg.compressSections)
+      if (glob.match(o.name))
+        c = compression;
+    if (!c.type)
+      continue;
+    if (o.flags & SHF_ALLOC) {
+      error(ctx, "--compress-sections: section '" + str(o.name) + "' with the SHF_ALLOC flag cannot be compressed");
+      continue;
+    }
+    if (ctx.e.count)
+      continue;
+    if (o.cls < 0)
+      unsupported(ctx, "--compress-sections for " + str(o.name));
+    // Write it to a buffer that takes the place of the output file.
+    o.align = 1;
+    o.off = 0;
+    ctx.out.buf = (u8 *)mmap(nullptr, o.size + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ctx.out.buf == MAP_FAILED)
+      fatal(ctx, "cannot allocate memory to compress " + str(o.name));
+    Vec<Task> tasks;
+    addSectionTasks(ctx, tasks, &o);
+    parallelFor(ctx, tasks.n, [&](size_t i) { writeContents(ctx, tasks[i]); });
+    o.compressed = compress(ctx, {(char *)ctx.out.buf, o.size}, c);
+    munmap(ctx.out.buf, o.size + 1);
+    if (o.compressed.empty())
+      continue;
+    o.size = 0;
+    for (string_view part : o.compressed)
+      o.size += part.size();
+    o.flags |= SHF_COMPRESSED;
+  }
+  reportDiags(ctx);
+  phase(ctx, "compress");
+}
+
 void writeOutput(Ctx &ctx) {
   ctx.out.open(ctx, ctx.fileSize);
   Vec<Task> tasks = makeTasks(ctx);
@@ -832,11 +901,15 @@ void writeOutput(Ctx &ctx) {
     const Task &t = tasks[i - 1];
     switch (t.kind) {
     case Task::Range:
-      writeRange(ctx, ctx.outs[t.a], t.begin, t.end);
-      break;
     case Task::ShardOf:
-      writeShard(ctx, *ctx.mergedSecs[t.a], ctx.mergedSecs[t.a]->shards[t.begin]);
+      writeContents(ctx, t);
       break;
+    case Task::Compressed: {
+      string_view s = ctx.outs[t.a].compressed[t.begin];
+      ctx.out.prepare(t.off, s.size());
+      memcpy(ctx.out.buf + t.off, s.data(), s.size());
+      break;
+    }
     case Task::Eh:
       for (u32 k = t.begin; k < t.end; ++k)
         writeEhFrame(ctx, k);

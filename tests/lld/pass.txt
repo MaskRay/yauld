@@ -39,6 +39,12 @@ ELF/common-page.s
 ELF/common-shared.s
 ELF/common.s
 ELF/compatible-section-types.s
+ELF/compress-debug-sections-reloc.s
+ELF/compress-debug-sections-zstd.s
+ELF/compress-debug-sections.s
+ELF/compress-sections.s
+ELF/compressed-input-alignment.test
+ELF/compressed-input-err.s
 ELF/conflict-abs.s
 ELF/conflict-debug-variable-file-index.s
 ELF/conflict-debug-variable.s

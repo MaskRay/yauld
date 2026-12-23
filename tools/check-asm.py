@@ -2,7 +2,7 @@
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
 usage: check-asm.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION]"""
-import argparse, concurrent.futures, os, re, resource, shlex, struct, subprocess, tempfile
+import argparse, concurrent.futures, os, re, resource, shlex, struct, subprocess, tempfile, zlib
 
 
 def functions(*names):
@@ -13,6 +13,14 @@ def deplibs(*names):
     return '.section .deplibs,"MS",@0x6fff4c04,1\n' + "".join(f'.asciz "{n}"\n' for n in names)
 
 
+
+
+def compressed(name, flags, data, align=1, type=1, edit=lambda z: z):
+    """A section with SHF_COMPRESSED. For zstd, type 2, a frame with one raw block."""
+    n = struct.pack("<I", len(data))
+    z = edit(zlib.compress(data) if type == 1 else b"\x28\xb5\x2f\xfd\xa0" + n + struct.pack("<I", len(data) << 3 | 1)[:3] + data)
+    return (f'.section {name},"{flags | 0x800:#x}",@progbits{",1" if flags & 0x10 else ""},unique,1\n.long {type}, 0\n'
+            f".quad {len(data)}, {align}\n.byte {', '.join(map(str, z))}\n")
 
 
 def apx(type, symbol, *code):
@@ -809,6 +817,27 @@ fn: _ZN1a1bEi: ret
         for f in ("1.o 2.o lib2.so", "2.o 1.o lib2.so", "3.o --as-needed lib2.so", "4.o --start-lib 5.o --end-lib lib2.so",
                   "4.o 1.o -z muldefs 5.o --as-needed lib2.so", "7.o 6.o", "8.o 9.o lib2.so", "6.o --section-start=.text=0x10 --section-start=.data=0xfffffffffffffffc")
     ] + ["-Map=/nonexistent/x 1.o 2.o lib2.so"]),
+    # Compressed input sections, of which two allocated ones and one whose relocation is past the compressed data
+    "compressed": ([
+        START + ".rept 3\nnop\n.endr\n" + compressed(".rodata.a", 2, b"abcd" * 9, 32) + ".reloc 24, R_X86_64_64, _start+1\n"
+        + compressed(".data.b", 3, b"0123456789abcdef", 8, 2) + compressed(".debug_str", 0x30, b"foo\0bar\0foo\0")
+        + ".Lstr:\n" + compressed(".debug_info", 0, bytes(4000), 4) + ".reloc 3000, R_X86_64_64, _start\n"
+        ".reloc 40, R_X86_64_32, .debug_str+4\n" + compressed("other", 0, b"x" * 100, 1, 2),
+        compressed(".debug_str", 0x30, b"bar\0" + b"".join(b"string%d\0" % i for i in range(300)), 1, 2) + compressed(".debug_line", 0, b"")
+        + '.section .debug_big,"",@progbits\n.fill 500000, 8, 0x1234567\n.quad _start\n.Lx = 1\n'
+        '.section .debug_random,"",@progbits\n.rept 40000\n.Lx = .Lx * 0x5851f42d4c957f2d + 1\n.quad .Lx >> 32\n.endr\n'
+        '.section .debug_tiny,"",@progbits\n.p2align 4\n.byte 1\n',
+        '.section .debug_info,"0x800",@progbits,unique,1\n.zero 23\n', compressed(".debug_info", 0, b"abc", 1, 3),
+        compressed(".debug_info", 0, b"abcd" * 99, 1, 1, lambda z: z[:9] + b"\xff" + z[10:]),
+        compressed(".debug_str", 0x30, b"abc\0" * 9, 1, 1, lambda z: z[:-4]), compressed(".data", 3, b"abcd", 1, 2, lambda z: z[:-1]), ""], [
+        *(f"{o} {f}" for f in ("1.o 2.o", "2.o 1.o") for o in (
+            "", "-pie", "--gc-sections", "-S", "--compress-debug-sections=zlib", "--compress-debug-sections=zstd --build-id -M",
+            "--compress-debug-sections=zlib --compress-sections=.debug_big=none", "--compress-debug-sections=none",
+            "--compress-sections=o?her=zstd:5 --compress-sections .debug_[ib]*=zlib:9", "--compress-sections=*=zlib")),
+        *(f"--threads=1 1.o {o}" for o in (
+            "3.o", "4.o", "5.o", "5.o --noinhibit-exec", "6.o", "7.o", "--compress-sections=.debug_info=zlib:10 -M",
+            "--compress-debug-sections=x", "--compress-sections=a", "--compress-sections=a=", "--compress-sections=a=b=c",
+            "--compress-sections=a=zlib:", "--compress-sections=a=x:-1", "--compress-sections=[=zlib"))]),
     # The hash is of chunks of 1 MiB.
     "build-id": ([START + ".data\n.fill 300000, 8, 0x1234567\n", START], [
         f"{o} {f}" for o in ("--build-id", "--build-id=fast", "--build-id=md5", "--build-id=tree -shared", "--build-id --build-id=none",

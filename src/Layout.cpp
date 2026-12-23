@@ -1,5 +1,6 @@
 // Merge sections, output sections, synthetic sections and addresses.
 #include "Layout.h"
+#include "Compress.h"
 #include <algorithm>
 #include <charconv>
 #include <span>
@@ -124,7 +125,7 @@ static void mergeSections(Ctx &ctx) {
     Chunk &c = chunks[i];
     for (u32 k = c.first; k < c.last; ++k) {
       const Merge &m = *c.parent->members[k];
-      const u8 *data = ctx.objs[m.sec->file]->data + m.sec->off;
+      const u8 *data = m.data;
       for (u32 i = 0; i < m.numPieces; ++i)
         if (u32 h = m.hash[i].load(relaxed); h & 1)
           c.refs[h >> 27].push({data + m.off[i], &m.out[i], m.off[i + 1] - m.off[i], h});
@@ -1870,9 +1871,11 @@ void layoutOutput(Ctx &ctx) {
   checkAddresses(ctx);
   LastSections last = findLastSections(ctx);
   removeEmptyLoads(ctx);
-  assignFileOffsets(ctx);
   phase(ctx, "addresses");
   assignValues(ctx, last);
+  if (!ctx.e.count)
+    compressSections(ctx);
+  assignFileOffsets(ctx);
   writeMapAndCref(ctx);
   if (ctx.arg.checkSections)
     checkSections(ctx);

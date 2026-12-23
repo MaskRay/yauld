@@ -282,7 +282,7 @@ static void addVersionString(Ctx &ctx) {
   sec.entsize = 1;
   sec.flags = SMerge | SStrings | SPieces;
   sec.type = SHT_PROGBITS;
-  f->merges.push({&sec, 0, 0, nullptr, nullptr, nullptr, 0, 0});
+  f->merges.push({&sec, f->data, 0, 0, nullptr, nullptr, nullptr, 0, 0});
   ctx.objs.push_back(f);
   ctx.liveObjs.push(f);
 }

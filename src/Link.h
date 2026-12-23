@@ -1,6 +1,7 @@
 // The data model shared by all phases.
 #pragma once
 #include "Base.h"
+#include "Glob.h"
 #include "OutputFile.h"
 #include <optional>
 #include <unordered_map>
@@ -22,6 +23,7 @@ enum : u16 {
   SLarge = 1 << 11,  // SHF_X86_64_LARGE
   SLinkOrder = 1 << 12,
   SHasDependents = 1 << 13, // the sh_link of a SHF_LINK_ORDER section refers to it
+  SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
 struct Sec {
@@ -60,6 +62,7 @@ struct Group {
 // A section whose contents are merged with others.
 struct Merge {
   Sec *sec;
+  const u8 *data;
   u32 numPieces, parent; // parent: index into mergedSecs
   u32 *off;              // input offsets of the pieces
   atomic<u32> *hash;     // hash of a piece; the lowest bit tells whether it is live
@@ -313,14 +316,18 @@ enum Synthetic {
   SynNone = -1
 };
 
+struct Compression {
+  u32 type, level; // ELFCOMPRESS_*, or 0; level 0 is the default
+};
 struct OutSec {
   string_view name;
   int cls = -1; // class of its input sections, or
   int syn = SynNone;
   u32 type = 0, align = 1, rank = 0, link = 0, info = 0, shName = 0;
   u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
-  int load = -1;                // index into phdrs
-  const u64 *startVA = nullptr; // from --section-start
+  int load = -1;                       // index into phdrs
+  const u64 *startVA = nullptr;        // from --section-start
+  std::vector<string_view> compressed; // the contents, if it has SHF_COMPRESSED
 };
 struct OutPhdr {
   u32 type, flags;
@@ -478,6 +485,8 @@ struct Config {
   enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
   enum : u8 { DiscardDefault, DiscardNone, DiscardLocals, DiscardAll } discard = DiscardDefault;
   enum : u8 { NoHash, XXH3, BLAKE3 } buildIdHash = NoHash;
+  Compression debugCompression{};
+  std::vector<std::pair<GlobPattern, Compression>> compressSections;
   string mapFile;
   bool cref = false;
   std::optional<string> buildId; // to be overwritten if there is a hash

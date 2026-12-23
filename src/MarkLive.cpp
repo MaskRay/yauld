@@ -2,6 +2,7 @@
 #define XXH_INLINE_ALL
 #include "MarkLive.h"
 #include "Arch/Scan.h"
+#include "Compress.h"
 #include <algorithm>
 #include <span>
 #include <xxhash.h>
@@ -23,7 +24,13 @@ static bool splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
   }
   if (s.flags & SWrite)
     diag(ctx, {f.pos, f.indexOf(&s)}, where() + "writable SHF_MERGE section is not supported");
-  const u8 *p = f.data + s.off;
+  if (s.flags & SCompressed) {
+    u8 *data = alloc<u8>(s.size);
+    if (const char *e = decompress(f, f.headerOf(&s), data))
+      diag(ctx, {f.pos, f.indexOf(&s)}, where() + "decompress failed: " + e);
+    m.data = data;
+  }
+  const u8 *p = m.data;
   u32 live = !(s.flags & SAlloc) || !ctx.arg.gcSections, ent = s.entsize;
   bool terminated = true;
   off.n = hash.n = 0;

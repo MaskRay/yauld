@@ -2,6 +2,7 @@
 #define XXH_INLINE_ALL
 #include "InputFiles.h"
 #include "Arch.h"
+#include "Compress.h"
 #include "ScriptLexer.h"
 #include <algorithm>
 #include <cstdlib>
@@ -13,6 +14,8 @@
 #include <unordered_map>
 #include <utility>
 #include <xxhash.h>
+
+using namespace yauld;
 
 // Output section classes
 
@@ -329,8 +332,46 @@ static void fail(ObjFile &f, const string &what) {
 }
 
 // Fills f.secs. Returns what is invalid, or null.
+// Gives a section with SHF_COMPRESSED its size and alignment without compression.
+static const char *readCompressionHeader(ObjFile &f, Sec &s, const char *name) {
+  if (s.size < sizeof(Elf64_Chdr))
+    return save(string(":(") + name + "): corrupted compressed section").data();
+  const Elf64_Chdr h = read<Elf64_Chdr>(f.data + s.off);
+  if (h.ch_type != ELFCOMPRESS_ZLIB && h.ch_type != ELFCOMPRESS_ZSTD)
+    return save(string(":(") + name + "): unsupported compression type (" + std::to_string(h.ch_type) + ")").data();
+  u32 align = h.ch_addralign;
+  if (h.ch_size > UINT32_MAX || (align & (align - 1)))
+    fail(f, "the size or alignment of a compressed section");
+  s.size = h.ch_size;
+  s.p2align = align ? __builtin_ctz(align) : 0;
+  return nullptr;
+}
+
+// What reads sections with SHF_ALLOC expects their contents in the file, so this appends them to a copy of it.
+static const char *decompressAllocated(ObjFile &f, u64 extra) {
+  u64 off = alignTo(f.size, 16);
+  if (off + extra > UINT32_MAX) {
+    fail(f, "a file of 4 GiB or more with compressed sections that have SHF_ALLOC");
+    return nullptr;
+  }
+  u8 *copy = alloc<u8>(off + extra);
+  memcpy(copy, f.data, f.size);
+  for (u32 i = 1; i < f.numShdrs; ++i)
+    if (Sec &s = f.secs[f.secIdx[i]]; f.secIdx[i] >= firstSec && (~s.flags & (SAlloc | SCompressed)) == 0) {
+      if (const char *e = decompress(f, i, copy + off))
+        return save(string(":(") + (f.shstrtab + f.shdrs[i].name) + "): decompress failed: " + e).data();
+      s.flags &= ~SCompressed;
+      s.off = off;
+      off += alignTo(s.size, 16);
+    }
+  f.data = copy;
+  f.size = off;
+  return nullptr;
+}
+
 static const char *digestSections(Ctx &ctx, ObjFile &f) {
   u32 n = f.numShdrs, numGroups = 0, numMerges = 0;
+  u64 extra = 0; // size of compressed sections with SHF_ALLOC
   bool hasLinkOrder = false;
   const char *names = f.shstrtab;
   f.secIdx = alloc<u32>(n);
@@ -424,14 +465,27 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (sh.size > UINT32_MAX || sh.entsize > UINT16_MAX || (sh.addralign & (sh.addralign - 1)) ||
         sh.addralign > UINT32_MAX)
       fail(f, "the size or alignment of a section");
-    if (shf & ~u64(SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP |
-                   SHF_TLS | SHF_GNU_RETAIN | shfLarge | SHF_LINK_ORDER))
-      fail(f, shf & SHF_COMPRESSED ? "SHF_COMPRESSED" : "a section flag");
     u16 flags = (shf & SHF_ALLOC ? SAlloc : 0) | (shf & SHF_WRITE ? SWrite : 0) | (shf & SHF_EXECINSTR ? SExec : 0) |
                 (shf & SHF_TLS ? STls : 0) | (shf & SHF_MERGE ? SMerge : 0) | (shf & SHF_STRINGS ? SStrings : 0) |
-                (type == SHT_NOBITS ? SNobits : 0) | (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0) |
-                (shf & shfLarge ? SLarge : 0) | (shf & SHF_LINK_ORDER ? SLinkOrder : 0);
-    hasLinkOrder |= shf & SHF_LINK_ORDER;
+                (type == SHT_NOBITS ? SNobits : 0);
+    constexpr u64 usual =
+        SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS;
+    if (unlikely(shf & ~usual)) {
+      if (shf & ~(usual | SHF_GNU_RETAIN | shfLarge | SHF_LINK_ORDER | SHF_COMPRESSED))
+        fail(f, "a section flag");
+      flags |= (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0) | (shf & shfLarge ? SLarge : 0) |
+               (shf & SHF_LINK_ORDER ? SLinkOrder : 0);
+      hasLinkOrder |= shf & SHF_LINK_ORDER;
+      if (shf & SHF_COMPRESSED) {
+        if (const char *problem = readCompressionHeader(f, s, name))
+          return problem;
+        flags |= SCompressed;
+        if (shf & SHF_ALLOC)
+          extra += alignTo(s.size, 16);
+        else if (s.osec == OEhFrame)
+          fail(f, "SHF_COMPRESSED without SHF_ALLOC in .eh_frame");
+      }
+    }
     if (ctx.arg.stripDebug && !(shf & SHF_ALLOC) && startsWith(name, ".debug")) {
       flags = 0;
       s.size = s.entsize = s.p2align = 0;
@@ -440,7 +494,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     }
     if (s.osec == OEhFrame) {
       flags |= SEh;
-    } else if (flags & SMerge && sh.size && sh.entsize && !(flags & SLinkOrder)) {
+    } else if (flags & SMerge && s.size && sh.entsize && !(flags & SLinkOrder)) {
       flags |= SPieces;
       ++numMerges;
       if (flags & SNobits)
@@ -462,6 +516,9 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     f.secIdx[i] = num++;
   }
   f.numSecs = num;
+  if (extra)
+    if (const char *problem = decompressAllocated(f, extra))
+      return problem;
   f.state = alloc<atomic<u8>>(num);
   f.state[discardedSec].store(Discarded, relaxed);
   f.secOff = alloc<u64>(num);
@@ -544,7 +601,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
       s->flags &= ~SRoot;
     if (s->flags & SPieces) {
       s->relOff = f.merges.n;
-      f.merges.push({s, 0, 0, nullptr, nullptr, nullptr, 0, 0});
+      f.merges.push({s, f.data + s->off, 0, 0, nullptr, nullptr, nullptr, 0, 0});
     } else if (s->flags & SEh)
       f.ehs.push({s, {}, {}});
   }

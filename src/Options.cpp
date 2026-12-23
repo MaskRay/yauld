@@ -260,7 +260,7 @@ static constexpr OptId noEffect[] = {
 };
 // Values that are the default.
 static constexpr std::pair<OptId, const char *> defaultValues[] = {
-    {OPT_compress_debug_sections, "none"},
+
     {OPT_pack_dyn_relocs, "none"},
     {OPT_orphan_handling, "place"},
     {OPT_rsp_quoting, "posix"},
@@ -275,6 +275,31 @@ static u64 sectionAddress(Ctx &ctx, const OptArg &a, string_view s) {
       ec != std::errc() || end != s.data() + s.size())
     error(ctx, "invalid argument: " + a.spelling + "=" + a.value);
   return va;
+}
+
+static Compression parseCompression(Ctx &ctx, string_view v, const string &option) {
+  if (v != "none" && v != "zlib" && v != "zstd")
+    error(ctx, "unknown " + option + " value: " + str(v));
+  return {v == "zlib" ? ELFCOMPRESS_ZLIB : v == "zstd" ? ELFCOMPRESS_ZSTD : 0u, 0};
+}
+
+static void parseCompressSections(Ctx &ctx, const OptArg &a) {
+  size_t eq = a.value.find('=');
+  if (eq == string::npos || eq + 1 == a.value.size() || a.value.find('=', eq + 1) != string::npos)
+    return error(ctx, a.spelling + ": parse error, not 'section-glob=[none|zlib|zstd]'");
+  string_view glob = save(a.value.substr(0, eq)), v = string_view(a.value).substr(eq + 1);
+  size_t colon = v.find(':');
+  Compression c = parseCompression(ctx, v.substr(0, colon), a.spelling);
+  if (u64 level = 0; colon != string::npos) {
+    if (!toInteger(str(v.substr(colon + 1)), level) || level > UINT32_MAX)
+      error(ctx, a.spelling + ": expected a non-negative integer compression level, but got '" +
+                     str(v.substr(colon + 1)) + "'");
+    c.level = level;
+  }
+  GlobPattern pattern;
+  if (string e = pattern.parse(glob); !e.empty())
+    return error(ctx, a.spelling + ": " + e);
+  ctx.arg.compressSections.push_back({std::move(pattern), c});
 }
 
 static void parseBuildId(Ctx &ctx, string_view v) {
@@ -529,6 +554,13 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.discard = a->id == OPT_discard_all      ? Config::DiscardAll
                 : a->id == OPT_discard_locals ? Config::DiscardLocals
                                               : Config::DiscardNone;
+  if (OptArg *a = last({OPT_compress_debug_sections}))
+    c.debugCompression = parseCompression(ctx, a->value, "--compress-debug-sections");
+  for (OptArg *a : named)
+    if (a->id == OPT_compress_sections) {
+      a->handled = true;
+      parseCompressSections(ctx, *a);
+    }
   if (OptArg *a = last({OPT_Map}))
     c.mapFile = a->value;
   if (last({OPT_print_map}))
