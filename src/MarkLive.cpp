@@ -236,6 +236,7 @@ void bindSymbols(Ctx &ctx) {
     }
   });
   assignVersions(ctx);
+  reportExtractions(ctx);
   checkErrors(ctx);
   redirectSymbols(ctx);
   if (!ctx.commons.empty())
@@ -609,14 +610,17 @@ void markLive(Ctx &ctx) {
 }
 
 void printGcSections(Ctx &ctx) {
+  FILE *out = openReport(ctx, ctx.arg.printGcSections, "cannot open --print-gc-sections= file ");
+  if (!out)
+    return;
   for (u32 i = 0; i < ctx.commonSyms.n; ++i)
     if (!ctx.liveObjs[0]->state[firstSec + i].load(relaxed))
-      printf("removing unused section %s:(COMMON)\n", fileOf(ctx, ctx.commonSyms[i]).c_str());
+      fprintf(out, "removing unused section %s:(COMMON)\n", fileOf(ctx, ctx.commonSyms[i]).c_str());
   for (ObjFile *f : ctx.liveObjs)
     for (u32 h = 1; h < f->numShdrs; ++h)
       if (u32 s = f->secIdx[h]; s >= firstSec && !f->state[s].load(relaxed) && f->secs[s].osec != OStripped)
-        printf("removing unused section %s:(%s)\n", f->name().c_str(), f->shstrtab + f->shdrs[h].name);
-  fflush(stdout);
+        fprintf(out, "removing unused section %s:(%s)\n", f->name().c_str(), f->shstrtab + f->shdrs[h].name);
+  closeReport(ctx, out, ctx.arg.printGcSections);
 }
 
 // Exact scan

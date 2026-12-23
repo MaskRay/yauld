@@ -85,7 +85,7 @@ static void resolveCommon(Ctx &ctx, const ObjFile &f, u32 i) {
 }
 
 // lld: ObjFile::parse up to the undefined symbols, which run() handles because they may extract other files.
-static void beginObject(Ctx &ctx, ObjFile &f) {
+static void beginObject(Ctx &ctx, ObjFile &f, u32 cause = 0, u32 from = 0) {
   f.extracted = true;
   if (ctx.arg.trace)
     puts(f.name().c_str());
@@ -132,7 +132,7 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
     }
     ctx.symState[id] = st;
   }
-  ctx.resolveStack.push({&f, 0, false});
+  ctx.resolveStack.push({&f, 0, false, cause, from});
 }
 
 // lld: Symbol::resolve(Undefined). Returns the file to extract.
@@ -159,12 +159,28 @@ static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
   return extract;
 }
 
+// fr: an object that has been extracted, together with those that it needs
+static void recordExtraction(Ctx &ctx, const ResolveFrame &fr) {
+  u32 file = ctx.symDef[fr.cause].file;
+  if (!ctx.arg.whyExtract.empty())
+    ctx.extractions.push_back({fileName(ctx, fr.from), file, fr.cause});
+  if (ctx.arg.warnBackrefs && fr.f->order < orderOf(ctx, fr.from) && !(ctx.symState[fr.cause] & Weak))
+    ctx.backrefs.try_emplace(fr.cause, Backref{fr.from, file, ctx.nextBackref++});
+}
+
+// A definition in a later archive, too, makes the extraction of the earlier one harmless.
+static void dismissBackref(Ctx &ctx, u32 id) {
+  if (kindOf(ctx, id) == KDefined && !(ctx.symState[id] & IsCommon))
+    ctx.backrefs.erase(id);
+}
+
 static void run(Ctx &ctx) {
   while (ctx.resolveStack.n) {
     ResolveFrame &fr = ctx.resolveStack.back();
     ObjFile &f = *fr.f;
     u32 n = f.numSyms - f.firstGlobal;
     ObjFile *extract = nullptr;
+    u32 cause = 0, from = f.id;
     if (fr.lazy) {
       // lld: ObjFile::parseLazy
       while (fr.next < n && !f.extracted && !extract) {
@@ -174,28 +190,34 @@ static void run(Ctx &ctx) {
         if (!(f.symInfo[i] & IDefined))
           continue;
         u32 id = insertGlobal(ctx, f, i), st = ctx.symState[id], kind = st & KindMask;
-        if (kind == KUndef && !(st & Weak))
+        if (kind == KUndef && !(st & Weak)) {
           extract = &f;
-        else if (kind == KNone || kind == KUndef) {
+          cause = id;
+          from = ctx.symDef[id].file;
+        } else if (kind == KNone || kind == KUndef) {
           ctx.symState[id] = withType((st & ~KindMask) | KLazy, kind == KUndef ? typeOf(ctx, id) : 0);
           ctx.symDef[id] = {f.id, f.firstGlobal + i};
           traceSymbol(ctx, id, st, f.id, "lazy definition of");
-        }
+        } else if (unlikely(!ctx.backrefs.empty()))
+          dismissBackref(ctx, id);
       }
     } else {
       while (fr.next < n && !extract) {
         u32 i = fr.next++;
         if (f.symInfo[i] & IDefined)
           continue;
-        u32 id = f.symId[i];
+        u32 id = cause = f.symId[i];
         extract = resolveUndefined(ctx, id, f.symInfo[i], {f.id, f.firstGlobal + i});
         ctx.symState[id] |= UsedInObj | Referenced;
       }
     }
     if (extract)
-      beginObject(ctx, *extract);
-    else
+      beginObject(ctx, *extract, cause, from);
+    else {
+      if (fr.cause)
+        recordExtraction(ctx, fr);
       ctx.resolveStack.pop();
+    }
   }
 }
 
@@ -247,7 +269,7 @@ static void addShared(Ctx &ctx, DsoFile &f) {
       ObjFile *extract = resolveUndefined(ctx, id, info, {file, i});
       ctx.symState[id] |= Exported;
       if (extract) {
-        beginObject(ctx, *extract);
+        beginObject(ctx, *extract, id, file);
         run(ctx);
       }
       continue;
@@ -338,11 +360,13 @@ void addCommonSections(Ctx &ctx) {
 }
 
 // lld: handleUndefined
-static void require(Ctx &ctx, u32 id) {
+static void require(Ctx &ctx, u32 id, const char *option) {
   ctx.symState[id] |= UsedInObj;
   if (kindOf(ctx, id) == KLazy) {
     beginObject(ctx, *ctx.objs[ctx.symDef[id].file]);
     run(ctx);
+    if (!ctx.arg.whyExtract.empty())
+      ctx.extractions.push_back({option, ctx.symDef[id].file, id});
   }
 }
 
@@ -356,7 +380,7 @@ static void requireGlob(Ctx &ctx, const string &pattern) {
         kind != KNone && (kind == KLazy || !(ctx.symState[id] & UsedInObj)) && glob.match(symName(ctx, id)))
       matched.push(id);
   for (u32 id : matched)
-    require(ctx, id);
+    require(ctx, id, "--undefined-glob");
 }
 
 // lld: addWrappedSymbols
@@ -365,7 +389,7 @@ static void addWrappedSymbols(Ctx &ctx) {
   auto addUndefined = [&](const string &name, u32 binding) {
     u32 id = insertSymbol(ctx, save(name));
     if (ObjFile *extract = resolveUndefined(ctx, id, binding & Weak ? IWeak : binding & Unique ? IUnique : 0, {0, 0})) {
-      beginObject(ctx, *extract);
+      beginObject(ctx, *extract, id);
       run(ctx);
     }
     return id;
@@ -485,13 +509,17 @@ void resolveSymbols(Ctx &ctx) {
         if (it.kind == InputItem::Obj)
           beginObject(ctx, f);
         else if (!f.extracted)
-          ctx.resolveStack.push({&f, 0, true});
+          ctx.resolveStack.push({&f, 0, true, 0, 0});
+        else if (!ctx.backrefs.empty()) // of an archive that is listed again
+          for (u32 i = 0; i < f.numSyms - f.firstGlobal; ++i)
+            if (f.symInfo[i] & IDefined)
+              dismissBackref(ctx, f.symId[i]);
         run(ctx);
       }
     });
   }
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
-    require(ctx, id);
+    require(ctx, id, "--entry");
   for (const string &s : ctx.arg.undefinedGlobs)
     requireGlob(ctx, s);
   addWrappedSymbols(ctx);

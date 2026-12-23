@@ -445,6 +445,43 @@ OPTIONS = {  # the files, and the command lines that link them
     "trace": ([START + "call a\n" + WEAK.format("a"), WEAK.format("a") + ".data\n.quad a\n", ".globl a\na: ret\n"], [
         "-y a 1.o 2.o", "-y a 1.o 2.o 3.o", "-y a lib2.so 1.o 2.o", "-y a --start-lib 3.o --end-lib 1.o",
         "-y _start --gc-sections -e a -y a 1.o 2.o", "-y a --start-lib 3.o", "-y a --as-needed lib2.so 3.o"]),
+    # Relocations of sections without SHF_ALLOC to a discarded section, an undefined symbol and one of lib2.so
+    "dead-values": ([START + ".weak u\n.section .text.gc,\"ax\"\ngc: ret\n" + "".join(
+                        f".section {name}\n.quad gc+1, u+2, a+3, _start\n.long gc+4\n.byte gc+5\n" for name in
+                        (".debug_x", ".debug_loc", ".debug_names", "other", "other2")), ".globl a\na: ret\n"], [
+        *(f"--threads=1 --gc-sections 1.o lib2.so {o}" for o in (
+            "", "-z dead-reloc-in-nonalloc=other=5", "-z dead-reloc-in-nonalloc=.debug_*=0x3f -z dead-reloc-in-nonalloc=*r2=7",
+            "-z dead-reloc-in-nonalloc=*=3 -z dead-reloc-in-nonalloc=.debug_[ln]*=4",
+            "-z dead-reloc-in-nonalloc=*=0xffffffffffffffff", "-z dead-reloc-in-nonalloc=*=0x123456789",
+            *("-z dead-reloc-in-nonalloc" + v for v in ("", "=", "=a", "==1", "=a=", "=a=-1", "=a=1=2", "=[=1"))))]),
+    "package-metadata": ([START + '.section .note.a,"a",@note\n.long 4,0,1\n.asciz "abc"\n'], [
+        f"--package-metadata={v} 1.o --build-id -M" for v in (
+            "", "a", "abc", "abcd", "%7B%22a%22%3a1%7d", "%", "a%4", "a%41", "ab%4g --package-metadata=a", "a --package-metadata=b%g1")]),
+    # 2.o needs 3.o, which needs 4.o; 5.o has definitions of 2.o and 4.o again. lib2.so is 7.o.
+    "extractions": ([START + "call a\n" + WEAK.format("w"), ".globl a\na: call b\n", ".globl b,_Z1bv\nb: _Z1bv: call c\n",
+                     ".globl c,w,c2\nc: w: c2: ret\n", ".weak a,c\na: c: call e\n",
+                     ".globl __wrap_a,v\n__wrap_a: call __real_a\n.symver v,v@@V1\nv: ret\n", ".globl e\ne: call c\n"], [
+        *(f"--warn-backrefs --print-archive-stats=- --why-extract=- {files}" for files in (
+            "--start-lib 2.o --end-lib 1.o --start-lib 3.o --end-lib --start-lib 4.o --end-lib",
+            "--start-lib 4.o --end-lib --start-lib 3.o --end-lib --start-lib 2.o --end-lib 1.o",
+            "--start-lib 4.o --end-lib --start-lib 3.o --end-lib --start-lib 2.o --end-lib 1.o --start-lib 5.o --end-lib",
+            "--start-lib 4.o 3.o --end-lib --start-group 1.o 2.o --end-group", "--start-group 4.o 3.o 2.o 1.o --end-group",
+            "--start-lib 4.o 3.o 2.o 6.o --end-lib 1.o --wrap=a", "--start-lib 4.o --end-lib lib2.so 1.o 2.o 3.o",
+            "--start-lib 4.o 3.o 2.o --end-lib -u b -u c2 -e _Z1bv", "--start-lib 4.o 3.o 2.o --end-lib -e b",
+            "--start-lib 4.o 3.o 2.o --end-lib --undefined-glob=_Z* -e x --no-demangle",
+            "--start-lib 4.o 3.o 2.o --end-lib 1.o --fatal-warnings", "--start-lib 4.o 3.o 2.o --end-lib 1.o 4.o",
+            "--start-lib 4.o --end-lib --start-lib 3.o 2.o --end-lib 1.o --warn-backrefs-exclude=4.* --warn-backrefs-exclude [23].o",
+            "root/lib/liba.a -u e --start-lib 4.o --end-lib root/lib/liba.a -Lroot/lib -la",
+            "--whole-archive root/lib/liba.a --no-whole-archive root/lib/liba.a -u e --start-lib 4.o --end-lib",
+            "root/lib/liba.a --start-lib 4.o --end-lib 2.o 3.o extracted", "--start-lib 4.o 3.o 2.o extracted --end-lib",
+            "--start-lib 4.o --end-lib group", "group --start-lib 4.o 3.o --end-lib",
+            "1.o archive-group", "root/lib/liba.a --start-lib 5.o --end-lib 1.o",
+            "root/lib/liba.a --start-lib 5.o --end-lib 1.o root/lib/liba.a",
+            "--start-lib 6.o --end-lib 1.o 2.o 3.o 4.o -u v")),
+        "1.o --start-lib 2.o 3.o 4.o --warn-backrefs-exclude=[ --why-extract=/none/x --print-archive-stats=/none/y",
+        "--start-lib 4.o 3.o 2.o --end-lib 1.o --warn-backrefs --no-warn-backrefs --why-extract=",
+        "--start-lib 4.o 3.o 2.o --end-lib 1.o" + "".join(f" --{o}=-" for o in (
+            "why-extract", "print-archive-stats", "dependency-file", "print-gc-sections", "Map")) + " --gc-sections"]),
     # Weak references to symbols of an archive or an unneeded shared library.
     "demoted": ([".globl _start\n_start: ret\n.weak a\n.type a,@object\n.data\n.quad a\n",
                  ".weak a\n.long a\nlocal: nop\n",
@@ -1063,7 +1100,9 @@ call __bss_start
 
 
 # Files next to the objects.
-SCRIPTS = {"root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", "s1": "INPUT(=lib/liba.a)",
+SCRIPTS = {"extracted": "INPUT(1.o)", "archive-group": "GROUP(root/lib/liba.a 5.o)",
+           "group": "INPUT(3.o) GROUP(2.o 1.o)",
+           "root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", "s1": "INPUT(=lib/liba.a)",
            "format": FORMAT, "exit1": "#!/bin/sh\necho $*\nexit 1\n", "exit0": "#!/bin/sh\necho $*\n",
            "crash": "#!/bin/sh\nkill -9 $$\n"}
 
@@ -1134,6 +1173,8 @@ def check(a, name, files, lines, scripts={}):
                         output = f.read()
                     os.unlink(d + "/out")
                 messages = r.stderr.replace(os.path.basename(ld) + ": ", "")
+                if "backward reference detected" in messages:  # ld.lld orders them by address
+                    messages = sorted(messages.splitlines())
                 results.append((r.returncode, r.stdout, messages, output))
             same = results[0] == results[1]
             allSame &= same

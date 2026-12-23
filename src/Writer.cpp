@@ -11,9 +11,9 @@
 using namespace yauld;
 
 void writeDependencyFile(Ctx &ctx) {
-  FILE *f = fopen(ctx.arg.dependencyFile.c_str(), "w");
+  FILE *f = openReport(ctx, ctx.arg.dependencyFile);
   if (!f)
-    fatal(ctx, "cannot open " + ctx.arg.dependencyFile + ": " + strerror(errno));
+    return;
   auto escape = [](const string &path) {
     std::vector<string_view> parts;
     bool absolute = path[0] == '/';
@@ -49,8 +49,8 @@ void writeDependencyFile(Ctx &ctx) {
     rules += "\n" + e + ":\n";
   }
   s += "\n" + rules;
-  if (fwrite(s.data(), 1, s.size(), f) != s.size() || fclose(f))
-    fatal(ctx, "cannot write " + ctx.arg.dependencyFile);
+  fputs(s.c_str(), f);
+  closeReport(ctx, f, ctx.arg.dependencyFile);
 }
 
 // Relocations
@@ -108,6 +108,12 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   bool isDebug = name.starts_with(".debug");
   // The address of what is not in the output
   u64 tombstone = name == ".debug_loc" || name == ".debug_ranges" ? 1 : name == ".debug_names" ? ~0ull : 0;
+  bool hasTombstone = isDebug;
+  for (auto &[glob, value] : ctx.arg.deadRelocValues) // the last one that matches wins
+    if (glob.match(f.secName(&s))) {
+      hasTombstone = true;
+      tombstone = value;
+    }
   // References to strings mostly go to the piece after the last one.
   const Merge *last = nullptr;
   u64 lastVA = 0;
@@ -154,7 +160,7 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
          isAbs = cls == CAbs || cls == CWord || cls == CTlsOff;
     DiagKey key{u64(loc - ctx.out.buf)};
     v = defined ? targetVA(ctx, f, r, sva) - (t.tls && !t.absolute ? ctx.tlsBase : 0) : r.addend;
-    if (isAbs && isDebug && !defined)
+    if (isAbs && hasTombstone && !defined)
       v = r.type == arch.abs32Rel ? u32(tombstone) : tombstone;
     else if (cls == CSize) {
       // lld reads a stale field for a symbol that is not in the output.
@@ -650,6 +656,13 @@ static void writeSmall(Ctx &ctx) {
     static_assert(sizeof note == buildIdOffset);
     memcpy(p, note, sizeof note);
     memcpy(p + sizeof note, ctx.arg.buildId->data(), ctx.arg.buildId->size());
+  }
+  if (u8 *p = at(SynPackageNote)) {
+    constexpr u32 FDO_PACKAGING_METADATA = 0xcafe1a7e;
+    const string &s = ctx.arg.packageMetadata;
+    const u32 note[] = {4, u32(s.size() + 1), FDO_PACKAGING_METADATA, 0x4f4446};
+    memcpy(p, note, sizeof note);
+    memcpy(p + sizeof note, s.data(), s.size());
   }
   copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
   copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());

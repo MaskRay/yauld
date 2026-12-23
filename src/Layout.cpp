@@ -1788,6 +1788,8 @@ void layoutOutput(Ctx &ctx) {
       ctx.arg.pic && ctx.arg.relrPack && (ctx.hasRelr || ctx.gotRelaxed));
   add(SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 4, 0, 12 + 8 * u64(ctx.numFdes), ctx.arg.ehFrameHdr && anyEh);
   add(SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 1u << ctx.ehP2align, 0, ehSize, anyEh);
+  add(SynPackageNote, ".note.package", SHT_NOTE, A, 4, 0, 16 + alignTo(ctx.arg.packageMetadata.size() + 1, 4),
+      !ctx.arg.packageMetadata.empty());
   add(SynGot, ".got", SHT_PROGBITS, AW, 8, 0, 8 * ctx.gotEntries.n, ctx.gotEntries.n || ctx.gotRelaxed);
   add(SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 8, 0, 8 * (ctx.numGotPlt + ctx.ifuncs.n), ctx.numGotPlt || ctx.ifuncs.n);
   add(SynRelaPlt, ".rela.plt", SHT_RELA, A, 8, 24, 24 * numPlt, numPlt);

@@ -222,7 +222,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_print_icf_sections, OPT_no_print_icf_sections},
     {OPT_relax_gp, OPT_no_relax_gp},
     {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
-    {OPT_warn_backrefs, OPT_no_warn_backrefs},
 };
 // The same for the keywords of -z.
 static constexpr const char *unsupportedZOr[][2] = {
@@ -232,7 +231,6 @@ static constexpr const char *unsupportedZOr[][2] = {
 };
 static constexpr string_view unsupportedZ =
     " force-bti force-ibt hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi retpolineplt rodynamic shstk wxneeded "
-    "dead-reloc-in-nonalloc "
     "zicfilp zicfiss gcs memtag-mode bti-report cet-report execute-only-report gcs-report gcs-report-dynamic "
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
@@ -300,6 +298,37 @@ static void parseCompressSections(Ctx &ctx, const OptArg &a) {
   if (string e = pattern.parse(glob); !e.empty())
     return error(ctx, a.spelling + ": " + e);
   ctx.arg.compressSections.push_back({std::move(pattern), c});
+}
+
+static void parseDeadRelocValue(Ctx &ctx, string_view v) {
+  const string option = "-z dead-reloc-in-nonalloc=: ";
+  size_t eq = v.find('=');
+  if (!eq || eq == string_view::npos || eq + 1 == v.size())
+    return error(ctx, option + "expected <section_glob>=<value>");
+  string glob = str(v.substr(0, eq)), number = str(v.substr(eq + 1));
+  u64 value;
+  GlobPattern pattern;
+  if (!toInteger(number, value))
+    error(ctx, option + "expected a non-negative integer, but got '" + number + "'");
+  else if (string e = pattern.parse(save(glob)); !e.empty())
+    error(ctx, option + e + ": " + glob);
+  else
+    ctx.arg.deadRelocValues.push_back({std::move(pattern), value});
+}
+
+static void parsePackageMetadata(Ctx &ctx, const OptArg &a) {
+  const string &s = a.value;
+  for (size_t i = 0; i < s.size(); ++i)
+    if (s[i] != '%')
+      ctx.arg.packageMetadata += s[i];
+    else if (i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+      ctx.arg.packageMetadata += char(strtoul(s.substr(i + 1, 2).c_str(), nullptr, 16));
+      i += 2;
+    } else {
+      ctx.arg.packageMetadata.clear();
+      return error(ctx, a.spelling + ": invalid % escape at byte " + std::to_string(i) +
+                            "; supports only %[0-9a-fA-F][0-9a-fA-F]");
+    }
 }
 
 static void parseBuildId(Ctx &ctx, string_view v) {
@@ -413,8 +442,9 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   if (OptArg *a = last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
     c.interp = a->value;
   for (auto [id, value] : {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),
-                           std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init), std::pair(OPT_soname, &c.soname),
-                           std::pair(OPT_sysroot, &c.sysroot)})
+                           std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init),
+                           std::pair(OPT_print_archive_stats, &c.printArchiveStats), std::pair(OPT_soname, &c.soname),
+                           std::pair(OPT_why_extract, &c.whyExtract), std::pair(OPT_sysroot, &c.sysroot)})
     if (OptArg *a = last({id}))
       *value = a->value;
   if (OptArg *a = last({OPT_o}); a && !a->value.empty())
@@ -448,8 +478,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       c.dtFlags1 |= flags1;
     }
   if (OptArg *a = last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq})) {
-    c.printGcSections = a->id != OPT_no_print_gc_sections;
-    a->handled = a->id != OPT_print_gc_sections_eq || a->value == "-";
+    c.printGcSections = a->id == OPT_print_gc_sections ? "-" : a->value;
   }
   c.trace = last({OPT_trace});
   c.allowMultipleDefinition = flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
@@ -458,6 +487,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
   if (OptArg *a = last({OPT_error_handling_script}))
     c.errorHandlingScript = a->value;
+  c.warnBackrefs = flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
     c.entry = a->value;
@@ -554,12 +584,22 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.discard = a->id == OPT_discard_all      ? Config::DiscardAll
                 : a->id == OPT_discard_locals ? Config::DiscardLocals
                                               : Config::DiscardNone;
+  if (OptArg *a = last({OPT_package_metadata}))
+    parsePackageMetadata(ctx, *a);
   if (OptArg *a = last({OPT_compress_debug_sections}))
     c.debugCompression = parseCompression(ctx, a->value, "--compress-debug-sections");
   for (OptArg *a : named)
     if (a->id == OPT_compress_sections) {
       a->handled = true;
       parseCompressSections(ctx, *a);
+    } else if (string_view key = "dead-reloc-in-nonalloc", v = a->value;
+               a->id == OPT_z && (v == key || v.starts_with(str(key) + "="))) {
+      a->handled = true;
+      parseDeadRelocValue(ctx, v.substr(std::min(key.size() + 1, v.size())));
+    } else if (a->id == OPT_warn_backrefs_exclude) {
+      a->handled = true;
+      if (string e = c.warnBackrefsExclude.emplace_back().parse(save(a->value)); !e.empty())
+        error(ctx, a->spelling + ": " + e + ": " + a->value);
     }
   if (OptArg *a = last({OPT_Map}))
     c.mapFile = a->value;
@@ -651,7 +691,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     switch (a.id) {
     case OPT_input:
     case OPT_library:
-      args.push_back({std::move(a.value), a.id == OPT_library, state, inLib});
+      args.push_back({std::move(a.value), a.id == OPT_library, state, inLib, inGroup ? c.numGroups : 0});
       break;
     case OPT_as_needed:
     case OPT_no_as_needed:
@@ -683,6 +723,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       if (inGroup == (a.id == OPT_start_group))
         positionalError(inGroup ? "nested --start-group" : "stray --end-group");
       inGroup = a.id == OPT_start_group;
+      c.numGroups += inGroup;
       break;
     case OPT_start_lib:
     case OPT_end_lib:
@@ -691,6 +732,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       if (inGroup && a.id == OPT_start_lib)
         positionalError("may not nest --start-lib in --start-group");
       inGroup = inLib = a.id == OPT_start_lib;
+      c.numGroups += inGroup;
       break;
     default:
       if (!a.handled)

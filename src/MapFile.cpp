@@ -215,15 +215,12 @@ void yauld::writeMapAndCref(Ctx &ctx) {
   const string &path = ctx.arg.mapFile;
   if (path.empty() && !ctx.arg.cref)
     return;
-  FILE *file = path.empty() || path == "-" ? stdout : fopen(path.c_str(), "w");
-  if (!file) {
-    error(ctx, "cannot open " + path + ": " + strerror(errno));
+  FILE *file = openReport(ctx, path.empty() ? "-" : path);
+  if (!file)
     return;
-  }
   if (!path.empty())
     writeMap(ctx, file);
   if (ctx.arg.cref)
     writeCref(ctx, file);
-  if ((file == stdout ? fflush : fclose)(file))
-    error(ctx, "cannot write " + path + ": " + strerror(errno));
+  closeReport(ctx, file, path);
 }

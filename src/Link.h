@@ -102,6 +102,7 @@ struct ObjFile {
   u64 size;
   string_view path, member; // member: name in the archive `path`
   u32 id;
+  u32 order; // files in one group have the same number
   bool extracted;
   bool thin;              // a member of a thin archive; digest() maps it
   bool checkGlobals;      // bindFile() checks the type and binding of each global symbol
@@ -167,6 +168,7 @@ struct DsoFile {
   atomic<bool> needed;
   bool asNeeded;
   u32 id;
+  u32 order; // as in ObjFile
   const ElfSym *syms;
   const char *strtab;
   u32 numSyms, firstGlobal;
@@ -301,6 +303,7 @@ enum Synthetic {
   SynRelrDyn,
   SynEhFrameHdr,
   SynEhFrame,
+  SynPackageNote,
   SynGot,
   SynGotPlt,
   SynRelroPadding,
@@ -489,13 +492,18 @@ struct Config {
   std::vector<std::pair<GlobPattern, Compression>> compressSections;
   string mapFile;
   bool cref = false;
+  std::vector<std::pair<GlobPattern, u64>> deadRelocValues; // -z dead-reloc-in-nonalloc
+  string packageMetadata;
   std::optional<string> buildId; // to be overwritten if there is a hash
   bool stripDebug = false, stripAll = false /* implies stripDebug */, sectionHeader = true;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
-       tagAll = false, time = false, printGcSections = false, demangle = true, allowMultipleDefinition = false,
-       warnCommon = false;
+       tagAll = false, time = false, demangle = true, allowMultipleDefinition = false, warnCommon = false,
+       warnBackrefs = false;
+  std::vector<GlobPattern> warnBackrefsExclude;
+  string printArchiveStats, printGcSections, whyExtract;
+  u32 numGroups = 0; // --start-group and GROUP
   Unresolved unresolved, unresolvedInShlib;
   int threads = 0;
 };
@@ -522,6 +530,16 @@ struct ResolveFrame {
   ObjFile *f;
   u32 next;
   bool lazy;
+  u32 cause, from; // the object is extracted for this symbol id, or 0, that is undefined in this SymDef::file
+};
+// For --why-extract
+struct Extraction {
+  string from;
+  u32 file, id;
+};
+// For --warn-backrefs: the file with an undefined symbol, an earlier one that is extracted for it
+struct Backref {
+  u32 from, file, index;
 };
 
 // Everything that belongs to a link. Phases fill it in order.
@@ -539,10 +557,16 @@ struct Ctx {
   std::vector<ObjFile *> objs{nullptr};
   std::vector<DsoFile *> dsos;
   std::unordered_map<string, std::vector<u32>> archives; // lazy members by path
-  std::vector<Arg> dependentLibraries;                   // of extracted files, not in items yet
+  std::vector<std::pair<string, u32>> archiveUses;       // path and number of members
+  std::vector<Extraction> extractions;
+  std::unordered_set<string> openedReports;
+  std::unordered_map<u32, Backref> backrefs; // by symbol id
+  u32 nextBackref = 0;
+  std::vector<Arg> dependentLibraries; // of extracted files, not in items yet
   std::vector<string> dependencies;
   std::unordered_set<string> seenDependencies;
   u64 inputBytes = 0;
+  u32 lastOrder = 0, lastGroup = 0; // of the files so far
   u8 osabi = ELFOSABI_NONE;
 
   // Written by several threads
@@ -693,7 +717,10 @@ template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &f, const char *
   fatal(ctx, f.name() + (problem[0] == ':' ? "" : ": ") + problem);
 }
 string fileName(Ctx &ctx, u32 file); // of SymDef
-string fileOf(Ctx &ctx, u32 id);     // that defines the symbol, or the first one that refers to it
+inline u32 orderOf(Ctx &ctx, u32 file) {
+  return !file ? 0 : file & dsoBit ? ctx.dsos[file & ~dsoBit]->order : ctx.objs[file]->order;
+}
+string fileOf(Ctx &ctx, u32 id); // that defines the symbol, or the first one that refers to it
 void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name); // for --error-handling-script
 string demangle(string_view name);
 string demangle(Ctx &ctx, string_view name); // as it is with --no-demangle
@@ -739,6 +766,11 @@ void writeOutput(Ctx &ctx);
 namespace yauld {
 void writeBuildId(Ctx &ctx);
 void writeMapAndCref(Ctx &ctx);
+// Reports go to standard output if the path is "-". One with the path of another is appended to it. openReport()
+// returns null after an error.
+FILE *openReport(Ctx &ctx, const string &path, const char *cannotOpen = "cannot open ");
+void closeReport(Ctx &ctx, FILE *f, const string &path);
+void reportExtractions(Ctx &ctx); // for --warn-backrefs, --print-archive-stats and --why-extract
 // The map is also written if symbols are undefined.
 inline void checkErrorsBeforeMap(Ctx &ctx) {
   if (ctx.arg.mapFile.empty() && !ctx.arg.cref)

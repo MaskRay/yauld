@@ -1063,6 +1063,7 @@ static void setOutputFormat(Ctx &ctx, string_view name) {
 static void readScript(Ctx &ctx, const Arg &a) {
   string_view s((const char *)a.file.data, a.file.size);
   InputState state = a.state;
+  u32 group = a.group;
   bool underSysroot = isUnder(a.file.path, ctx.arg.sysroot);
   auto next = [&]() -> string_view {
     for (;;) {
@@ -1089,7 +1090,7 @@ static void readScript(Ctx &ctx, const Arg &a) {
   };
   auto add = [&](string_view tok) {
     tok = unquote(tok);
-    Arg b{str(tok), false, state, a.inLib};
+    Arg b{str(tok), false, state, a.inLib, group};
     if (tok[0] == '=')
       b.name = (ctx.arg.sysroot.empty() ? "" : ctx.arg.sysroot + "/") + str(tok.substr(1));
     else if (tok[0] == '/' && underSysroot) {
@@ -1126,6 +1127,7 @@ static void readScript(Ctx &ctx, const Arg &a) {
       if (ctx.arg.bfdName.empty())
         setOutputFormat(ctx, unquote(formats[0]));
     } else if (tok == "GROUP" || tok == "INPUT") {
+      group = a.group || tok == "INPUT" ? a.group : ++ctx.arg.numGroups;
       expect("(");
       for (int depth = 1; depth;) {
         tok = next();
@@ -1155,7 +1157,13 @@ static void addFile(Ctx &ctx, Arg &a) {
   if (ctx.seenDependencies.insert(m.path).second)
     ctx.dependencies.push_back(m.path);
   string_view head((const char *)m.data, std::min<u64>(m.size, 20)), path = save(m.path);
+  auto nextOrder = [&] {
+    ctx.lastOrder += !a.group || a.group != ctx.lastGroup;
+    ctx.lastGroup = a.group;
+    return ctx.lastOrder;
+  };
   if (isArchive(m)) {
+    u32 order = nextOrder();
     std::vector<u32> &shared = ctx.archives[m.path];
     std::vector<u32> members;
     if (shared.empty() || a.state.wholeArchive) {
@@ -1164,11 +1172,12 @@ static void addFile(Ctx &ctx, Arg &a) {
         if (!f->size)
           warn(ctx, m.path + ": archive member '" + str(f->member) + "' is neither ET_REL nor LLVM bitcode");
         else
-          members.push_back(addObj(ctx, f));
+          ctx.objs[members.emplace_back(addObj(ctx, f))]->order = order;
       if (!a.state.wholeArchive)
         shared = members;
     } else
       members = shared;
+    ctx.archiveUses.push_back({m.path, members.size()});
     for (u32 id : members)
       ctx.items.push_back({a.state.wholeArchive ? InputItem::Obj : InputItem::Lazy, id});
     return;
@@ -1177,7 +1186,9 @@ static void addFile(Ctx &ctx, Arg &a) {
   if (isElf(ctx, m.path, m.data, m.size)) {
     u16 type = elfType(m.data);
     if (type == ET_REL) {
-      ctx.items.push_back({a.inLib ? InputItem::Lazy : InputItem::Obj, addObj(ctx, newObj(m.data, m.size, path, {}))});
+      ObjFile *f = newObj(m.data, m.size, path, {});
+      f->order = nextOrder();
+      ctx.items.push_back({a.inLib ? InputItem::Lazy : InputItem::Obj, addObj(ctx, f)});
       return;
     }
     if (type == ET_DYN) {
@@ -1190,6 +1201,7 @@ static void addFile(Ctx &ctx, Arg &a) {
       f->soname = a.isLibrary ? path.substr(path.rfind('/') + 1) : path;
       f->asNeeded = a.state.asNeeded;
       f->id = ctx.dsos.size();
+      f->order = nextOrder();
       ctx.items.push_back({InputItem::Dso, f->id});
       ctx.dsos.push_back(f);
       return;
@@ -1231,7 +1243,7 @@ void findDependentLibraries(Ctx &ctx, const ObjFile &f) {
       continue;
     }
     for (; ctx.arg.dependentLibraries && p < end; p += strlen(p) + 1) {
-      Arg a{p, true, ctx.arg.lastState, ctx.arg.lastInLib, "", {}};
+      Arg a{p, true, ctx.arg.lastState, ctx.arg.lastInLib};
       if (*p != ':')
         openArg(ctx, a);
       if (*p == ':' || !a.error.empty()) {
@@ -1240,7 +1252,7 @@ void findDependentLibraries(Ctx &ctx, const ObjFile &f) {
         openArg(ctx, a);
       }
       if (!a.error.empty() && exists(p)) {
-        a = {p, false, ctx.arg.lastState, ctx.arg.lastInLib, "", {}};
+        a = {p, false, ctx.arg.lastState, ctx.arg.lastInLib};
         openArg(ctx, a);
       }
       if (a.error.empty())

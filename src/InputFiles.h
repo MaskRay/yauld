@@ -14,6 +14,7 @@ struct Arg {
   bool isLibrary = false;
   InputState state = {};
   bool inLib = false; // between --start-lib and --end-lib
+  u32 group = 0;      // counts --start-group and GROUP; 0: in none
   string error = {};  // reported when its turn comes
   Mapped file = {};
 };

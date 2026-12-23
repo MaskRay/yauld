@@ -25,14 +25,14 @@ int main(int argc, char **argv) {
   resolveSymbols(ctx);
   phase(ctx, "resolve");
   addSymbolsOfLinker(ctx);
+  bindSymbols(ctx);
   if (!ctx.arg.dependencyFile.empty())
     writeDependencyFile(ctx);
-  bindSymbols(ctx);
   setPageSizes(ctx);
   phase(ctx, "bind");
   markLive(ctx);
   phase(ctx, "mark");
-  if (ctx.arg.gcSections && ctx.arg.printGcSections)
+  if (ctx.arg.gcSections && !ctx.arg.printGcSections.empty())
     printGcSections(ctx);
   layoutOutput(ctx);
   writeOutput(ctx);

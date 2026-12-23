@@ -2,6 +2,7 @@
 #include "DWARF.h"
 #include "MarkLive.h"
 #include <algorithm>
+#include <cerrno>
 #include <llvm/Demangle/Demangle.h>
 #include <span>
 #include <spawn.h>
@@ -10,6 +11,8 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
+
+using namespace yauld;
 
 string fileName(Ctx &ctx, u32 file) {
   return !file ? "<internal>" : file & dsoBit ? ctx.dsos[file & ~dsoBit]->name() : ctx.objs[file]->name();
@@ -319,4 +322,49 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
     else
       errorWithScript(ctx, msg, "undefined-symbol", str(name));
   }
+}
+
+FILE *yauld::openReport(Ctx &ctx, const string &path, const char *cannotOpen) {
+  if (path == "-")
+    return stdout;
+  FILE *f = fopen(path.c_str(), ctx.openedReports.insert(path).second ? "w" : "a");
+  if (!f)
+    error(ctx, cannotOpen + path + ": " + strerror(errno));
+  return f;
+}
+void yauld::closeReport(Ctx &ctx, FILE *f, const string &path) {
+  if ((f == stdout ? fflush : fclose)(f))
+    error(ctx, "cannot write " + path + ": " + strerror(errno));
+}
+
+void yauld::reportExtractions(Ctx &ctx) {
+  std::vector<std::pair<u32, Backref>> backrefs(ctx.backrefs.begin(), ctx.backrefs.end());
+  std::sort(backrefs.begin(), backrefs.end(), [](auto &a, auto &b) { return a.second.index < b.second.index; });
+  for (auto &[id, b] : backrefs) {
+    string to = fileName(ctx, b.file);
+    // For example *.o with --start-lib, and *.a(*.o)
+    const std::vector<GlobPattern> &exclude = ctx.arg.warnBackrefsExclude;
+    if (std::none_of(exclude.begin(), exclude.end(), [&](const GlobPattern &p) { return p.match(to); }))
+      warn(ctx, "backward reference detected: " + str(symName(ctx, id)) + " in " + fileName(ctx, b.from) +
+                    " refers to " + to);
+  }
+
+  if (const string &path = ctx.arg.printArchiveStats; !path.empty())
+    if (FILE *out = openReport(ctx, path, "--print-archive-stats=: cannot open ")) {
+      std::unordered_map<string_view, u32> extracted;
+      for (const ObjFile *f : ctx.liveObjs)
+        if (!f->member.empty())
+          ++extracted[f->path];
+      fputs("members\textracted\tarchive\n", out);
+      for (auto &[archive, members] : ctx.archiveUses)
+        fprintf(out, "%u\t%u\t%s\n", members, std::exchange(extracted[archive], 0), archive.c_str());
+      closeReport(ctx, out, path);
+    }
+  if (const string &path = ctx.arg.whyExtract; !path.empty())
+    if (FILE *out = openReport(ctx, path, "cannot open --why-extract= file ")) {
+      fputs("reference\textracted\tsymbol\n", out);
+      for (const Extraction &e : ctx.extractions)
+        fprintf(out, "%s\t%s\t%s\n", e.from.c_str(), fileName(ctx, e.file).c_str(), demangleId(ctx, e.id).c_str());
+      closeReport(ctx, out, path);
+    }
 }

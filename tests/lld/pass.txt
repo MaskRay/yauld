@@ -71,6 +71,7 @@ ELF/defined-tls_get_addr.s
 ELF/dependency-file.s
 ELF/deplibs-colon-prefix.s
 ELF/deplibs-corrupt.s
+ELF/diagnostic-options.test
 ELF/discard-locals.s
 ELF/discard-merge-locals.s
 ELF/discard-none.s
@@ -152,6 +153,7 @@ ELF/gc-sections-merge.s
 ELF/gc-sections-metadata-startstop.s
 ELF/gc-sections-no-undef-error.s
 ELF/gc-sections-non-alloc-to-merge.s
+ELF/gc-sections-print.s
 ELF/gc-sections-protected.s
 ELF/gc-sections-shared.s
 ELF/gc-sections-startstop-hint.s
@@ -276,10 +278,12 @@ ELF/note-noalloc2.s
 ELF/note.s
 ELF/obj-preempt-dso.s
 ELF/output-section.s
+ELF/package-metadata.s
 ELF/pie.s
 ELF/pr34872.s
 ELF/pre_init_fini_array.s
 ELF/pre_init_fini_array_missing.s
+ELF/print-archive-stats.s
 ELF/progname.s
 ELF/program-header-layout.s
 ELF/pt-gnu-property.s
@@ -364,6 +368,7 @@ ELF/undef-suggest-extern-c2.s
 ELF/undef-suggest-version.s
 ELF/undef-with-plt-addr.s
 ELF/undef.s
+ELF/undefined-glob.s
 ELF/user_def_init_array_start.s
 ELF/verdef-defaultver.s
 ELF/verdef-dependency.s
