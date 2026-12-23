@@ -292,7 +292,7 @@ static void addVersionString(Ctx &ctx) {
   f->path = "<internal>";
   f->id = ctx.objs.size();
   f->pos = ctx.liveObjs.n;
-  f->features = ctx.liveObjs.n ? ~0u : 0;
+  f->features = ~0u;
   f->numSecs = firstSec + 1;
   f->secs = alloc<Sec>(f->numSecs);
   f->state = alloc<atomic<u8>>(f->numSecs);

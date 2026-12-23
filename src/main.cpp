@@ -1,3 +1,4 @@
+#include "Arch.h"
 #include "InputFiles.h"
 #include <ctime>
 
@@ -28,6 +29,8 @@ int main(int argc, char **argv) {
   bindSymbols(ctx);
   if (!ctx.arg.dependencyFile.empty())
     writeDependencyFile(ctx);
+  yauld::combineFeatures(ctx);
+  ctx.arch = ctx.arch->withPltOf(ctx.arg);
   setPageSizes(ctx);
   phase(ctx, "bind");
   markLive(ctx);

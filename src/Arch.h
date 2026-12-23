@@ -41,9 +41,10 @@ struct Arch {
   u32 maxPageSize, commonPageSize; // the defaults, as imageBase
   u64 imageBase;
   u32 pltHeaderSize, pltEntrySize;
-  u32 featureAnd;    // the type of the GNU property that is the AND of all files
-  u32 pltSecFeature; // its bit that asks for .plt.sec
-  u8 trap;           // fills gaps in code
+  u32 pltSecHeaderSize; // Not 0: entries jump to the header, also those in .iplt.
+  u32 featureAnd;       // the type of the GNU property that is the AND of all files
+  u32 pltSecFeature;    // its bit that asks for .plt.sec
+  u8 trap;              // fills gaps in code
   // For --branch-to-branch
   i32 branchAddend;                                         // of a relocation whose target is the symbol itself
   u32 jumpField;                                            // offset of the relocation in a jump
@@ -65,7 +66,8 @@ struct Arch {
                         u64 va) const = 0;
   // Stores the value of a relocation in a section without SHF_ALLOC.
   virtual void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const = 0;
-  virtual void writePlt(Ctx &ctx) const = 0; // and .plt.sec, .iplt, .got.plt
+  virtual void writePlt(Ctx &ctx) const = 0;                // and .plt.sec, .iplt, .got.plt
+  virtual const Arch *withPltOf(const Config &c) const = 0; // the one with the kind of PLT that the options ask for
 };
 
 const Arch *getX86_64();

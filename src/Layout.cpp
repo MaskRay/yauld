@@ -1828,9 +1828,6 @@ static void assignEntry(Ctx &ctx) {
 }
 
 void layoutOutput(Ctx &ctx) {
-  ctx.features = ctx.liveObjs.n ? ~0u : 0;
-  for (ObjFile *f : ctx.liveObjs)
-    ctx.features &= f->features;
   mergeSections(ctx);
   phase(ctx, "merge");
   layoutInputs(ctx);
@@ -1913,8 +1910,11 @@ void layoutOutput(Ctx &ctx) {
   add(SynGot, ".got", SHT_PROGBITS, AW, 8, 0, 8 * ctx.gotEntries.n, ctx.gotEntries.n || ctx.gotRelaxed);
   add(SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 8, 0, 8 * (ctx.numGotPlt + ctx.ifuncs.n), ctx.numGotPlt || ctx.ifuncs.n);
   add(SynRelaPlt, ".rela.plt", SHT_RELA, A, 8, 24, 24 * numPlt, numPlt);
-  add(SynPlt, ".plt", SHT_PROGBITS, AX, 16, 0, arch.pltHeaderSize + arch.pltEntrySize * numPlt, numPlt);
-  add(SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 16, 0, arch.pltEntrySize * numPlt, numPlt && usesPltSec(ctx));
+  const bool pltSec = usesPltSec(ctx), usesHeader = numPlt || (arch.pltSecHeaderSize && ctx.ifuncs.n);
+  add(SynPlt, ".plt", SHT_PROGBITS, AX, 16, 0, (pltSec ? 16 : arch.pltHeaderSize) + arch.pltEntrySize * numPlt,
+      pltSec ? numPlt : usesHeader);
+  add(SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 16, 0, arch.pltSecHeaderSize + arch.pltEntrySize * numPlt,
+      pltSec && usesHeader);
   add(SynIplt, ".iplt", SHT_PROGBITS, AX, 16, 0, arch.pltEntrySize * ctx.ifuncs.n, ctx.ifuncs.n);
   add(SynGnuProperty, ".note.gnu.property", SHT_NOTE, A, 8, 0, 32, ctx.features);
   add(SynSymtab, ".symtab", SHT_SYMTAB, 0, 8, 24, 24 * u64(ctx.numSymtab), !ctx.arg.stripAll);

@@ -11,7 +11,8 @@ inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
   if (unlikely(slot > ctx.pltSyms.n))
     return synAddr(ctx, SynIplt) + ctx.arch->pltEntrySize * u64(slot - 1 - ctx.pltSyms.n);
   u64 off = ctx.arch->pltEntrySize * u64(slot - 1);
-  return usesPltSec(ctx) ? synAddr(ctx, SynPltSec) + off : synAddr(ctx, SynPlt) + ctx.arch->pltHeaderSize + off;
+  return usesPltSec(ctx) ? synAddr(ctx, SynPltSec) + ctx.arch->pltSecHeaderSize + off
+                         : synAddr(ctx, SynPlt) + ctx.arch->pltHeaderSize + off;
 }
 inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) {
   return synAddr(ctx, SynGotPlt) + 8 * (ctx.numGotPlt - ctx.pltSyms.n + u64(slot - 1));

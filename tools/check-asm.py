@@ -893,6 +893,23 @@ fn: _ZN1a1bEi: ret
             "--branch-to-branch", "-O2 -pie", "-O2 -shared", "-O2 --no-branch-to-branch", "--branch-to-branch --gc-sections",
             "-O2 -shared -Bsymbolic -z notext", "-O2 -shared --noinhibit-exec --threads=1")), "--branch-to-branch --wrap=c3 -z undefs 1.o 2.o",
         "-O2 1.o 2.o lib2.so --wrap=c9 -z undefs"]),
+    # GNU properties and PLTs with retpolines
+    "cet": ([START + "call foo@plt\ncall bar@plt\ncall ifunc\n.weak undef\ncall undef@plt\n.data\n.quad ifunc\n",
+             '.section .note.gnu.property,"a"\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,1,0\n'
+             ".text\n.globl ifunc,ifunc2\n.type ifunc,@gnu_indirect_function\n.type ifunc2,@gnu_indirect_function\n"
+             "ifunc: ret\nifunc2: ret\ncall ifunc2\n",
+             '.section .note.gnu.property,"a"\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,3,0\n'
+             ".text\n.globl foo,bar\nfoo: ret\nbar: ret\n",
+             '.section .note.gnu.property,"a"\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,1,0\n'
+             ".text\ncall foo@plt\ncall bar@plt\ncall ifunc\n", ""], [
+        *(f"{z} {f}" for z in ("-z force-ibt", "-z shstk", "-z cet-report=warning", "-z cet-report=error", "-z retpolineplt",
+                               "-z retpolineplt -z now -M", "-z retpolineplt -z shstk -M")
+          for f in ("1.o 2.o 3.o", "-pie 2.o 1.o -z undefs", "-shared 2.o 1.o -z undefs", "2.o 3.o",
+                    "-shared 4.o 2.o 3.o", "-shared 4.o -z undefs")),
+        "-z cet-report=error --noinhibit-exec 1.o 2.o 3.o", "-z cet-report=error -z cet-report=none 1.o 2.o 3.o",
+        "-z cet-report=warning -z force-ibt 1.o 2.o 3.o", "-z cet-report 1.o 2.o 3.o", "-z cet-report=x 1.o",
+        "-z cet-report=x --noinhibit-exec 1.o 2.o 3.o", "-z force-ibt -z retpolineplt 1.o 2.o 3.o",
+        "--orphan-handling=error 1.o 2.o 3.o", "--orphan-handling=warn 1.o 2.o 3.o", "--orphan-handling=x 1.o", *(f"-shared {z} lib2.so" for z in ("", "-z force-ibt", "-z shstk", "-z cet-report=error"))]),
     # Compressed input sections, of which two allocated ones and one whose relocation is past the compressed data
     "compressed": ([
         START + ".rept 3\nnop\n.endr\n" + compressed(".rodata.a", 2, b"abcd" * 9, 32) + ".reloc 24, R_X86_64_64, _start+1\n"

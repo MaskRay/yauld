@@ -4,7 +4,9 @@
 
 namespace {
 struct X86_64 final : Arch {
-  X86_64() {
+  // Retpolines are indirect jumps by means of a return, which is not predicted. With -z now they never bind lazily.
+  enum PltKind { Jump, Retpoline, RetpolineNow } plt;
+  X86_64(PltKind plt) : plt(plt) {
     machine = EM_X86_64;
     emulations = {"elf_x86_64", "elf_amd64"};
     outputFormat = "elf64-x86-64";
@@ -24,7 +26,9 @@ struct X86_64 final : Arch {
     abs32Rel = R_X86_64_32;
     maxPageSize = commonPageSize = 4096;
     imageBase = 0x200000;
-    pltHeaderSize = pltEntrySize = 16;
+    pltHeaderSize = plt == Jump ? 16 : plt == Retpoline ? 48 : 32;
+    pltEntrySize = plt == Retpoline ? 32 : 16;
+    pltSecHeaderSize = plt == Jump ? 0 : pltHeaderSize;
     featureAnd = GNU_PROPERTY_X86_FEATURE_1_AND;
     pltSecFeature = GNU_PROPERTY_X86_FEATURE_1_IBT;
     trap = 0xcc; // int3
@@ -47,12 +51,19 @@ struct X86_64 final : Arch {
                 u64 va) const override;
   void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const override;
   void writePlt(Ctx &ctx) const override;
+  void writeRetpolines(Ctx &ctx) const;
+  const Arch *withPltOf(const Config &c) const override;
 };
 } // namespace
 
 const Arch *getX86_64() {
-  static const X86_64 arch;
+  static const X86_64 arch(X86_64::Jump);
   return &arch;
+}
+
+const Arch *X86_64::withPltOf(const Config &c) const {
+  static const X86_64 lazy(Retpoline), now(RetpolineNow);
+  return !c.zRetpolineplt ? this : c.zNow ? &now : &lazy;
 }
 
 string X86_64::relocName(u32 type) const {
@@ -421,9 +432,57 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, c
   }
 }
 
+void X86_64::writeRetpolines(Ctx &ctx) const {
+  const Synthetic syn = usesPltSec(ctx) ? SynPltSec : SynPlt; // As in lld, .plt remains empty next to .plt.sec.
+  u8 *header = synAt(ctx, syn);
+  if (!header)
+    return;
+  const u64 start = synAddr(ctx, syn);
+  if (plt == Retpoline) {
+    // pushq GOTPLT+8(%rip); mov GOTPLT+16(%rip), %r11; call next; loop: pause; lfence; jmp loop; .balign 16, 0xcc;
+    // next: mov %r11, (%rsp); ret
+    memcpy(header,
+           "\xff\x35\0\0\0\0\x4c\x8b\x1d\0\0\0\0\xe8\x0e\0\0\0\xf3\x90\x0f\xae\xe8\xeb\xf9\xcc\xcc\xcc\xcc\xcc\xcc\xcc"
+           "\x4c\x89\x1c\x24\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc",
+           48);
+    const u64 gp = synAddr(ctx, SynGotPlt);
+    write<u32>(header + 2, u32(gp - start + 2));
+    write<u32>(header + 9, u32(gp - start + 3));
+  } else // The same from the call on
+    memcpy(header,
+           "\xe8\x0b\0\0\0\xf3\x90\x0f\xae\xe8\xeb\xf9\xcc\xcc\xcc\xcc"
+           "\x4c\x89\x1c\x24\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc",
+           32);
+  auto writeEntry = [&](u8 *p, u32 slot, u32 index) {
+    const u64 entry = pltEntryVA(ctx, slot), off = entry - start;
+    memcpy(p, "\x4c\x8b\x1d", 3); // mov foo@GOTPLT(%rip), %r11
+    write<u32>(p + 3, u32(gotPltEntryVA(ctx, slot) - entry - 7));
+    if (plt == RetpolineNow) { // jmp header
+      memcpy(p + 7, "\xe9\0\0\0\0\xcc\xcc\xcc\xcc", 9);
+      write<u32>(p + 8, u32(-off - 12));
+      return;
+    }
+    // call next; jmp loop; pushq index; jmp header
+    memcpy(p + 7, "\xe8\0\0\0\0\xe9\0\0\0\0\x68\0\0\0\0\xe9\0\0\0\0\xcc\xcc\xcc\xcc\xcc", 25);
+    write<u32>(p + 8, u32(-off - 12 + 32));
+    write<u32>(p + 13, u32(-off - 17 + 18));
+    write<u32>(p + 18, index);
+    write<u32>(p + 23, u32(-off - 27));
+  };
+  for (u32 i = 0; i < ctx.ifuncs.n; ++i)
+    writeEntry(synAt(ctx, SynIplt) + pltEntrySize * u64(i), ctx.ifuncs[i].plt, i);
+  for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
+    writeEntry(header + pltHeaderSize + pltEntrySize * u64(i), i + 1, i);
+    if (plt == Retpoline)
+      write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), pltEntryVA(ctx, i + 1) + 17);
+  }
+}
+
 void X86_64::writePlt(Ctx &ctx) const {
   if (ctx.numGotPlt)
     write<u64>(synAt(ctx, SynGotPlt), synAddr(ctx, SynDynamic));
+  if (plt != Jump)
+    return writeRetpolines(ctx);
   u64 lazy = synAddr(ctx, SynPlt), gp = synAddr(ctx, SynGotPlt);
   u8 *header = synAt(ctx, SynPlt);
   // Jumps through a slot of .got.plt.

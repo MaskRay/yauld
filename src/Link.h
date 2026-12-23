@@ -505,6 +505,8 @@ struct Config {
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
   int optimize = 1; // -O
+  enum Report { NoReport, Warning, Error } zCetReport = NoReport;
+  bool zForceIbt = false, zShstk = false, zRetpolineplt = false;
   bool branchToBranch = false;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
        tagAll = false, time = false, demangle = true, allowMultipleDefinition = false, warnCommon = false,
@@ -773,6 +775,7 @@ void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
 
 namespace yauld {
+void combineFeatures(Ctx &ctx);
 void redirectBranches(Ctx &ctx);
 void relocateRedirected(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va);
 void writeBuildId(Ctx &ctx);

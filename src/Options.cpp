@@ -229,8 +229,8 @@ static constexpr const char *unsupportedZOr[][2] = {
     {"pac-plt", "nopac-plt"},
 };
 static constexpr string_view unsupportedZ =
-    " force-bti force-ibt hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi retpolineplt rodynamic shstk wxneeded "
-    "zicfilp zicfiss gcs memtag-mode bti-report cet-report execute-only-report gcs-report gcs-report-dynamic "
+    " force-bti hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi rodynamic wxneeded "
+    "zicfilp zicfiss gcs memtag-mode bti-report execute-only-report gcs-report gcs-report-dynamic "
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
 static constexpr struct {
@@ -258,7 +258,6 @@ static constexpr OptId noEffect[] = {
 // Values that are the default.
 static constexpr std::pair<OptId, const char *> defaultValues[] = {
     {OPT_pack_dyn_relocs, "none"},
-    {OPT_orphan_handling, "place"},
     {OPT_rsp_quoting, "posix"},
 };
 
@@ -588,6 +587,12 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.optimize = std::min<u64>(v, 2);
   }
   c.branchToBranch = flag(OPT_branch_to_branch, OPT_no_branch_to_branch, c.optimize == 2);
+  // It is about sections that SECTIONS does not mention.
+  if (OptArg *a = last({OPT_orphan_handling}); a && a->value != "place" && a->value != "warn" && a->value != "error")
+    error(ctx, "unknown --orphan-handling mode: " + a->value);
+  c.zForceIbt = lastZ({"force-ibt"});
+  c.zShstk = lastZ({"shstk"});
+  c.zRetpolineplt = lastZ({"retpolineplt"});
   if (OptArg *a = last({OPT_package_metadata}))
     parsePackageMetadata(ctx, *a);
   if (OptArg *a = last({OPT_compress_debug_sections}))
@@ -596,7 +601,14 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     if (a->id == OPT_compress_sections) {
       a->handled = true;
       parseCompressSections(ctx, *a);
-    } else if (string_view key = "dead-reloc-in-nonalloc", v = a->value;
+    } else if (string_view v = a->value; a->id == OPT_z && v.substr(0, v.find('=')) == "cet-report") {
+      a->handled = true;
+      string_view value = v.substr(std::min(v.size(), strlen("cet-report=")));
+      if (value == "none" || value == "warning" || value == "error")
+        c.zCetReport = value == "none" ? Config::NoReport : value == "warning" ? Config::Warning : Config::Error;
+      else
+        errorOrWarn(ctx, "unknown -z cet-report= value '" + str(value) + "'");
+    } else if (string_view key = "dead-reloc-in-nonalloc";
                a->id == OPT_z && (v == key || v.starts_with(str(key) + "="))) {
       a->handled = true;
       parseDeadRelocValue(ctx, v.substr(std::min(key.size() + 1, v.size())));
@@ -747,6 +759,27 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   return args;
 }
 
+// lld: readSecurityNotes. The output has the features that all files have.
+void yauld::combineFeatures(Ctx &ctx) {
+  const Config &c = ctx.arg;
+  ctx.features = ctx.liveObjs.n > 1 ? ~0u : 0; // The last one is of the linker.
+  for (ObjFile *f : ctx.liveObjs) {
+    auto check = [&](u32 bit, const char *property) {
+      if (!(f->features & bit) && c.zCetReport) {
+        string message = f->name() + ": -z cet-report: file does not have " + property + " property";
+        c.zCetReport == Config::Error ? error(ctx, message) : warn(ctx, message);
+      }
+    };
+    check(GNU_PROPERTY_X86_FEATURE_1_IBT, "GNU_PROPERTY_X86_FEATURE_1_IBT");
+    check(GNU_PROPERTY_X86_FEATURE_1_SHSTK, "GNU_PROPERTY_X86_FEATURE_1_SHSTK");
+    if (c.zForceIbt && !(f->features & GNU_PROPERTY_X86_FEATURE_1_IBT) && !c.zCetReport)
+      warn(ctx, f->name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
+    ctx.features &= f->features | (c.zForceIbt ? GNU_PROPERTY_X86_FEATURE_1_IBT : 0);
+  }
+  if (c.zShstk)
+    ctx.features |= GNU_PROPERTY_X86_FEATURE_1_SHSTK;
+}
+
 // Options that depend on the target
 void setPageSizes(Ctx &ctx) {
   const Config &c = ctx.arg;
@@ -780,5 +813,7 @@ void checkOptions(Ctx &ctx) {
     error(ctx, "-F may not be used without -shared");
   if (!c.shared && !c.auxiliaries.empty())
     error(ctx, "-f may not be used without -shared");
+  if (c.zRetpolineplt && c.zForceIbt)
+    error(ctx, "-z force-ibt may not be used with -z retpolineplt");
   checkErrors(ctx);
 }
