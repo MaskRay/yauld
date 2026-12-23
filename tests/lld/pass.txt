@@ -20,6 +20,8 @@ ELF/bss-start-common.s
 ELF/bss.s
 ELF/bsymbolic-undef.s
 ELF/bsymbolic.s
+ELF/canonical-plt-pcrel.s
+ELF/canonical-plt-symbolic.s
 ELF/chroot.s
 ELF/color-diagnostics.test
 ELF/combreloc.s
@@ -63,6 +65,7 @@ ELF/dso-undef-size.s
 ELF/dso_handle.s
 ELF/dt_flags.s
 ELF/dt_tags.s
+ELF/duplicated-plt-entry.s
 ELF/dynamic-list-archive.s
 ELF/dynamic-list-empty.s
 ELF/dynamic-list-extern.s
@@ -136,7 +139,12 @@ ELF/global_offset_table_shared.s
 ELF/gnu-build-attributes.s
 ELF/gnu-hash-table-copy.s
 ELF/gnu-hash-table-many.s
+ELF/gnu-ifunc-dso.s
+ELF/gnu-ifunc-dyntags.s
 ELF/gnu-ifunc-empty.s
+ELF/gnu-ifunc-nonpreemptible.s
+ELF/gnu-ifunc-nosym.s
+ELF/gnu-ifunc-shared.s
 ELF/gnu-property-align.s
 ELF/gnu-unique.s
 ELF/got.s

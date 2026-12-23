@@ -13,6 +13,14 @@ def deplibs(*names):
     return '.section .deplibs,"MS",@0x6fff4c04,1\n' + "".join(f'.asciz "{n}"\n' for n in names)
 
 
+# Asks for .plt.sec
+IBT = """.section .note.gnu.property,"a"
+.p2align 3
+.long 4, 16, 5
+.asciz "GNU"
+.long 0xc0000002, 4, 1, 0
+.text
+"""
 START = '.file "a.c"\n.globl _start\n_start: ret\n'
 MERGE = START + """.section .rodata.str1.1,"aMS",@progbits,1
 .asciz "abc"
@@ -450,6 +458,59 @@ string: .asciz "string"
                       '.section .c,"aM",@progbits,4,unique,1\n.long 7,8\n', ""], [
         f"--threads=1 {o} {files}" for o in ("", "--noinhibit-exec", "--gc-sections --noinhibit-exec")
         for files in ("1.o", "2.o", "1.o 3.o", "4.o", "4.o 3.o 2.o")]),
+    # What sections that are kept without a reference keep: by SHF_ALLOC, SHF_GNU_RETAIN, type and group
+    "roots": ([START + "".join(f'.section {n},"{f}",@{t}\n.quad .text.{i}\n.section .text.{i},"ax",@progbits\nret\n'
+                               for i, (n, f, t) in enumerate((
+                                   (".n1", "", "note"), (".n2", "a", "note"), (".n3", "G", "note,g3"), (".n4", "aG", "note,g4"),
+                                   (".n5", "R", "note"), (".x6", "", "progbits"), (".x7", "R", "progbits"), (".x8", "a", "progbits"),
+                                   (".x9", "aR", "progbits"), (".xa", "GR", "progbits,ga"), (".jcr", "", "progbits"),
+                                   (".init_array.1", "aw", "progbits"), (".x9", "G", "progbits,gb")))), ""],
+              ["-no-pie --gc-sections --print-gc-sections 1.o"]),
+    # Global, hidden, local and exported ifuncs, by all combinations of calls, GOT loads and addresses
+    "ifunc": ([START + """.macro ifunc names:vararg
+.irp n, \\names
+.type \\n,@gnu_indirect_function
+\\n: nop
+.size \\n, 1
+.endr
+.endm
+.globl f1, f2, f3, f4, f5, f6, h1, h2, unused
+.hidden h1, h2
+ifunc f1, f2, f3, f4, f5, f6, h1, h2, l1, l2, l3, l4, l5, unused, unused2
+call f1@plt
+call f2@plt
+mov f2@gotpcrel(%rip), %rax
+call *f3@gotpcrel(%rip)
+cmp f4@gotpcrel(%rip), %rax
+call h1
+mov h2@gotpcrel(%rip), %rax
+lea h2+1(%rip), %rax
+call l1
+mov l2@gotpcrel(%rip), %rax
+mov l3@gotpcrel(%rip), %rax
+call l3
+mov l4@gotpcrel(%rip), %rax
+lea l4(%rip), %rax
+call l4+2
+call g
+mov g@gotpcrel(%rip), %rax
+.data
+.quad f4, f5+3, l4, l5, h1
+.section .debug_x,"",@progbits
+.quad f1, f5, l1, l5, f1, unused, unused2
+""", ".globl c1, c2\n.type c1,@gnu_indirect_function\nc1: ret\nlocal: ret\n.type local,@gnu_indirect_function\n.globl f7\n"
+               ".hidden f7\n.type f7,@gnu_indirect_function\nf7: ret\nc2: call c1\nmov $c1, %eax\nmov $local, %eax\ncall local\ncall f7\n"
+               # A section and a CIE that refer to nothing else
+               ".text\nlocal2: ret\n.type local2,@gnu_indirect_function\n.globl g2\n.section .text.g2,\"ax\",@progbits\ng2: .cfi_startproc\n.cfi_personality 0x1b, local3\ncall local2\n"
+               ".cfi_endproc\n.text\nlocal3: ret\n.type local3,@gnu_indirect_function\n"
+               ".data\n.quad g2\n",
+               START + "call c1\n.globl r\nr: .long __rela_iplt_start-., __rela_iplt_end-.\n", IBT + START + "call i\ncall j\n.type i,@gnu_indirect_function\n"
+               "i: ret\n.data\n.quad i, _GLOBAL_OFFSET_TABLE_\n", START + "mov $f, %eax\n.quad __rela_iplt_end\n",
+               ".globl g\n.type g,@gnu_indirect_function\ng: ret\n.globl f1, j\nj: call f1\n"], [
+        f"--threads=1 {o} {f}" for o in ("-static", "-pie", "-no-pie --gc-sections", "-shared", "-shared -Bsymbolic", "-pie --export-dynamic -z now",
+                             "-pie --apply-dynamic-relocs -z nopack-relative-relocs", "-static --apply-dynamic-relocs",
+                             "-pie --gc-sections --export-dynamic", "-static -z nopack-relative-relocs")
+        for f in ("1.o lib2.so", "2.o 3.o", "4.o lib2.so", "1.o 2.o 6.o", "5.o 2.o")]),
     "versions": ([START + functions(*"foo1 foo2 foo3 a ab abc _Z1fv _Z1gi _ZN2ns1hEv dyn1 dyn2 plain".split()) + """
 .symver foo1,foo@v1
 .symver foo2,foo@@v2

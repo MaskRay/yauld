@@ -51,11 +51,11 @@ void writeDependencyFile(Ctx &ctx) {
 
 // Relocations
 
-u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
+u32 localSlot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
   LocalNeed need{f.pos, sym, use};
   auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), need);
   if (it == ctx.localNeeds.end() || *it != need)
-    fatal(ctx, f.name() + ": no GOT entry for a local symbol");
+    return 0;
   return ctx.localSlots[it - ctx.localNeeds.begin()];
 }
 
@@ -312,6 +312,13 @@ static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
   return ctx.tlsBase;
 }
 
+// The address of the ifunc is its PLT entry. The dynamic linker must not call that as a resolver.
+static void setCanonical(Ctx &ctx, ElfSym &s) {
+  s.info = (s.info & 0xf0) | STT_FUNC;
+  s.shndx = ctx.outOfSyn[SynIplt] + 1;
+  s.size = 0;
+}
+
 static void writeLocals(Ctx &ctx, const ObjFile &f) {
   ElfSym *out = (ElfSym *)(synAt(ctx, SynSymtab)) + f.localStart;
   char *names = (char *)synAt(ctx, SynStrtab);
@@ -333,6 +340,8 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
       u32 sec = f.secIdx[s.shndx];
       s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f, f.secs[sec]);
       s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
+      if (s.type() == STT_GNU_IFUNC && localSlot(ctx, f, i, IfuncAddress))
+        setCanonical(ctx, s);
     }
     *out++ = s;
   }
@@ -374,6 +383,8 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
     s.shndx = sec ? shndxOf(ctx, *ctx.objs[sec->file], *sec) : u16(SHN_ABS);
     s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
     s.size = def.size;
+    if (ctx.symFlags[id].load(relaxed) & NeedAddress)
+      setCanonical(ctx, s);
   }
   return s;
 }
@@ -500,6 +511,31 @@ static void writeRelative(Ctx &ctx, const RelativeWords &w) {
   }
 }
 
+// What the ifuncs have in .rela.dyn, .got.plt, .symtab and .strtab
+static void writeIfuncs(Ctx &ctx, Rela *rela) {
+  ctx.out.prepare((u8 *)rela - ctx.out.buf, ctx.ifuncs.n * sizeof(Rela));
+  ElfSym *sym = (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
+  char *names = (char *)synAt(ctx, SynStrtab);
+  u32 name = ctx.resolverNames;
+  for (const Ifunc &i : ctx.ifuncs) {
+    u64 slot = gotPltEntryVA(ctx, i.plt);
+    *rela++ = {slot, ctx.arch->irelativeRel, 0, i64(i.resolver)};
+    if (ctx.arg.applyDynamicRelocs)
+      write<u64>(synAt(ctx, SynGotPlt) + (slot - synAddr(ctx, SynGotPlt)), i.resolver);
+    if (!i.isCanonical)
+      continue;
+    const ObjFile &f = fileOfIfunc(ctx, i);
+    const ElfSym &def = i.id ? elfSym(ctx, i.id) : f.syms[i.local.sym];
+    string_view s = nameOfIfunc(ctx, i);
+    ctx.out.prepare((u8 *)sym - ctx.out.buf, sizeof(ElfSym));
+    ctx.out.prepare((u8 *)names + name - ctx.out.buf, s.size() + 1);
+    *sym++ = {name, STT_GNU_IFUNC, 0, u16(shndxOf(ctx, f, f.secs[f.secOf(def)])), i.resolver, def.size};
+    memcpy(names + name, s.data(), s.size());
+    names[name + s.size()] = 0;
+    name += s.size() + 1;
+  }
+}
+
 static void writeSmall(Ctx &ctx) {
   ctx.out.prepare(0, ctx.headerSize);
   ctx.out.prepare(ctx.shdrOff, ctx.fileSize - ctx.shdrOff);
@@ -585,14 +621,14 @@ static void writeSmall(Ctx &ctx) {
     ctx.out.prepare(p - ctx.out.buf, sizeof(Rela) * rela.n);
     memcpy(p, rela.p, sizeof(Rela) * rela.n);
   }
+  writeIfuncs(ctx, (Rela *)at(SynRelaDyn) + ctx.numRelative + rela.n);
 
   for (const Sec *s : ctx.initFini) {
     const OutSec &o = ctx.outs[ctx.outOfClass[s->osec]];
     writeSection(ctx, *ctx.objs[s->file], *s, ctx.out.buf + o.off + offsetOf(ctx, *s), o.addr + offsetOf(ctx, *s));
   }
 
-  if (synOut(ctx, SynGotPlt))
-    ctx.arch->writePlt(ctx);
+  ctx.arch->writePlt(ctx);
   for (u32 i = 0; i < ctx.pltSyms.n; ++i)
     ((Rela *)at(SynRelaPlt))[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, ctx.slots[ctx.pltSyms[i]].dynsym, 0};
 }
@@ -665,7 +701,8 @@ static Vec<Task> makeTasks(Ctx &ctx) {
   return v;
 }
 
-// Without an STT_FILE symbol, localized symbols follow the other local symbols of their file.
+// The symbols of resolvers follow the other local symbols of their file, as do localized ones without an STT_FILE
+// symbol.
 static void groupLocals(Ctx &ctx) {
   ElfSym *tab = (ElfSym *)(synAt(ctx, SynSymtab));
   std::vector<std::vector<ElfSym>> groups;
@@ -684,8 +721,11 @@ static void groupLocals(Ctx &ctx) {
     }
   if (i == ctx.numLocalSyms)
     return;
+  for (const Ifunc &f : ctx.ifuncs)
+    if (f.isCanonical)
+      group(fileOfIfunc(ctx, f).id).push_back(tab[i++]);
   for (u32 id : ctx.symVector)
-    if (symtabPart(ctx, id) == Localized)
+    if (!ctx.hasFileSym && symtabPart(ctx, id) == Localized)
       group(ctx.symDef[id].file).push_back(tab[i++]);
   ElfSym *out = tab + 1;
   for (auto &g : groups)
@@ -736,7 +776,7 @@ void writeOutput(Ctx &ctx) {
     }
   });
   checkErrors(ctx);
-  if (!ctx.hasFileSym)
+  if (!ctx.hasFileSym || ctx.numResolvers)
     groupLocals(ctx);
   phase(ctx, "write");
 

@@ -6,6 +6,7 @@ struct Target {
   u32 id; // global symbol, or 0
   bool preempt, undef, tls;
   bool absolute; // has no section; includes undefined symbols
+  bool ifunc;    // is reached through .got.plt
   bool inImage() const { return !preempt && !absolute && !tls; }
 };
 Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym);

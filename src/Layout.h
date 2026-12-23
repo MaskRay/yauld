@@ -5,12 +5,20 @@ inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? null
 inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? 0 : ctx.outs[ctx.outOfSyn[s]].addr; }
 inline u8 *synAt(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? nullptr : ctx.out.buf + synOut(ctx, s)->off; }
 inline bool usesPltSec(Ctx &ctx) { return ctx.features & ctx.arch->pltSecFeature; }
+// Slots after those of pltSyms are for ifuncs.
 inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
+  if (unlikely(slot > ctx.pltSyms.n))
+    return synAddr(ctx, SynIplt) + ctx.arch->pltEntrySize * u64(slot - 1 - ctx.pltSyms.n);
   u64 off = ctx.arch->pltEntrySize * u64(slot - 1);
   return usesPltSec(ctx) ? synAddr(ctx, SynPltSec) + off : synAddr(ctx, SynPlt) + ctx.arch->pltHeaderSize + off;
 }
-inline u64 gotEntryVA(Ctx &ctx, u32 slot) { return synAddr(ctx, SynGot) + 8 * u64(slot - 1); }
-inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) { return synAddr(ctx, SynGotPlt) + 8 * (2 + u64(slot)); }
+inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) {
+  return synAddr(ctx, SynGotPlt) + 8 * (ctx.numGotPlt - ctx.pltSyms.n + u64(slot - 1));
+}
+constexpr u32 inGotPlt = 1u << 31; // a flag of a GOT slot: it is a PLT slot
+inline u64 gotEntryVA(Ctx &ctx, u32 slot) {
+  return slot & inGotPlt ? gotPltEntryVA(ctx, slot & ~inGotPlt) : synAddr(ctx, SynGot) + 8 * u64(slot - 1);
+}
 enum SymtabPart { NotInSymtab, Localized, Global };
 u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // in the output section
 bool localInSymtab(const ObjFile &f, u32 i);
@@ -38,6 +46,15 @@ inline u64 fileOffset(Ctx &ctx, const Merged &m) {
   return ctx.outs[ctx.outOfClass[m.leader->osec]].off + offsetOf(ctx, *m.leader);
 }
 
+inline const ObjFile &fileOfIfunc(Ctx &ctx, const Ifunc &i) {
+  return i.id ? *ctx.objs[ctx.symDef[i.id].file] : *ctx.liveObjs[i.local.file];
+}
+inline string_view nameOfIfunc(Ctx &ctx, const Ifunc &i) {
+  return i.id ? symName(ctx, i.id) : rawName(ctx, fileOfIfunc(ctx, i), i.local.sym);
+}
+
+// For a local symbol: the GOT slot for a use, the PLT slot for IfuncPlt or IfuncAddress, or 0
+u32 localSlot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use);
 u32 gotRelType(Ctx &ctx, const GotEntry &g); // of its dynamic relocation, or 0
 
 // S + A for the value sva of its symbol in symVA or localVA.
@@ -45,6 +62,10 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
   if (sva & slowVA) {
     if (r.sym >= f.firstGlobal) {
       u32 slot = ctx.arch->classOf(r.type) == CPlt ? ctx.slots[f.symId[r.sym - f.firstGlobal]].plt : 0;
+      return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
+    }
+    if (f.syms[r.sym].type() == STT_GNU_IFUNC) {
+      u32 slot = ctx.arch->classOf(r.type) == CPlt ? localSlot(ctx, f, r.sym, IfuncPlt) : 0;
       return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
     }
     const Sec &s = f.secs[f.secIdx[f.syms[r.sym].shndx]];
@@ -58,10 +79,8 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
   }
   return addressOf(sva) + r.addend;
 }
-// The index of the GOT entry of a local symbol.
-u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use);
 inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, const Target &t, GotUse use) {
-  return gotEntryVA(ctx, t.id ? ctx.slots[t.id].got[use] : localGot(ctx, f, sym, use));
+  return gotEntryVA(ctx, t.id ? ctx.slots[t.id].got[use] : localSlot(ctx, f, sym, use));
 }
 // loc: the place of the relocation in the output
 [[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,

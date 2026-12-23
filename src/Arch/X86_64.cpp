@@ -20,6 +20,7 @@ struct X86_64 final : Arch {
     tlsOffsetRel = R_X86_64_DTPOFF64;
     tlsDescRel = R_X86_64_TLSDESC;
     copyRel = R_X86_64_COPY;
+    irelativeRel = R_X86_64_IRELATIVE;
     abs32Rel = R_X86_64_32;
     maxPageSize = commonPageSize = 4096;
     pltHeaderSize = pltEntrySize = 16;
@@ -202,7 +203,7 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     break;
   case R_X86_64_GOTPCRELX:
   case R_X86_64_REX_GOTPCRELX:
-    if (t.inImage() && X86_64Scan::relaxesGot(ctx.arg.pic, loc, r)) {
+    if (t.inImage() && !t.ifunc && X86_64Scan::relaxesGot(ctx.arg.pic, loc, r)) {
       u8 op = loc[-2], modRm = loc[-1];
       if (op == 0x8b) { // mov foo@GOTPCREL(%rip), %reg -> lea foo(%rip), %reg
         loc[-2] = 0x8d;
@@ -337,30 +338,40 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, c
 }
 
 void X86_64::writePlt(Ctx &ctx) const {
-  write<u64>(synAt(ctx, SynGotPlt), synAddr(ctx, SynDynamic));
-  if (!ctx.pltSyms.n)
-    return;
+  if (ctx.numGotPlt)
+    write<u64>(synAt(ctx, SynGotPlt), synAddr(ctx, SynDynamic));
   u64 lazy = synAddr(ctx, SynPlt), gp = synAddr(ctx, SynGotPlt);
   u8 *header = synAt(ctx, SynPlt);
+  // Jumps through a slot of .got.plt.
+  auto writeJump = [&](u8 *p, u32 slot, u32 index) {
+    u64 entry = pltEntryVA(ctx, slot), got = gotPltEntryVA(ctx, slot);
+    if (usesPltSec(ctx)) {
+      memcpy(p, "\xf3\x0f\x1e\xfa\xff\x25\0\0\0\0\x66\x0f\x1f\x44\0", 16);
+      write<u32>(p + 6, u32(got - entry - 10));
+    } else {
+      memcpy(p, "\xff\x25\0\0\0\0\x68\0\0\0\0\xe9\0\0\0", 16);
+      write<u32>(p + 2, u32(got - entry - 6));
+      write<u32>(p + 7, index);
+      write<u32>(p + 12, u32(lazy - entry - 16));
+    }
+  };
+  for (u32 i = 0; i < ctx.ifuncs.n; ++i)
+    writeJump(synAt(ctx, SynIplt) + 16 * u64(i), ctx.ifuncs[i].plt, i);
+  if (!ctx.pltSyms.n)
+    return;
   memcpy(header, "\xff\x35\0\0\0\0\xff\x25\0\0\0\0\x0f\x1f\x40", 16);
   write<u32>(header + 2, u32(gp - lazy + 2));
   write<u32>(header + 8, u32(gp - lazy + 4));
   for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
-    u64 slot = gotPltEntryVA(ctx, i + 1), entry = pltEntryVA(ctx, i + 1), lazyEntry = lazy + 16 + 16 * u64(i);
+    u64 lazyEntry = lazy + 16 + 16 * u64(i);
     u8 *p = header + 16 + 16 * u64(i);
     if (usesPltSec(ctx)) {
       memcpy(p, "\xf3\x0f\x1e\xfa\x68\0\0\0\0\xe9\0\0\0\0\x66\x90", 16);
       write<u32>(p + 5, i);
       write<u32>(p + 10, u32(lazy - lazyEntry - 14));
-      u8 *q = synAt(ctx, SynPltSec) + 16 * u64(i);
-      memcpy(q, "\xf3\x0f\x1e\xfa\xff\x25\0\0\0\0\x66\x0f\x1f\x44\0", 16);
-      write<u32>(q + 6, u32(slot - entry - 10));
-    } else {
-      memcpy(p, "\xff\x25\0\0\0\0\x68\0\0\0\0\xe9\0\0\0", 16);
-      write<u32>(p + 2, u32(slot - entry - 6));
-      write<u32>(p + 7, i);
-      write<u32>(p + 12, u32(lazy - lazyEntry - 16));
+      p = synAt(ctx, SynPltSec) + 16 * u64(i);
     }
-    write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), usesPltSec(ctx) ? lazyEntry : entry + 6);
+    writeJump(p, i + 1, i);
+    write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), lazyEntry + (usesPltSec(ctx) ? 0 : 6));
   }
 }

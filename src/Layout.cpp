@@ -65,10 +65,10 @@ static void addSymbolsOfSections(Ctx &ctx) {
     if (define(ctx, "_DYNAMIC", STV_HIDDEN, LinkerSym::Dynamic))
       ctx.symState[id] |= Weak;
   }
-  // Without IRELATIVE relocations the range is empty.
+  // Only for IRELATIVE relocations: a position-dependent static executable has no others.
   for (const char *s : {"__rela_iplt_start", "__rela_iplt_end"})
     if (!ctx.arg.pic)
-      define(ctx, s, STV_HIDDEN, LinkerSym::Header);
+      define(ctx, s, STV_HIDDEN, s[12] == 's' ? LinkerSym::RelaDyn : LinkerSym::RelaDynEnd);
   if (u32 id = findSymbol(ctx, "_TLS_MODULE_BASE_"); id && ctx.symState[id] & UsedInObj && kindOf(ctx, id) == KUndef)
     if (define(ctx, "_TLS_MODULE_BASE_", STV_HIDDEN, LinkerSym::TlsBase))
       ctx.symState[id] = withType(ctx.symState[id], STT_TLS);
@@ -549,6 +549,10 @@ static void countSymbols(Ctx &ctx) {
   for (auto &v : needs)
     for (u32 id : v) {
       u16 fl = ctx.symFlags[id].load(relaxed);
+      if (kindOf(ctx, id) == KDefined && !(fl & Preempt) && !isOfDso(ctx, id) && typeOf(ctx, id) == STT_GNU_IFUNC) {
+        ctx.ifuncs.push({id, {}, bool(fl & NeedAddress), 0});
+        fl = fl & NeedAddress ? fl & ~NeedPlt : 0;
+      }
       for (GotUse use : {GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe})
         if (fl & NeedGot << use)
           ctx.slots[id].got[use] = addGot(id, {}, use);
@@ -557,8 +561,27 @@ static void countSymbols(Ctx &ctx) {
         ctx.slots[id].plt = ctx.pltSyms.n;
       }
     }
-  for (LocalNeed n : ctx.localNeeds)
-    ctx.localSlots.push(addGot(0, n, n.use));
+  for (LocalNeed n : ctx.localNeeds) {
+    bool isIfunc = ctx.liveObjs[n.file]->syms[n.sym].type() == STT_GNU_IFUNC;
+    if (isIfunc && (!ctx.ifuncs.n || ctx.ifuncs.back().local.file != n.file || ctx.ifuncs.back().local.sym != n.sym)) {
+      bool isCanonical =
+          std::binary_search(ctx.localNeeds.begin(), ctx.localNeeds.end(), LocalNeed{n.file, n.sym, IfuncAddress});
+      ctx.ifuncs.push({0, n, isCanonical, 0});
+    }
+    ctx.localSlots.push(!isIfunc || (n.use == GotAddress && ctx.ifuncs.back().isCanonical)
+                            ? addGot(0, n, n.use)
+                            : (n.use == GotAddress ? inGotPlt : 0) + ctx.pltSyms.n + ctx.ifuncs.n);
+  }
+  for (u32 i = 0; i < ctx.ifuncs.n; ++i) {
+    Ifunc &f = ctx.ifuncs[i];
+    f.plt = ctx.pltSyms.n + i + 1;
+    ctx.numResolvers += f.isCanonical;
+    if (!f.id)
+      continue;
+    ctx.slots[f.id].plt = f.plt;
+    if (!f.isCanonical)
+      ctx.slots[f.id].got[GotAddress] = inGotPlt | f.plt;
+  }
 
   // Indices in .symtab and offsets in .strtab: locals, localized globals, globals.
   u32 index = 1, localized = 0;
@@ -573,6 +596,11 @@ static void countSymbols(Ctx &ctx) {
     name += f->localNameSize;
     anyFile |= f->hasFile;
   }
+  ctx.firstResolver = index;
+  ctx.resolverNames = name;
+  index += ctx.numResolvers;
+  for (const Ifunc &f : ctx.ifuncs)
+    name += f.isCanonical ? nameOfIfunc(ctx, f).size() + 1 : 0;
   for (SymChunk &s : ctx.symChunks)
     localized += s.localized;
   ctx.hasFileSym = localized && anyFile;
@@ -1127,6 +1155,8 @@ u32 gotRelType(Ctx &ctx, const GotEntry &g) {
   case GotTlsGd:
   case GotTlsLd:
     return shared ? arch.tlsModuleRel : 0;
+  default:
+    return 0;
   }
 }
 
@@ -1396,6 +1426,11 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
 
   for (const CopiedSym &c : ctx.copiedSyms)
     ctx.symVA[c.id] = slowVA | (classAddr[c.cls] + c.off);
+  for (Ifunc &i : ctx.ifuncs) {
+    u64 &va = i.id ? ctx.symVA[i.id] : ctx.liveObjs[i.local.file]->localVA[i.local.sym];
+    i.resolver = addressOf(va);
+    va = slowVA | (i.isCanonical ? pltEntryVA(ctx, i.plt) : i.resolver);
+  }
   for (LinkerSym &s : ctx.linkerSyms) {
     bool end = false;
     switch (s.base) {
@@ -1423,6 +1458,12 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
     case LinkerSym::Edata:
       s.out = last.data;
       end = true;
+      break;
+    case LinkerSym::RelaDynEnd:
+      end = true;
+      [[fallthrough]];
+    case LinkerSym::RelaDyn:
+      s.out = ctx.outOfSyn[SynRelaDyn];
       break;
     case LinkerSym::ClassEnd:
       end = true;
@@ -1498,7 +1539,8 @@ void layoutOutput(Ctx &ctx) {
   const Arch &arch = *ctx.arch;
   if (ctx.arg.pic)
     collectRelative(ctx);
-  u64 numRela = ctx.numRelative + ctx.dynRelocs.n + numGotRels;
+  u64 numRela = ctx.numRelative + ctx.dynRelocs.n + numGotRels + ctx.ifuncs.n;
+  ctx.numGotPlt = numPlt || usesGotSym ? 3 + numPlt : 0;
   for (const CopiedSym &c : ctx.copiedSyms)
     numRela += !c.alias;
   auto add = [&](Synthetic s, string_view name, u32 type, u64 flags, u32 align, u32 entsize, u64 size, bool needed) {
@@ -1532,10 +1574,11 @@ void layoutOutput(Ctx &ctx) {
   add(SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 4, 0, 12 + 8 * u64(ctx.numFdes), ctx.arg.ehFrameHdr && anyEh);
   add(SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 1u << ctx.ehP2align, 0, ehSize, anyEh);
   add(SynGot, ".got", SHT_PROGBITS, AW, 8, 0, 8 * ctx.gotEntries.n, ctx.gotEntries.n || ctx.gotRelaxed);
-  add(SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 8, 0, 8 * (3 + numPlt), numPlt || usesGotSym);
+  add(SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 8, 0, 8 * (ctx.numGotPlt + ctx.ifuncs.n), ctx.numGotPlt || ctx.ifuncs.n);
   add(SynRelaPlt, ".rela.plt", SHT_RELA, A, 8, 24, 24 * numPlt, numPlt);
   add(SynPlt, ".plt", SHT_PROGBITS, AX, 16, 0, arch.pltHeaderSize + arch.pltEntrySize * numPlt, numPlt);
   add(SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 16, 0, arch.pltEntrySize * numPlt, numPlt && usesPltSec(ctx));
+  add(SynIplt, ".iplt", SHT_PROGBITS, AX, 16, 0, arch.pltEntrySize * ctx.ifuncs.n, ctx.ifuncs.n);
   add(SynGnuProperty, ".note.gnu.property", SHT_NOTE, A, 8, 0, 32, ctx.features);
   add(SynSymtab, ".symtab", SHT_SYMTAB, 0, 8, 24, 24 * u64(ctx.numSymtab), true);
   add(SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 1, 0, 0, true);

@@ -187,7 +187,7 @@ void Binder::bindFile(u32 pos) {
     } else if (wins) {
       if (s) {
         ctx.symSec[id] = &f.secs[s];
-        if (!(info & ITls))
+        if (!(info & ITls) && !(f.definesIfunc && f.syms[first + i].type() == STT_GNU_IFUNC))
           ctx.symFlags[id].store(Plain, relaxed);
       }
     } else if (!(info & IWeak) && !(ctx.symState[id] & Weak) && kindOf(ctx, id) == KDefined &&
@@ -356,7 +356,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
         if (Gc && (!st || f.secs[t].flags & SPieces))
           inPiece = markTarget(f, t, sym.value + (sym.type() == STT_SECTION ? r->addend : 0), sym.type() == STT_SECTION,
                                stack);
-        if (inPiece && !(st & Discarded) && sym.type() != STT_TLS) {
+        if (inPiece && !(st & Discarded) && sym.type() < STT_TLS) { // nor STT_GNU_IFUNC
           if (cls <= lastTrivial)
             continue;
           if (cls == CWord) {
@@ -389,13 +389,12 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
 static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
   for (u32 s = firstSec; s < f.numSecs; ++s) {
     u16 fl = f.secs[s].flags;
-    if (fl & SRoot || (!(fl & SAlloc) && !f.secs[s].group) || fl & SEh) {
+    if (!(fl & (SAlloc | SRetain)) && !f.secs[s].group) { // keeps nothing else, not even as a root
+      f.state[s].store(Live, relaxed);
+    } else if (fl & (SRoot | SEh)) {
       if (fl & SPieces && fl & SRoot)
         markTarget(f, s, 0, false, stack);
-      if (fl & (SAlloc | SRoot))
-        markSection(f, s, stack);
-      else
-        f.state[s].store(Live, relaxed);
+      markSection(f, s, stack);
     }
   }
   for (EhSec &eh : f.ehs) {
@@ -586,6 +585,7 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
     t.undef = s.shndx == SHN_UNDEF || (sec != noSec && !(st & Live));
     t.absolute = sec < firstSec || t.undef;
     t.tls = s.type() == STT_TLS;
+    t.ifunc = s.type() == STT_GNU_IFUNC && !t.absolute;
     return t;
   }
   t.id = f.symId[sym - f.firstGlobal];
@@ -595,6 +595,7 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   t.tls = typeOf(ctx, t.id) == STT_TLS;
   // Symbols that the linker defines all have a section.
   t.absolute = t.undef || (kind == KDefined && ctx.symDef[t.id].file && !ctx.symSec[t.id] && !isOfDso(ctx, t.id));
+  t.ifunc = typeOf(ctx, t.id) == STT_GNU_IFUNC && !t.preempt && !t.absolute;
   return t;
 }
 
@@ -623,6 +624,12 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     if (r.sym >= f.numSyms)
       fatal(ctx, f.name() + ": invalid symbol index");
     DiagKey key = scanKey(f, s, i);
+    auto need = [&](u32 id, u16 flag, GotUse use) {
+      if (id)
+        ctx.symFlags[id].fetch_or(flag, relaxed);
+      else
+        (*localNeeds).push({f.pos, r.sym, use});
+    };
     auto ignore = [&] { // the relocation, if the message is a warning
       if (ctx.e.noinhibitExec)
         overwrite(&r.type, 0u);
@@ -678,11 +685,14 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     auto needGot = [&](GotUse use) {
       if (use == GotAddress ? t.tls : !t.tls && !t.undef)
         unsupported(ctx, ctx.arch->relocName(r.type) + " against " + (t.tls ? "TLS " : "") + name());
-      if (t.id)
-        ctx.symFlags[t.id].fetch_or(NeedGot << use, relaxed);
-      else
-        (*localNeeds).push({f.pos, r.sym, use});
+      need(t.id, NeedGot << use, use);
     };
+    if (t.ifunc && cls == CPlt) {
+      need(t.id, NeedPlt, IfuncPlt);
+      continue;
+    }
+    if (t.ifunc && (cls == CPc || cls == CAbs || cls == CWord))
+      need(t.id, NeedAddress, IfuncAddress);
     switch (cls) {
     case CPc:
     case CPlt:
@@ -718,7 +728,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         hasRelative = true;
       break;
     case CGotRelaxed:
-      if (t.inImage() && ctx.arch->relaxesGot(pic, f.data + s->off + r.offset, r)) {
+      if (t.inImage() && !t.ifunc && ctx.arch->relaxesGot(pic, f.data + s->off + r.offset, r)) {
         setGotRelaxed(ctx);
         break;
       }
@@ -787,7 +797,7 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
         diag(ctx, scanKey(f, eh.sec, i - 1), ".eh_frame: relocation is not in any piece");
     // Most relocations: PC-relative to a local symbol of a live section, for which scanRange() has nothing to do.
     auto isTrivial = [&](const Rela &r) {
-      if (ctx.arch->classOf(r.type) != CPc || r.sym >= f.firstGlobal || f.syms[r.sym].type() == STT_TLS)
+      if (ctx.arch->classOf(r.type) != CPc || r.sym >= f.firstGlobal || f.syms[r.sym].type() >= STT_TLS)
         return false;
       u32 s = f.secOf(f.syms[r.sym]);
       return s >= firstSec && f.state[s].load(relaxed) == Live;

@@ -31,7 +31,8 @@ struct Arch {
   const RelClass *classes; // by relocation type
   u32 numClasses;
   // Relocation types for the dynamic loader
-  u32 symbolicRel, relativeRel, gotRel, pltRel, tlsGotRel, tlsModuleRel, tlsOffsetRel, tlsDescRel, copyRel;
+  u32 symbolicRel, relativeRel, gotRel, pltRel, tlsGotRel, tlsModuleRel, tlsOffsetRel, tlsDescRel, copyRel,
+      irelativeRel;
   u32 abs32Rel; // stores an unsigned 32-bit address
   u32 maxPageSize, commonPageSize;
   u32 pltHeaderSize, pltEntrySize;
@@ -52,7 +53,7 @@ struct Arch {
                         u64 va) const = 0;
   // Stores the value of a relocation in a section without SHF_ALLOC.
   virtual void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const = 0;
-  virtual void writePlt(Ctx &ctx) const = 0; // and .plt.sec, .got.plt
+  virtual void writePlt(Ctx &ctx) const = 0; // and .plt.sec, .iplt, .got.plt
 };
 
 const Arch *getX86_64();

@@ -93,6 +93,7 @@ struct ObjFile {
   bool thin;              // a member of a thin archive; digest() maps it
   bool checkGlobals;      // bindFile() checks the type and binding of each global symbol
   bool definesTls;        // a global STT_TLS symbol
+  bool definesIfunc;      // a global STT_GNU_IFUNC symbol
   atomic<u8> digestState; // 0: free, 1: claimed, 2: done, 3: for another target
   const char *problem;    // what makes the file unsupported
   u32 features;           // Arch::featureAnd
@@ -200,7 +201,7 @@ struct SymDef {
 constexpr u32 dsoBit = 1u << 31;
 
 // What a GOT entry is for, in the order of the entries of one symbol. All but GotAddress and GotTlsIe take two entries.
-enum GotUse : u8 { GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe, GotTlsLd /* needs no symbol */ };
+enum GotUse : u8 { GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe, GotTlsLd /* needs no symbol */, IfuncPlt, IfuncAddress };
 
 // symFlags
 enum : u16 {
@@ -210,7 +211,8 @@ enum : u16 {
   NeedPlt = 8,
   NeedGot = 16,                   // << GotUse
   NeedCopy = NeedGot << GotTlsLd, // of an object; of a function, its PLT entry has to be its address
-  NeedMask = NeedPlt | (NeedCopy - NeedGot) | NeedCopy,
+  NeedAddress = NeedCopy << 1,    // of an ifunc: its PLT entry has to be its address
+  NeedMask = NeedPlt | (NeedCopy - NeedGot) | NeedCopy | NeedAddress,
 };
 
 // Flag bits of symVA and localVA.
@@ -252,7 +254,7 @@ struct DynReloc {
 // A local symbol that needs a GOT slot.
 struct LocalNeed {
   u32 file, sym; // file: position in liveObjs
-  GotUse use;
+  GotUse use;    // or IfuncPlt, IfuncAddress
   auto operator<=>(const LocalNeed &) const = default;
 };
 
@@ -275,6 +277,7 @@ enum Synthetic {
   SynRelroPadding,
   SynRelaPlt,
   SynPlt,
+  SynIplt,
   SynPltSec, // what calls use with IBT
   SynGnuProperty,
   SynSymtab,
@@ -339,6 +342,14 @@ struct GotEntry {
   GotUse use;
   bool second; // of the two entries
 };
+// An ifunc that is not preemptible. It has a PLT entry in .iplt, whose .got.plt entry the resolver fills.
+struct Ifunc {
+  u32 id;
+  LocalNeed local;  // if id is 0
+  bool isCanonical; // The address of the symbol is the PLT entry. .symtab has another local symbol for the resolver.
+  u32 plt;          // slot, after those of pltSyms
+  u64 resolver = 0; // address
+};
 // A symbol of a shared library that the output defines, in .bss or .bss.rel.ro.
 struct CopiedSym {
   u32 id, cls;
@@ -356,7 +367,20 @@ struct SymChunk {
 };
 struct LinkerSym {
   u32 id;
-  enum Base { Header, GotPlt, Bss, End, Etext, Edata, Dynamic, ClassStart, ClassEnd, TlsBase } base;
+  enum Base {
+    Header,
+    GotPlt,
+    Bss,
+    End,
+    Etext,
+    Edata,
+    Dynamic,
+    ClassStart,
+    ClassEnd,
+    TlsBase,
+    RelaDyn,
+    RelaDynEnd
+  } base;
   u32 cls;
   int out;
 };
@@ -535,6 +559,9 @@ struct Ctx {
   Vec<GotEntry> gotEntries;
   Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;
+  Vec<Ifunc> ifuncs;
+  u32 numResolvers = 0, firstResolver = 0, resolverNames = 0; // .symtab: of canonical ifuncs; offset in .strtab
+  u32 numGotPlt = 0; // entries of .got.plt for the dynamic linker: the header and pltSyms
   Vec<DynSym> dynSyms;
   StringTable dynstr, shstrtab;
   Vec<std::pair<i64, u64>> dynamicEntries;
