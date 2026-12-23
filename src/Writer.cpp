@@ -128,7 +128,7 @@ static void writeShard(Ctx &ctx, const Merged &m, const Shard &shard) {
 
 static void writeEhFrame(Ctx &ctx, u32 pos) {
   const ObjFile &f = *ctx.liveObjs[pos];
-  u8 *base = ctx.out.buf + synOut(ctx, SynEhFrame)->off;
+  u8 *base = synAt(ctx, SynEhFrame);
   u64 va = synAddr(ctx, SynEhFrame), hdr = synAddr(ctx, SynEhFrameHdr);
   FdeEntry *entry = ctx.fdeEntries + ctx.firstFde[pos];
   for (const EhSec &eh : f.ehs) {
@@ -222,8 +222,8 @@ static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
 }
 
 static void writeLocals(Ctx &ctx, const ObjFile &f) {
-  ElfSym *out = (ElfSym *)(ctx.out.buf + synOut(ctx, SynSymtab)->off) + f.localStart;
-  char *names = (char *)ctx.out.buf + synOut(ctx, SynStrtab)->off;
+  ElfSym *out = (ElfSym *)(synAt(ctx, SynSymtab)) + f.localStart;
+  char *names = (char *)synAt(ctx, SynStrtab);
   u32 name = f.localName;
   ctx.out.prepare((u8 *)out - ctx.out.buf, f.numLocals * sizeof(ElfSym));
   ctx.out.prepare((u8 *)names + name - ctx.out.buf, f.localNameSize);
@@ -276,8 +276,8 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
 }
 
 static void writeGlobals(Ctx &ctx, u32 c) {
-  ElfSym *tab = (ElfSym *)(ctx.out.buf + synOut(ctx, SynSymtab)->off);
-  char *names = (char *)ctx.out.buf + synOut(ctx, SynStrtab)->off;
+  ElfSym *tab = (ElfSym *)(synAt(ctx, SynSymtab));
+  char *names = (char *)synAt(ctx, SynStrtab);
   SymChunk s = ctx.symChunks[c], e = c + 1 < ctx.symChunks.n
                                          ? ctx.symChunks[c + 1]
                                          : SymChunk{ctx.numLocalSyms, ctx.numSymtab, synOut(ctx, SynStrtab)->size};
@@ -511,7 +511,7 @@ static Vec<Task> makeTasks(Ctx &ctx) {
 
 // Without an STT_FILE symbol, localized symbols follow the other local symbols of their file.
 static void groupLocals(Ctx &ctx) {
-  ElfSym *tab = (ElfSym *)(ctx.out.buf + synOut(ctx, SynSymtab)->off);
+  ElfSym *tab = (ElfSym *)(synAt(ctx, SynSymtab));
   std::vector<std::vector<ElfSym>> groups;
   std::unordered_map<u32, u32> groupOf; // by the id of the file
   auto group = [&](u32 file) -> std::vector<ElfSym> & {
@@ -576,7 +576,7 @@ void writeOutput(Ctx &ctx) {
     }
   });
   checkErrors(ctx);
-  if (!ctx.hasFileSym && synOut(ctx, SynSymtab))
+  if (!ctx.hasFileSym)
     groupLocals(ctx);
   phase(ctx, "write");
 

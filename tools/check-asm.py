@@ -81,7 +81,8 @@ def main():
                     subprocess.run([a.reference, "-shared", "-soname=" + so, obj, "-o", so], cwd=d, check=True)
             os.makedirs(d + "/root/lib")
             subprocess.run(["ar", "rc", "root/lib/liba.a", f"{len(files)}.o"], cwd=d, check=True)
-            for script, text in ("root/lib/s1", "INPUT(/lib/liba.a)"), ("root/lib/s2", "INPUT(=/none)"), ("s1", "INPUT(=lib/liba.a)"):
+            for script, text in (("root/lib/s1", "INPUT(/lib/liba.a)"), ("root/lib/s2", "INPUT(=/none)"),
+                                 ("s1", "INPUT(=lib/liba.a)")):
                 with open(f"{d}/{script}", "w") as f:
                     f.write(text)
             for line in lines:

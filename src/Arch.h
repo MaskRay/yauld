@@ -37,7 +37,7 @@ struct Arch {
   RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
   virtual string relocName(u32 type) const = 0;
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
-  virtual bool relaxesGot(bool pic, const u8 *loc, const Rela &r) const = 0;
+  bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &r);
   virtual u64 threadPointer(u64 tlsAddr, u64 tlsSize, u64 tlsAlign) const = 0;
   // Applies relocations of s to the contents at `at`, whose address is va.
   virtual void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at,

@@ -4,11 +4,19 @@
 #include <strings.h>
 #include <unordered_map>
 
+string fileName(Ctx &ctx, u32 file) {
+  return !file ? "<internal>" : file & dsoBit ? ctx.dsos[file & ~dsoBit]->name() : ctx.objs[file]->name();
+}
+
 string fileOf(Ctx &ctx, u32 id) {
   u32 file = ctx.symDef[id].file;
   // A definition that became undefined: the shared library is not needed.
   bool demoted = file & dsoBit && kindOf(ctx, id) == KUndef && elfSym(ctx, id).shndx != SHN_UNDEF;
-  return !file || demoted ? "<internal>" : file & dsoBit ? dsoOf(ctx, id).name() : ctx.objs[file]->name();
+  return fileName(ctx, demoted ? 0 : file);
+}
+
+void printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
+  puts((fileName(ctx, file) + ": " + what + " " + str(symName(ctx, id))).c_str());
 }
 
 string symbolName(Ctx &ctx, const ObjFile &f, u32 sym) {
@@ -64,7 +72,8 @@ static string at(Ctx &ctx, const char *verb, const ObjFile &f, const Sec *s, u64
 
 string referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) { return at(ctx, "referenced by", f, s, off); }
 
-string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym) {
+string duplicateSymbol(Ctx &ctx, const ObjFile &f, u32 sym) {
+  u32 id = f.symId[sym - f.firstGlobal];
   string msg = "duplicate symbol: " + demangle(ctx, symName(ctx, id));
   const Sec *first = ctx.symSec[id];
   u32 second = f.secOf(f.syms[sym]);
@@ -88,13 +97,10 @@ static string discardedMessage(Ctx &ctx, const ObjFile &f, u32 sym) {
   if (f.shdrs[e.shndx - 1].type != SHT_GROUP)
     return msg;
   for (const Group &g : f.groups) {
-    auto has = [&](const Group &g, const ObjFile &f, u32 shndx) {
-      for (u32 i = 0; i < g.n; ++i)
-        if (read<u32>(f.data + g.off + 4 * i) == shndx)
-          return true;
-      return false;
-    };
-    if (!g.sig || !has(g, f, e.shndx))
+    bool isMember = false;
+    for (u32 i = 0; i < g.n; ++i)
+      isMember |= read<u32>(f.data + g.off + 4 * i) == e.shndx;
+    if (!g.sig || !isMember)
       continue;
     for (ObjFile *o : ctx.liveObjs)
       for (const Group &k : o->groups)
@@ -139,28 +145,24 @@ static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
 
   // All names at edit distance 1, and those with two neighbours exchanged.
   for (size_t i = 0; i <= name.size(); ++i) {
-    string s = str(name.substr(0, i)) + "0" + str(name.substr(i));
-    for (char c = '0'; c <= 'z'; ++c) {
-      s[i] = c;
-      if (string r = find(s); !r.empty())
-        return r;
-    }
-    if (i == name.size())
-      break;
-    s = name;
-    for (char c = '0'; c <= 'z'; ++c) {
-      s[i] = c;
-      if (string r = find(s); !r.empty())
-        return r;
+    string before = str(name.substr(0, i));
+    for (size_t replaced = 0; replaced < 2 && i + replaced <= name.size(); ++replaced) {
+      string s = before + "0" + str(name.substr(i + replaced));
+      for (char c = '0'; c <= 'z'; ++c) {
+        s[i] = c;
+        if (string r = find(s); !r.empty())
+          return r;
+      }
     }
     if (i + 1 < name.size()) {
-      s[i] = name[i + 1];
-      s[i + 1] = name[i];
+      string s = str(name);
+      std::swap(s[i], s[i + 1]);
       if (string r = find(s); !r.empty())
         return r;
     }
-    if (string r = find(str(name.substr(0, i)) + str(name.substr(i + 1))); !r.empty())
-      return r;
+    if (i < name.size())
+      if (string r = find(before + str(name.substr(i + 1))); !r.empty())
+        return r;
   }
 
   auto sameLetters = [&](string_view s) {
@@ -183,7 +185,9 @@ static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
     string d = demangle(name);
     return find(d.substr(0, d.find('(')), ": extern \"C\" ");
   }
-  auto isFunction = [&](string_view s) { return s.starts_with("_Z") && demangle(s).starts_with(str(name) + "("); };
+  auto isFunction = [&](string_view s) {
+    return s.starts_with("_Z") && s.find(name) != string_view::npos && demangle(s).starts_with(str(name) + "(");
+  };
   const char *before = " to declare ", *after = " as extern \"C\"?";
   for (auto [s, sym] : locals)
     if (isFunction(s))
@@ -198,19 +202,17 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
   std::sort(refs.begin(), refs.end(), [](const UndefRef &a, const UndefRef &b) { return a.key < b.key; });
   std::unordered_map<u64, u32> indexOf;
   std::vector<std::vector<const UndefRef *>> symbols; // the references by symbol
-  std::vector<bool> suggest;
   for (const UndefRef &r : refs) {
     const ObjFile &f = *r.file;
     u64 symbol = r.sym < f.firstGlobal ? u64(f.id) << 32 | r.sym : f.symId[r.sym - f.firstGlobal];
     auto [it, isNew] = indexOf.try_emplace(symbol, symbols.size());
-    if (isNew) {
+    if (isNew)
       symbols.emplace_back();
-      suggest.push_back(&r - refs.begin() < 2); // as lld: a second reference to one symbol counts
-    }
     symbols[it->second].push_back(&r);
   }
-  for (size_t k = 0; k < symbols.size(); ++k) {
-    const UndefRef &r = *symbols[k][0];
+  for (const auto &uses : symbols) {
+    const UndefRef &r = *uses[0];
+    bool suggest = &r - refs.begin() < 2; // as lld: a second reference to one symbol counts
     u32 id = r.sym < r.file->firstGlobal ? 0 : r.file->symId[r.sym - r.file->firstGlobal];
     SymDef d = id ? ctx.symDef[id] : SymDef{r.file->id, r.sym};
     bool inObject = d.file && !(d.file & dsoBit); // the first reference, or the definition in a discarded section
@@ -218,17 +220,17 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
     string_view name = id ? symName(ctx, id) : string_view(r.file->strtab + r.file->syms[r.sym].name);
     string msg = inObject ? discardedMessage(ctx, f, d.sym) : "";
     if (!msg.empty())
-      suggest[k] = false;
+      suggest = false;
     else {
       const char *visibility[] = {"", "internal ", "hidden ", "protected "};
       msg = string("undefined ") + visibility[id ? visOf(ctx, id) : 0] + "symbol: " + demangle(ctx, name);
     }
-    size_t shown = std::min<size_t>(symbols[k].size(), 3);
+    size_t shown = std::min<size_t>(uses.size(), 3);
     for (size_t i = 0; i < shown; ++i)
-      msg += referencedBy(ctx, *symbols[k][i]->file, symbols[k][i]->sec, symbols[k][i]->off);
-    if (symbols[k].size() > shown)
-      msg += "\n>>> referenced " + std::to_string(symbols[k].size() - shown) + " more times";
-    if (suggest[k])
+      msg += referencedBy(ctx, *uses[i]->file, uses[i]->sec, uses[i]->off);
+    if (uses.size() > shown)
+      msg += "\n>>> referenced " + std::to_string(uses.size() - shown) + " more times";
+    if (suggest)
       msg += suggestion(ctx, f, name);
     if (name.starts_with("_ZTV"))
       msg += "\n>>> the vtable symbol may be undefined because the class is missing its key function "

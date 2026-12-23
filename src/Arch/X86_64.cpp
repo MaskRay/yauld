@@ -10,6 +10,7 @@ struct X86_64 final : Arch {
     outputFormat = "elf64-x86-64";
     classes = X86_64Scan::classes.data();
     numClasses = X86_64Scan::classes.size();
+    relaxesGot = X86_64Scan::relaxesGot;
     symbolicRel = R_X86_64_64;
     gotRel = R_X86_64_GLOB_DAT;
     pltRel = R_X86_64_JUMP_SLOT;
@@ -21,7 +22,6 @@ struct X86_64 final : Arch {
     trap = 0xcc; // int3
   }
   string relocName(u32 type) const override;
-  bool relaxesGot(bool pic, const u8 *loc, const Rela &r) const override;
   // The TLS segment ends at the thread pointer.
   u64 threadPointer(u64 addr, u64 size, u64 align) const override {
     return addr + size + ((-addr - size) & (align - 1));
@@ -83,8 +83,6 @@ string X86_64::relocName(u32 type) const {
                                       "R_X86_64_REX_GOTPCRELX"};
   return type < std::size(names) && *names[type] ? names[type] : "Unknown (" + std::to_string(type) + ")";
 }
-
-bool X86_64::relaxesGot(bool pic, const u8 *loc, const Rela &r) const { return X86_64Scan::relaxesGot(pic, loc, r); }
 
 // Everything that relocate() leaves open. Returns whether it has handled the next relocation, too.
 static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 p, u64 sva) {

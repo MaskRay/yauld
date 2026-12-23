@@ -33,6 +33,7 @@ using std::atomic;
 using std::string;
 using std::string_view;
 
+struct Arch;
 struct Ctx;
 
 constexpr auto relaxed = std::memory_order_relaxed;
@@ -198,20 +199,20 @@ struct Mutex {
   void unlock() { v.store(0, release); }
 };
 
-// Diagnostics. fatal() ends the link. diag() collects errors of parallel loops, which checkErrors() prints in the order
-// of their keys.
 // The order of messages from parallel code.
 struct DiagKey {
   u64 major, minor = 0;
   auto operator<=>(const DiagKey &) const = default;
 };
+// Diagnostics. fatal() ends the link. diag() collects errors of parallel loops, which checkErrors() prints in the order
+// of their keys.
 struct ErrorHandler {
   bool color = false, fatalWarnings = false, suppressWarnings = false;
   bool separate = false;     // the last message had several lines: a blank line follows it
   u64 count = 0, limit = 20; // of errors; limit 0: none
   string tempFile;           // removed if the link fails
   Mutex mutex;
-  std::vector<std::pair<DiagKey, string>> diags;
+  std::vector<std::pair<DiagKey, string>> diags; // a heap of the first limit + 1
   atomic<bool> dying{false};
 };
 [[noreturn]] void fatal(Ctx &ctx, const string &msg);
@@ -219,7 +220,9 @@ void error(Ctx &ctx, const string &msg); // checkErrors() or fatal() ends the li
 [[noreturn]] void unsupported(Ctx &ctx, const string &what);
 void warn(Ctx &ctx, const string &msg);
 void diag(Ctx &ctx, DiagKey key, const string &msg); // an error; from any thread
+bool isWanted(Ctx &ctx, DiagKey key);                // whether diag() would keep the message
 void reportDiags(Ctx &ctx);                          // prints them
 void checkErrors(Ctx &ctx);                          // prints them, and exits if there was any error
 string hex(u64 v);
+bool toInteger(const string &s, u64 &v, int base = 0); // all of s, which starts with a digit
 inline string str(string_view s) { return string(s); }

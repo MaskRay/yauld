@@ -1,7 +1,6 @@
 // Symbol resolution: serial and exact as in lld, while other threads digest the files.
 #include "Glob.h"
 #include "InputFiles.h"
-#include "MarkLive.h"
 #include <algorithm>
 
 const ElfSym &elfSym(Ctx &ctx, u32 id) {
@@ -17,10 +16,6 @@ static u32 insertId(Ctx &ctx, u32 id) {
   return id;
 }
 u32 insertSymbol(Ctx &ctx, string_view name) { return insertId(ctx, intern(ctx, name)); }
-
-void traceSymbol(Ctx &ctx, u32 id, const string &file, const char *what) {
-  puts((file + ": " + what + " " + str(symName(ctx, id))).c_str());
-}
 
 template <class T> static void waitDigest(Ctx &ctx, T &f) {
   while (f.digestState.load(acquire) != 2)
@@ -59,8 +54,7 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
     if ((st & KindMask) != KDefined || (st & BindingMask && !(info & (IWeak | IUnique)))) {
       st = (st & ~(KindMask | BindingMask)) | KDefined | bindingOf(info);
       ctx.symDef[id] = {f.id, f.firstGlobal + i};
-      if (unlikely(st & Traced))
-        traceSymbol(ctx, id, f.name(), "definition of");
+      traceSymbol(ctx, id, st, f.id, "definition of");
     }
     ctx.symState[id] = st;
   }
@@ -72,9 +66,7 @@ static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
   u32 st = mergeVisibility(ctx.symState[id], info & IVis), kind = st & KindMask, binding = bindingOf(info);
   ObjFile *extract = nullptr;
   bool fromObj = !(ref.file & dsoBit);
-  if (unlikely(st & Traced && ref.file))
-    traceSymbol(ctx, id, fromObj ? ctx.objs[ref.file]->name() : str(ctx.dsos[ref.file & ~dsoBit]->path),
-                "reference to");
+  traceSymbol(ctx, id, st, ref.file, "reference to");
   if (kind == KNone || (kind == KShared && info & IVis)) {
     st = (st & ~(KindMask | BindingMask)) | KUndef | binding;
     ctx.symDef[id] = ref;
@@ -113,8 +105,7 @@ static void run(Ctx &ctx) {
         else if (kind == KNone || kind == KUndef) {
           ctx.symState[id] = (st & ~KindMask) | KLazy;
           ctx.symDef[id] = {f.id, f.firstGlobal + i};
-          if (unlikely(st & Traced))
-            traceSymbol(ctx, id, f.name(), "lazy definition of");
+          traceSymbol(ctx, id, st, f.id, "lazy definition of");
         }
       }
     } else {
@@ -162,9 +153,8 @@ static void addShared(Ctx &ctx, DsoFile &f) {
       }
       continue;
     }
-    u32 st = ctx.symState[id] | Exported, kind = st & KindMask;
-    if (unlikely(st & Traced))
-      traceSymbol(ctx, id, str(f.path), "shared definition of");
+    u32 st = ctx.symState[id] | Exported | DsoDefined, kind = st & KindMask;
+    traceSymbol(ctx, id, st, file, "shared definition of");
     if (kind == KNone || (!(st & VisMask) && (kind == KUndef || kind == KLazy))) {
       if (kind == KNone)
         st = (st & ~BindingMask) | binding;
@@ -230,8 +220,6 @@ void resolveSymbols(Ctx &ctx) {
     u32 id = insertSymbol(ctx, s);
     resolveUndefined(ctx, id, 0, {0, 0});
     ctx.symState[id] |= Referenced;
-    if (ctx.symState[id] & Traced)
-      traceSymbol(ctx, id, "<internal>", "reference to");
   }
   parallelRun(ctx, [&] {
     if (threadId) {
@@ -268,14 +256,6 @@ void checkSharedReferences(Ctx &ctx) {
   auto known = [&](string_view soname) {
     return std::any_of(ctx.liveDsos.begin(), ctx.liveDsos.end(), [&](DsoFile *d) { return d->soname == soname; });
   };
-  auto definedByDso = [&](string_view name) {
-    for (DsoFile *e : ctx.liveDsos)
-      for (u32 i = e->firstGlobal; i < e->numSyms; ++i)
-        if (e->syms[i].shndx != SHN_UNDEF && e->versionOf(i) && !(e->versionOf(i) & 0x8000) &&
-            name == e->strtab + e->syms[i].name)
-          return true;
-    return false;
-  };
   parallelFor(ctx, ctx.liveDsos.n, [&](size_t k) {
     DsoFile &d = *ctx.liveDsos[k];
     if (!std::all_of(d.dtNeeded.begin(), d.dtNeeded.end(), [&](const char *s) { return known(s); }))
@@ -309,7 +289,7 @@ void checkSharedReferences(Ctx &ctx) {
       }
       u32 id = d.symId[i - d.firstGlobal], st = ctx.symState[id], kind = st & KindMask;
       bool undefined = kind == KUndef && !(st & Weak);
-      if ((!undefined && !(kind == KDefined && isHidden(st))) || definedByDso(name))
+      if ((!undefined && !(kind == KDefined && isHidden(st))) || st & DsoDefined)
         continue;
       if (undefined)
         diag(ctx, {k, i},

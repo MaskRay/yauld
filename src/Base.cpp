@@ -187,9 +187,22 @@ void fatal(Ctx &ctx, const string &msg) {
 }
 void unsupported(Ctx &ctx, const string &what) { fatal(ctx, what + " is not supported yet"); }
 
-void diag(Ctx &ctx, DiagKey key, const string &msg) {
+bool isWanted(Ctx &ctx, DiagKey key) {
   ctx.e.mutex.lock();
-  ctx.e.diags.emplace_back(key, msg);
+  bool r = !ctx.e.limit || ctx.e.diags.size() <= ctx.e.limit || key < ctx.e.diags[0].first;
+  ctx.e.mutex.unlock();
+  return r;
+}
+
+void diag(Ctx &ctx, DiagKey key, const string &msg) {
+  auto &diags = ctx.e.diags;
+  ctx.e.mutex.lock();
+  diags.emplace_back(key, msg);
+  std::push_heap(diags.begin(), diags.end());
+  if (ctx.e.limit && diags.size() > ctx.e.limit + 1) {
+    std::pop_heap(diags.begin(), diags.end());
+    diags.pop_back();
+  }
   ctx.e.mutex.unlock();
 }
 

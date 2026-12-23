@@ -15,7 +15,6 @@ private:
   };
   string_view pattern, sub; // sub: between the literal prefix and suffix
   size_t prefixSize = 0, suffixSize = 0;
-  bool hasSubGlob = false;
   std::vector<Bracket> brackets;
   bool matchSub(string_view s) const;
 };

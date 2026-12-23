@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
   Ctx &ctx = *new Ctx;
   ctx.arg.time = getenv("BOLD_TIME");
   phase(ctx, "");
-  std::vector<Arg> &args = *new std::vector<Arg>(parseCommandLine(ctx, argc, argv));
+  std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
   readFiles(ctx, args);
   phase(ctx, "open");
   resolveSymbols(ctx);

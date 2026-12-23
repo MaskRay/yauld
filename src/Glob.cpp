@@ -4,24 +4,16 @@
 static constexpr char prefixMetacharacters[] = "?*[{\\";
 static constexpr char suffixMetacharacters[] = "?*[]{}\\";
 
-// Expands character ranges and returns a bitmap.
-// For example, "a-cf-hz" is expanded to "abcfghz".
+// Sets the bits of a character class: abcfghz for "a-cf-hz".
 static bool expand(string_view s, std::bitset<256> &bv) {
-  // Expand X-Y.
-  for (;;) {
-    if (s.size() < 3)
-      break;
+  while (s.size() >= 3) {
     u8 start = s[0];
     u8 end = s[2];
-    // If it doesn't start with something like X-Y,
-    // consume the first character and proceed.
     if (s[1] != '-') {
       bv[start] = true;
       s = s.substr(1);
       continue;
     }
-    // It must be in the form of X-Y.
-    // Validate it and then interpret the range.
     if (start > end)
       return false;
     for (int c = start; c <= end; ++c)
@@ -53,7 +45,6 @@ string GlobPattern::parse(string_view s) {
   suffixSize = s.size() - suffixStart;
   s = s.substr(0, suffixStart);
 
-  hasSubGlob = true;
   sub = s;
   for (size_t i = 0, e = s.size(); i != e; ++i) {
     if (s[i] == '[') {
@@ -83,7 +74,7 @@ string GlobPattern::parse(string_view s) {
 }
 
 bool GlobPattern::match(string_view s) const {
-  if (!hasSubGlob)
+  if (sub.empty())
     return s == pattern;
   if (s.size() < prefixSize + suffixSize || !s.starts_with(pattern.substr(0, prefixSize)) ||
       !s.ends_with(pattern.substr(pattern.size() - suffixSize)))
@@ -101,8 +92,7 @@ bool GlobPattern::matchSub(string_view text) const {
     if (p == pEnd)
       ;
     else if (*p == '*') {
-      // The non-* substring on the left of '*' matches the tail of S. Save the
-      // positions to be used by backtracking if we see a mismatch later.
+      // What is left of '*' matches. A mismatch later goes back to these positions.
       segmentBegin = ++p;
       savedS = s;
       savedB = b;
@@ -126,13 +116,11 @@ bool GlobPattern::matchSub(string_view text) const {
     }
     if (!segmentBegin)
       return false;
-    // We have seen a '*'. Backtrack to the saved positions. Shift the S
-    // position to probe the next starting position in the segment.
+    // Try the segment after the last '*' one character later.
     p = segmentBegin;
     s = ++savedS;
     b = savedB;
   }
-  // All bytes in Str have been matched. Return true if the rest part of Pat is
-  // empty or contains only '*'.
+  // The rest of the pattern must match an empty string.
   return sub.find_first_not_of('*', p - sub.data()) == string_view::npos;
 }

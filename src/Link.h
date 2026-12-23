@@ -167,6 +167,7 @@ enum : u32 {
   Exported = 1 << 10,
   ComdatKept = 1 << 11, // signature of a kept COMDAT group
   Traced = 1 << 12,     // --trace-symbol
+  DsoDefined = 1 << 13, // in some shared library
 };
 struct SymKey {
   u64 name; // pointer; hash bits 48-63 on top
@@ -174,8 +175,8 @@ struct SymKey {
   atomic<u32> next;
 };
 struct SymDef {
-  u32 file; // index into objs, or dsoBit | index into dsos; 0: defined by the linker, sym is an index into linkerSyms
-  u32 sym;
+  u32 file; // index into objs, or dsoBit | index into dsos; 0: of the linker
+  u32 sym;  // of the file; an index into linkerSyms if the linker defines the symbol
 };
 constexpr u32 dsoBit = 1u << 31;
 
@@ -344,7 +345,7 @@ struct Config {
   std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols;
   bool pie = false, gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
        relrPack = false, tagAll = false, time = false, printGcSections = false, demangle = true,
-       allowMultipleDefinition = false, entryIsNumber = false;
+       allowMultipleDefinition = false;
   int threads = 0;
 };
 
@@ -373,8 +374,6 @@ struct ResolveFrame {
 };
 
 // Everything that belongs to a link. Phases fill it in order.
-struct Arch;
-
 struct Ctx {
   ErrorHandler e;
   ThreadPool pool;
@@ -508,8 +507,17 @@ template <class F> void parallelForSymbols(Ctx &ctx, F &&f) {
 template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &f, const char *problem) {
   fatal(ctx, f.name() + (problem[0] == ':' ? "" : ": ") + problem);
 }
+string fileName(Ctx &ctx, u32 file); // of SymDef
+string fileOf(Ctx &ctx, u32 id);     // that defines the symbol, or the first one that refers to it
 string demangle(string_view name);
 string demangle(Ctx &ctx, string_view name); // as it is with --no-demangle
+
+// For --trace-symbol. st: the state of the symbol; file: as in SymDef.
+[[gnu::cold]] void printTraced(Ctx &ctx, u32 id, u32 file, const char *what);
+inline void traceSymbol(Ctx &ctx, u32 id, u32 st, u32 file, const char *what) {
+  if (unlikely(st & Traced))
+    printTraced(ctx, id, file, what);
+}
 
 inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; } // of a KShared symbol
 
@@ -521,9 +529,8 @@ string_view className(Ctx &ctx, u32 c);
 
 // Phases
 u32 intern(Ctx &ctx, string_view name);
-void traceSymbol(Ctx &ctx, u32 id, const string &file, const char *what); // for --trace-symbol
-u32 insertSymbol(Ctx &ctx, string_view name);                             // interns and appends to symVector
-u32 findSymbol(Ctx &ctx, string_view name);                               // 0 if there is none
+u32 insertSymbol(Ctx &ctx, string_view name); // interns and appends to symVector
+u32 findSymbol(Ctx &ctx, string_view name);   // 0 if there is none
 void resolveSymbols(Ctx &ctx);
 void addSymbolsOfLinker(Ctx &ctx);
 void writeDependencyFile(Ctx &ctx);
@@ -533,4 +540,4 @@ void printGcSections(Ctx &ctx);
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
-void phase(Ctx &ctx, const char *name); // --time-phases: reports the time since the last call
+void phase(Ctx &ctx, const char *name); // with BOLD_TIME: reports the time since the last call

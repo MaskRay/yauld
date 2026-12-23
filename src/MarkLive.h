@@ -5,8 +5,7 @@
 struct Target {
   u32 id; // global symbol, or 0
   bool preempt, undef, tls;
-  bool absolute;  // has no section; includes undefined symbols
-  bool discarded; // local symbol in a discarded section
+  bool absolute; // has no section; includes undefined symbols
   bool inImage() const { return !preempt && !absolute && !tls; }
 };
 Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym);
@@ -31,8 +30,7 @@ struct UndefRef {
   u64 off;
 };
 void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs);
-string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym); // f has the second definition
-string fileOf(Ctx &ctx, u32 id); // that defines the symbol, or the first one that refers to it
+string duplicateSymbol(Ctx &ctx, const ObjFile &f, u32 sym); // f has the second definition
 string symbolName(Ctx &ctx, const ObjFile &f, u32 sym);
 string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off);      // a.o:(symbol), or a.o:(.text+0x1)
 string locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off);   // a.o:(.text+0x1), or with its function

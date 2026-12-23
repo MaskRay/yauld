@@ -8,7 +8,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <xxhash.h>
@@ -804,14 +803,13 @@ static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
     }
     if (data.starts_with(bitcodeMagic))
       unsupported(ctx, m.path + "(" + str(name) + "): LLVM bitcode");
-    // The size of a member that is no object file is 0.
-    string fullName = m.path + "(" + str(name) + ")";
     const u8 *p = (const u8 *)data.data();
     bool isObj = size >= 20 && data.starts_with(ELFMAG) && elfType(p) == ET_REL;
-    if (wholeArchive && !isElf(ctx, fullName, p, size))
-      fatal(ctx, fullName + ": not an ELF file");
-    if (wholeArchive && !isObj)
-      fatal(ctx, fullName + ": unknown file type");
+    if (wholeArchive && !isObj) {
+      string fullName = m.path + "(" + str(name) + ")";
+      fatal(ctx, fullName + (isElf(ctx, fullName, p, size) ? ": unknown file type" : ": not an ELF file"));
+    }
+    // The size of a member that is no object file is 0.
     m.members.push_back(newObj((const u8 *)data.data(), isObj ? size : 0, path, name));
   }
 }
@@ -1034,7 +1032,7 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
   bool inferred = !ctx.arch;
   if (!ctx.arch && ctx.items.empty())
     fatal(ctx, "target emulation unknown: -m or at least one .o file required");
-  for (size_t i = 0; (!ctx.arch || (inferred && !ctx.osabi)) && i < ctx.items.size(); ++i) {
+  for (size_t i = 0; inferred && !ctx.osabi && i < ctx.items.size(); ++i) {
     InputItem it = ctx.items[i];
     if (it.kind != InputItem::Dso)
       mapThin(ctx, *ctx.objs[it.id]);

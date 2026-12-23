@@ -14,8 +14,7 @@ static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u3
   ctx.symDef[id] = {0, u32(ctx.linkerSyms.size())};
   ctx.symFlags[id].store(ctx.symFlags[id].load(relaxed) & ~Preempt, relaxed);
   ctx.linkerSyms.push_back({id, base, cls, -1});
-  if (ctx.symState[id] & Traced)
-    traceSymbol(ctx, id, "<internal>", "definition of");
+  traceSymbol(ctx, id, ctx.symState[id], 0, "definition of");
   return true;
 }
 
@@ -379,8 +378,8 @@ static void demoteSymbols(Ctx &ctx) {
     else if (kind == KShared && !dsoOf(ctx, id).needed.load(relaxed))
       st = (st & ~(KindMask | BindingMask)) | KUndef | Weak;
     ctx.symState[id] = st;
-    if (unlikely(st & Traced && (st & KindMask) == KUndef && kind != KUndef))
-      traceSymbol(ctx, id, kind == KDefined ? fileOf(ctx, id) : "<internal>", "reference to");
+    if ((st & KindMask) == KUndef && kind != KUndef)
+      traceSymbol(ctx, id, st, kind == KDefined ? ctx.symDef[id].file : 0, "reference to");
     // lld: isPreemptible, also for undefined symbols that are not weak
     if ((st & KindMask) != KDefined && !(st & VisMask) && ((st & KindMask) == KShared || ctx.dynamicUndefined) &&
         !(ctx.symFlags[id].load(relaxed) & Preempt))
@@ -1270,7 +1269,9 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
     }
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
     ctx.entryVA = kindOf(ctx, id) == KDefined ? ctx.symVA[id] & vaMask : 0;
-  else if (!ctx.arg.entryIsNumber)
+  else if (u64 v; toInteger(ctx.arg.entry, v))
+    ctx.entryVA = v;
+  else
     warn(ctx, "cannot find entry symbol " + ctx.arg.entry + "; not setting start address");
 }
 

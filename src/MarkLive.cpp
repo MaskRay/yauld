@@ -101,9 +101,8 @@ struct Binder {
   Ctx &ctx;
   PerThread<Vec<u32>> nonPrevailing, offs, hashes;
   struct Duplicate {
-    DiagKey key;
-    u32 id, sym; // of the file
     ObjFile *file;
+    u32 sym;
   };
   PerThread<Vec<Duplicate>> duplicates;
   void splitFile(ObjFile &f);
@@ -151,8 +150,7 @@ void Binder::bindFile(u32 pos) {
     if (!wins && d.file && (d.file & dsoBit || ctx.objs[d.file]->definesTls))
       checkTls(i);
     if (f.state[s].load(relaxed) & Discarded) {
-      if (unlikely(ctx.symState[id] & Traced))
-        traceSymbol(ctx, id, f.name(), "reference to");
+      traceSymbol(ctx, id, ctx.symState[id], f.id, "reference to");
       if (wins)
         (*nonPrevailing).push(id);
     } else if (wins) {
@@ -163,7 +161,7 @@ void Binder::bindFile(u32 pos) {
       }
     } else if (!(info & IWeak) && !(ctx.symState[id] & Weak) && kindOf(ctx, id) == KDefined &&
                !ctx.arg.allowMultipleDefinition)
-      (*duplicates).push({{pos, i}, id, first + i, &f});
+      (*duplicates).push({&f, first + i});
   }
 }
 
@@ -173,14 +171,14 @@ void bindSymbols(Ctx &ctx) {
   // The messages need the sections of all symbols.
   b.duplicates.each([&](Vec<Binder::Duplicate> &v) {
     for (auto &d : v)
-      diag(ctx, d.key, duplicateSymbol(ctx, d.id, *d.file, d.sym));
+      if (DiagKey key{d.file->pos, d.sym - d.file->firstGlobal}; isWanted(ctx, key))
+        diag(ctx, key, duplicateSymbol(ctx, *d.file, d.sym));
   });
   checkErrors(ctx);
   b.nonPrevailing.each([&](Vec<u32> &v) {
     for (u32 id : v) {
       ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KUndef;
-      if (ctx.symState[id] & Traced)
-        traceSymbol(ctx, id, fileOf(ctx, id), "reference to");
+      traceSymbol(ctx, id, ctx.symState[id], ctx.symDef[id].file, "reference to");
     }
   });
 }
@@ -492,8 +490,8 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
     const ElfSym &s = f.syms[sym];
     u32 sec = f.secOf(s);
     u8 st = f.state[sec].load(relaxed);
-    t.discarded = st & Discarded || (sec >= firstSec && !(st & Live) && f.secs[sec].flags & SPieces);
-    t.undef = s.shndx == SHN_UNDEF || t.discarded;
+    bool discarded = st & Discarded || (sec >= firstSec && !(st & Live) && f.secs[sec].flags & SPieces);
+    t.undef = s.shndx == SHN_UNDEF || discarded;
     t.absolute = sec < firstSec || t.undef;
     t.tls = s.type() == STT_TLS;
     return t;
@@ -546,6 +544,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       return "\n>>> defined in " + (t.id ? fileOf(ctx, t.id) : f.name()) + referencedBy(ctx, f, s, r.offset);
     };
     auto needPic = [&] {
+      if (!isWanted(ctx, key))
+        return;
       diag(ctx, key,
            "relocation " + ctx.arch->relocName(r.type) + " cannot be used against " + name() +
                "; recompile with -fPIC" + where());

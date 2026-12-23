@@ -18,7 +18,7 @@ enum OptId : u16 {
 enum OptKind : u8 { Flag, Joined, JoinedOrSeparate, Separate, SeparateOrEq };
 struct Option {
   OptId id;
-  u8 prefixes; // 1: "-", 2: "--"
+  u8 prefixes; // bits: 1 for "-", 2 for "--"
   const char *name;
   OptKind kind;
   const char *aliasValue, *help, *valueName;
@@ -137,6 +137,8 @@ static std::vector<OptArg> parse(const std::vector<string> &av, std::vector<stri
   auto match = [&](size_t i, const Option &o) {
     const string &a = av[i];
     for (size_t dashes : {2, 1}) {
+      if (a[dashes] != o.name[0])
+        continue;
       size_t n = dashes + strlen(o.name);
       if (!(o.prefixes & dashes) || a.compare(0, dashes, "--", dashes) || a.compare(dashes, n - dashes, o.name))
         continue;
@@ -197,7 +199,7 @@ static void printHelp(const char *program) {
   printf("\n%s: supported targets: elf\n", program);
 }
 
-static bool toInteger(const string &s, u64 &v, int base = 0) {
+bool toInteger(const string &s, u64 &v, int base) {
   char *end;
   errno = 0;
   v = strtoull(s.c_str(), &end, base);
@@ -260,44 +262,12 @@ static constexpr const char *unsupportedZOr[][2] = {
     {"undefs", "defs"},
     {"pac-plt", "nopac-plt"},
 };
-static constexpr string_view unsupportedZ[] = {"dynamic-undefined-weak",
-                                               "nodynamic-undefined-weak",
-                                               "force-bti",
-                                               "force-ibt",
-                                               "global",
-                                               "hazardplt",
-                                               "ifunc-noplt",
-                                               "initfirst",
-                                               "interpose",
-                                               "memtag-heap",
-                                               "memtag-stack",
-                                               "nobtcfi",
-                                               "nodefaultlib",
-                                               "nodelete",
-                                               "nodlopen",
-                                               "origin",
-                                               "retpolineplt",
-                                               "rodynamic",
-                                               "shstk",
-                                               "wxneeded",
-                                               "max-page-size",
-                                               "common-page-size",
-                                               "stack-size",
-                                               "start-stop-visibility",
-                                               "dead-reloc-in-nonalloc",
-                                               "zicfilp",
-                                               "zicfiss",
-                                               "gcs",
-                                               "memtag-mode",
-                                               "bti-report",
-                                               "cet-report",
-                                               "execute-only-report",
-                                               "gcs-report",
-                                               "gcs-report-dynamic",
-                                               "pauth-report",
-                                               "zicfilp-unlabeled-report",
-                                               "zicfilp-func-sig-report",
-                                               "zicfiss-report"};
+static constexpr string_view unsupportedZ =
+    " dynamic-undefined-weak nodynamic-undefined-weak force-bti force-ibt global hazardplt ifunc-noplt initfirst "
+    "interpose memtag-heap memtag-stack nobtcfi nodefaultlib nodelete nodlopen origin retpolineplt rodynamic "
+    "shstk wxneeded max-page-size common-page-size stack-size start-stop-visibility dead-reloc-in-nonalloc "
+    "zicfilp zicfiss gcs memtag-mode bti-report cet-report execute-only-report gcs-report gcs-report-dynamic "
+    "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Options without any effect on the links that are supported.
 static constexpr OptId noEffect[] = {
     OPT_ignored,  OPT_plugin,       OPT_merge_exidx_entries, OPT_no_merge_exidx_entries, OPT_mmap_output_file,
@@ -371,12 +341,13 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
 
   Config &c = ctx.arg;
   c.demangle = flag(OPT_demangle, OPT_no_demangle, true);
-  if (OptArg *a = last({OPT_dependency_file}))
-    c.dependencyFile = a->value;
   if (OptArg *a = last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
     c.interp = a->value;
-  if (OptArg *a = last({OPT_chroot}))
-    c.chroot = a->value;
+  for (auto [id, value] :
+       {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),
+        std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init), std::pair(OPT_sysroot, &c.sysroot)})
+    if (OptArg *a = last({id}))
+      *value = a->value;
   if (OptArg *a = last({OPT_o}); a && !a->value.empty())
     c.output = a->value;
   c.ehFrameHdr = flag(OPT_eh_frame_hdr, OPT_no_eh_frame_hdr, false);
@@ -391,38 +362,28 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.allowMultipleDefinition |= bool(lastZ({"muldefs"}));
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
     c.entry = a->value;
-  if (u64 v; toInteger(c.entry, v)) {
-    c.entryIsNumber = true;
-    ctx.entryVA = v;
-  }
-  if (OptArg *a = last({OPT_init}))
-    c.init = a->value;
-  if (OptArg *a = last({OPT_fini}))
-    c.fini = a->value;
-  if (OptArg *a = last({OPT_sysroot}))
-    c.sysroot = a->value;
   c.tagAll = last({OPT_tag_all_sections});
-  for (OptArg &a : opts)
-    if (a.id == OPT_rpath)
-      c.rpath += (c.rpath.empty() ? "" : ":") + a.value;
-    else if (a.id == OPT_library_path)
-      c.searchPaths.push_back(a.value.starts_with('=') ? joinPath(c.sysroot, a.value.substr(1)) : a.value);
-    else if (a.id == OPT_undefined)
-      c.undefined.push_back(a.value);
-    else if (a.id == OPT_undefined_glob)
-      c.undefinedGlobs.push_back(a.value);
-    else if (a.id == OPT_trace_symbol)
-      c.tracedSymbols.push_back(a.value);
+  for (OptArg *a : named)
+    if (a->id == OPT_rpath)
+      c.rpath += (c.rpath.empty() ? "" : ":") + a->value;
+    else if (a->id == OPT_library_path)
+      c.searchPaths.push_back(a->value.starts_with('=') ? joinPath(c.sysroot, a->value.substr(1)) : a->value);
+    else if (a->id == OPT_undefined)
+      c.undefined.push_back(a->value);
+    else if (a->id == OPT_undefined_glob)
+      c.undefinedGlobs.push_back(a->value);
+    else if (a->id == OPT_trace_symbol)
+      c.tracedSymbols.push_back(a->value);
   last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol});
   for (auto *names : {&c.undefined, &c.tracedSymbols})
     for (const string &s : *names)
       if (s.find('@') != string::npos)
         unsupported(ctx, "the versioned symbol " + s + " in an option");
-  for (OptArg &a : opts)
-    if (a.id == OPT_plugin_opt_eq) {
-      a.handled = true;
-      if (!a.value.ends_with("lto-wrapper") && !a.value.ends_with("lto-wrapper.exe"))
-        error(ctx, a.spelling + ": unknown plugin option '" + a.value + "'");
+  for (OptArg *a : named)
+    if (a->id == OPT_plugin_opt_eq) {
+      a->handled = true;
+      if (!a->value.ends_with("lto-wrapper") && !a->value.ends_with("lto-wrapper.exe"))
+        error(ctx, a->spelling + ": unknown plugin option '" + a->value + "'");
     }
   if (OptArg *a = last({OPT_threads})) {
     u64 n = 0;
@@ -457,19 +418,18 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   for (auto [id, value] : defaultValues)
     if (OptArg *a = last({id}))
       a->handled = a->value == value;
-  for (OptArg &a : opts) {
-    if (a.id != OPT_z || a.handled)
+  for (OptArg *a : named) {
+    if (a->id != OPT_z || a->handled)
       continue;
-    string key = a.value.substr(0, a.value.find('='));
-    a.handled =
-        std::none_of(std::begin(unsupportedZOr), std::end(unsupportedZOr), [&](auto &z) { return z[0] == a.value; }) &&
-        std::find(std::begin(unsupportedZ), std::end(unsupportedZ), key) == std::end(unsupportedZ);
-    if (a.handled)
-      warn(ctx, "unknown -z value '" + a.value + "'");
+    string key = a->value.substr(0, a->value.find('='));
+    a->handled =
+        std::none_of(std::begin(unsupportedZOr), std::end(unsupportedZOr), [&](auto &z) { return z[0] == a->value; }) &&
+        unsupportedZ.find(" " + key + " ") == string_view::npos;
+    if (a->handled)
+      warn(ctx, "unknown -z value '" + a->value + "'");
   }
 
-  bool hasInput = std::any_of(opts.begin(), opts.end(), [](const OptArg &a) { return a.id == OPT_input; });
-  if (help || version || (v && !hasInput)) {
+  if (help || version || (v && named.size() == opts.size())) {
     checkErrors(ctx);
     _exit(0);
   }
