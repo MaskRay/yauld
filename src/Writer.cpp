@@ -500,22 +500,15 @@ static void writeHeaders(Ctx &ctx) {
   Phdr *lastLoad = nullptr;
   int headerLoad = -1;
   for (const OutPhdr &q : ctx.phdrs)
-    if (q.type == PT_LOAD && q.first == -1)
+    if (q.type == PT_LOAD && (q.first == -1 || q.first == -2))
       headerLoad = &q - ctx.phdrs.data();
   for (const OutPhdr &q : ctx.phdrs) {
     Phdr d{q.type, q.flags, 0, 0, 0, 0, 0, q.align};
-    if (q.first == -2) {
-      d.offset = sizeof(Ehdr);
-      d.vaddr = ctx.imageBase + sizeof(Ehdr);
-      d.filesz = d.memsz = ctx.headerSize - sizeof(Ehdr);
-    } else if (q.first != -3) {
-      if (q.first >= 0) {
-        d.offset = ctx.outs[q.first].off;
-        d.vaddr = ctx.outs[q.first].addr;
-      } else
-        d.vaddr = ctx.imageBase;
+    if (q.first != -3) {
+      d.offset = q.first >= 0 ? ctx.outs[q.first].off : q.first == -1 ? 0 : sizeof(Ehdr);
+      d.vaddr = q.first >= 0 ? ctx.outs[q.first].addr : ctx.imageBase + d.offset;
       if (q.last < 0) {
-        d.filesz = d.memsz = ctx.headerSize;
+        d.filesz = d.memsz = (q.last == -1 ? sizeof(Ehdr) : ctx.headerSize) - d.offset;
       } else {
         const OutSec &l = ctx.outs[q.last];
         d.filesz = l.off - d.offset + (l.type == SHT_NOBITS ? 0 : l.size);
@@ -525,7 +518,7 @@ static void writeHeaders(Ctx &ctx) {
     if (q.type == PT_GNU_STACK)
       d.memsz = ctx.arg.stackSize;
     const int load = q.type == PT_LOAD ? &q - ctx.phdrs.data() : q.first >= 0 ? ctx.outs[q.first].load : headerLoad;
-    d.paddr = d.vaddr + (load < 0 || q.first == -3 ? 0 : ctx.phdrs[load].lmaOffset);
+    d.paddr = q.lma.value_or(d.vaddr + (load < 0 || q.first == -3 ? 0 : ctx.phdrs[load].lmaOffset));
     if (q.type == PT_LOAD)
       lastLoad = p;
     *p++ = d;

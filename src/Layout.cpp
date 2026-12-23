@@ -1212,26 +1212,26 @@ bool yauld::precedes(const OutSec &a, const OutSec &b) {
   return a.rank != b.rank ? a.rank < b.rank : a.startVA && *a.startVA < *b.startVA;
 }
 
-static u32 phdrFlags(const OutSec &o) {
+u32 yauld::phdrFlags(const OutSec &o) {
   return PF_R | (o.flags & SHF_WRITE ? PF_W : 0) | (o.flags & SHF_EXECINSTR ? PF_X : 0);
+}
+
+void yauld::extend(Ctx &ctx, OutPhdr &p, int out) {
+  if (p.first == -3)
+    p.first = out;
+  p.last = out;
+  p.align = std::max<u64>(p.align, ctx.outs[out].align);
 }
 
 static void createPhdrs(Ctx &ctx) {
   const Config &c = ctx.arg;
   const int n = ctx.outs.size();
-  auto extend = [&](OutPhdr &p, int i) {
-    if (p.first == -3)
-      p.first = i;
-    p.last = i;
-    if (p.type != PT_GNU_RELRO)
-      p.align = std::max<u64>(p.align, ctx.outs[i].align);
-  };
   auto add = [&](u32 type, u32 flags, int first = -3) -> OutPhdr & {
     return ctx.phdrs.emplace_back(OutPhdr{type, flags, type == PT_LOAD ? ctx.maxPageSize : 1, first, first});
   };
   auto single = [&](u32 type, int i) {
     if (i >= 0)
-      extend(add(type, phdrFlags(ctx.outs[i])), i);
+      extend(ctx, add(type, phdrFlags(ctx.outs[i])), i);
   };
   auto needsLoad = [](const OutSec &o) { return o.flags & SHF_ALLOC && !(o.flags & SHF_TLS && o.type == SHT_NOBITS); };
 
@@ -1244,7 +1244,7 @@ static void createPhdrs(Ctx &ctx) {
       --interp;
     single(PT_INTERP, interp);
     load = ctx.phdrs.size();
-    add(PT_LOAD, flags, -1);
+    add(PT_LOAD, flags, -1).last = -2;
   }
 
   std::vector<OutPhdr> relros; // one for each run of RELRO sections
@@ -1255,8 +1255,8 @@ static void createPhdrs(Ctx &ctx) {
       continue;
     if (isRelro(ctx, ctx.outs[i])) {
       if (!inRelro)
-        relros.push_back({PT_GNU_RELRO, PF_R, 1, -3, -3});
-      extend(relros.back(), i);
+        relros.push_back({PT_GNU_RELRO, PF_R, 1, i, i});
+      relros.back().last = i;
       inRelro = true;
     } else
       followsRelro[i] = std::exchange(inRelro, false);
@@ -1269,22 +1269,26 @@ static void createPhdrs(Ctx &ctx) {
     u32 f = c.omagic ? PF_R | PF_W | PF_X : phdrFlags(o), incompatible = f ^ flags;
     if (!c.roSegment && !(f & PF_W))
       incompatible &= ~PF_X;
-    int last = load < 0 ? -1 : ctx.phdrs[load].last;
-    // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
-    if (load < 0 || incompatible || followsRelro[i] || (last >= 0 && o.desc && o.desc->lma) ||
-        (last >= 0 && !o.desc && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS)) {
+    const int first = load < 0 ? -1 : ctx.phdrs[load].first, last = load < 0 ? -1 : ctx.phdrs[load].last;
+    bool isSeparate;
+    if (const OutputDesc *d = o.desc, *p = d && first >= 0 ? ctx.outs[first].desc : nullptr; d)
+      isSeparate = d->region != (p ? p->region : nullptr) ||
+                   (last >= 0 && (d->lma || d->lmaRegion != (p ? p->lmaRegion : nullptr)));
+    else // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
+      isSeparate = last >= 0 && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS;
+    if (load < 0 || incompatible || followsRelro[i] || isSeparate) {
       load = ctx.phdrs.size();
       add(PT_LOAD, flags = f);
     }
     ctx.phdrs[load].flags |= f;
-    extend(ctx.phdrs[load], i);
+    extend(ctx, ctx.phdrs[load], i);
     o.load = load;
   }
 
   OutPhdr tls{PT_TLS, PF_R, 1, -3, -3};
   for (int i = 0; i < n; ++i)
     if (ctx.outs[i].flags & SHF_TLS)
-      extend(tls, i);
+      extend(ctx, tls, i);
   if (tls.first != -3)
     ctx.phdrs.push_back(tls);
   single(PT_DYNAMIC, ctx.syn[SynDynamic].out);
@@ -1304,7 +1308,7 @@ static void createPhdrs(Ctx &ctx) {
       note = ctx.phdrs.size();
       add(PT_NOTE, PF_R);
     }
-    extend(ctx.phdrs[note], i);
+    extend(ctx, ctx.phdrs[note], i);
   }
 }
 
@@ -1492,7 +1496,7 @@ static void assignFileOffsets(Ctx &ctx) {
       off = alignTo(off, o.align);
     else if (o.size == 0 && o.load == nobitsLoad)
       ;
-    else if (l->first == -1)
+    else if (l->first < 0)
       off = o.addr - ctx.imageBase;
     else
       off = ctx.outs[l->first].off + o.addr - ctx.outs[l->first].addr;
@@ -1967,13 +1971,19 @@ static void assignValues(Ctx &ctx) {
     va = slowVA | (i.isCanonical ? pltEntryVA(ctx, i.plt) : i.resolver);
   }
   for (OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_TLS) {
+    if (p.type == PT_TLS && p.first >= 0) {
       const OutSec &a = ctx.outs[p.first], &b = ctx.outs[p.last];
       u64 size = b.addr + b.size - a.addr;
       ctx.tlsBase = a.addr;
       ctx.threadPointer = ctx.arch->threadPointer(a.addr, size, p.align);
       break;
     }
+  // PHDRS may lack PT_TLS, which is an error where a symbol is written. Go on with zeros.
+  if (!ctx.threadPointer && std::any_of(ctx.outs.begin(), ctx.outs.end(), [](auto &o) { return o.flags & SHF_TLS; }))
+    for (ObjFile *f : ctx.liveObjs)
+      for (u32 i = 1; i < f->numSyms; ++i)
+        if (f->syms[i].type() == STT_TLS)
+          (i < f->firstGlobal ? f->localVA[i] : ctx.symVA[f->symId[i - f->firstGlobal]]) = 0;
   for (const LinkerSym &s : ctx.linkerSyms) {
     u64 va = offsetOf(ctx, s);
     if (s.kind == LinkerSym::TlsBase)
@@ -2049,7 +2059,9 @@ static void createSyntheticSections(Ctx &ctx) {
   constexpr u16 A = SAlloc, AW = SAlloc | SWrite, AX = SAlloc | SExec;
   const Config &c = ctx.arg;
   const bool dyn = ctx.hasDynsym;
-  create(!c.shared && !c.interp.empty(), SynInterp, SHT_PROGBITS, A, 0, 0);
+  const bool interpHasPhdr = script.phdrs.empty() || std::any_of(script.phdrs.begin(), script.phdrs.end(),
+                                                                 [](auto &p) { return p.type == PT_INTERP; });
+  create(!c.shared && !c.interp.empty() && interpHasPhdr, SynInterp, SHT_PROGBITS, A, 0, 0);
   create(true, SynBss, SHT_NOBITS, AW, 0, 0);
   create(true, SynBssRelRo, SHT_NOBITS, AW, 0, 0);
   create(c.buildId.has_value(), SynBuildId, SHT_NOTE, A, 2, 0);
@@ -2241,7 +2253,7 @@ void yauld::layoutOutput(Ctx &ctx) {
     o->flags |= SHF_INFO_LINK;
   }
 
-  createPhdrs(ctx);
+  ctx.script->phdrs.empty() ? createPhdrs(ctx) : createDescribedPhdrs(ctx);
   ctx.headerSize = sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr);
   if (ctx.hasDynsym) {
     computeDynamic(ctx);
@@ -2259,6 +2271,8 @@ void yauld::layoutOutput(Ctx &ctx) {
     compressSections(ctx);
   assignFileOffsets(ctx);
   writeMapAndCref(ctx);
+  if (ctx.arg.printMemoryUsage)
+    printMemoryUsage(ctx);
   if (ctx.arg.checkSections)
     checkSections(ctx);
   checkErrors(ctx);

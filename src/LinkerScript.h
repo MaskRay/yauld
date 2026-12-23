@@ -63,6 +63,25 @@ struct InputDesc {
   u32 first = 0, num = 0;       // elements of Ctx::classRuns
 };
 
+// name (attributes) : ORIGIN = origin, LENGTH = length
+struct MemoryRegion {
+  string_view name;
+  Expr origin, length;
+  struct Attributes {
+    u64 set = 0, clear = 0; // SHF_*
+    bool matchesAny(u64 flags) const { return flags & set || ~flags & clear; }
+  } allowed, forbidden;
+  u64 pos = 0; // the end of what is in it so far
+};
+// name PT_LOAD FILEHDR PHDRS AT(lma) FLAGS(flags);
+struct PhdrDesc {
+  string_view name;
+  u32 type;
+  bool hasFileHeader = false, hasPhdrs = false;
+  std::optional<u32> flags;
+  Expr lma;
+};
+
 // .text : { *(.text) }, or what holds input sections that no description matches
 struct OutputDesc {
   string_view name, loc;
@@ -73,7 +92,10 @@ struct OutputDesc {
   enum { Always, IfReadOnly, IfWritable } when = Always; // ONLY_IF_RO, ONLY_IF_RW
   std::optional<std::array<u8, 4>> filler;
   bool mayBeRelro = false; // between DATA_SEGMENT_ALIGN and DATA_SEGMENT_RELRO_END
-  bool usesSymbols = false, inOverlay = false;
+  bool usesSymbols = false, inOverlay = false, startsOverlay = false;
+  string_view regionName, lmaRegionName; // > and AT>
+  MemoryRegion *region = nullptr, *lmaRegion = nullptr;
+  std::vector<string_view> phdrs; // names. Without any, those of the previous one with SHF_ALLOC count
   std::vector<std::variant<Assignment *, InputDesc *, DataCommand *>> commands;
   bool isOrphan = true;   // no command that is in effect describes it
   bool hasInputs = false; // as in lld, also if the linker does not need them
@@ -88,6 +110,8 @@ struct LinkerScript {
   std::vector<Command> commands;
   bool hasSections = false; // SECTIONS
   bool keeps = false;       // has KEEP, which matters
+  std::vector<PhdrDesc> phdrs;
+  std::vector<std::pair<string_view, MemoryRegion *>> regions; // by name, of which REGION_ALIAS adds more
   bool seenDataAlign = false, seenRelroEnd = false;
   std::unordered_set<int> describedClasses, usedClasses; // of OutputDesc::cls; used: in an expression, by a symbol
   std::vector<std::pair<InputDesc *, const SectionPattern *>> patterns;    // all, in the order in which they are tried
@@ -108,7 +132,8 @@ struct LinkerScript {
 
 void readLinkerScript(Ctx &ctx, const Arg &a);
 void readDefsym(Ctx &ctx, string_view text);
-void collectPatterns(Ctx &ctx); // after the last script
+void collectPatterns(Ctx &ctx);                       // after the last script
+MemoryRegion *findRegion(Ctx &ctx, string_view name); // or null
 u64 alignmentOf(Ctx &ctx, const Expr &e, string_view loc);
 
 u64 valueOf(Ctx &ctx, const ExprValue &v);
@@ -132,5 +157,8 @@ void commitSections(Ctx &ctx);                // sets the attributes of Ctx::out
 void addSection(Ctx &ctx, ObjFile &f, u32 i); // for a copy relocation
 void orderOutputs(Ctx &ctx);
 std::pair<int, u32> assignScriptAddresses(Ctx &ctx); // see assignAddresses()
+void createDescribedPhdrs(Ctx &ctx);                 // by PHDRS
 void allocateHeaders(Ctx &ctx);
+void checkRegions(Ctx &ctx);
+void printMemoryUsage(Ctx &ctx);
 } // namespace yauld

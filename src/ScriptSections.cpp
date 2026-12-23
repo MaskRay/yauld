@@ -4,6 +4,7 @@
 #include "LinkerScript.h"
 #include <algorithm>
 #include <bit>
+#include <utility>
 
 using namespace yauld;
 
@@ -28,6 +29,8 @@ static bool matchesFlags(const InputDesc &in, u64 flags) {
 
 void yauld::collectPatterns(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
+  if ((!script.phdrs.empty() || !script.regions.empty()) && !script.hasSections && !ctx.e.count)
+    unsupported(ctx, "PHDRS or MEMORY without SECTIONS");
   for (Command c : script.commands)
     if (auto *o = getAs<OutputDesc>(c))
       for (auto &command : o->commands)
@@ -457,10 +460,19 @@ private:
 };
 } // namespace
 
+// lld: maybePropagatePhdrs
+static void inheritPhdrs(const OutSec &o, std::vector<string_view> &phdrs) {
+  if (!o.desc->phdrs.empty())
+    phdrs = o.desc->phdrs;
+  else if (o.flags & SHF_ALLOC)
+    o.desc->phdrs = phdrs;
+}
+
 // lld: adjustOutputSections. Output sections without input sections get flags that have little effect on others, or are
 // removed.
 void Orderer::adjust() {
   u64 flags = SHF_ALLOC;
+  std::vector<string_view> phdrs;
   bool seenRelro = false;
   std::erase_if(commands, [&](const Command &c) {
     if (!descOf(c))
@@ -477,6 +489,8 @@ void Orderer::adjust() {
       o.flags = flags & ((desc.nonAlloc ? 0 : SHF_ALLOC) | SHF_WRITE);
       o.rank = rankOf(ctx, o);
     }
+    if (!desc.isOrphan) // The others inherit when they have their place.
+      inheritPhdrs(o, phdrs);
     removable |= synSec(ctx, SynRelroPadding).type && synSec(ctx, SynRelroPadding).osec == desc.cls && !seenRelro;
     if (removable)
       ctx.outOfClass[desc.cls] = -1;
@@ -509,7 +523,8 @@ Orderer::Pos Orderer::findPlace(Pos begin, Pos end) {
     }
   if (pos == end)
     return end;
-  if (outOf(*pos).rank <= o.rank) {
+  // The latter could change the flags of a segment of PHDRS. With MEMORY, the region is to be that of the most similar.
+  if (outOf(*pos).rank <= o.rank || !script.phdrs.empty() || !script.regions.empty()) {
     for (Pos p = ++pos; p != end; ++p) {
       if (!hasInputs(*p))
         continue;
@@ -554,6 +569,50 @@ static void reportOrphans(Ctx &ctx) {
       ctx.arg.orphanHandling == Config::RejectOrphans ? error(ctx, message) : warn(ctx, message);
 }
 
+// lld: findMemoryRegion. `last`: of the previous output section, unless its flags determined it
+static MemoryRegion *regionOf(Ctx &ctx, const OutSec &o, MemoryRegion *&last) {
+  const OutputDesc &desc = *o.desc;
+  MemoryRegion *previous = std::exchange(last, nullptr);
+  if (!(o.flags & SHF_ALLOC)) {
+    if (!desc.regionName.empty() && (desc.hasInputs || std::any_of(desc.commands.begin(), desc.commands.end(),
+                                                                   [](auto &c) { return getAs<DataCommand>(c); })))
+      warn(ctx, "ignoring memory region assignment for non-allocatable section '" + str(o.name) + "'");
+    return nullptr;
+  }
+  if (!desc.regionName.empty()) {
+    last = findRegion(ctx, desc.regionName);
+    if (!last)
+      error(ctx, "memory region '" + str(desc.regionName) + "' not declared");
+    return last;
+  }
+  if (ctx.script->regions.empty())
+    return nullptr;
+  if (desc.isOrphan && previous)
+    return last = previous;
+  for (auto &[_, r] : ctx.script->regions)
+    if (!r->forbidden.matchesAny(o.flags) && r->allowed.matchesAny(o.flags))
+      return r;
+  error(ctx, "no memory region specified for section '" + str(o.name) + "'");
+  return nullptr;
+}
+
+// lld: adjustSectionsAfterSorting
+static void assignRegionsAndPhdrs(Ctx &ctx) {
+  const LinkerScript &script = *ctx.script;
+  MemoryRegion *last = nullptr;
+  std::vector<string_view> phdrs;
+  for (const PhdrDesc &p : script.phdrs)
+    if (p.type == PT_LOAD && phdrs.empty())
+      phdrs.push_back(p.name);
+  for (OutSec &o : ctx.outs) {
+    OutputDesc &desc = *o.desc;
+    if (!desc.lmaRegionName.empty() && !(desc.lmaRegion = findRegion(ctx, desc.lmaRegionName)))
+      error(ctx, "memory region '" + str(desc.lmaRegionName) + "' not declared");
+    desc.region = regionOf(ctx, o, last);
+    inheritPhdrs(o, phdrs);
+  }
+}
+
 void yauld::orderOutputs(Ctx &ctx) {
   for (OutSec &o : ctx.outs)
     forEachInput(*o.desc, [&](InputDesc &in) { eraseUnplaced(ctx, in); });
@@ -577,6 +636,39 @@ void yauld::orderOutputs(Ctx &ctx) {
     });
   });
   ctx.outs = std::move(outs);
+  assignRegionsAndPhdrs(ctx);
+}
+
+void yauld::createDescribedPhdrs(Ctx &ctx) {
+  const std::vector<PhdrDesc> &descs = ctx.script->phdrs;
+  for (const PhdrDesc &d : descs) {
+    OutPhdr &p = ctx.phdrs.emplace_back(OutPhdr{d.type, d.flags.value_or(PF_R), 0, -3, -3});
+    if (d.hasFileHeader)
+      p.first = p.last = -1, p.align = 1;
+    if (d.hasPhdrs)
+      p.first = std::max(p.first, -2), p.last = -2, p.align = 8;
+    if (d.type == PT_LOAD)
+      p.align = ctx.maxPageSize;
+    if (d.lma)
+      p.lma = valueOf(ctx, d.lma());
+  }
+  for (int i = 0; i < int(ctx.outs.size()); ++i) {
+    OutSec &o = ctx.outs[i];
+    for (string_view name : o.desc->phdrs) {
+      auto d = std::find_if(descs.begin(), descs.end(), [&](const PhdrDesc &d) { return d.name == name; });
+      if (d == descs.end()) {
+        if (name != "NONE")
+          error(ctx, str(o.desc->loc) + ": program header '" + str(name) + "' is not listed in PHDRS");
+        continue;
+      }
+      const int index = d - descs.begin();
+      extend(ctx, ctx.phdrs[index], i);
+      if (!d->flags)
+        ctx.phdrs[index].flags |= phdrFlags(o);
+      if (d->type == PT_LOAD)
+        o.load = index;
+    }
+  }
 }
 
 // Addresses
@@ -588,8 +680,6 @@ static void setDot(Ctx &ctx, const Expr &e, string_view loc, OutSec *in) {
   if (in && v < script.dot)
     script.recordedErrors.push_back(str(loc) + ": unable to move location counter (" + hex(script.dot) +
                                     ") backward to " + hex(v) + " for section '" + str(in->name) + "'");
-  if (in)
-    in->size += v - script.dot;
   script.dot = v;
 }
 
@@ -605,43 +695,81 @@ static void assign(Ctx &ctx, Assignment &a, OutSec *in) {
 
 namespace {
 struct AddressState {
-  u64 tbss = 0, lmaOffset = 0;
+  u64 tbss = 0, lmaOffset = 0, overlaySize = 0;
+  MemoryRegion *region = nullptr, *lmaRegion = nullptr;
+  std::vector<bool> isStarted; // by index into phdrs
+  void advance(u64 size) {
+    if (region)
+      region->pos += size;
+    if (lmaRegion && lmaRegion != region)
+      lmaRegion->pos += size;
+  }
 };
 } // namespace
 
 // lld: LinkerScript::assignOffsets. Returns whether the address changed.
-static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o, bool startsLoad) {
+static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o) {
   LinkerScript &script = *ctx.script;
   OutputDesc &desc = *o.desc;
   u64 &dot = script.dot;
   const u64 saved = dot;
   const bool isTbss = o.flags & SHF_TLS && o.type == SHT_NOBITS, hasAddress = o.startVA || desc.addr;
+  const bool sameRegion = desc.region == state.region, hadLmaRegion = state.lmaRegion;
+  MemoryRegion *region = state.region = desc.region;
+  state.lmaRegion = desc.lmaRegion;
   if (!(o.flags & SHF_ALLOC))
     dot = 0;
   else if (isTbss && !hasAddress)
     dot = state.tbss ? state.tbss : dot;
-  else if (o.startVA)
-    dot = *o.startVA;
-  else if (desc.addr)
-    setDot(ctx, desc.addr, desc.loc, nullptr);
+  else {
+    if (o.startVA)
+      dot = *o.startVA;
+    else if (desc.addr)
+      setDot(ctx, desc.addr, desc.loc, nullptr);
+    else if (region)
+      dot = region->pos;
+    if (region)
+      region->pos = std::max(region->pos, dot);
+  }
   script.dotBase = o.cls;
-  if (!hasAddress)
+  if (!hasAddress) {
+    const u64 start = dot;
     dot = alignTo(dot, o.align);
+    state.advance(dot - start);
+  }
   const bool changed = o.addr != dot;
   o.addr = dot;
   if (desc.lma)
     state.lmaOffset = valueOf(ctx, desc.lma()) - dot;
-  if (startsLoad)
+  else if (MemoryRegion *r = desc.lmaRegion) {
+    r->pos = alignTo(r->pos, o.align);
+    state.lmaOffset = r->pos - dot;
+  } else if (!sameRegion || hadLmaRegion)
+    state.lmaOffset = 0;
+  if (o.load >= 0 && !state.isStarted[o.load]) {
+    state.isStarted[o.load] = true;
     ctx.phdrs[o.load].lmaOffset = state.lmaOffset;
+  }
 
   o.size = 0;
+  if (desc.startsOverlay)
+    state.overlaySize = 0;
+  auto addSize = [&](u64 size) {
+    o.size += size;
+    if (desc.inOverlay) {
+      size = o.size > state.overlaySize ? o.size - state.overlaySize : 0;
+      state.overlaySize += size;
+    }
+    state.advance(size);
+  };
   for (auto &c : desc.commands)
-    if (auto *a = getAs<Assignment>(c))
+    if (auto *a = getAs<Assignment>(c)) {
       assign(ctx, *a, &o);
-    else if (auto *d = getAs<DataCommand>(c)) {
+      addSize(a->size);
+    } else if (auto *d = getAs<DataCommand>(c)) {
       d->offset = dot - o.addr;
       dot += d->size;
-      o.size += d->size;
+      addSize(d->size);
     } else {
       const InputDesc &in = *std::get<InputDesc *>(c);
       for (RunRef *r = ctx.classRuns[o.cls].begin() + in.first, *end = r + in.num; r != end; ++r) {
@@ -651,11 +779,11 @@ static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o, bool startsLoa
         r->file->secOff[r->first] = dot - o.addr;
         dot += placedSize(ctx, *r->file, s);
         r->end = dot - o.addr;
-        o.size += dot - start;
+        addSize(dot - start);
       }
     }
   if (synOut(ctx, SynRelroPadding) == &o)
-    o.size += alignTo(dot, ctx.commonPageSize) - dot;
+    addSize(alignTo(dot, ctx.commonPageSize) - dot);
   if (isTbss)
     state.tbss = dot;
   if (!(o.flags & SHF_ALLOC) || isTbss)
@@ -671,16 +799,17 @@ std::pair<int, u32> yauld::assignScriptAddresses(Ctx &ctx) {
   script.dotBase = betweenSections;
   const SymbolValues old = linkerSymValues(ctx);
   AddressState state;
-  int changed = -1, i = 0, load = -1;
+  state.isStarted.resize(ctx.phdrs.size());
+  for (auto &[_, r] : script.regions)
+    r->pos = valueOf(ctx, r->origin());
+  int changed = -1, i = 0;
   for (Command c : script.commands) {
     if (auto *a = getAs<Assignment>(c)) {
       assign(ctx, *a, nullptr);
       continue;
     }
-    OutSec &o = ctx.outs[i];
-    if (placeOutput(ctx, state, o, o.load > load) && changed < 0)
+    if (placeOutput(ctx, state, ctx.outs[i]) && changed < 0)
       changed = i;
-    load = std::max(load, o.load);
     ++i;
   }
   placeSynthetics(ctx);
@@ -697,10 +826,16 @@ void yauld::allocateHeaders(Ctx &ctx) {
   auto first = std::find_if(ctx.phdrs.begin(), ctx.phdrs.end(), [](const OutPhdr &p) { return p.type == PT_LOAD; });
   if (first == ctx.phdrs.end())
     return;
-  if (!ctx.arg.omagic && !ctx.arg.nmagic && ctx.headerSize <= min % ctx.maxPageSize) {
+  const auto &descs = ctx.script->phdrs;
+  const bool isExplicit =
+      std::any_of(descs.begin(), descs.end(), [](const PhdrDesc &d) { return d.hasFileHeader || d.hasPhdrs; });
+  if (isExplicit ? ctx.headerSize <= min
+                 : !ctx.arg.omagic && !ctx.arg.nmagic && ctx.headerSize <= min % ctx.maxPageSize) {
     ctx.imageBase = (min - ctx.headerSize) & -ctx.maxPageSize;
     return;
   }
+  if (isExplicit)
+    error(ctx, "could not allocate headers");
   ctx.imageBase = 0;
   const int load = first - ctx.phdrs.begin();
   auto o = std::find_if(ctx.outs.begin(), ctx.outs.end(), [&](const OutSec &o) { return o.load == load; });
@@ -712,4 +847,40 @@ void yauld::allocateHeaders(Ctx &ctx) {
   std::erase_if(ctx.phdrs, [](const OutPhdr &p) { return p.type == PT_PHDR; });
   for (OutSec &o : ctx.outs)
     o.load = o.load < 0 ? -1 : index[o.load];
+}
+
+void yauld::checkRegions(Ctx &ctx) {
+  for (const OutSec &o : ctx.outs) {
+    auto check = [&](const MemoryRegion *r, u64 addr) {
+      const u64 end = r ? valueOf(ctx, r->origin()) + valueOf(ctx, r->length()) : 0;
+      if (r && addr + o.size > end)
+        error(ctx, "section '" + str(o.name) + "' will not fit in region '" + str(r->name) + "': overflowed by " +
+                       std::to_string(addr + o.size - end) + " bytes");
+    };
+    if (o.desc) {
+      check(o.desc->region, o.addr);
+      check(o.desc->lmaRegion, loadAddress(ctx, o));
+    }
+  }
+}
+
+void yauld::printMemoryUsage(Ctx &ctx) {
+  auto printSize = [](u64 size) {
+    static constexpr const char *units[] = {"B", "KB", "MB", "GB"};
+    int unit = 0;
+    for (; unit < 3 && size % 1024 == 0; ++unit)
+      size /= 1024;
+    printf(unit ? "%10llu %s" : " %10llu %s", (unsigned long long)size, units[unit]);
+  };
+  printf("Memory region         Used Size  Region Size  %%age Used\n");
+  for (auto &[_, r] : ctx.script->regions) {
+    const u64 used = r->pos - valueOf(ctx, r->origin()), length = valueOf(ctx, r->length());
+    printf("%16s: ", str(r->name).c_str());
+    printSize(used);
+    if (length) {
+      printSize(length);
+      printf("    %6.2f%%", used * 100.0 / length);
+    }
+    putchar('\n');
+  }
 }

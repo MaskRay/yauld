@@ -215,4 +215,12 @@ u32 yauld::assignSymbols(Ctx &ctx, u64 dot) {
 void yauld::checkScriptConditions(Ctx &ctx) {
   for (const string &message : ctx.script->recordedErrors)
     errorOrWarn(ctx, message);
+  checkRegions(ctx);
+}
+
+MemoryRegion *yauld::findRegion(Ctx &ctx, string_view name) {
+  for (auto &[key, region] : ctx.script->regions)
+    if (key == name)
+      return region;
+  return nullptr;
 }

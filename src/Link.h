@@ -356,8 +356,9 @@ struct OutSec {
 struct OutPhdr {
   u32 type, flags;
   u64 align;
-  int first, last;   // indices into outs; first -1: starts at the ELF header, -2: only the program headers, -3: empty
-  u64 lmaOffset = 0; // PT_LOAD: load address minus address
+  int first, last;        // indices into outs, or -1: the ELF header, -2: the program headers, -3: empty
+  u64 lmaOffset = 0;      // PT_LOAD: load address minus address
+  std::optional<u64> lma; // p_paddr if PHDRS has AT
 };
 
 // The sections of one file in one output section. Its size depends on where it starts only until the largest alignment
@@ -537,6 +538,7 @@ struct Config {
        relrGlibc = false, tagAll = false, time = false, demangle = true, allowMultipleDefinition = false,
        warnCommon = false, warnBackrefs = false;
   std::vector<GlobPattern> warnBackrefsExclude;
+  bool printMemoryUsage = false;
   string printArchiveStats, printGcSections, whyExtract;
   u32 numGroups = 0; // --start-group and GROUP
   Unresolved unresolved, unresolvedInShlib;

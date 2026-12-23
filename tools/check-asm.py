@@ -1281,6 +1281,140 @@ ASSERT(. > 1, "dot"); t = ALIGN(., 32);
         'p1 = 1; p5 = 1; late = 1; ASSERT(0, "first"); ASSERT(d < b, "not shown"); ASSERT(p1 == 2, "second");', "moving.t":
         "p1 = p5 + 1; p5 = p1 + 1; late = p1;", "bad-constant.t": "p1 = CONSTANT(FOO);", "bad-name.t": "p1 = @;",
         "bad-end.t": "p1 = 1; p5 = 1; late = 1; /* no end"}),
+    "phdrs-memory": ([START + """call f
+call ext@plt
+mov t@gottpoff(%rip), %rax
+.section .text.b,"ax",@progbits
+.p2align 5
+nop
+.data
+.quad _start
+.section .rodata,"a"
+.zero 20
+.section .tdata,"awT"
+.p2align 4
+t: .quad 1
+.section .tbss,"awT",@nobits
+.zero 24
+.section .note.a,"a",@note
+.p2align 2
+.long 4, 0, 1, 0x58
+.section .init_array,"aw",@init_array
+.quad _start
+.section orphan,"aw"
+.p2align 3
+.byte 1
+.section orphan_ro,"a"
+.byte 2
+.section nonalloc
+.long 5
+.bss
+.zero 50
+.weak ext
+""", ".globl f\nf: ret\n.data\n.byte 1\n.section .big,\"aw\"\n.zero 3000\n"], [
+        f"-T {t}.t 1.o 2.o {o}" for t in ("phdrs", "phdrs-few", "phdrs-lma", "phdrs-order", "regions", "attributes", "lma", "overlay", "both")
+        for o in ("", "-pie -Map=-", "-shared -z separate-code", "-N --print-memory-usage")] + [
+        f"-T {t}.t 1.o 2.o --print-memory-usage {o}" for t in ("regions", "lma", "both")
+        for o in ("-z norelro -z noseparate-code -n", "--no-rosegment", "-Ttext=0x3000 -Tdata=0x9000", "--section-start=orphan=0x5000",
+                  "-z max-page-size=65536 -z separate-loadable-segments")] + [
+        f"--threads=1 -T bad{n}.t 1.o 2.o" for n in range(1, 24)] + ["--print-memory-usage 1.o 2.o", "--threads=1 --noinhibit-exec -T bad1.t 1.o 2.o"],
+        {"phdrs.t": """PHDRS { headers PT_PHDR PHDRS; interp PT_INTERP; text PT_LOAD FILEHDR PHDRS; data PT_LOAD; dynamic PT_DYNAMIC; tls PT_TLS;
+  notes PT_NOTE; relro PT_GNU_RELRO FLAGS(4); stack PT_GNU_STACK FLAGS(6); custom 0x6abc FLAGS(0x100001); }
+SECTIONS {
+  . = 0x10000 + SIZEOF_HEADERS;
+  .interp : { *(.interp) } :text :interp
+  .note.a : { *(.note.a) } :text :notes
+  .text : { *(.text .text.*) } :text :custom
+  .none : { *(.none) } :data
+  . = ALIGN(0x1000) + (. & 0xfff);
+  .tdata : { *(.tdata) } :data :tls :relro
+  .tbss : { *(.tbss) }
+  .init_array : { *(.init_array) } :data :relro
+  .dynamic : { *(.dynamic) } :data :dynamic :relro
+  .data : { *(.data) } : data
+  .bss : { *(.bss) } :data
+}
+""", "phdrs-few.t": """SECTIONS { . = 0x10000; .text : { *(.text) } .data : { *(.data) } }
+PHDRS { all PT_LOAD; tls PT_TLS; empty PT_LOAD; }
+""", "phdrs-lma.t": """PHDRS { a 1 FILEHDR AT(0x700000); b PT_LOAD PHDRS AT(0x800000 + 1); c PT_LOAD FLAGS(6); tls PT_TLS; }
+SECTIONS {
+  . = 0x20000;
+  .text : AT(0x500000) { *(.text) } :b
+  .data : { *(.data) } :c
+  .tdata : AT(ADDR(.tdata) + 0x1000) { *(.tdata) } :c :tls
+  .tbss : { *(.tbss) } :tls
+  .bss : { *(.bss) } :c
+}
+""", "phdrs-order.t": """PHDRS { b PT_LOAD; a PT_LOAD; t PT_TLS; both PT_LOAD; }
+SECTIONS {
+  . = 0x30000;
+  .text : { *(.text) } :a
+  .rodata : { *(.rodata) } :NONE
+  .none : ALIGN(64) { *(.none) } :a
+  .data : { *(.data) } :b :both
+  .tls : { *(.tdata) } :b :t
+  .tbss : { *(.tbss) } :b :t
+  .big : { *(.big) }
+}
+""", "regions.t": """MEMORY { rom (rx) : ORIGIN = 0x1000, LENGTH = 16K ram (wx) : org = 0x20000, len = 1M small : o = 0x80000, l = 0x40 }
+REGION_ALIAS("ALIAS", rom) REGION_ALIAS(DATA, ram);
+SECTIONS {
+  start = ORIGIN(ALIAS);
+  .text : { *(.text) } > ALIAS
+  .text.b : { *(.text.b) } >rom
+  .far 0x2000 : { *(.none) . += 4; } >rom
+  .data : { *(.data) . = ALIGN(64); LONG(LENGTH(DATA)) } > DATA
+  .small : { *(.big) } > ram
+  .tbss : { *(.tbss) } > ram
+  .bss : { *(.bss) } > small
+  end = ORIGIN(ram) + LENGTH(ram);
+  .nonalloc 0 : { *(nonalloc) } > rom
+}
+""", "attributes.t": """MEMORY { x (x!w) : ORIGIN = 0x1000, LENGTH = 1M w (w!x) : ORIGIN = 0x200000, LENGTH = 1M r (R) : ORIGIN = 0x300000, LENGTH = 1M
+  INCLUDE more.t }
+SECTIONS { .text : { *(.text .text.*) } .rodata : { *(.rodata) } .data : { *(.data .big) } .note.a : { *(.note.a) } > more }
+""", "more.t": "more (!a) : ORIGIN = 0x400000 + 2 * 8, LENGTH = CONSTANT(MAXPAGESIZE)", "lma.t": """MEMORY { flash : ORIGIN = 0x8000, LENGTH = 1M ram : ORIGIN = 0x200000, LENGTH = 1M }
+SECTIONS {
+  .text : { *(.text .text.*) } > flash
+  .rodata : { *(.rodata) } > flash
+  .data : { d = .; *(.data) } > ram AT> flash
+  .init_array : { *(.init_array) } > ram AT> flash
+  .tdata : { *(.tdata) } > ram
+  .tbss : { *(.tbss) } > ram
+  .big : AT(0x30000) { *(.big) } > ram
+  .after : { *(orphan) } > ram
+  load = LOADADDR(.data);
+  .bss : { *(.bss) } > ram
+}
+""", "overlay.t": """MEMORY { a : ORIGIN = 0x1000, LENGTH = 1M b : ORIGIN = 0x200000, LENGTH = 1M }
+SECTIONS {
+  .text : { *(.text .text.*) } > a
+  OVERLAY : { .o1 { *(.data) } .o2 { *(.big) } .o3 { *(.rodata) } } > b
+  .bss : { *(.bss) } > b
+}
+""", "both.t": """MEMORY { a : ORIGIN = 0x10000, LENGTH = 1M b : ORIGIN = 0x200000, LENGTH = 1M }
+PHDRS { text PT_LOAD PHDRS FILEHDR; data PT_LOAD; dynamic PT_DYNAMIC FLAGS(4); tls PT_TLS; }
+SECTIONS {
+  .pad : { . += SIZEOF_HEADERS; } > a :text
+  .text : { *(.text .text.*) } > a
+  .dynamic : { *(.dynamic) } > a :text :dynamic
+  .tdata : { *(.tdata) } > b AT> a :data :tls
+  .tbss : { *(.tbss) } > b AT> a
+  .data : { *(.data) } > b AT> a :data
+  .bss : { *(.bss) } > b
+}
+""", **{f"bad{i + 1}.t": text for i, text in enumerate((
+            "MEMORY { a : ORIGIN = 0x1000, LENGTH = 8 b : ORIGIN = 0x2000, LENGTH = 1M } SECTIONS { .text : { *(.text) } > a .data : { *(.data) } > b AT> a }",
+            "SECTIONS { .text : { *(.text) } > nosuch }", "SECTIONS { .text : { *(.text) } AT> nosuch }",
+            "MEMORY { a (x) : ORIGIN = 0, LENGTH = 1M } SECTIONS { .data : { *(.data) } }",
+            "MEMORY { a (q) : ORIGIN = 0, LENGTH = 1M }", "MEMORY { a : ORIGIN = 0 LENGTH = 1M }", "MEMORY { a : START = 0, LENGTH = 1M }",
+            "MEMORY { a : ORIGIN = 0, SIZE = 1M }", "MEMORY { a : ORIGIN = 0, LENGTH = 1 a : ORIGIN = 0, LENGTH = 1 }",
+            "REGION_ALIAS(a, b)", "MEMORY { a : ORIGIN = 0, LENGTH = 1 } REGION_ALIAS(a, a)", "SECTIONS { a = ORIGIN(b); }",
+            "MEMORY { a : ORIGIN = 0, LENGTH = 1M } SECTIONS { .text : AT(0) { *(.text) } > a AT> a }",
+            "PHDRS { a PT_FOO; }", "PHDRS { a PT_LOAD FOO; }", "PHDRS { a PT_LOAD; } SECTIONS { .text : { *(.text) } :b }",
+            "PHDRS { a PT_LOAD FILEHDR PHDRS; } SECTIONS { . = 0x10; .text : { *(.text) } }", "PHDRS { a PT_LOAD", "MEMORY { a",
+            "PHDRS { a PT_LOAD; } SECTIONS { .tdata : { *(.tdata) } }", "SECTIONS { .text : { *(.text) } AT }", "SECTIONS { a = LENGTH(b); }",
+            "PHDRS { a PT_LOAD } SECTIONS { }"))}}),
     "sections": ([START + """.cfi_startproc
 call f
 call g

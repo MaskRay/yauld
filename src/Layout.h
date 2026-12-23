@@ -135,6 +135,8 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
 int priority(string_view name);
 u32 rankOf(Ctx &ctx, OutSec &o);
 bool precedes(const OutSec &a, const OutSec &b); // by rank
+u32 phdrFlags(const OutSec &o);                  // PF_*
+void extend(Ctx &ctx, OutPhdr &p, int out);      // by an output section
 void placeSynthetics(Ctx &ctx);                  // sets their addresses
 std::vector<Merge *> mergesInOrder(Ctx &ctx);    // with SECTIONS
 

@@ -482,6 +482,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.dependentLibraries = flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
   ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
   c.warnBackrefs = flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
+  c.printMemoryUsage = last({OPT_print_memory_usage});
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
     c.entry = a->value;

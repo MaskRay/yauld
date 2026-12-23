@@ -66,6 +66,12 @@ private:
   SortBy readSort();
   DataCommand *readData(string_view tok);
   void readPhdrNames();
+  void readPhdrs();
+  u32 readPhdrType();
+  void readMemory();
+  void readRegion(string_view name);
+  void readAttributes(MemoryRegion &r);
+  void readRegionAlias();
   Assignment *readProvide(bool provide, bool hidden);
   Assignment *readSymbolAssignment(string_view name);
   Expr readExpr();
@@ -214,8 +220,13 @@ void ScriptParser::readStatement(string_view tok) {
     expect("}");
   } else if (tok == "SECTIONS")
     readSections();
-  else if (tok == "MEMORY" || tok == "PHDRS" || tok == "REGION_ALIAS" || tok == "OVERWRITE_SECTIONS" ||
-           tok == "NOCROSSREFS" || tok == "NOCROSSREFS_TO")
+  else if (tok == "MEMORY")
+    readMemory();
+  else if (tok == "PHDRS")
+    readPhdrs();
+  else if (tok == "REGION_ALIAS")
+    readRegionAlias();
+  else if (tok == "OVERWRITE_SECTIONS" || tok == "NOCROSSREFS" || tok == "NOCROSSREFS_TO")
     unsupported(ctx, str(cur.path) + ": linker script command " + str(tok));
   else if (Assignment *a = readAssignment(tok))
     commands->push_back(a);
@@ -676,6 +687,13 @@ Expr ScriptParser::readPrimary() {
     expect(")");
     return combine(tok, a, b);
   }
+  if (tok == "ORIGIN" || tok == "LENGTH") {
+    string_view name = readParenName();
+    if (const MemoryRegion *r = findRegion(ctx, name))
+      return tok == "ORIGIN" ? r->origin : r->length;
+    setError("memory region not defined: " + str(name));
+    return [] { return 0; };
+  }
   if (tok == "SEGMENT_START") { // the default, whatever the options say
     expect("(");
     next();
@@ -758,7 +776,7 @@ void ScriptParser::readOverlay() {
     unsupported(ctx, str(cur.path) + ": linker script command NOCROSSREFS");
   Expr lma = consume("AT") ? readParenExpr() : Expr();
   expect("{");
-  std::vector<int> classes;
+  std::vector<OutputDesc *> outputs;
   while (!ctx.e.count && !consume("}")) {
     OutputDesc *o = addOutput(readName());
     o->inOverlay = true;
@@ -773,18 +791,20 @@ void ScriptParser::readOverlay() {
       const OutSec *o = outOf(ctx, cls);
       return o ? loadAddress(ctx, *o) + o->size : 0;
     };
-    if (classes.empty()) { // The others take its address, even if it is empty.
+    if (outputs.empty()) { // The others take its address, even if it is empty.
+      o->startsOverlay = true;
       script.usedClasses.insert(o->cls);
       addr = [cls = o->cls] { return ExprValue(cls, 0, ""); };
     }
-    classes.push_back(o->cls);
+    outputs.push_back(o);
   }
-  if (peek() == ">")
-    unsupported(ctx, str(cur.path) + ": linker script command MEMORY");
+  if (consume(">"))
+    for (string_view name = readName(); OutputDesc *o : outputs)
+      o->regionName = name;
   Expr end = [=, &ctx] {
     u64 max = 0;
-    for (int cls : classes)
-      if (const OutSec *o = outOf(ctx, cls))
+    for (const OutputDesc *desc : outputs)
+      if (const OutSec *o = outOf(ctx, desc->cls))
         max = std::max(max, o->size);
     return addr ? valueOf(ctx, addr()) + max : ctx.script->dot;
   };
@@ -862,8 +882,14 @@ void ScriptParser::readOutput(string_view name) {
   expect("{");
   for (string_view tok; until("}", tok);)
     readOutputStatement(tok);
-  if (peek() == ">" || peek() == "AT")
-    unsupported(ctx, str(cur.path) + ": linker script command MEMORY");
+  if (consume(">"))
+    o->regionName = readName();
+  if (consume("AT")) {
+    expect(">");
+    o->lmaRegionName = readName();
+    if (o->lma)
+      error(ctx, "section can't have both LMA and a load region");
+  }
   readPhdrNames();
   if (peek().starts_with("=")) {
     state = Expression;
@@ -876,8 +902,131 @@ void ScriptParser::readOutput(string_view name) {
 }
 
 void ScriptParser::readPhdrNames() {
-  if (peek().starts_with(":"))
-    unsupported(ctx, str(cur.path) + ": linker script command PHDRS");
+  while (!ctx.e.count && peek().starts_with(":")) {
+    string_view tok = next();
+    output->phdrs.push_back(tok.size() == 1 ? readName() : tok.substr(1));
+  }
+}
+
+// PHDRS
+
+void ScriptParser::readPhdrs() {
+  expect("{");
+  for (string_view tok; until("}", tok);) {
+    PhdrDesc p{tok, readPhdrType()};
+    while (!ctx.e.count && !consume(";")) {
+      if (consume("FILEHDR"))
+        p.hasFileHeader = true;
+      else if (consume("PHDRS"))
+        p.hasPhdrs = true;
+      else if (consume("AT"))
+        p.lma = readParenExpr();
+      else if (consume("FLAGS"))
+        p.flags = valueOf(ctx, readParenExpr()());
+      else
+        setError("unexpected header attribute: " + str(next()));
+    }
+    script.phdrs.push_back(p);
+  }
+}
+
+u32 ScriptParser::readPhdrType() {
+  static constexpr std::pair<string_view, u32> types[] = {{"PT_NULL", PT_NULL},
+                                                          {"PT_LOAD", PT_LOAD},
+                                                          {"PT_DYNAMIC", PT_DYNAMIC},
+                                                          {"PT_INTERP", PT_INTERP},
+                                                          {"PT_NOTE", PT_NOTE},
+                                                          {"PT_SHLIB", PT_SHLIB},
+                                                          {"PT_PHDR", PT_PHDR},
+                                                          {"PT_TLS", PT_TLS},
+                                                          {"PT_GNU_EH_FRAME", PT_GNU_EH_FRAME},
+                                                          {"PT_GNU_STACK", PT_GNU_STACK},
+                                                          {"PT_GNU_RELRO", PT_GNU_RELRO},
+                                                          {"PT_OPENBSD_MUTABLE", 0x65a3dbe5},
+                                                          {"PT_OPENBSD_RANDOMIZE", 0x65a3dbe6},
+                                                          {"PT_OPENBSD_WXNEEDED", 0x65a3dbe7},
+                                                          {"PT_OPENBSD_SYSCALLS", 0x65a3dbe9},
+                                                          {"PT_OPENBSD_BOOTDATA", 0x65a41be6}};
+  string_view tok = next();
+  if (std::optional<u64> v = parseInt(tok))
+    return *v;
+  for (auto [name, type] : types)
+    if (tok == name)
+      return type;
+  setError("invalid program header type: " + str(tok));
+  return PT_NULL;
+}
+
+// MEMORY
+
+void ScriptParser::readMemory() {
+  expect("{");
+  for (string_view tok; until("}", tok);)
+    readRegion(tok);
+}
+
+void ScriptParser::readRegion(string_view name) {
+  if (name == "INCLUDE")
+    return readInclude(&ScriptParser::readRegion);
+  auto *r = new MemoryRegion{.name = name};
+  if (consume("(")) {
+    readAttributes(*r);
+    expect(")");
+  }
+  auto readValue = [&](const char *a, const char *b, const char *c) -> Expr {
+    if (!consume(a) && !consume(b) && !consume(c)) {
+      setError("expected one of: " + str(a) + ", " + b + ", or " + c);
+      return [] { return 0; };
+    }
+    expect("=");
+    return readExpr();
+  };
+  expect(":");
+  r->origin = readValue("ORIGIN", "org", "o");
+  expect(",");
+  r->length = readValue("LENGTH", "len", "l");
+  if (findRegion(ctx, name))
+    setError("region '" + str(name) + "' already defined");
+  script.regions.push_back({name, r});
+}
+
+// (rwx!a): the flags of the sections that may be in the region without its name
+void ScriptParser::readAttributes(MemoryRegion &r) {
+  auto *to = &r.allowed;
+  for (char c : next())
+    switch (tolower(c)) {
+    case '!':
+      to = to == &r.allowed ? &r.forbidden : &r.allowed;
+      break;
+    case 'w':
+      to->set |= SHF_WRITE;
+      break;
+    case 'x':
+      to->set |= SHF_EXECINSTR;
+      break;
+    case 'a':
+      to->set |= SHF_ALLOC;
+      break;
+    case 'r':
+      to->clear |= SHF_WRITE;
+      break;
+    default:
+      setError("invalid memory region attribute");
+    }
+}
+
+void ScriptParser::readRegionAlias() {
+  expect("(");
+  string_view alias = readName();
+  expect(",");
+  string_view name = readName();
+  expect(")");
+  if (findRegion(ctx, alias))
+    setError("redefinition of memory region '" + str(alias) + "'");
+  MemoryRegion *r = findRegion(ctx, name);
+  if (!r)
+    setError("memory region '" + str(name) + "' is not defined");
+  script.regions.push_back({alias, r});
 }
 
 void ScriptParser::readOutputStatement(string_view tok) {
