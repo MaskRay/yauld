@@ -98,7 +98,6 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
   f.pos = ctx.liveObjs.n;
   ctx.liveObjs.push(&f);
   u32 n = f.numSyms - f.firstGlobal;
-  ctx.symVector.reserve(ctx.symVector.n + n);
   for (u32 i = 0; i < n; ++i) {
     if (i + 8 < n)
       prefetch(&ctx.symState[f.symId[i + 8]]);
@@ -448,6 +447,7 @@ void redirectSymbols(Ctx &ctx) {
 }
 
 void resolveSymbols(Ctx &ctx) {
+  ctx.symVector = {allocBound<u32>(ctx.symBound), 0, ctx.symBound};
   for (const string &s : ctx.arg.tracedSymbols)
     ctx.symState[insertSymbol(ctx, s)] |= Traced;
   for (const string &s : ctx.arg.undefined) {

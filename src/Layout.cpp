@@ -549,7 +549,8 @@ static void countSymbols(Ctx &ctx) {
   for (auto &v : needs)
     for (u32 id : v) {
       u16 fl = ctx.symFlags[id].load(relaxed);
-      if (kindOf(ctx, id) == KDefined && !(fl & Preempt) && !isOfDso(ctx, id) && typeOf(ctx, id) == STT_GNU_IFUNC) {
+      if (!(fl & (Plain | Preempt)) && kindOf(ctx, id) == KDefined && !isOfDso(ctx, id) &&
+          typeOf(ctx, id) == STT_GNU_IFUNC) {
         ctx.ifuncs.push({id, {}, bool(fl & NeedAddress), 0});
         fl = fl & NeedAddress ? fl & ~NeedPlt : 0;
       }
