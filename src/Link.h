@@ -105,6 +105,7 @@ struct ObjFile {
   u32 id;
   u32 order; // files in one group have the same number
   bool extracted;
+  bool justSymbols;       // from --just-symbols: no sections, so all symbols are absolute
   bool isBinary;          // made of a file for --format=binary
   bool thin;              // a member of a thin archive; digest() maps it
   bool checkGlobals;      // bindFile() checks the type and binding of each global symbol
@@ -538,7 +539,7 @@ struct Config {
        relrGlibc = false, tagAll = false, time = false, demangle = true, allowMultipleDefinition = false,
        warnCommon = false, warnBackrefs = false;
   std::vector<GlobPattern> warnBackrefsExclude;
-  bool printMemoryUsage = false;
+  bool printMemoryUsage = false, unique = false;
   string printArchiveStats, printGcSections, whyExtract;
   u32 numGroups = 0; // --start-group and GROUP
   Unresolved unresolved, unresolvedInShlib;

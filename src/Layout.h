@@ -133,12 +133,14 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
 
 // For ScriptSections.cpp
 int priority(string_view name);
+i64 ctorsPriority(const ObjFile &f, string_view name);
 u32 rankOf(Ctx &ctx, OutSec &o);
 bool precedes(const OutSec &a, const OutSec &b); // by rank
 u32 phdrFlags(const OutSec &o);                  // PF_*
 void extend(Ctx &ctx, OutPhdr &p, int out);      // by an output section
-void placeSynthetics(Ctx &ctx);                  // sets their addresses
-std::vector<Merge *> mergesInOrder(Ctx &ctx);    // with SECTIONS
+u64 loadStart(Ctx &ctx, const OutPhdr &load, u64 dot);
+void placeSynthetics(Ctx &ctx);               // sets their addresses
+std::vector<Merge *> mergesInOrder(Ctx &ctx); // with descriptions
 
 bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym); // the address of an ifunc is its PLT entry
 inline u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {

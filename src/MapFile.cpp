@@ -180,7 +180,7 @@ static void writeMap(Ctx &ctx, FILE *file) {
       add(&o, &r);
   }
   // Commands of linker scripts
-  const OutSec *last = ctx.script->hasSections || ctx.outs.empty() ? nullptr : &ctx.outs.back();
+  const OutSec *last = ctx.script->hasDescriptions || ctx.outs.empty() ? nullptr : &ctx.outs.back();
   auto addAssignment = [&](const Assignment &a, const char *indent) {
     if (!a.provide || a.id)
       add(last, nullptr, a.addr).line(a.addr, a.size, 1, indent, a.text);

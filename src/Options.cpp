@@ -482,6 +482,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.dependentLibraries = flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
   ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
   c.warnBackrefs = flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
+  c.unique = last({OPT_unique});
   c.printMemoryUsage = last({OPT_print_memory_usage});
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
@@ -715,17 +716,19 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   for (OptArg &a : opts)
     switch (a.id) {
     case OPT_input:
+    case OPT_just_symbols:
     case OPT_library:
     case OPT_script:
     case OPT_default_script:
     case OPT_defsym:
       args.push_back({std::move(a.value),
-                      a.id == OPT_input     ? Arg::File
-                      : a.id == OPT_library ? Arg::Library
-                      : a.id == OPT_script  ? Arg::Script
-                      : a.id == OPT_defsym  ? Arg::Defsym
-                                            : Arg::DefaultScript,
-                      state, inLib, inGroup ? c.numGroups : 0});
+                      a.id == OPT_input          ? Arg::File
+                      : a.id == OPT_just_symbols ? Arg::JustSymbols
+                      : a.id == OPT_library      ? Arg::Library
+                      : a.id == OPT_script       ? Arg::Script
+                      : a.id == OPT_defsym       ? Arg::Defsym
+                                                 : Arg::DefaultScript,
+                      a.id == OPT_just_symbols ? InputState{} : state, inLib, inGroup ? c.numGroups : 0});
       break;
     case OPT_as_needed:
     case OPT_no_as_needed:

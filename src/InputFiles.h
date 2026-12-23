@@ -12,7 +12,7 @@ struct Mapped {
 
 struct Arg {
   string name; // a path, the name of a library, or an assignment
-  enum { File, Library, Script, DefaultScript, Defsym } kind = File;
+  enum { File, JustSymbols, Library, Script, DefaultScript, Defsym } kind = File;
   InputState state = {};
   bool inLib = false; // between --start-lib and --end-lib
   u32 group = 0;      // counts --start-group and GROUP; 0: in none

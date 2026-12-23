@@ -249,6 +249,9 @@ ELF/invalid/tls-symbol.s
 ELF/invalid/undefined-local-symbol-in-dso.test
 ELF/invalid/verdef-no-symtab.test
 ELF/invalid/x86-64-tlsdesc-gd.s
+ELF/just-symbols-cref.s
+ELF/just-symbols.s
+ELF/keep-data-section-prefix.s
 ELF/lazy-arch-conflict.s
 ELF/lazy-undef.s
 ELF/linkerscript/absolute-expr.test
@@ -321,6 +324,7 @@ ELF/linkerscript/empty-section-start-stop.test
 ELF/linkerscript/empty-sections-expressions.s
 ELF/linkerscript/empty-sections-expressions.test
 ELF/linkerscript/empty-synthetic-removed-flags.s
+ELF/linkerscript/empty-tls.test
 ELF/linkerscript/end-overflow-check.test
 ELF/linkerscript/entry.s
 ELF/linkerscript/exclude-multiple.s
@@ -344,6 +348,12 @@ ELF/linkerscript/input-archive.s
 ELF/linkerscript/input-order.s
 ELF/linkerscript/input-relative.s
 ELF/linkerscript/input-sec-dup.s
+ELF/linkerscript/insert-after.test
+ELF/linkerscript/insert-before.test
+ELF/linkerscript/insert-broken.test
+ELF/linkerscript/insert-duplicate.test
+ELF/linkerscript/insert-multi.test
+ELF/linkerscript/insert-not-exist.test
 ELF/linkerscript/lazy-symbols.test
 ELF/linkerscript/linker-script-in-search-path.s
 ELF/linkerscript/linkerscript.s
@@ -367,6 +377,7 @@ ELF/linkerscript/memory-ignored-output-address.test
 ELF/linkerscript/memory-include.test
 ELF/linkerscript/memory-loc-counter-dot-addr.s
 ELF/linkerscript/memory-loc-counter.test
+ELF/linkerscript/memory-no-sections.test
 ELF/linkerscript/memory-nonalloc-no-warn.test
 ELF/linkerscript/memory-nonalloc.test
 ELF/linkerscript/memory-region-alignment.test
@@ -411,6 +422,7 @@ ELF/linkerscript/overlay-keep.test
 ELF/linkerscript/overlay-phdr.test
 ELF/linkerscript/overlay-symbols.test
 ELF/linkerscript/overlay.test
+ELF/linkerscript/overwrite-sections-discard.test
 ELF/linkerscript/page-size-align.test
 ELF/linkerscript/page-size.s
 ELF/linkerscript/phdrs-flags.s
@@ -420,6 +432,8 @@ ELF/linkerscript/plugin.test
 ELF/linkerscript/print-memory-usage.s
 ELF/linkerscript/provide-empty-section.s
 ELF/linkerscript/provide-shared.s
+ELF/linkerscript/pt-interp.test
+ELF/linkerscript/quoted-section-name.test
 ELF/linkerscript/region-alias.s
 ELF/linkerscript/repsection-symbol.s
 ELF/linkerscript/repsection-va.s
@@ -647,6 +661,7 @@ ELF/undef-with-plt-addr.s
 ELF/undef.s
 ELF/undefined-glob.s
 ELF/undefined-opt.s
+ELF/unique-orphans.s
 ELF/user_def_init_array_start.s
 ELF/verdef-defaultver.s
 ELF/verdef-dependency.s

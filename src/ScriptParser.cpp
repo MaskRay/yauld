@@ -50,6 +50,9 @@ private:
   std::vector<Command> *commands;
   OutputDesc *output = nullptr; // whose braces are being read
   void readSections();
+  void readInsertion(const std::vector<Command> &read);
+  void readOverwrites();
+  void readNoCrossRefs(bool toFirst);
   void readSectionsStatement(string_view tok);
   void readOverlay();
   OutputDesc *addOutput(string_view name);
@@ -226,8 +229,10 @@ void ScriptParser::readStatement(string_view tok) {
     readPhdrs();
   else if (tok == "REGION_ALIAS")
     readRegionAlias();
-  else if (tok == "OVERWRITE_SECTIONS" || tok == "NOCROSSREFS" || tok == "NOCROSSREFS_TO")
-    unsupported(ctx, str(cur.path) + ": linker script command " + str(tok));
+  else if (tok == "OVERWRITE_SECTIONS")
+    readOverwrites();
+  else if (tok == "NOCROSSREFS" || tok == "NOCROSSREFS_TO")
+    readNoCrossRefs(tok == "NOCROSSREFS_TO");
   else if (Assignment *a = readAssignment(tok))
     commands->push_back(a);
   else
@@ -734,9 +739,45 @@ void ScriptParser::readSections() {
     if (auto *o = getAs<OutputDesc>(c); o && !script.seenRelroEnd)
       o->mayBeRelro = false;
   script.commands.insert(script.commands.end(), read.begin(), read.end());
-  if (!atEnd() && peek() == "INSERT")
-    unsupported(ctx, str(cur.path) + ": linker script command INSERT");
-  script.hasSections = true;
+  if (atEnd() || !consume("INSERT"))
+    script.hasSections = true;
+  else
+    readInsertion(read);
+}
+
+// AFTER .text
+void ScriptParser::readInsertion(const std::vector<Command> &read) {
+  Insertion in;
+  in.isAfter = consume("AFTER");
+  if (!in.isAfter && !consume("BEFORE"))
+    setError("expected AFTER/BEFORE, but got '" + str(next()) + "'");
+  in.where = readName();
+  for (Command c : read)
+    if (auto *o = getAs<OutputDesc>(c))
+      in.names.push_back(o->name);
+  if (!in.names.empty())
+    script.insertions.push_back(in);
+}
+
+void ScriptParser::readOverwrites() {
+  expect("{");
+  std::vector<Command> read;
+  SaveAndRestore saved(commands, &read);
+  for (string_view tok; until("}", tok);) {
+    readOutput(tok);
+    script.overwrites.push_back(std::get<OutputDesc *>(read.back()));
+  }
+}
+
+void ScriptParser::readNoCrossRefs(bool toFirst) {
+  expect("(");
+  NoCrossRefs no{{}, toFirst};
+  for (string_view tok; until(")", tok);)
+    no.names.push_back(unquote(tok));
+  if (no.names.size() < 2)
+    warn(ctx, location() + ": ignored with fewer than 2 output sections");
+  else
+    script.noCrossRefs.push_back(no);
 }
 
 void ScriptParser::readSectionsStatement(string_view tok) {
@@ -772,8 +813,7 @@ void ScriptParser::readOverlay() {
     addr = readExpr();
     expect(":");
   }
-  if (consume("NOCROSSREFS"))
-    unsupported(ctx, str(cur.path) + ": linker script command NOCROSSREFS");
+  const bool noCrossRefs = consume("NOCROSSREFS");
   Expr lma = consume("AT") ? readParenExpr() : Expr();
   expect("{");
   std::vector<OutputDesc *> outputs;
@@ -801,6 +841,11 @@ void ScriptParser::readOverlay() {
   if (consume(">"))
     for (string_view name = readName(); OutputDesc *o : outputs)
       o->regionName = name;
+  if (noCrossRefs) {
+    NoCrossRefs &no = script.noCrossRefs.emplace_back();
+    for (OutputDesc *o : outputs)
+      no.names.push_back(o->name);
+  }
   Expr end = [=, &ctx] {
     u64 max = 0;
     for (const OutputDesc *desc : outputs)

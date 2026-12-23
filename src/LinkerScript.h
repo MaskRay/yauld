@@ -58,6 +58,7 @@ struct InputDesc {
   NamePattern file;
   u64 withFlags = 0, withoutFlags = 0; // SHF_*
   bool keep = false;
+  bool isOverwritten = false; // OVERWRITE_SECTIONS replaces the output section. As in lld, KEEP still counts
   std::vector<SectionPattern> patterns;
   std::vector<RunRef> sections; // before the order of the output sections is known, then in Ctx::classRuns
   u32 first = 0, num = 0;       // elements of Ctx::classRuns
@@ -106,10 +107,26 @@ template <class T, class... Ts> T *getAs(const std::variant<Ts...> &c) { // or n
   return p ? *p : nullptr;
 }
 
+// SECTIONS { ... } INSERT AFTER .text;
+struct Insertion {
+  std::vector<string_view> names;
+  bool isAfter;
+  string_view where;
+};
+// NOCROSSREFS(.a .b) or NOCROSSREFS_TO(.a .b), where only references to the first one are prohibited
+struct NoCrossRefs {
+  std::vector<string_view> names;
+  bool toFirst = false;
+};
+
 struct LinkerScript {
   std::vector<Command> commands;
-  bool hasSections = false; // SECTIONS
-  bool keeps = false;       // has KEEP, which matters
+  bool hasSections = false;             // SECTIONS without INSERT, which replaces the default layout
+  bool hasDescriptions = false;         // The output sections have OutSec::desc.
+  std::vector<OutputDesc *> overwrites; // OVERWRITE_SECTIONS
+  std::vector<Insertion> insertions;
+  std::vector<NoCrossRefs> noCrossRefs;
+  bool keeps = false; // has KEEP, which matters
   std::vector<PhdrDesc> phdrs;
   std::vector<std::pair<string_view, MemoryRegion *>> regions; // by name, of which REGION_ALIAS adds more
   bool seenDataAlign = false, seenRelroEnd = false;
@@ -150,7 +167,7 @@ using SymbolValues = std::vector<std::pair<int, u64>>; // LinkerSym::cls, offset
 SymbolValues linkerSymValues(Ctx &ctx);
 u32 changedSymbol(Ctx &ctx, const SymbolValues &old); // the first one by name, or 0
 
-// The layout with SECTIONS, in ScriptSections.cpp
+// The layout with descriptions, in ScriptSections.cpp
 bool isKept(Ctx &ctx, const ObjFile &f, string_view name, u64 flags); // by KEEP
 void matchSections(Ctx &ctx);                 // sets the classes of all input sections, and Ctx::outs
 void commitSections(Ctx &ctx);                // sets the attributes of Ctx::outs, after merging
@@ -160,5 +177,6 @@ std::pair<int, u32> assignScriptAddresses(Ctx &ctx); // see assignAddresses()
 void createDescribedPhdrs(Ctx &ctx);                 // by PHDRS
 void allocateHeaders(Ctx &ctx);
 void checkRegions(Ctx &ctx);
+void checkCrossRefs(Ctx &ctx); // for NOCROSSREFS
 void printMemoryUsage(Ctx &ctx);
 } // namespace yauld

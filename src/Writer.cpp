@@ -638,7 +638,7 @@ static void writeSmall(Ctx &ctx) {
   for (const OutSec &o : ctx.outs)
     if (o.type != SHT_NOBITS)
       outs.push_back(&o);
-  if (ctx.script->hasSections) // which may have others between sections without SHF_ALLOC
+  if (ctx.script->hasDescriptions) // which may have others between sections without SHF_ALLOC
     std::stable_sort(outs.begin(), outs.end(), [](auto *a, auto *b) { return a->off < b->off; });
   for (const OutSec *o : outs) {
     fillGap(end, o->off);

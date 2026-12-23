@@ -384,7 +384,8 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
   for (u32 i = 1; i < n; ++i) {
     const Shdr &sh = f.shdrs[i];
     u32 type = sh.type;
-    if (type == SHT_RELA || type == SHT_NULL || type == SHT_STRTAB)
+    if (type == SHT_RELA || type == SHT_NULL || type == SHT_STRTAB ||
+        (f.justSymbols && type != SHT_SYMTAB && type != SHT_SYMTAB_SHNDX))
       continue;
     if (type == SHT_GROUP) {
       ++numGroups;
@@ -526,6 +527,8 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
   f.state = alloc<atomic<u8>>(num);
   f.state[discardedSec].store(Discarded, relaxed);
   f.secOff = alloc<u64>(num);
+  if (f.justSymbols)
+    return nullptr;
 
   f.groups.reserve(numGroups);
   for (u32 i = 1; i < n; ++i) {
@@ -1022,7 +1025,7 @@ string yauld::findLibrary(Ctx &ctx, const Arg &a) {
 static void openArg(Ctx &ctx, Arg &a) {
   if (!a.error.empty() || a.kind == Arg::Defsym)
     return;
-  string path = a.kind == Arg::File ? a.name : a.kind == Arg::Library ? findLibrary(ctx, a) : findScript(ctx, a.name);
+  string path = a.kind < Arg::Library ? a.name : a.kind == Arg::Library ? findLibrary(ctx, a) : findScript(ctx, a.name);
   if (path.empty()) {
     a.error = (a.kind == Arg::Library ? "unable to find library -l" : "cannot find linker script ") + a.name;
     return;
@@ -1106,7 +1109,7 @@ bool yauld::mapInput(Ctx &ctx, Mapped &m) {
 static void addFile(Ctx &ctx, Arg &a) {
   if (a.kind == Arg::Defsym)
     return readDefsym(ctx, save(a.name));
-  if (!a.error.empty() && a.kind != Arg::File) { // SEARCH_DIR may have added directories
+  if (!a.error.empty() && a.kind >= Arg::Library) { // SEARCH_DIR may have added directories
     a.error.clear();
     openArg(ctx, a);
   }
@@ -1123,6 +1126,15 @@ static void addFile(Ctx &ctx, Arg &a) {
     ctx.lastGroup = a.group;
     return ctx.lastOrder;
   };
+  if (a.kind == Arg::JustSymbols) {
+    if (!isElf(ctx, m.path, m.data, m.size))
+      fatal(ctx, m.path + ": not an ELF file");
+    ObjFile *f = newObj(m.data, m.size, path, {});
+    f->order = nextOrder();
+    f->justSymbols = true;
+    ctx.items.push_back({InputItem::Obj, addObj(ctx, f)});
+    return;
+  }
   if (a.state.isBinary) {
     ctx.hasBinary = true;
     ObjFile *f = wrapBinary(m);
@@ -1253,6 +1265,9 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   }
   ctx.pool.start(ctx, std::min(ctx.arg.threads, maxThreads));
 
+  // lld loads these at once, and the others later.
+  std::stable_partition(args.begin(), args.end(), [](const Arg &a) { return a.kind == Arg::JustSymbols; });
+
   // An archive that is listed again shares its members.
   std::unordered_map<string, u32> firstUse;
   std::vector<u32> same(args.size());
@@ -1260,7 +1275,7 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
     const Arg &a = args[i];
     string key = a.state.isBinary ? "-b " : "";
     key += (a.kind == Arg::File ? "" : a.state.isStatic ? "-Bstatic -l" : "-l") + a.name;
-    same[i] = a.state.wholeArchive || !a.error.empty() || a.kind > Arg::Library
+    same[i] = a.state.wholeArchive || !a.error.empty() || (a.kind != Arg::File && a.kind != Arg::Library)
                   ? i
                   : firstUse.try_emplace(key, i).first->second;
   }

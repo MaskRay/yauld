@@ -212,7 +212,7 @@ static void mergeSections(Ctx &ctx) {
     g.p2align = std::max(g.p2align, m.p2align);
     g.members.push(&m);
   };
-  if (ctx.script->hasSections)
+  if (ctx.script->hasDescriptions)
     for (Merge *m : mergesInOrder(ctx))
       addMember(*m);
   else
@@ -380,7 +380,7 @@ int yauld::priority(string_view name) {
 }
 
 // lld: compCtors. .ctors and .dtors run backwards. The sections in crtbegin.o and crtend.o mark their ends.
-static i64 ctorsPriority(const ObjFile &f, string_view name) {
+i64 yauld::ctorsPriority(const ObjFile &f, string_view name) {
   string_view s = f.member.empty() ? f.path : f.member;
   s.remove_prefix(s.rfind('/') + 1);
   auto isCrt = [&](string_view which) {
@@ -415,7 +415,7 @@ static u64 placeOrdered(Ctx &ctx, u32 cls) {
 // say in the attributes of the output section.
 static void append(Ctx &ctx, ObjFile &f, u32 i, bool needed = true) {
   const Sec &s = f.secs[i];
-  if (ctx.script->hasSections) { // which has a place for those of synFile already
+  if (ctx.script->hasDescriptions) { // which has a place for those of synFile already
     if (needed)
       f.state[i].store(Live, relaxed);
     if (&f == ctx.copyFile)
@@ -463,7 +463,7 @@ static u32 checkedSize(Ctx &ctx, u64 size, string_view name) {
 static void resize(Ctx &ctx, Synthetic s, u64 size) {
   Sec &sec = synSec(ctx, s);
   sec.size = checkedSize(ctx, size, ctx.synFile->names[firstSec + s]);
-  if (ctx.script->hasSections)
+  if (ctx.script->hasDescriptions)
     return;
   u64 end = ctx.synFile->secOff[firstSec + s] + size;
   ctx.classRuns[sec.osec].back().end = synOut(ctx, s)->size = end;
@@ -1094,7 +1094,7 @@ static u64 layoutEhFrame(Ctx &ctx) {
       }
   };
   parallelFor(ctx, 2, [&](size_t i) { i ? layoutCies() : sortRelative(ctx); });
-  if (!ctx.script->hasSections) // which may have SUBALIGN
+  if (!ctx.script->hasDescriptions) // which may have SUBALIGN
     synSec(ctx, SynEhFrame).p2align = p2align;
   u64 at = off;
   std::vector<u64> starts;
@@ -1270,12 +1270,12 @@ static void createPhdrs(Ctx &ctx) {
     if (!c.roSegment && !(f & PF_W))
       incompatible &= ~PF_X;
     const int first = load < 0 ? -1 : ctx.phdrs[load].first, last = load < 0 ? -1 : ctx.phdrs[load].last;
-    bool isSeparate;
+    // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
+    bool isSeparate =
+        !ctx.script->hasSections && last >= 0 && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS;
     if (const OutputDesc *d = o.desc, *p = d && first >= 0 ? ctx.outs[first].desc : nullptr; d)
-      isSeparate = d->region != (p ? p->region : nullptr) ||
-                   (last >= 0 && (d->lma || d->lmaRegion != (p ? p->lmaRegion : nullptr)));
-    else // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
-      isSeparate = last >= 0 && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS;
+      isSeparate |= d->region != (p ? p->region : nullptr) ||
+                    (last >= 0 && (d->lma || d->lmaRegion != (p ? p->lmaRegion : nullptr)));
     if (load < 0 || incompatible || followsRelro[i] || isSeparate) {
       load = ctx.phdrs.size();
       add(PT_LOAD, flags = f);
@@ -1314,14 +1314,19 @@ static void createPhdrs(Ctx &ctx) {
 
 // lld: Writer::fixSectionAlignments. The address of the first section of a segment. Where the segments may share a
 // page of the file, the address skips a page instead of the file having a hole.
-static u64 loadStart(Ctx &ctx, const OutPhdr *load, const OutPhdr *tls, u64 dot) {
+u64 yauld::loadStart(Ctx &ctx, const OutPhdr &load, u64 dot) {
   const u64 page = ctx.maxPageSize;
   const Config &c = ctx.arg;
-  bool isFirst = load == ctx.phdrs.data() || load[-1].type != PT_LOAD;
+  const OutPhdr *previous = nullptr, *tls = nullptr;
+  for (const OutPhdr &p : ctx.phdrs)
+    if (p.type == PT_TLS)
+      tls = &p;
+    else if (p.type == PT_LOAD && &p < &load && p.first != -3)
+      previous = &p;
   if (c.separate == Config::SeparateLoadable ||
-      (c.separate == Config::SeparateCode && !isFirst && (load[-1].flags ^ load->flags) & PF_X))
+      (c.separate == Config::SeparateCode && previous && (previous->flags ^ load.flags) & PF_X))
     return alignTo(dot, page);
-  return alignTo(dot, page) + (tls && tls->first == load->first ? alignTo(dot % page, tls->align) : dot % page);
+  return alignTo(dot, page) + (tls && tls->first == load.first ? alignTo(dot % page, tls->align) : dot % page);
 }
 
 void yauld::placeSynthetics(Ctx &ctx) {
@@ -1332,14 +1337,10 @@ void yauld::placeSynthetics(Ctx &ctx) {
 
 // Returns the output section and the symbol that have changed, or -1 and 0.
 static std::pair<int, u32> assignAddresses(Ctx &ctx) {
-  if (ctx.script->hasSections)
+  if (ctx.script->hasDescriptions)
     return assignScriptAddresses(ctx);
   u64 dot = ctx.imageBase + ctx.headerSize, tbss = 0;
   int changed = -1;
-  const OutPhdr *tls = nullptr;
-  for (OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_TLS)
-      tls = &p;
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     OutSec &o = ctx.outs[i];
     if (!(o.flags & SHF_ALLOC))
@@ -1351,7 +1352,7 @@ static std::pair<int, u32> assignAddresses(Ctx &ctx) {
     else if (isTbss)
       dot = tbss ? tbss : dot;
     else if (o.load >= 0 && ctx.phdrs[o.load].first == i)
-      dot = loadStart(ctx, &ctx.phdrs[o.load], tls, dot);
+      dot = loadStart(ctx, ctx.phdrs[o.load], dot);
     dot = alignTo(dot, o.align);
     if (o.addr != dot && changed < 0)
       changed = i;
@@ -1630,13 +1631,13 @@ static void collectRelative(Ctx &ctx) {
 static void orderRelative(Ctx &ctx) {
   for (RelativePart &p : ctx.relativeParts) {
     p.out = ctx.outOfClass[p.cls];
-    if (ctx.outs[p.out].flags & SHF_LINK_ORDER || ctx.script->hasSections) // Their order was not known before.
+    if (ctx.outs[p.out].flags & SHF_LINK_ORDER || ctx.script->hasDescriptions) // Their order was not known before.
       std::sort(ctx.relativeWords.begin() + p.first, ctx.relativeWords.begin() + p.last,
                 [&](auto &a, auto &b) { return offsetOf(ctx, *a.sec) < offsetOf(ctx, *b.sec); });
   }
   std::stable_sort(ctx.relativeParts.begin(), ctx.relativeParts.end(),
                    [&](const RelativePart &a, const RelativePart &b) {
-                     if (ctx.script->hasSections)
+                     if (ctx.script->hasDescriptions)
                        return ctx.outs[a.out].addr < ctx.outs[b.out].addr;
                      return a.out < b.out;
                    });
@@ -1652,7 +1653,7 @@ static void orderRelative(Ctx &ctx) {
 static bool encodeRelr(Ctx &ctx) {
   u32 old = ctx.relr.n;
   u64 moved = 0;
-  bool together = old && !ctx.script->hasSections; // whose offsets in output sections may change
+  bool together = old && !ctx.script->hasDescriptions; // whose offsets in output sections may change
   for (RelativePart &p : ctx.relativeParts) {
     u64 addr = ctx.outs[p.out].addr, by = addr - p.addr;
     together &= &p == &ctx.relativeParts[0] || by == moved;
@@ -1780,13 +1781,13 @@ static void finalizeAddresses(Ctx &ctx) {
   assignAddresses(ctx);
   if (ctx.hasLinkOrder)
     resolveLinkOrder(ctx);
-  const bool hasSections = ctx.script->hasSections;
-  if (!hasSections)
+  const bool hasDescriptions = ctx.script->hasDescriptions;
+  if (!hasDescriptions)
     orderRelative(ctx);
   int passes = 0;
-  bool isMoved = hasSections && ctx.hasLinkOrder; // resolveLinkOrder() has moved sections: no new offsets yet
+  bool isMoved = hasDescriptions && ctx.hasLinkOrder; // resolveLinkOrder() has moved sections: no new offsets yet
   do {
-    if (hasSections)
+    if (hasDescriptions)
       orderRelative(ctx);
     const bool resized = synOut(ctx, SynRelrDyn) && encodeRelr(ctx);
     if (resized)
@@ -1808,14 +1809,14 @@ static void finalizeAddresses(Ctx &ctx) {
       break;
     }
   } while (!ctx.e.count);
-  for (OutSec &o : ctx.outs)
-    if (o.desc) {
-      if (o.addr % o.align)
-        warn(ctx, "address (" + hex(o.addr) + ") of section " + str(o.name) + " is not a multiple of alignment (" +
-                      std::to_string(o.align) + ")");
-    } else if (o.flags & SHF_ALLOC && o.addr < ctx.imageBase)
+  for (OutSec &o : ctx.outs) {
+    if (o.addr % o.align)
+      warn(ctx, "address (" + hex(o.addr) + ") of section " + str(o.name) + " is not a multiple of alignment (" +
+                    std::to_string(o.align) + ")");
+    if (!ctx.script->hasSections && o.flags & SHF_ALLOC && o.addr < ctx.imageBase)
       errorOrWarn(ctx, "section '" + str(o.name) + "' address (" + hex(o.addr) + ") is smaller than image base (" +
                            hex(ctx.imageBase) + "); specify --image-base");
+  }
   checkErrorsBeforeMap(ctx);
   checkScriptConditions(ctx);
 }
@@ -2080,7 +2081,8 @@ static void createSyntheticSections(Ctx &ctx) {
   create(!c.packageMetadata.empty(), SynPackageNote, SHT_NOTE, A, 2, 0);
   create(true, SynGot, SHT_PROGBITS, AW, 3, 0);
   create(true, SynGotPlt, SHT_PROGBITS, AW, 3, 0);
-  create(c.zRelro && (!script.hasSections || script.seenRelroEnd), SynRelroPadding, SHT_NOBITS, AW, 0, 0);
+  create(c.zRelro && ((!script.hasSections && script.phdrs.empty()) || script.seenRelroEnd), SynRelroPadding,
+         SHT_NOBITS, AW, 0, 0);
   create(true, SynRelaPlt, SHT_RELA, A, 3, 24);
   create(true, SynPlt, SHT_PROGBITS, AX, 4, 0);
   create(ctx.arch->pltSec, SynPltSec, SHT_PROGBITS, AX, 4, 0);
@@ -2093,17 +2095,17 @@ static void createSyntheticSections(Ctx &ctx) {
 
 // The map is also written if symbols are undefined, and SECTIONS may make sections overlap in addition.
 void yauld::checkErrorsBeforeMap(Ctx &ctx) {
-  if (ctx.arg.mapFile.empty() && !ctx.arg.cref && !ctx.script->hasSections)
+  if (ctx.arg.mapFile.empty() && !ctx.arg.cref && !ctx.script->hasDescriptions)
     checkErrors(ctx);
 }
 
 void yauld::layoutOutput(Ctx &ctx) {
   createSyntheticSections(ctx);
-  if (ctx.script->hasSections)
+  if (ctx.script->hasDescriptions)
     matchSections(ctx);
   mergeSections(ctx);
   phase(ctx, "merge");
-  if (ctx.script->hasSections)
+  if (ctx.script->hasDescriptions)
     commitSections(ctx);
   else
     layoutInputs(ctx);
@@ -2196,7 +2198,7 @@ void yauld::layoutOutput(Ctx &ctx) {
     return isRelro(ctx, o) && !(o.type == SHT_NOBITS && o.flags & SHF_TLS) && !startOf(ctx, o.name);
   };
   add(SynRelroPadding, 0,
-      ctx.script->hasSections ||
+      ctx.script->hasDescriptions ||
           (std::any_of(ctx.outs.begin(), ctx.outs.end(), needsRelro) && !startOf(ctx, ".relro_padding")));
 
   for (OutSec &o : ctx.outs) {
@@ -2205,7 +2207,7 @@ void yauld::layoutOutput(Ctx &ctx) {
     o.startVA = startOf(ctx, o.name);
     o.rank = rankOf(ctx, o);
   }
-  if (ctx.script->hasSections)
+  if (ctx.script->hasDescriptions)
     orderOutputs(ctx);
   else
     std::stable_sort(ctx.outs.begin(), ctx.outs.end(), precedes);
@@ -2261,6 +2263,7 @@ void yauld::layoutOutput(Ctx &ctx) {
     resize(ctx, SynDynamic, 16 * ctx.dynamicEntries.n);
   }
   placeLinkerSyms(ctx);
+  checkCrossRefs(ctx);
   finalizeAddresses(ctx);
   if (ctx.script->hasSections)
     allocateHeaders(ctx);

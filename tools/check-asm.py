@@ -1281,6 +1281,97 @@ ASSERT(. > 1, "dot"); t = ALIGN(., 32);
         'p1 = 1; p5 = 1; late = 1; ASSERT(0, "first"); ASSERT(d < b, "not shown"); ASSERT(p1 == 2, "second");', "moving.t":
         "p1 = p5 + 1; p5 = p1 + 1; late = p1;", "bad-constant.t": "p1 = CONSTANT(FOO);", "bad-name.t": "p1 = @;",
         "bad-end.t": "p1 = 1; p5 = 1; late = 1; /* no end"}),
+    "just-symbols": ([START + ".globl own\nown: call f\nmov v@gotpcrel(%rip), %rax\nlea v(%rip), %rax\n.data\n.quad v, f\n",
+        ".globl f, v\nf: call undef\nlocal: ret\n.data\n.quad 1\n.type v,@object\n.size v,8\nv: .quad local\n.comm c,8,8\n"], [
+        f"{o} 1.o --just-symbols{s}2.o" for o in ("-no-pie", "-pie -z notext", "-shared -z notext --cref", "--gc-sections -Map=-") for s in ("=", " ")] + [
+        "1.o 2.o --just-symbols=2.o", "1.o --just-symbols=1.o", "--just-symbols=2.o", "1.o --just-symbols=nosuch", "1.o --just-symbols=t",
+        "-b binary t -b elf --no-pie 1.o -b binary --just-symbols=2.o", "1.o --start-lib --just-symbols=2.o --end-lib"], {"t": "f = 1;"}),
+    "insert": ([START + """call f
+call ext@plt
+mov c@gotpcrel(%rip), %rax
+.section .text.b,"ax",@progbits
+.p2align 5
+b: call f
+.data
+.quad _start, b, rx
+.section .rodata.x,"a"
+rx: .long .data.y - .
+.section .rodata.str,"aMS",@progbits,1
+.asciz "abc"
+.section .data.y,"aw"
+.quad _start
+.section .init_array.9,"aw",@init_array
+.quad _start
+.section .init_array.5,"aw",@init_array
+.quad b
+.section .ctors.5,"aw"
+.quad b
+.section .tdata,"awT"
+.quad 1
+.section .tbss,"awT",@nobits
+.zero 24
+.section foo,"aw"
+.quad 7, f
+.section bar,"a"
+.byte 1
+.section .note.a,"a",@note
+.long 4, 0, 1, 0x58
+.section nonalloc
+.long 5
+.quad b
+.comm c, 8, 8
+.weak ext, __start_foo, _end
+.quad __start_foo, _end
+""", """.globl f
+f: ret
+call _start
+.section .init_array.5,"aw",@init_array
+.quad f
+.section .ctors.7,"aw"
+.quad f
+.section .rodata.str,"aMS",@progbits,1
+.asciz "bc"
+.section .rodata.x,"a"
+.byte 1
+.section foo,"aw"
+.byte 7
+.bss
+.zero 20
+"""], [
+        f"{o} -T {t}.t 1.o 2.o" for t in ("after", "before", "many", "with", "overwrite", "overwrite-with", "phdrs", "memory", "symbols")
+        for o in ("-no-pie", "-pie -Map=-", "-shared -z separate-code", "-pie --unique -z separate-loadable-segments")] + [
+        f"-T after.t 1.o 2.o {o}" for o in ("-Ttext=0x500000", "--section-start=foo=0x600000", "-z norelro -N", "-n", "--no-rosegment",
+                                            "-z keep-text-section-prefix", "--orphan-handling=error", "-T default.t",
+                                            "--image-base=0x10000 --section-start=.foo=0x20001", "-T default.t --orphan-handling=error")] + [
+        f"{o} 1.o 2.o" for o in ("--unique", "--unique -T default.t", "-pie --unique --gc-sections -Map=-")] + [
+        f"--threads=1 -T {t}.t 1.o 2.o {o}" for t in ("cross", "cross-to", "cross-overlay") for o in ("", "--noinhibit-exec -no-pie")] + [
+        "--threads=1 cross-default.t 1.o 2.o"] + [f"--threads=1 -T bad{n}.t 1.o 2.o" for n in range(1, 10)],
+        {"after.t": """SECTIONS { .foo : { before = .; *(foo) BYTE(1) after = .; } last = .; } INSERT AFTER .data;""",
+         "before.t": """SECTIONS { .ro2 : { *(.rodata.x) } .d2 ALIGN(64) : ALIGN(32) { *(.data.y) . += 4; } } INSERT BEFORE .text
+SECTIONS { bar : {} } INSERT AFTER .bss;""",
+         "many.t": """SECTIONS { .a : { *(foo) } .b : { *(.data.y) } } INSERT AFTER .rodata;
+SECTIONS { .c : { *(bar) } } INSERT BEFORE .b; SECTIONS { .a : { *(.init_array.5) } } INSERT BEFORE .data
+SECTIONS { x = ADDR(.c); } INSERT AFTER .text; SECTIONS { .none : { *(none) } } INSERT AFTER .none2; SECTIONS { .none2 : { q = 1; } } INSERT AFTER .text;""",
+         "default.t": """SECTIONS { . = 0x10000 + SIZEOF_HEADERS; .text : { *(.text .text.*) } .data : { *(.data) } .rodata : { *(.rodata .rodata.*) } }""",
+         "with.t": """SECTIONS { .foo : { *(foo) } } INSERT AFTER .rodata;
+SECTIONS { .x : { *(.ctors*) } .y : { *(.data.y) } } INSERT BEFORE .text; INCLUDE default.t""",
+         "overwrite.t": """OVERWRITE_SECTIONS { .data : ALIGN(64) { start = .; *(foo .data .data.y) end = .; } .new : { *(bar) } .init_array : { *(.init_array.*) }
+  /DISCARD/ : { *(.note.a) } .none : { *(none) } }""",
+         "overwrite-with.t": """OVERWRITE_SECTIONS { .data : { *(.data) *(.ctors.*) } .rodata : ONLY_IF_RW { *(.rodata.str) } } a = ADDR(.data);
+OVERWRITE_SECTIONS { .text : { *(.text.b) BYTE(0xcc) *(.text) } .new : { *(foo) } }
+SECTIONS { . = 0x10000; .rodata : { *(.rodata.x) } .text : { *(bar) KEEP(*(.data.y)) } .data : { *(.data) } }""",
+         "phdrs.t": """PHDRS { headers PT_PHDR PHDRS; text PT_LOAD FILEHDR PHDRS; dynamic PT_DYNAMIC; tls PT_TLS; }""",
+         "memory.t": """MEMORY { a (rx) : ORIGIN = 0x300000, LENGTH = 1M b (w!r) : ORIGIN = 0x500000, LENGTH = 1M }""",
+         "symbols.t": """one = ADDR(.data); two = .; . = ALIGN(0x1000); three = .; four = SIZEOF(foo) + LOADADDR(.text); PROVIDE(ext = 3);
+SECTIONS { inside = .; bar : { *(bar) mid = .; } } INSERT AFTER .text;""",
+         "cross.t": """SECTIONS { .text : { *(.text) } .b : { *(.text.b) } .data : { *(.data) } } NOCROSSREFS(.text .b .data .rodata) NOCROSSREFS(.data nonalloc .b)""",
+         "cross-to.t": """SECTIONS { .text : { *(.text) } .b : { *(.text.b) } .data : { *(.data) } here = ADDR(.b); } NOCROSSREFS_TO(.text .b .data) NOCROSSREFS_TO(.b nosuch)""",
+         "cross-overlay.t": """SECTIONS { .text : { *(.text) } OVERLAY : NOCROSSREFS { .b { *(.text.b) } .d { *(.data) } .foo { *(foo) } } }""",
+         "cross-default.t": "NOCROSSREFS(.text .data .rodata)",
+         **{f"bad{i + 1}.t": text for i, text in enumerate((
+             "SECTIONS { .a : { *(foo) } } INSERT AFTER .nosuch;", "SECTIONS { .a : { *(foo) } .b : { *(bar) } } INSERT BEFORE .nosuch;",
+             "SECTIONS { .a : { *(foo) } } INSERT .data;", "SECTIONS { .a : { *(foo) } } INSERT AFTER", "NOCROSSREFS(.text)", "NOCROSSREFS_TO()",
+             "NOCROSSREFS .text", "OVERWRITE_SECTIONS { .a : { *(foo) } .a : { *(bar) } }", "OVERWRITE_SECTIONS { a = 1; }"))}}),
     "phdrs-memory": ([START + """call f
 call ext@plt
 mov t@gottpoff(%rip), %rax
