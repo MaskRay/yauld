@@ -484,6 +484,16 @@ string: .asciz "string"
              apx("4_GOTPC32_TLSDESC", "t1", 0xd5, 0x48, 0x8b, 5) + TLS, TLS + ".text\n.globl g\ng: ret\n"], [
         f"--threads=1 {o} {f}" for o in ("-pie", "-no-pie", "-shared", "-no-pie --no-relax")
         for f in ("1.o", "2.o", "3.o", "1.o 2.o lib2.so")]),
+    # foo is the other version of a copied symbol
+    "copy-version": ([START + "mov a(%rip), %eax\nmov foo@gotpcrel(%rip), %rax\n", ".type a,@object\n.type foo1,@object\n"
+                      ".type foo2,@object\n.size a,4\n.size foo1,4\n.size foo2,4\n.globl a, foo1, foo2\n.symver foo1,foo@v1\n"
+                      ".symver foo2,foo@@v2\n.data\nfoo1: a: .long 1\nfoo2: .long 2\n"],
+                     ["-no-pie 1.o lib2.so", "-pie 1.o lib2.so"], {"lib2.ver": "v1 {}; v2 {};"}),
+    "gotoff": ([START + "movabs $_start@gotoff, %rax\n", ""], ["-no-pie 1.o", "-pie 1.o"]),
+    "versioned-undefined": ([START, '.weak "w@v1"\n', '.weak "w@v1"\ncall "w@v1"\n', ""], [
+        "-shared 1.o 2.o", "-pie 1.o 2.o lib2.so", "-shared 1.o 3.o", "-pie 1.o 3.o lib2.so", "-pie --gc-sections 1.o 3.o lib2.so"]),
+    "tls-weak": ([START + ".weak w\nmov $w@tpoff, %eax\n", ""], [
+        f"--threads=1 {o} 1.o lib2.so" for o in ("-no-pie", "-pie", "-shared")]),
     # What large code uses: relocations relative to _GLOBAL_OFFSET_TABLE_, sizes
     "large": ([START + "".join(f"movabs ${s}{t}, %rax\n" for s in ("local", "f", "h", "w", "o", "i", "li", "a", "c") for t in (
                    "@gotoff", "@got", "@pltoff") if s + t != "o@pltoff") + SIZES + "local: ret\n.globl h, i, c\n.hidden h\n.weak w\nh: ret\n"
@@ -571,9 +581,9 @@ call x
 call __bss_start
 .data
 .quad foo, foo1, a, x, common, plain
-""", START + REFER, functions(*"ar1 ar2 arv".split()) + ".symver arv,ar3@@v1\n",
+""", REFER, functions(*"ar1 ar2 arv".split()) + ".symver arv,ar3@@v1\n",
                   START + "call ar1\n.globl e, e2\ne:\ne2: ret\n.symver e2,e@@none\n", START + "call x@plt\n.weak n\ncall n\nmov ydata@gotpcrel(%rip), %rax\n"
-                  "mov $ydata, %eax\nmov $y, %eax\n.symver xo,x@v1\ncall xo\n.symver zo,z@v1\ncall zo\n",
+                  "mov $ydata, %eax\nmov $y, %eax\n.symver xo,x@v1\ncall xo\n.symver zo,z@v1\ncall zo\n.weak \"w@v1\"\ncall \"w@v1\"\n",
                   functions(*"x1 x2 y z1".split()) + ".symver x1,x@v1\n.symver x2,x@@v2\n.symver z1,z@v1\n.data\n.globl ydata\n"
                   ".type ydata,@object\n.size ydata,4\nydata: .long 1\n"], [
         *(f"--threads=1 {o} --version-script={v}.ver {f}" for v in range(1, 9) for f in ("1.o lib2.so", "1.o 2.o lib2.so")
@@ -583,6 +593,11 @@ call __bss_start
             "--export-dynamic-symbol='d*' -Bsymbolic", "--export-dynamic-symbol-list=dyn -Bsymbolic-functions",
             "--dynamic-list=dyn --version-script=1.ver", "--exclude-libs=ALL", "--version-script=2.ver --undefined-version",
             "--trace-symbol=foo@v1 --trace-symbol=foo --trace-symbol=x@v1")),
+        *(f"--threads=1 -shared {o} 1.o 2.o root/lib/liba.a" for o in (
+            "--version-script=3.ver", "--version-script=3.ver --dynamic-list=dyn",
+            "--version-script=3.ver --export-dynamic-symbol='d*' -Bsymbolic", "--version-script=3.ver --exclude-libs=ALL",
+            "--version-script=4.ver --exclude-libs=ALL", "--version-script=3.ver --dynamic-list=dyn -Bsymbolic")),
+        *(f"--threads=1 -shared {o} --version-script=10.ver 1.o root/lib/liba.a" for o in ("", "--exclude-libs=ALL")),
         *(f"--threads=1 {o} --dynamic-list=dyn 1.o lib2.so" for o in ("-pie", "-no-pie", "-pie --gc-sections", "-no-pie --gc-sections -u foo@v1")),
         *(f"--threads=1 {o} 5.o lib2.so" for o in ("-no-pie", "-pie", "-shared --version-script=1.ver --undefined-version",
                                                    "-no-pie --gc-sections", "-no-pie --hash-style=both", "-shared -soname=v1")),
@@ -597,7 +612,7 @@ call __bss_start
         "dyn": '{ dyn1; a*; "foo"; extern "C++" { "f()"; ns*; }; none; };',
         "e1.ver": "v1 { a; ", "e2.ver": "v1 { a; } v0 x;", "e3.ver": "{ a; }; v1 { b; };", "e4.ver": "v1 { b; }; { a; };",
         "e5.ver": 'v1 { extern "D" { a; }; };', "e6.ver": "/* v1", "e7.ver": '\n v1 { "a; };', "e8.ver": "v1 { a[; };\n",
-        "e9.ver": "{ a; local: b; };"}),
+        "e9.ver": "{ a; local: b; };", "10.ver": "v1 {}; v2 { x; y*; };"}),
     "sysroot": ([START + "call a\n", ".globl a\na: ret\n"], [
         "1.o --sysroot=root -L=/lib -la", "1.o --sysroot root/ -L =lib -la", "1.o --sysroot=root -L/lib -la",
         "1.o -L=root/lib -la", "1.o --sysroot=root root/lib/s1", "1.o --sysroot=root root/lib/s2", "1.o root/lib/s2",

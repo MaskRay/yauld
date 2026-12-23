@@ -227,6 +227,7 @@ void bindSymbols(Ctx &ctx) {
     }
   });
   assignVersions(ctx);
+  checkErrors(ctx);
   redirectSymbols(ctx);
   if (!ctx.commons.empty())
     addCommonSections(ctx);
