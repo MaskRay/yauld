@@ -125,7 +125,6 @@ static u32 fieldSize(u32 type) {
   }
 }
 
-
 static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
   if (r.offset + fieldSize(r.type) > s.size)
     unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": a relocation past the end of the section");
@@ -243,7 +242,7 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
     break;
   case R_X86_64_GOT32:
   case R_X86_64_GOT64:
-    storeValue(ctx, f, s, r, loc, gotVA(ctx, f, r.sym, t, GotAddress) + r.addend - synAddr(ctx, SynGotPlt));
+    storeValue(ctx, f, s, r, loc, gotVA(ctx, f, r.sym, GotAddress) + r.addend - synAddr(ctx, SynGotPlt));
     break;
   case R_X86_64_GOTOFF64:
   case R_X86_64_PLTOFF64:
@@ -275,7 +274,7 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
     }
     [[fallthrough]];
   case R_X86_64_GOTPCREL:
-    put32(loc, gotVA(ctx, f, r.sym, t, GotAddress) + r.addend - p);
+    put32(loc, gotVA(ctx, f, r.sym, GotAddress) + r.addend - p);
     break;
   case R_X86_64_TPOFF32:
   case R_X86_64_TPOFF64:
@@ -287,7 +286,7 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
   case R_X86_64_CODE_4_GOTTPOFF:
   case R_X86_64_CODE_6_GOTTPOFF: {
     if (t.preempt || shared) {
-      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p);
+      put32(loc, gotVA(ctx, f, r.sym, GotTlsIe) + r.addend - p);
       break;
     }
     if (r.type != R_X86_64_GOTTPOFF) {
@@ -319,7 +318,7 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
   case R_X86_64_GOTPC32_TLSDESC:
   case R_X86_64_CODE_4_GOTPC32_TLSDESC:
     if (shared) {
-      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsDesc) + r.addend - p);
+      put32(loc, gotVA(ctx, f, r.sym, GotTlsDesc) + r.addend - p);
       break;
     }
     if (r.offset < 3 || (loc[-3] & 0xfb) != 0x48 || loc[-2] != 0x8d || (loc[-1] & 0xc7) != 5) {
@@ -331,7 +330,7 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
     }
     if (t.preempt) { // lea foo@TLSDESC(%rip), %reg -> mov foo@GOTTPOFF(%rip), %reg
       loc[-2] = 0x8b;
-      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p);
+      put32(loc, gotVA(ctx, f, r.sym, GotTlsIe) + r.addend - p);
     } else { // -> mov $foo, %reg
       moveRToB(loc[-3], r.type == R_X86_64_CODE_4_GOTPC32_TLSDESC);
       loc[-2] = 0xc7;
@@ -345,7 +344,7 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
     break;
   case R_X86_64_TLSGD: {
     if (shared) {
-      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsGd) + r.addend - p);
+      put32(loc, gotVA(ctx, f, r.sym, GotTlsGd) + r.addend - p);
       break;
     }
     // leaq x@tlsgd(%rip), %rdi; then with padding: call __tls_get_addr, or: movabsq $__tls_get_addr@pltoff, %rax;
@@ -357,7 +356,7 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
       memcpy(++loc + 12, "\x66\x0f\x1f\x44\0", 6);
     if (t.preempt) { // -> mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
-      put32(loc + 8, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - (p + (loc - field) + 8));
+      put32(loc + 8, gotVA(ctx, f, r.sym, GotTlsIe) + r.addend - (p + (loc - field) + 8));
     } else { // -> mov %fs:0, %rax; lea foo@TPOFF(%rax), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x8d\x80", 12);
       put32(loc + 8, tp + 4);

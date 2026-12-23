@@ -51,19 +51,23 @@ void writeDependencyFile(Ctx &ctx) {
 
 // Relocations
 
-u32 localSlot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
-  LocalNeed need{f.pos, sym, use};
-  auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), need);
-  if (it == ctx.localNeeds.end() || *it != need)
-    return 0;
-  return ctx.localSlots[it - ctx.localNeeds.begin()];
+LocalNeed *findLocalNeed(Ctx &ctx, LocalSym local) {
+  auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), local,
+                             [](const LocalNeed &a, LocalSym b) { return a.local < b; });
+  return it != ctx.localNeeds.end() && it->local == local ? &*it : nullptr;
+}
+
+// Is the address of a local ifunc its PLT entry?
+static bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym) {
+  LocalNeed *need = f.syms[sym].type() == STT_GNU_IFUNC ? findLocalNeed(ctx, {f.pos, sym}) : nullptr;
+  return need && need->flags & NeedAddress;
 }
 
 u64 sizeOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   if (sym < f.firstGlobal)
-    return f.syms[sym].type() == STT_GNU_IFUNC && localSlot(ctx, f, sym, IfuncAddress) ? 0 : f.syms[sym].size;
-  u32 id = f.symId[sym - f.firstGlobal], fl = ctx.symFlags[id].load(relaxed);
-  return fl & NeedAddress || (fl & NeedCopy && typeOf(ctx, id) != STT_OBJECT) ? 0 : elfSym(ctx, id).size;
+    return isCanonical(ctx, f, sym) ? 0 : f.syms[sym].size;
+  u32 id = f.symId[sym - f.firstGlobal];
+  return ctx.symFlags[id].load(relaxed) & NeedAddress ? 0 : elfSym(ctx, id).size;
 }
 
 void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min, u64 max) {
@@ -346,7 +350,7 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
       u32 sec = f.secIdx[s.shndx];
       s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f, f.secs[sec]);
       s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
-      if (s.type() == STT_GNU_IFUNC && localSlot(ctx, f, i, IfuncAddress))
+      if (isCanonical(ctx, f, i))
         setCanonical(ctx, s);
     }
     *out++ = s;

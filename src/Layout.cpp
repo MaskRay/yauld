@@ -468,10 +468,8 @@ static void copySymbol(Ctx &ctx, u32 id) {
   o.align = std::max<u32>(o.align, align);
   auto define = [&](u32 id, bool alias) {
     ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined | UsedInObj;
-    u16 flags = ctx.symFlags[id].load(relaxed);
-    if (flags & NeedPlt)
+    if (ctx.symFlags[id].load(relaxed) & NeedPlt)
       unsupported(ctx, "a call to " + str(symName(ctx, id)) + ", which has a copy relocation");
-    ctx.symFlags[id].store(flags & ~NeedCopy, relaxed);
     ctx.copiedSyms.push({id, cls, off, alias});
   };
   define(id, false);
@@ -491,8 +489,8 @@ static void copySymbol(Ctx &ctx, u32 id) {
 // Defines the symbols of shared libraries that the code of an executable refers to as if it had them.
 static void defineSharedSymbols(Ctx &ctx) {
   for (u32 id : ctx.symVector)
-    if (ctx.symFlags[id].load(relaxed) & NeedCopy && kindOf(ctx, id) == KShared) {
-      if (typeOf(ctx, id) == STT_OBJECT)
+    if (u16 fl = ctx.symFlags[id].load(relaxed); fl & (NeedCopy | NeedAddress) && kindOf(ctx, id) == KShared) {
+      if (fl & NeedCopy)
         copySymbol(ctx, id);
       else
         ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined;
@@ -500,7 +498,7 @@ static void defineSharedSymbols(Ctx &ctx) {
 }
 
 static void countSymbols(Ctx &ctx) {
-  if (ctx.needsCopy)
+  if (ctx.definesShared)
     defineSharedSymbols(ctx);
   ctx.symChunks.reserve(divCeil(ctx.symVector.n, symChunkSize));
   ctx.symChunks.n = divCeil(ctx.symVector.n, symChunkSize);
@@ -537,7 +535,7 @@ static void countSymbols(Ctx &ctx) {
     ctx.symChunks[c] = s;
   });
 
-  auto addGot = [&](u32 id, LocalNeed local, GotUse use) {
+  auto addGot = [&](u32 id, LocalSym local, GotUse use) {
     ctx.gotEntries.push({id, local, use, false});
     u32 slot = ctx.gotEntries.n;
     if (use != GotAddress && use != GotTlsIe)
@@ -547,42 +545,32 @@ static void countSymbols(Ctx &ctx) {
   if (ctx.needsTlsLd)
     addGot(0, {}, GotTlsLd); // the first entry
   ctx.slots = allocBound<Slots>(ctx.symBound);
+  auto allocate = [&](u32 id, LocalSym local, bool isIfunc, u16 fl, Slots &s) {
+    if (isIfunc) {
+      ctx.ifuncs.push({id, local, bool(fl & NeedAddress), 0});
+      fl = fl & NeedAddress ? fl & ~NeedPlt : 0;
+    }
+    for (GotUse use : {GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe})
+      if (fl & NeedGot << use)
+        s.got[use] = addGot(id, local, use);
+    if (fl & NeedPlt) {
+      ctx.pltSyms.push(id);
+      s.plt = ctx.pltSyms.n;
+    }
+  };
   for (auto &v : needs)
-    for (u32 id : v) {
-      u16 fl = ctx.symFlags[id].load(relaxed);
-      if (!(fl & (Plain | Preempt)) && kindOf(ctx, id) == KDefined && !isOfDso(ctx, id) &&
-          typeOf(ctx, id) == STT_GNU_IFUNC) {
-        ctx.ifuncs.push({id, {}, bool(fl & NeedAddress), 0});
-        fl = fl & NeedAddress ? fl & ~NeedPlt : 0;
-      }
-      for (GotUse use : {GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe})
-        if (fl & NeedGot << use)
-          ctx.slots[id].got[use] = addGot(id, {}, use);
-      if (fl & NeedPlt) {
-        ctx.pltSyms.push(id);
-        ctx.slots[id].plt = ctx.pltSyms.n;
-      }
-    }
-  for (LocalNeed n : ctx.localNeeds) {
-    bool isIfunc = ctx.liveObjs[n.file]->syms[n.sym].type() == STT_GNU_IFUNC;
-    if (isIfunc && (!ctx.ifuncs.n || ctx.ifuncs.back().local.file != n.file || ctx.ifuncs.back().local.sym != n.sym)) {
-      bool isCanonical =
-          std::binary_search(ctx.localNeeds.begin(), ctx.localNeeds.end(), LocalNeed{n.file, n.sym, IfuncAddress});
-      ctx.ifuncs.push({0, n, isCanonical, 0});
-    }
-    ctx.localSlots.push(!isIfunc || (n.use == GotAddress && ctx.ifuncs.back().isCanonical)
-                            ? addGot(0, n, n.use)
-                            : (n.use == GotAddress ? inGotPlt : 0) + ctx.pltSyms.n + ctx.ifuncs.n);
-  }
+    for (u32 id : v)
+      allocate(id, {}, targetOf(ctx, id).ifunc, ctx.symFlags[id].load(relaxed), ctx.slots[id]);
+  for (LocalNeed &n : ctx.localNeeds)
+    allocate(0, n.local, ctx.liveObjs[n.local.file]->syms[n.local.sym].type() == STT_GNU_IFUNC, n.flags, n.slots);
   for (u32 i = 0; i < ctx.ifuncs.n; ++i) {
     Ifunc &f = ctx.ifuncs[i];
     f.plt = ctx.pltSyms.n + i + 1;
     ctx.numResolvers += f.isCanonical;
-    if (!f.id)
-      continue;
-    ctx.slots[f.id].plt = f.plt;
+    Slots &s = f.id ? ctx.slots[f.id] : findLocalNeed(ctx, f.local)->slots;
+    s.plt = f.plt;
     if (!f.isCanonical)
-      ctx.slots[f.id].got[GotAddress] = inGotPlt | f.plt;
+      s.got[GotAddress] = inGotPlt | f.plt;
   }
 
   // Indices in .symtab and offsets in .strtab: locals, localized globals, globals.
@@ -1150,8 +1138,8 @@ u32 gotRelType(Ctx &ctx, const GotEntry &g) {
   case GotAddress:
     if (preempt)
       return arch.gotRel;
-    return ctx.arg.pic && (g.id ? kindOf(ctx, g.id) == KDefined && (!ctx.symDef[g.id].file || ctx.symSec[g.id])
-                                : targetOf(ctx, *ctx.liveObjs[g.local.file], g.local.sym).inImage())
+    return ctx.arg.pic &&
+                   (g.id ? targetOf(ctx, g.id) : targetOf(ctx, *ctx.liveObjs[g.local.file], g.local.sym)).inImage()
                ? arch.relativeRel
                : 0;
   case GotTlsDesc:
@@ -1425,7 +1413,7 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
   for (u32 i = 0; i < ctx.commonSyms.n; ++i)
     if (kindOf(ctx, ctx.commonSyms[i]) == KDefined)
       ctx.symVA[ctx.commonSyms[i]] = classAddr[OBss] + ctx.liveObjs[0]->secOff[firstSec + i];
-  const bool mayPreempt = ctx.arg.shared || ctx.needsCopy;
+  const bool mayPreempt = ctx.arg.shared || ctx.definesShared;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 kind = kindOf(ctx, id);
     if (kind == KShared) // only calls use the address

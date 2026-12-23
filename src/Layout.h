@@ -53,20 +53,21 @@ inline string_view nameOfIfunc(Ctx &ctx, const Ifunc &i) {
   return i.id ? symName(ctx, i.id) : rawName(ctx, fileOfIfunc(ctx, i), i.local.sym);
 }
 
-// For a local symbol: the GOT slot for a use, the PLT slot for IfuncPlt or IfuncAddress, or 0
-u32 localSlot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use);
+LocalNeed *findLocalNeed(Ctx &ctx, LocalSym local); // or null
+inline const Slots &slotsOf(Ctx &ctx, const ObjFile &f, u32 sym) {
+  if (sym >= f.firstGlobal)
+    return ctx.slots[f.symId[sym - f.firstGlobal]];
+  LocalNeed *need = findLocalNeed(ctx, {f.pos, sym});
+  return need ? need->slots : ctx.slots[0]; // no slots
+}
 u64 sizeOf(Ctx &ctx, const ObjFile &f, u32 sym); // 0 if the address is a PLT entry
 u32 gotRelType(Ctx &ctx, const GotEntry &g);     // of its dynamic relocation, or 0
 
 // S + A for the value sva of its symbol in symVA or localVA.
 inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
   if (sva & slowVA) {
-    if (r.sym >= f.firstGlobal) {
-      u32 slot = ctx.arch->usesPlt(r.type) ? ctx.slots[f.symId[r.sym - f.firstGlobal]].plt : 0;
-      return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
-    }
-    if (f.syms[r.sym].type() == STT_GNU_IFUNC) {
-      u32 slot = ctx.arch->usesPlt(r.type) ? localSlot(ctx, f, r.sym, IfuncPlt) : 0;
+    if (r.sym >= f.firstGlobal || f.syms[r.sym].type() == STT_GNU_IFUNC) {
+      u32 slot = ctx.arch->usesPlt(r.type) ? slotsOf(ctx, f, r.sym).plt : 0;
       return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
     }
     const Sec &s = f.secs[f.secIdx[f.syms[r.sym].shndx]];
@@ -80,8 +81,11 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
   }
   return addressOf(sva) + r.addend;
 }
-inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, const Target &t, GotUse use) {
-  return gotEntryVA(ctx, t.id ? ctx.slots[t.id].got[use] : localSlot(ctx, f, sym, use));
+inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
+  u32 slot = slotsOf(ctx, f, sym).got[use];
+  if (unlikely(!slot))
+    fatal(ctx, f.name() + ": the scan has missed a GOT entry for " + symbolName(ctx, f, sym));
+  return gotEntryVA(ctx, slot);
 }
 // loc: the place of the relocation in the output
 [[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,

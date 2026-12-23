@@ -201,17 +201,17 @@ struct SymDef {
 constexpr u32 dsoBit = 1u << 31;
 
 // What a GOT entry is for, in the order of the entries of one symbol. All but GotAddress and GotTlsIe take two entries.
-enum GotUse : u8 { GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe, GotTlsLd /* needs no symbol */, IfuncPlt, IfuncAddress };
+enum GotUse : u8 { GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe, GotTlsLd /* needs no symbol */ };
 
-// symFlags
+// symFlags, and LocalNeed::flags
 enum : u16 {
   Marked = 1, // referenced by a live section
   Plain = 2,  // defined in a section of an object, no TLS, no ifunc, not preemptible
   Preempt = 4,
   NeedPlt = 8,
   NeedGot = 16,                   // << GotUse
-  NeedCopy = NeedGot << GotTlsLd, // of an object; of a function, its PLT entry has to be its address
-  NeedAddress = NeedCopy << 1,    // of an ifunc: its PLT entry has to be its address
+  NeedCopy = NeedGot << GotTlsLd, // a copy relocation
+  NeedAddress = NeedCopy << 1,    // of a function: its PLT entry has to be its address
   NeedMask = NeedPlt | (NeedCopy - NeedGot) | NeedCopy | NeedAddress,
 };
 
@@ -244,18 +244,25 @@ enum OutClass : u16 {
   numKnownClasses
 };
 
-// Arch::symbolicRel against a preemptible symbol.
+// Against a preemptible symbol: Arch::symbolicRel, or its size
 struct DynReloc {
   u32 sym, type;
   const Sec *sec;
   u64 off; // in the section
   i64 addend;
 };
-// A local symbol that needs a GOT slot.
-struct LocalNeed {
+struct LocalSym {
   u32 file, sym; // file: position in liveObjs
-  GotUse use;    // or IfuncPlt, IfuncAddress
-  auto operator<=>(const LocalNeed &) const = default;
+  auto operator<=>(const LocalSym &) const = default;
+};
+struct Slots {
+  u32 got[GotTlsLd], plt, dynsym; // index + 1
+};
+// A local symbol that needs GOT entries or, for an ifunc, a PLT entry.
+struct LocalNeed {
+  LocalSym local;
+  u16 flags; // Need*
+  Slots slots;
 };
 
 enum Synthetic {
@@ -332,19 +339,16 @@ struct Merged {
   Shard shards[32];
 };
 
-struct Slots {
-  u32 got[GotTlsLd], plt, dynsym; // index + 1
-};
 struct GotEntry {
-  u32 id;          // or
-  LocalNeed local; // if id is 0
+  u32 id;         // or
+  LocalSym local; // if id is 0
   GotUse use;
   bool second; // of the two entries
 };
 // An ifunc that is not preemptible. It has a PLT entry in .iplt, whose .got.plt entry the resolver fills.
 struct Ifunc {
   u32 id;
-  LocalNeed local;  // if id is 0
+  LocalSym local;   // if id is 0
   bool isCanonical; // The address of the symbol is the PLT entry. .symtab has another local symbol for the resolver.
   u32 plt;          // slot, after those of pltSyms
   u64 resolver = 0; // address
@@ -533,9 +537,8 @@ struct Ctx {
   PerThread<Vec<Sec *>> relative;    // gathered in relativeSections
   Vec<Sec *> relativeSections;       // sections with relocations that become relative, unordered
   Vec<DynReloc> dynRelocs;           // unordered
-  std::vector<LocalNeed> localNeeds; // sorted
-  Vec<u32> localSlots;               // of localNeeds: index of the GOT entry + 1
-  atomic<bool> needsTlsLd{false}, needsCopy{false}, needsGotBase{false};
+  std::vector<LocalNeed> localNeeds; // by symbol
+  atomic<bool> needsTlsLd{false}, definesShared{false}, needsGotBase{false};
   atomic<bool> gotRelaxed{false}; // some CGotRelaxed relocation does not use its GOT slot
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible

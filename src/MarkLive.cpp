@@ -579,29 +579,33 @@ void printGcSections(Ctx &ctx) {
 
 // Exact scan
 
-Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
+Target targetOf(Ctx &ctx, u32 id) {
   Target t{};
-  if (sym < f.firstGlobal) {
-    const ElfSym &s = f.syms[sym];
-    u32 sec = f.secOf(s);
-    u8 st = f.state[sec].load(relaxed);
-    t.undef = s.shndx == SHN_UNDEF || (sec != noSec && !(st & Live));
-    t.absolute = sec < firstSec || t.undef;
-    t.tls = s.type() == STT_TLS;
-    t.ifunc = s.type() == STT_GNU_IFUNC && !t.absolute;
-    return t;
-  }
-  t.id = f.symId[sym - f.firstGlobal];
-  u16 fl = ctx.symFlags[t.id].load(relaxed);
+  t.id = id;
+  u16 fl = ctx.symFlags[id].load(relaxed);
   if (fl & Plain)
     return t;
-  u32 kind = kindOf(ctx, t.id), type = typeOf(ctx, t.id);
+  u32 kind = kindOf(ctx, id), type = typeOf(ctx, id);
   t.preempt = fl & Preempt;
   t.undef = kind != KDefined && kind != KShared;
   t.tls = type == STT_TLS;
   // Symbols that the linker defines all have a section.
-  t.absolute = t.undef || (kind == KDefined && ctx.symDef[t.id].file && !ctx.symSec[t.id] && !isOfDso(ctx, t.id));
+  t.absolute = t.undef || (kind == KDefined && ctx.symDef[id].file && !ctx.symSec[id] && !isOfDso(ctx, id));
   t.ifunc = type == STT_GNU_IFUNC && !t.preempt && !t.absolute;
+  return t;
+}
+
+Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
+  if (sym >= f.firstGlobal)
+    return targetOf(ctx, f.symId[sym - f.firstGlobal]);
+  Target t{};
+  const ElfSym &s = f.syms[sym];
+  u32 sec = f.secOf(s);
+  u8 st = f.state[sec].load(relaxed);
+  t.undef = s.shndx == SHN_UNDEF || (sec != noSec && !(st & Live));
+  t.absolute = sec < firstSec || t.undef;
+  t.tls = s.type() == STT_TLS;
+  t.ifunc = s.type() == STT_GNU_IFUNC && !t.absolute;
   return t;
 }
 
@@ -630,12 +634,6 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     if (r.sym >= f.numSyms)
       fatal(ctx, f.name() + ": invalid symbol index");
     DiagKey key = scanKey(f, s, i);
-    auto need = [&](u32 id, u16 flag, GotUse use) {
-      if (id)
-        ctx.symFlags[id].fetch_or(flag, relaxed);
-      else
-        (*localNeeds).push({f.pos, r.sym, use});
-    };
     auto ignore = [&] { // the relocation, if the message is a warning
       if (ctx.e.noinhibitExec)
         overwrite(&r.type, 0u);
@@ -646,6 +644,12 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       continue;
     }
     Target t = targetOf(ctx, f, r.sym);
+    auto need = [&](u16 flags) {
+      if (t.id)
+        ctx.symFlags[t.id].fetch_or(flags, relaxed);
+      else
+        (*localNeeds).push({{f.pos, r.sym}, flags, {}});
+    };
     auto name = [&] {
       string s = symbolName(ctx, f, r.sym);
       return s.empty() ? "local symbol" : "symbol '" + s + "'";
@@ -691,20 +695,20 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         diag(ctx, key,
              "unresolvable relocation " + ctx.arch->relocName(r.type) + " against symbol '" +
                  symbolName(ctx, f, r.sym) + "'; recompile with -fPIC or remove '-z nocopyreloc'" + where());
-      ctx.symFlags[t.id].fetch_or(type == STT_OBJECT ? NeedCopy : NeedCopy | NeedPlt, relaxed);
-      setFlag(ctx.needsCopy);
+      need(type == STT_OBJECT ? NeedCopy : NeedAddress | NeedPlt);
+      setFlag(ctx.definesShared);
     };
     auto needGot = [&](GotUse use) {
       if (use == GotAddress ? t.tls : !t.tls && !t.undef)
         unsupported(ctx, ctx.arch->relocName(r.type) + " against " + (t.tls ? "TLS " : "") + name());
-      need(t.id, NeedGot << use, use);
+      need(NeedGot << use);
     };
     if (t.ifunc && cls == CPlt) {
-      need(t.id, NeedPlt, IfuncPlt);
+      need(NeedPlt);
       continue;
     }
     if (t.ifunc && (cls == CPc || cls == CAbs || cls == CWord || cls == CSize))
-      need(t.id, NeedAddress, IfuncAddress);
+      need(NeedAddress);
     switch (cls) {
     case CPc:
     case CPlt:
@@ -712,7 +716,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         unsupported(ctx, ctx.arch->relocName(r.type) + " against TLS " + name() + where());
       if (t.preempt) {
         if (cls == CPlt)
-          ctx.symFlags[t.id].fetch_or(NeedPlt, relaxed);
+          need(NeedPlt);
         else if (pic || !t.undef)
           needAddress();
       } else if (pic && (t.absolute || t.tls) && !t.undef)
@@ -856,9 +860,15 @@ void scanExact(Ctx &ctx) {
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { x.scanEhFrames(*ctx.liveObjs[i]); }, 16);
   gather(ctx.relative, ctx.relativeSections);
   gather(x.dynRelocs, ctx.dynRelocs);
-  x.localNeeds.each([&](Vec<LocalNeed> &v) { ctx.localNeeds.insert(ctx.localNeeds.end(), v.begin(), v.end()); });
-  std::sort(ctx.localNeeds.begin(), ctx.localNeeds.end());
-  ctx.localNeeds.erase(std::unique(ctx.localNeeds.begin(), ctx.localNeeds.end()), ctx.localNeeds.end());
+  Vec<LocalNeed> localNeeds;
+  gather(x.localNeeds, localNeeds);
+  std::sort(localNeeds.begin(), localNeeds.end(),
+            [](const LocalNeed &a, const LocalNeed &b) { return a.local < b.local; });
+  for (const LocalNeed &n : localNeeds)
+    if (ctx.localNeeds.empty() || ctx.localNeeds.back().local != n.local)
+      ctx.localNeeds.push_back(n);
+    else
+      ctx.localNeeds.back().flags |= n.flags;
   reportDiags(ctx);
   Vec<UndefRef> undefRefs;
   gather(x.undefRefs, undefRefs);

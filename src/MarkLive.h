@@ -9,6 +9,7 @@ struct Target {
   bool ifunc;    // is reached through .got.plt
   bool inImage() const { return !preempt && !absolute && !tls; }
 };
+Target targetOf(Ctx &ctx, u32 id);
 Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym);
 
 inline void setFlag(atomic<bool> &flag) { // of all threads
