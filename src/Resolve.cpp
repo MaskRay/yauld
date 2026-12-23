@@ -91,6 +91,11 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
     failFile(ctx, f, f.problem);
   if (f.needsExecStack)
     errorOrWarn(ctx, f.name() + ": requires an executable stack, but -z execstack is not specified");
+  for (Dependent d : f.dependents)
+    if (f.secs[d.on].flags & (SPieces | SEh))
+      error(ctx, "a section " + f.secName(&f.secs[d.sec]) +
+                     " with SHF_LINK_ORDER should not refer a non-regular section: " + f.name() + ":(" +
+                     f.secName(&f.secs[d.on]) + ")");
   if (f.hasDependentLibraries)
     findDependentLibraries(ctx, f);
   for (Group &g : f.groups)

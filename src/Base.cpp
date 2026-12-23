@@ -307,6 +307,10 @@ void checkErrors(Ctx &ctx) {
     quit(ctx);
 }
 
+bool isCIdentifier(string_view s) {
+  return !s.empty() && !isdigit((unsigned char)s[0]) &&
+         std::all_of(s.begin(), s.end(), [](unsigned char c) { return isalnum(c) || c == '_'; });
+}
 string hex(u64 v) {
   char buf[20];
   snprintf(buf, sizeof buf, "0x%lx", v);

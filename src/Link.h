@@ -20,6 +20,8 @@ enum : u16 {
   SRoot = 1 << 9,    // kept by --gc-sections
   SRetain = 1 << 10, // SHF_GNU_RETAIN
   SLarge = 1 << 11,  // SHF_X86_64_LARGE
+  SLinkOrder = 1 << 12,
+  SHasDependents = 1 << 13, // the sh_link of a SHF_LINK_ORDER section refers to it
 };
 
 struct Sec {
@@ -87,6 +89,11 @@ namespace dwarf {
 class DWARFCache;
 }
 
+// A SHF_LINK_ORDER section and the section its sh_link refers to, as indices in ObjFile::secs.
+struct Dependent {
+  u32 on, sec;
+};
+
 struct ObjFile {
   const u8 *data;
   u64 size;
@@ -122,8 +129,10 @@ struct ObjFile {
   Vec<Group> groups;
   Vec<Merge> merges;
   Vec<EhSec> ehs;
-  u32 ehSize, numFdes; // of the live FDEs
-  bool hasFile;        // has an STT_FILE symbol
+  Vec<Dependent> dependents; // sorted
+  Vec<u32> startStop;        // sections that __start_ and __stop_ symbols keep
+  u32 ehSize, numFdes;       // of the live FDEs
+  bool hasFile;              // has an STT_FILE symbol
   bool hasDependentLibraries, needsExecStack;
 
   u32 numLocals, localStart, localName; // .symtab: number of locals, their first index, their first offset in .strtab
@@ -312,6 +321,11 @@ struct OutPhdr {
   int first, last; // indices into outs; first -1: starts at the ELF header, -2: only the program headers, -3: empty
 };
 
+struct OrderedSec {
+  Sec *sec;
+  u32 linkedTo; // index in ObjFile::secs, or 0
+};
+
 // The sections of one file in one output section. Its size depends on where it starts only until the largest alignment
 // so far is reached, hence the segments.
 struct Run {
@@ -390,13 +404,13 @@ struct LinkerSym {
     RelaDynEnd
   } base;
   u32 cls;
-  int out;
+  int out; // -1: the ELF header, or none; -2: the program headers, which have no section index
 };
 
 // The words of one section that the dynamic loader adds the load base to.
 struct RelativeWords {
   const Sec *sec; // null: .got
-  Vec<u64> relr;  // offsets in the output section, for .relr.dyn
+  Vec<u64> relr;  // offsets in the section, for .relr.dyn
   Vec<u32> rela;  // indices of relocations or GOT entries, for .rela.dyn
   u32 firstRela;  // index in .rela.dyn
 };
@@ -449,8 +463,9 @@ struct Config {
   std::optional<string> imageBase;                   // null: the default of the target, also of the page sizes
   std::optional<u64> maxPageSize, commonPageSize;
   u64 stackSize = 0;
+  u8 startStopVisibility = STV_PROTECTED;
   bool nmagic = false, omagic = false, roSegment = true, checkSections = true, zRelro = true, zLrodataAfterBss = true,
-       zKeepTextPrefix = false, zKeepDataPrefix = false;
+       zStartStopGC = true, zKeepTextPrefix = false, zKeepDataPrefix = false;
   enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;
   enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
@@ -547,13 +562,15 @@ struct Ctx {
   std::unordered_map<u32, u32> redirected; // by symbol id, for --wrap. findSymbol() follows it
 
   // Scan
-  PerThread<Vec<Sec *>> tagged;      // left to the exact scan
-  PerThread<Vec<Sec *>> relative;    // gathered in relativeSections
-  Vec<Sec *> relativeSections;       // sections with relocations that become relative, unordered
-  Vec<DynReloc> dynRelocs;           // unordered
-  std::vector<LocalNeed> localNeeds; // by symbol
+  std::unordered_map<u32, Vec<Sec *>> startStop; // the sections that a reference to an undefined symbol keeps
+  PerThread<Vec<Sec *>> tagged;                  // left to the exact scan
+  PerThread<Vec<Sec *>> relative;                // gathered in relativeSections
+  Vec<Sec *> relativeSections;                   // sections with relocations that become relative, unordered
+  Vec<DynReloc> dynRelocs;                       // unordered
+  std::vector<LocalNeed> localNeeds;             // by symbol
   atomic<bool> needsTlsLd{false}, definesShared{false}, needsGotBase{false};
-  atomic<bool> gotRelaxed{false}; // some CGotRelaxed relocation does not use its GOT slot
+  atomic<bool> gotRelaxed{false};                        // some CGotRelaxed relocation does not use its GOT slot
+  atomic<bool> hasStartStop{false}, hasLinkOrder{false}; // some file has ObjFile::startStop, dependents
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 
@@ -561,8 +578,10 @@ struct Ctx {
   std::vector<OutSec> outs;
   std::vector<OutPhdr> phdrs;
   std::vector<Vec<RunRef>> classRuns; // by class, in address order
-  Vec<Sec *> initFini;                // sections of .init_array and .fini_array
-  std::vector<int> outOfClass;        // class -> index into outs
+  // By class: the sections if they are not in the order of the input, but by priority or by SHF_LINK_ORDER. Those are
+  // in no RunRef.
+  std::vector<std::vector<OrderedSec>> ordered;
+  std::vector<int> outOfClass; // class -> index into outs
   int outOfSyn[numSynthetics];
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;

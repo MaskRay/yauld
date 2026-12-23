@@ -227,14 +227,13 @@ static constexpr OptId unsupportedOr[][2] = {
 // The same for the keywords of -z.
 static constexpr const char *unsupportedZOr[][2] = {
     {"mark-plt", "nomark-plt"},
-    {"nostart-stop-gc", "start-stop-gc"},
     {"nosectionheader", "sectionheader"},
     {"rel", "rela"},
     {"pac-plt", "nopac-plt"},
 };
 static constexpr string_view unsupportedZ =
     " force-bti force-ibt hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi retpolineplt rodynamic shstk wxneeded "
-    "start-stop-visibility dead-reloc-in-nonalloc "
+    "dead-reloc-in-nonalloc "
     "zicfilp zicfiss gcs memtag-mode bti-report cet-report execute-only-report gcs-report gcs-report-dynamic "
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
@@ -497,6 +496,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.checkSections = flag(OPT_check_sections, OPT_no_check_sections, true);
   c.zRelro = zFlag("relro", "norelro", true) && !c.nmagic && !c.omagic;
   c.zLrodataAfterBss = zFlag("lrodata-after-bss", "nolrodata-after-bss", true);
+  c.zStartStopGC = zFlag("start-stop-gc", "nostart-stop-gc", true);
   c.zKeepTextPrefix = zFlag("keep-text-section-prefix", "nokeep-text-section-prefix", false);
   c.zKeepDataPrefix = zFlag("keep-data-section-prefix", "nokeep-data-section-prefix", false);
   if (OptArg *a = lastZ({"noseparate-code", "separate-code", "separate-loadable-segments"}))
@@ -508,6 +508,17 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
                  : a->value == "nognustack" ? Config::NoGnuStack
                                             : Config::NoExecStack;
   c.stackSize = zValue("stack-size").value_or(0);
+  const string visibility = "start-stop-visibility=";
+  for (OptArg *a : named)
+    if (a->id == OPT_z && a->value.starts_with(visibility)) {
+      static constexpr const char *names[] = {"default", "internal", "hidden", "protected"}; // by STV_*
+      auto it = std::find(std::begin(names), std::end(names), a->value.substr(visibility.size()));
+      if (it == std::end(names))
+        error(ctx, "unknown -z " + visibility + " value '" + a->value.substr(visibility.size()) + "'");
+      else
+        c.startStopVisibility = it - names;
+      a->handled = true;
+    }
   c.maxPageSize = zValue("max-page-size");
   c.commonPageSize = zValue("common-page-size");
   if (OptArg *a = last({OPT_image_base}))

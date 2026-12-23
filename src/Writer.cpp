@@ -184,31 +184,42 @@ static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 v
 static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
   u8 *base = ctx.out.buf + o.off;
   int filler = o.flags & SHF_EXECINSTR ? ctx.arch->trap : 0;
-  Vec<RunRef> &runs = ctx.classRuns[o.cls];
-  // Sections of the run before may be empty and start where it ends.
-  RunRef *run = std::partition_point(runs.begin(), runs.end(), [&](const RunRef &r) { return r.end < begin; });
   bool started = false;
   u64 pos = 0;
-  for (; run != runs.end(); ++run) {
-    const ObjFile &f = *run->file;
-    for (u32 i = run->first; i <= run->last; ++i) {
-      const Sec &s = f.secs[i];
-      if (s.osec != o.cls || !hasPlace(ctx, f, i))
-        continue;
-      u64 off = f.secOff[i];
-      if (off < begin)
-        continue;
-      if (started)
-        ctx.out.fillGap(o.off + pos, o.off + off, filler);
-      if (off >= end)
-        return;
-      started = true;
-      if (!(s.flags & SPieces)) {
-        ctx.out.prepare(o.off + off, s.size);
-        writeSection(ctx, f, s, base + off, o.addr + off);
-      }
-      pos = off + placedSize(ctx, f, s);
+  // Returns false after the range.
+  auto visit = [&](const ObjFile &f, u32 i) {
+    const Sec &s = f.secs[i];
+    if (s.osec != o.cls || !hasPlace(ctx, f, i))
+      return true;
+    u64 off = f.secOff[i];
+    if (off < begin)
+      return true;
+    if (started)
+      ctx.out.fillGap(o.off + pos, o.off + off, filler);
+    if (off >= end)
+      return false;
+    started = true;
+    if (!(s.flags & SPieces)) {
+      ctx.out.prepare(o.off + off, s.size);
+      writeSection(ctx, f, s, base + off, o.addr + off);
     }
+    pos = off + placedSize(ctx, f, s);
+    return true;
+  };
+  if (auto &secs = ctx.ordered[o.cls]; !secs.empty()) {
+    auto it =
+        std::partition_point(secs.begin(), secs.end(), [&](OrderedSec s) { return offsetOf(ctx, *s.sec) < begin; });
+    for (; it != secs.end(); ++it)
+      if (const ObjFile &f = *ctx.objs[it->sec->file]; !visit(f, f.indexOf(it->sec)))
+        return;
+  } else {
+    Vec<RunRef> &runs = ctx.classRuns[o.cls];
+    // Sections of the run before may be empty and start where it ends.
+    RunRef *run = std::partition_point(runs.begin(), runs.end(), [&](const RunRef &r) { return r.end < begin; });
+    for (; run != runs.end(); ++run)
+      for (u32 i = run->first; i <= run->last; ++i)
+        if (!visit(*run->file, i))
+          return;
   }
   if (started)
     ctx.out.fillGap(o.off + pos, o.off + o.size, filler);
@@ -373,7 +384,10 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
       const LinkerSym &l = ctx.linkerSyms[ctx.symDef[id].sym];
       bool isTls = l.base == LinkerSym::TlsBase;
       s.info |= isTls ? STT_TLS : STT_NOTYPE;
-      s.shndx = isTls || (l.base == LinkerSym::Bss && l.out < 0) ? u16(SHN_ABS) : l.out < 0 ? 1 : l.out + 1;
+      s.shndx = isTls || (l.base == LinkerSym::Bss && l.out < 0) ? u16(SHN_ABS)
+                : l.out == -2                                    ? u16(SHN_XINDEX)
+                : l.out < 0                                      ? 1
+                                                                 : l.out + 1;
       s.value = isTls ? 0 : addressOf(ctx.symVA[id]);
     } else
       s.info |= typeOf(ctx, id);
@@ -492,10 +506,8 @@ static void writeHeaders(Ctx &ctx) {
 
 // Sections that writeSmall() writes.
 static bool isSmall(const OutSec &o) {
-  if (o.syn == SynNone)
-    return o.cls == OInitArray || o.cls == OFiniArray;
-  return o.type != SHT_NOBITS && o.syn != SynEhFrame && o.syn != SynEhFrameHdr && o.syn != SynSymtab &&
-         o.syn != SynStrtab && o.syn != SynRelaDyn;
+  return o.syn != SynNone && o.type != SHT_NOBITS && o.syn != SynEhFrame && o.syn != SynEhFrameHdr &&
+         o.syn != SynSymtab && o.syn != SynStrtab && o.syn != SynRelaDyn;
 }
 
 // The addend of its dynamic relocation or, if it has none, its contents.
@@ -679,11 +691,6 @@ static void writeSmall(Ctx &ctx) {
   }
   writeIfuncs(ctx, (Rela *)at(SynRelaDyn) + ctx.numRelative + rela.n);
 
-  for (const Sec *s : ctx.initFini) {
-    const OutSec &o = ctx.outs[ctx.outOfClass[s->osec]];
-    writeSection(ctx, *ctx.objs[s->file], *s, ctx.out.buf + o.off + offsetOf(ctx, *s), o.addr + offsetOf(ctx, *s));
-  }
-
   ctx.arch->writePlt(ctx);
   for (u32 i = 0; i < ctx.pltSyms.n; ++i)
     ((Rela *)at(SynRelaPlt))[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, ctx.slots[ctx.pltSyms[i]].dynsym, 0};
@@ -703,7 +710,7 @@ static Vec<Task> makeTasks(Ctx &ctx) {
   Vec<Task> v;
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
     const OutSec &o = ctx.outs[i];
-    if (o.cls < 0 || o.type == SHT_NOBITS || isSmall(o))
+    if (o.cls < 0 || o.type == SHT_NOBITS)
       continue;
     for (u64 b = 0; b < o.size || !b;) {
       u64 e = alignTo(o.off + b + 1, block) - o.off;

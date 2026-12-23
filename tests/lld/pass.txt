@@ -52,6 +52,7 @@ ELF/copy-rel-large.s
 ELF/copy-rel-tls.s
 ELF/copy-rel-version.s
 ELF/copy-relocation-zero-addr.s
+ELF/ctors_dtors_priority.s
 ELF/debug-dead-reloc-tls.s
 ELF/debug-gc.s
 ELF/debug-line-obj.s
@@ -130,13 +131,20 @@ ELF/gc-sections-group-debug.s
 ELF/gc-sections-group.s
 ELF/gc-sections-keep-shared-start.s
 ELF/gc-sections-linker-defined-symbol.s
+ELF/gc-sections-linkorder-err.s
+ELF/gc-sections-linkorder.s
+ELF/gc-sections-linkorder2.s
 ELF/gc-sections-local-sym.s
+ELF/gc-sections-lsda.s
 ELF/gc-sections-merge-addend.s
 ELF/gc-sections-merge.s
+ELF/gc-sections-metadata-startstop.s
 ELF/gc-sections-no-undef-error.s
 ELF/gc-sections-non-alloc-to-merge.s
 ELF/gc-sections-protected.s
 ELF/gc-sections-shared.s
+ELF/gc-sections-startstop-hint.s
+ELF/gc-sections-startstop.s
 ELF/gc-sections-string.s
 ELF/gc-sections-tls.s
 ELF/gc-sections-undefined.s
@@ -190,6 +198,7 @@ ELF/invalid/invalid-elf.test
 ELF/invalid/invalid-file-class.test
 ELF/invalid/invalid-relocation-x64.test
 ELF/invalid/invalid-soname.test
+ELF/invalid/linkorder-invalid-sec.test
 ELF/invalid/merge-invalid-size.s
 ELF/invalid/merge-writable.s
 ELF/invalid/merge-zero-size.test
@@ -207,6 +216,10 @@ ELF/linkerscript/huge-temporary-file.s
 ELF/linkerscript/input-relative.s
 ELF/linkerscript/plugin.test
 ELF/linkerscript/version-linker-symbol.s
+ELF/linkorder-err.s
+ELF/linkorder-err2.s
+ELF/linkorder-forward-ref.test
+ELF/linkorder-mixed.s
 ELF/llvm33-rela-outside-group.s
 ELF/local-dynamic.s
 ELF/local-got-pie.s
@@ -236,6 +249,7 @@ ELF/no-plt-shared.s
 ELF/no-soname.s
 ELF/no-symtab.s
 ELF/no-undefined.s
+ELF/non-alloc-link-order-gc.s
 ELF/noplt-pie.s
 ELF/note-alignment.s
 ELF/note-noalloc.s
@@ -293,6 +307,7 @@ ELF/start-lib-comdat.s
 ELF/start-lib.s
 ELF/startstop-shared.s
 ELF/startstop-shared2.s
+ELF/startstop-visibility.s
 ELF/startstop.s
 ELF/static-error.s
 ELF/stdout.s

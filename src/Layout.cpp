@@ -44,11 +44,6 @@ void addSymbolsOfLinker(Ctx &ctx) {
     define(ctx, s, STV_DEFAULT, LinkerSym::Edata);
 }
 
-static bool isCIdentifier(string_view s) {
-  return !s.empty() && !isdigit((unsigned char)s[0]) &&
-         std::all_of(s.begin(), s.end(), [](unsigned char c) { return isalnum(c) || c == '_'; });
-}
-
 static void addSymbolsOfSections(Ctx &ctx) {
   for (auto [cls, start, end] : {std::tuple(OPreinitArray, "__preinit_array_start", "__preinit_array_end"),
                                  std::tuple(OInitArray, "__init_array_start", "__init_array_end"),
@@ -58,8 +53,8 @@ static void addSymbolsOfSections(Ctx &ctx) {
   }
   for (OutSec &o : ctx.outs)
     if (o.cls >= numKnownClasses && isCIdentifier(o.name)) {
-      define(ctx, "__start_" + str(o.name), STV_PROTECTED, LinkerSym::ClassStart, o.cls);
-      define(ctx, "__stop_" + str(o.name), STV_PROTECTED, LinkerSym::ClassEnd, o.cls);
+      define(ctx, "__start_" + str(o.name), ctx.arg.startStopVisibility, LinkerSym::ClassStart, o.cls);
+      define(ctx, "__stop_" + str(o.name), ctx.arg.startStopVisibility, LinkerSym::ClassEnd, o.cls);
     }
   if (ctx.hasDynsym) {
     u32 id = insertSymbol(ctx, "_DYNAMIC");
@@ -209,7 +204,12 @@ struct ClassInfo {
 };
 struct ClassInfos {
   std::vector<ClassInfo> v;
-  Vec<std::tuple<u32, int, u32, u32>> initFini; // class, priority, position in liveObjs, section
+  struct Ordered {
+    u32 cls;
+    i64 priority;
+    u32 pos, sec, linkedTo; // position in liveObjs
+  };
+  Vec<Ordered> ordered;
 };
 
 static void commit(ClassInfo &c, const ClassInfo &d) {
@@ -232,7 +232,6 @@ static void commit(ClassInfo &c, const ClassInfo &d) {
     c.entsize = 0;
 }
 
-static bool isInitFini(const Sec &s) { return s.osec == OInitArray || s.osec == OFiniArray; }
 static u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {
   return s.flags & SPieces ? mergedOf(ctx, f, s).p2align : s.p2align;
 }
@@ -243,6 +242,7 @@ static u64 place(const Run &r, u64 pos) {
   return pos;
 }
 
+// The N of .init_array.N or 65536
 static int priority(string_view name) {
   size_t pos = name.rfind('.');
   int v = 65536;
@@ -252,27 +252,73 @@ static int priority(string_view name) {
   return v;
 }
 
+// lld: compCtors. .ctors and .dtors run backwards. The sections in crtbegin.o and crtend.o mark their ends.
+static i64 ctorsPriority(const ObjFile &f, string_view name) {
+  string_view s = f.member.empty() ? f.path : f.member;
+  s.remove_prefix(s.rfind('/') + 1);
+  auto isCrt = [&](string_view which) {
+    string_view t = s;
+    if (!t.ends_with(".o"))
+      return false;
+    t.remove_suffix(2);
+    if (t.starts_with("clang_rt."))
+      return t.substr(strlen("clang_rt.")).starts_with(which);
+    return t.starts_with(which) && t.size() <= which.size() + 1;
+  };
+  int n = priority(name);
+  if (n != 65536 && name.rfind('.') == strlen(".ctors"))
+    n = 65535 - n;
+  return (isCrt("crtbegin") ? -1ll << 40 : isCrt("crtend") ? 1ll << 40 : 0) - n;
+}
+
+// Returns the size of the output section.
+static u64 placeOrdered(Ctx &ctx, u32 cls) {
+  u64 at = 0;
+  for (OrderedSec o : ctx.ordered[cls]) {
+    ObjFile &f = *ctx.objs[o.sec->file];
+    at = alignTo(at, 1ull << placedAlign(ctx, f, *o.sec));
+    f.secOff[f.indexOf(o.sec)] = at;
+    at += placedSize(ctx, f, *o.sec);
+  }
+  return at;
+}
+
 static void layoutInputs(Ctx &ctx) {
   u32 nc = numClasses(ctx);
   PerThread<ClassInfos> infos;
   PerThread<Vec<u32>> runOf;
+  std::vector<u8> isOrdered(nc);
+  isOrdered[OInitArray] = isOrdered[OFiniArray] = true;
+  auto classNamed = [&](const char *name) {
+    auto it = ctx.classOf.find(name);
+    return it == ctx.classOf.end() ? 0 : it->second;
+  };
+  const u32 ctors = classNamed(".ctors"), dtors = classNamed(".dtors");
+  if (ctors)
+    isOrdered[ctors] = true;
+  if (dtors)
+    isOrdered[dtors] = true;
+  for (u32 i = 0; ctx.hasLinkOrder && i < ctx.liveObjs.n; ++i)
+    for (Dependent d : ctx.liveObjs[i]->dependents)
+      if (hasPlace(ctx, *ctx.liveObjs[i], d.sec))
+        isOrdered[ctx.liveObjs[i]->secs[d.sec].osec] = true;
   std::vector<Vec<Run>> fileRuns(ctx.liveObjs.n);
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
     ObjFile &f = *ctx.liveObjs[pos];
     Vec<Run> &runs = fileRuns[pos];
-    auto &[info, initFiniSecs] = *infos;
+    auto &[info, orderedSecs] = *infos;
     info.resize(nc);
     Vec<u32> &of = *runOf;
     of.reserve(nc); // zeros
-    bool anyInitFini = false;
+    bool anyOrdered = false;
     for (u32 i = firstSec; i < f.numSecs; ++i) {
       if (!hasPlace(ctx, f, i))
         continue;
       const Sec &s = f.secs[i];
       u8 p2 = placedAlign(ctx, f, s);
       commit(info[s.osec], {u64(pos) << 32 | i, secType(s.type), s.flags, s.entsize, p2, false});
-      if (isInitFini(s)) {
-        anyInitFini = true;
+      if (isOrdered[s.osec]) {
+        anyOrdered = true;
         continue;
       }
       if (!of[s.osec]) {
@@ -291,9 +337,16 @@ static void layoutInputs(Ctx &ctx) {
     }
     for (Run &r : runs)
       of[r.cls] = 0;
-    for (u32 h = 1; anyInitFini && h < f.numShdrs; ++h)
-      if (u32 i = f.secIdx[h]; i >= firstSec && hasPlace(ctx, f, i) && isInitFini(f.secs[i]))
-        initFiniSecs.push({f.secs[i].osec, priority(f.shstrtab + f.shdrs[h].name), pos, i});
+    for (u32 h = 1; anyOrdered && h < f.numShdrs; ++h)
+      if (u32 i = f.secIdx[h]; i >= firstSec && hasPlace(ctx, f, i) && isOrdered[f.secs[i].osec]) {
+        const char *name = f.shstrtab + f.shdrs[h].name;
+        u32 cls = f.secs[i].osec;
+        orderedSecs.push({cls,
+                          cls == OInitArray || cls == OFiniArray ? priority(name)
+                          : cls == ctors || cls == dtors         ? ctorsPriority(f, name)
+                                                                 : 0,
+                          u32(pos), i, f.secs[i].flags & SLinkOrder ? f.secIdx[f.shdrs[h].link] : 0});
+      }
   });
 
   std::vector<ClassInfo> info(nc);
@@ -322,7 +375,8 @@ static void layoutInputs(Ctx &ctx) {
     o.flags = (i.flags & SAlloc ? SHF_ALLOC : 0) | (i.flags & SWrite ? SHF_WRITE : 0) |
               (i.flags & SExec ? SHF_EXECINSTR : 0) | (i.flags & STls ? SHF_TLS : 0) |
               (i.flags & SMerge ? SHF_MERGE : 0) | (i.flags & SStrings ? SHF_STRINGS : 0) |
-              (i.flags & SRetain ? SHF_GNU_RETAIN : 0) | (i.flags & SLarge ? shfLarge : 0);
+              (i.flags & SRetain ? SHF_GNU_RETAIN : 0) | (i.flags & SLarge ? shfLarge : 0) |
+              (i.flags & SLinkOrder ? SHF_LINK_ORDER : 0);
   }
 
   ctx.classRuns.resize(nc);
@@ -343,7 +397,7 @@ static void layoutInputs(Ctx &ctx) {
       of[runs[k].cls] = k;
     for (u32 i = firstSec; i < f.numSecs; ++i) {
       const Sec &s = f.secs[i];
-      if (!hasPlace(ctx, f, i) || isInitFini(s))
+      if (!hasPlace(ctx, f, i) || isOrdered[s.osec])
         continue;
       u64 &p = runs[of[s.osec]].start;
       p = alignTo(p, 1ull << placedAlign(ctx, f, s));
@@ -352,19 +406,16 @@ static void layoutInputs(Ctx &ctx) {
     }
   });
 
-  std::vector<std::tuple<u32, int, u32, u32>> found;
-  infos.each([&](ClassInfos &c) { found.insert(found.end(), c.initFini.begin(), c.initFini.end()); });
-  std::sort(found.begin(), found.end());
-  for (auto [c, prio, pos, i] : found) {
-    ObjFile &f = *ctx.liveObjs[pos];
-    Sec &s = f.secs[i];
-    at[c] = alignTo(at[c], 1ull << s.p2align);
-    f.secOff[i] = at[c];
-    at[c] += s.size;
-    ctx.initFini.push(&s);
-  }
+  std::vector<ClassInfos::Ordered> found;
+  infos.each([&](ClassInfos &c) { found.insert(found.end(), c.ordered.begin(), c.ordered.end()); });
+  std::sort(found.begin(), found.end(), [](const ClassInfos::Ordered &a, const ClassInfos::Ordered &b) {
+    return std::tie(a.cls, a.priority, a.pos, a.sec) < std::tie(b.cls, b.priority, b.pos, b.sec);
+  });
+  ctx.ordered.resize(nc);
+  for (auto [c, prio, pos, i, linkedTo] : found)
+    ctx.ordered[c].push_back({&ctx.liveObjs[pos]->secs[i], linkedTo});
   for (u32 c : order)
-    ctx.outs[ctx.outOfClass[c]].size = at[c];
+    ctx.outs[ctx.outOfClass[c]].size = isOrdered[c] ? placeOrdered(ctx, c) : at[c];
 }
 
 // Demotion, GOT and PLT slots, .symtab, .dynsym
@@ -930,8 +981,8 @@ static bool isRelro(Ctx &ctx, const OutSec &o) {
     return true;
   if (o.syn != SynNone)
     return o.syn == SynGot || o.syn == SynDynamic || o.syn == SynRelroPadding || (o.syn == SynGotPlt && ctx.arg.zNow);
-  for (const char *s :
-       {".data.rel.ro", ".bss.rel.ro", ".jcr", ".eh_frame", ".fini_array", ".init_array", ".preinit_array", ".toc"})
+  for (const char *s : {".data.rel.ro", ".bss.rel.ro", ".jcr", ".eh_frame", ".fini_array", ".init_array",
+                        ".preinit_array", ".toc", ".ctors", ".dtors"})
     if (o.name == s)
       return true;
   return ctx.arg.zKeepDataPrefix && (o.name == ".data.rel.ro.hot" || o.name == ".data.rel.ro.unlikely");
@@ -1094,6 +1145,47 @@ static void assignAddresses(Ctx &ctx) {
     if (isTbss)
       tbss = std::exchange(dot, saved);
   }
+}
+
+// lld: Writer::resolveShfLinkOrder. Sections with SHF_LINK_ORDER get the order of the sections they are linked to and
+// precede others.
+static void resolveLinkOrder(Ctx &ctx) {
+  std::vector<OutSec *> outs;
+  for (OutSec &o : ctx.outs) {
+    if (!(o.flags & SHF_LINK_ORDER) || ctx.ordered[o.cls].empty())
+      continue;
+    outs.push_back(&o);
+    using Key = std::tuple<bool, u64, int, u64>;
+    std::vector<std::pair<Key, OrderedSec>> v;
+    for (OrderedSec s : ctx.ordered[o.cls]) {
+      const ObjFile &f = *ctx.objs[s.sec->file];
+      Key key{true, 0, 0, 0};
+      if (s.linkedTo) {
+        if (!(f.state[s.linkedTo].load(relaxed) & Live))
+          error(ctx, f.name() + ":(" + f.secName(s.sec) + "): sh_link points to discarded section " +
+                         (f.state[s.linkedTo].load(relaxed) & Discarded
+                              ? "<internal>:()"
+                              : f.name() + ":(" + f.secName(&f.secs[s.linkedTo]) + ")"));
+        else {
+          int out = ctx.outOfClass[f.secs[s.linkedTo].osec];
+          key = {false, ctx.outs[out].addr, out, f.secOff[s.linkedTo]};
+        }
+      }
+      v.push_back({key, s});
+    }
+    std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first < b.first; });
+    for (size_t i = 0; i < v.size(); ++i)
+      ctx.ordered[o.cls][i] = v[i].second;
+    if (!std::get<0>(v[0].first))
+      o.link = std::get<2>(v[0].first) + 1;
+  }
+  checkErrors(ctx);
+  for (OutSec *o : outs)
+    o->size = placeOrdered(ctx, o->cls);
+  for (RelativePart &p : ctx.relativeParts)
+    if (p.cls >= 0 && !ctx.ordered[p.cls].empty())
+      std::sort(ctx.relativeWords.begin() + p.first, ctx.relativeWords.begin() + p.last,
+                [&](auto &a, auto &b) { return offsetOf(ctx, *a.sec) < offsetOf(ctx, *b.sec); });
 }
 
 // lld: Writer::finalizeAddressDependentContent
@@ -1269,13 +1361,12 @@ static void collectRelative(Ctx &ctx) {
         RelativeWords &w = all[i];
         const ObjFile &f = *ctx.objs[w.sec->file];
         const Rela *rels = f.rels(w.sec);
-        u64 start = offsetOf(ctx, *w.sec);
         if (ctx.arg.relrPack)
           w.relr.reserve(w.sec->numRel);
         for (u32 k = 0; k < w.sec->numRel; ++k)
           if (isRelative(ctx, f, rels[k])) {
             if (usesRelr(ctx, *w.sec, rels[k].offset))
-              w.relr.push(start + rels[k].offset);
+              w.relr.push(u64(rels[k].offset)); // may be misaligned
             else
               w.rela.push(k);
           }
@@ -1335,9 +1426,11 @@ static bool encodeRelr(Ctx &ctx) {
   u64 base = 0, bitmap = 0;
   bool open = false; // words relative to base may follow
   for (RelativePart &p : ctx.relativeParts)
-    for (u32 k = p.first; k < p.last; ++k)
-      for (u64 off : ctx.relativeWords[k].relr) {
-        u64 a = p.addr + off;
+    for (u32 k = p.first; k < p.last; ++k) {
+      const RelativeWords &w = ctx.relativeWords[k];
+      u64 start = p.addr + (w.sec ? offsetOf(ctx, *w.sec) : 0);
+      for (u64 off : w.relr) {
+        u64 a = start + off;
         for (;;) {
           u64 d = a - base;
           if (open && d < 63 * 8 && d % 8 == 0) {
@@ -1356,6 +1449,7 @@ static bool encodeRelr(Ctx &ctx) {
           break;
         }
       }
+    }
   if (bitmap)
     ctx.relr.push(bitmap << 1 | 1);
   while (ctx.relr.n < old)
@@ -1445,7 +1539,7 @@ static void computeDynamic(Ctx &ctx) {
 
 // The output sections that _end, _etext and _edata are at the end of.
 struct LastSections {
-  int load = -1, readOnly = -1, data = -1; // load: -1 for the headers
+  int load = -1, readOnly = -1, data = -1; // as LinkerSym::out
 };
 
 // As in lld, segments that turn out to be empty count.
@@ -1453,14 +1547,14 @@ static LastSections findLastSections(Ctx &ctx) {
   LastSections r;
   for (OutPhdr &p : ctx.phdrs)
     if (p.type == PT_LOAD)
-      r.load = p.last;
+      r.load = p.last < 0 ? -2 : p.last;
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     const OutSec &o = ctx.outs[i];
     if (o.flags & shfLarge)
       continue;
     if (o.load >= 0 && !(ctx.phdrs[o.load].flags & PF_W))
       r.readOnly = i;
-    if ((r.load < 0 || i <= r.load) && o.type != SHT_NOBITS)
+    if ((r.load == -2 || i <= r.load) && o.type != SHT_NOBITS)
       r.data = i;
   }
   return r;
@@ -1586,7 +1680,7 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       break;
     }
     u64 noSection = 0; // offset from the ELF header without the section
-    if (s.base == LinkerSym::End && ctx.phdrs[0].type == PT_PHDR)
+    if (s.out == -2)
       noSection = ctx.headerSize;
     else if (s.base == LinkerSym::End || s.base == LinkerSym::Etext || s.base == LinkerSym::Edata)
       noSection = sizeof(Ehdr);
@@ -1740,7 +1834,6 @@ void layoutOutput(Ctx &ctx) {
     o->flags |= SHF_INFO_LINK;
   }
 
-  orderRelative(ctx);
   createPhdrs(ctx);
   ctx.headerSize = sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr);
   if (ctx.hasDynsym) {
@@ -1749,6 +1842,11 @@ void layoutOutput(Ctx &ctx) {
     synOut(ctx, SynDynamic)->size = 16 * ctx.dynamicEntries.n;
   }
   assignAddresses(ctx);
+  if (ctx.hasLinkOrder) {
+    resolveLinkOrder(ctx);
+    assignAddresses(ctx);
+  }
+  orderRelative(ctx);
   if (OutSec *o = synOut(ctx, SynRelrDyn))
     while (encodeRelr(ctx)) {
       o->size = 8 * ctx.relr.n;

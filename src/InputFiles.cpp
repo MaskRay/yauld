@@ -114,8 +114,8 @@ static u32 classify(Ctx &ctx, const char *s) {
         return OComment;
       break;
     }
-  for (string_view p :
-       {".ltext", ".ldata", ".lrodata", ".lbss", ".sbss", ".sdata", ".srodata", ".gnu.build.attributes"})
+  for (string_view p : {".ltext", ".ldata", ".lrodata", ".lbss", ".sbss", ".sdata", ".srodata", ".gnu.build.attributes",
+                        ".ctors", ".dtors"})
     if (isSectionPrefix(p, s))
       return internClass(ctx, p);
   return internClass(ctx, s);
@@ -397,15 +397,15 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         sh.addralign > UINT32_MAX)
       fail(f, "the size or alignment of a section");
     if (shf & ~u64(SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP |
-                   SHF_TLS | SHF_GNU_RETAIN | shfLarge))
-      fail(f, shf & SHF_COMPRESSED ? "SHF_COMPRESSED" : shf & SHF_LINK_ORDER ? "SHF_LINK_ORDER" : "a section flag");
+                   SHF_TLS | SHF_GNU_RETAIN | shfLarge | SHF_LINK_ORDER))
+      fail(f, shf & SHF_COMPRESSED ? "SHF_COMPRESSED" : "a section flag");
     u16 flags = (shf & SHF_ALLOC ? SAlloc : 0) | (shf & SHF_WRITE ? SWrite : 0) | (shf & SHF_EXECINSTR ? SExec : 0) |
                 (shf & SHF_TLS ? STls : 0) | (shf & SHF_MERGE ? SMerge : 0) | (shf & SHF_STRINGS ? SStrings : 0) |
                 (type == SHT_NOBITS ? SNobits : 0) | (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0) |
-                (shf & shfLarge ? SLarge : 0);
+                (shf & shfLarge ? SLarge : 0) | (shf & SHF_LINK_ORDER ? SLinkOrder : 0);
     if (s.osec == OEhFrame) {
       flags |= SEh;
-    } else if (flags & SMerge && sh.size && sh.entsize) {
+    } else if (flags & SMerge && sh.size && sh.entsize && !(flags & SLinkOrder)) {
       flags |= SPieces;
       ++numMerges;
       if (flags & SNobits)
@@ -414,12 +414,14 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (type >= SHT_INIT_ARRAY && type <= SHT_PREINIT_ARRAY)
       flags |= SRoot;
     if (s.osec >= numKnownClasses || s.osec == OInitArray || s.osec == OInit || s.osec == OFini) {
-      if (isName(name, ".init") || isName(name, ".fini") || startsWith(name, ".init_array") || isName(name, ".jcr"))
+      if (isName(name, ".init") || isName(name, ".fini") || startsWith(name, ".init_array") || isName(name, ".jcr") ||
+          startsWith(name, ".ctors") || startsWith(name, ".dtors"))
         flags |= SRoot;
-      if (startsWith(name, ".ctors") || startsWith(name, ".dtors"))
-        fail(f, ".ctors");
-      if (startsWith(name, "__libc_") && ctx.arg.gcSections)
-        fail(f, "a section named __libc_*");
+      // glibc before 2.34 needs __libc_atexit and others.
+      if (ctx.arg.gcSections && (!ctx.arg.zStartStopGC || startsWith(name, "__libc_")) && isCIdentifier(name)) {
+        f.startStop.push(num);
+        setFlag(ctx.hasStartStop);
+      }
     }
     s.flags = flags;
     f.secIdx[i] = num++;
@@ -432,7 +434,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
   f.groups.reserve(numGroups);
   for (u32 i = 1; i < n; ++i) {
     const Shdr &sh = f.shdrs[i];
-    if (likely(sh.type == SHT_PROGBITS))
+    if (likely(sh.type == SHT_PROGBITS && !(sh.flags & SHF_LINK_ORDER)))
       continue;
     if (sh.type == SHT_RELA) {
       if (sh.flags & SHF_EXCLUDE)
@@ -483,13 +485,24 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         f.secs[prev].group = head;
       // The signature becomes a symbol id once the symbols have theirs.
       f.groups.push({flag ? u32(sh.info) : 0, true, u32(sh.offset + 4), num});
+    } else if (sh.flags & SHF_LINK_ORDER && sh.link && f.secIdx[i] >= firstSec) {
+      u32 on = sh.link < n ? f.secIdx[sh.link] : noSec;
+      if (on == noSec)
+        return save("invalid sh_link index: " + std::to_string(sh.link)).data();
+      f.secs[on].flags |= SHasDependents;
+      f.dependents.push({on, f.secIdx[i]});
+      setFlag(ctx.hasLinkOrder);
     }
   }
+
+  std::sort(f.dependents.begin(), f.dependents.end(), [](Dependent a, Dependent b) { return a.on < b.on; });
 
   f.merges.reserve(numMerges);
   for (Sec *s = f.secs + firstSec, *e = f.secs + num; s != e; ++s) {
     if (s->type == SHT_NOTE && !s->group)
       s->flags |= SRoot;
+    if (s->flags & SLinkOrder && !(s->flags & SRetain))
+      s->flags &= ~SRoot;
     if (s->flags & SPieces) {
       s->relOff = f.merges.n;
       f.merges.push({s, 0, 0, nullptr, nullptr, nullptr, 0, 0});

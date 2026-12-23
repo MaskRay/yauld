@@ -244,7 +244,12 @@ template <class T> void overwrite(const void *at, T v) {
   makeWritable(at, sizeof(T));
   memcpy((void *)at, &v, sizeof(T));
 }
+inline void setFlag(atomic<bool> &flag) { // of all threads
+  if (!flag.load(relaxed))
+    flag.store(true, relaxed);
+}
 string hex(u64 v);
+bool isCIdentifier(string_view s);
 std::vector<string_view> splitLines(string_view s);
 bool toInteger(const string &s, u64 &v, int base = 0); // all of s, which starts with a digit
 inline string str(string_view s) { return string(s); }

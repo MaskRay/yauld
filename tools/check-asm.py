@@ -2,7 +2,7 @@
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
 usage: check-asm.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION]"""
-import argparse, concurrent.futures, os, shlex, subprocess, tempfile
+import argparse, concurrent.futures, os, resource, shlex, subprocess, tempfile
 
 
 def functions(*names):
@@ -83,6 +83,7 @@ LAYOUT = """
 -z max-page-size
 -z max-page-size=0
 -z common-page-size=0x2000
+-z max-page-size=0x1000 -z common-page-size=0x10000
 -z common-page-size=0x10
 -z common-page-size=9
 -z max-page-size=x -z common-page-size=y -z stack-size=
@@ -110,6 +111,7 @@ LAYOUT = """
 -z nolrodata-after-bss --no-rosegment
 -Ttext=0x300000
 -Ttext 300000 -Tdata=400000 -Tbss=0x500000
+-Ttext=0x900000 -Tdata=0x800000
 -Ttext=0x0
 -Ttext=0x201000 -Tdata=0x201000
 -Ttext=0x201000 -Tdata=0x201000 --no-check-sections
@@ -124,7 +126,7 @@ LAYOUT = """
 --section-start=.dynamic=0x700000
 --section-start=.relro_padding=0x700000
 --section-start=.data.rel.ro=0x700000
---section-start=.eh_frame=0x70000000
+--section-start=.eh_frame=0x700000
 --section-start=.note.a=0x300300
 --section-start=.symtab=0x300300
 --section-start=none=0x300300
@@ -137,6 +139,78 @@ LAYOUT = """
 -n --image-base=0x10
 -N -Ttext=0x200200
 -n -N --no-nmagic --no-omagic --no-rosegment --rosegment --xosegment -z norelro -z relro -z execstack -z noexecstack -z separate-code -z noseparate-code""".split("\n")
+LINK_ORDER = """.globl _start
+.section .text.b,"ax",@progbits
+b: ret
+.section .text.a,"ax",@progbits
+.hidden __start_foo, __stop_foo, __start___libc_x
+_start: call b; lea __start___libc_x(%rip), %rax; lea __start_foo(%rip), %rax; lea __stop_foo(%rip), %rax
+.section .text.dead,"ax",@progbits
+dead: ret
+.section .text.dead2,"ax",@progbits
+dead2: ret
+.section meta,"aw",@progbits
+.quad 1
+.section meta,"awo",@progbits,.text.a,unique,1
+.quad dead2
+.p2align 5
+.quad _start
+.section meta,"awo",@progbits,.text.b,unique,2
+.byte 2
+.p2align 3
+.quad b
+.section meta,"awo",@progbits,.text.dead,unique,3
+.quad dead
+.section meta2,"ao",@progbits,meta,unique,1
+.quad 5
+.section meta2,"ao",@progbits,meta,unique,2
+.quad 6
+.section foo,"aw",@progbits
+.quad foo1
+foo1: .quad 7
+.section foo,"awo",@progbits,.text.dead,unique,1
+.quad 8
+.section .meta3,"o",@progbits,.text.a
+PIC.quad foo1, dead
+.section .debug_x,"",@progbits
+.quad 5
+.section .meta4,"o",@progbits,.debug_x
+PIC.quad dead
+.section .meta4,"o",@progbits,.text.a
+.quad 4
+.section .meta5,"ao",@note,.debug_x
+PIC.quad dead
+.section .meta6,"aoR",@progbits,.text.dead2
+.quad 9
+.section .rodata.m,"aMSo",@progbits,1,.text.a
+.asciz "abc"
+.asciz "abc"
+.section .ctors,"aw",@progbits
+.quad 1
+.section .ctors.00100,"aw",@progbits
+.quad b
+.section .dtors.9,"aw",@progbits
+.quad 9
+.section .dtors.5,"aw",@progbits
+.quad 2
+.section .init_array.5,"awo",@init_array,.text.b
+.quad 2
+.section .init_array.7,"awo",@init_array,.text.a
+.quad 3
+.section .init_array.8,"awo",@init_array,.text.dead
+.quad 5
+.section .init_array.9,"aw",@init_array
+.quad 4
+.section .tdata,"awT",@progbits
+.quad 4
+.section .gcc_except_table.x,"ao",@progbits,.text.dead
+lsda: .byte 255,255,1,0
+.section __libc_x,"a",@progbits
+.quad 5
+.section .debug_z,"",@progbits
+.quad __start___libc_x
+.weak __start___libc_x
+"""
 PIC = "-pie", "-pie --gc-sections", "-no-pie", "-no-pie --gc-sections", "-shared", "-shared --gc-sections"
 # All ways to access a thread-local variable
 GD = ".byte 0x66\nleaq {0}@tlsgd(%rip), %rdi\n.value 0x6666\nrex64\ncall __tls_get_addr@plt\n"
@@ -597,15 +671,51 @@ string: .asciz "string"
                     (".ltext", "axl", "progbits", "ret"), (".ldata", "awl", "progbits", ".quad 1"),
                     (".lbss.q", "awl", "nobits", ".zero 100"), (".wx", "awx", "progbits", "ret"), (".lwx", "awxl", "progbits", "ret"),
                     (".note.a", "a", "note", '.long 4,0,1\n.asciz "abc"'), (".init_array", "aw", "init_array", ".quad 0"))),
-                START + '.section .data.rel.ro,"aw",@progbits\n.quad _end, _etext, _edata\n',
+                START + '.section .data.rel.ro,"aw",@progbits\n.quad _end, _etext, _edata\n.section .x,"ax",@progbits\n.p2align 1\nret\n',
                 ".globl _start\n.data\n_start: .quad _end, _etext, _edata, __bss_start\n",
                 '.section .debug_x,"",@progbits\n.quad _end, _etext, _edata, __bss_start, __ehdr_start\n',
                 START + '.section .tbss,"awT",@nobits\n.zero 4\n.section .interp,"a",@progbits\n.asciz "abc"\n',
                 START + '.section .note.GNU-stack,"x",@progbits\n', ".globl foo\n.data\nfoo: .long 1\n"], [
         *(f"--threads=1 {m} {o} 1.o lib2.so" for m in ("-pie", "-no-pie") for o in LAYOUT),
-        *(f"--threads=1 {o} {i}.o" for i in (2, 3, 4, 5) for o in ("", "-n", "-N", "-pie", "-shared -N", "-pie -n -z separate-code",
-                                                       "--section-start=.data.rel.ro=0x600000", "-z norelro", "--no-rosegment")),
+        *(f"--threads=1 {o} {i}.o" for i in (2, 3, 4, 5) for o in ("", "-n", "-N", "-pie", "-shared -N", "-pie -n -z separate-code", "-z separate-code",
+                                                       "--section-start=.data.rel.ro=0x600000", "-z norelro", "--no-rosegment",
+                                                       "--gc-sections", "-n --gc-sections")),
         *(f"--threads=1 {o} 6.o" for o in ("", "--image-base=5", "-z max-page-size=3", "--noinhibit-exec", "-z execstack", "-z nognustack"))]),
+    "range": ([START + ".long _start-0x7fffffff\n", ""], ["1.o"]),
+    # SHF_LINK_ORDER, .ctors, and what __start_ symbols keep
+    "link-order": ([LINK_ORDER.replace("PIC", ""), LINK_ORDER.replace("PIC", "#"), """.section .text.b2,"ax",@progbits
+b2: ret
+.section meta,"awo",@progbits,.text.b2
+.quad b2
+.section .ctors.00050,"aw",@progbits
+.quad b2
+.section foo,"aw",@progbits
+.quad 5
+.section .text.lsda,"ax",@progbits
+.cfi_startproc
+.cfi_lsda 0x1b, x1
+ret
+.cfi_endproc
+.section .gcc_except_table.x,"ao",@progbits,.text.lsda
+x1: .byte 255,255,1,0
+.section .text.lsda2,"ax",@progbits
+.cfi_startproc
+.cfi_lsda 0x1b, x2
+ret
+.cfi_endproc
+.section .gcc_except_table.y,"ao",@progbits,.text.lsda2
+.globl x2
+.hidden x2
+x2: .byte 255,255,1,0
+""",
+                    *2 * ['.section .text.g,"axG",@progbits,g,comdat\n.globl g\ng: ret\n.section m,"ao",@progbits,.text.g\n.quad 1\n'],
+                    START + '.section .rodata.str,"aMS",@progbits,1\n.asciz "a"\n.section m,"ao",@progbits,.rodata.str\n.quad 1\n', ""], [
+        *(f"--threads=1 {o} {f}" for o in ("", "--gc-sections --print-gc-sections", "--gc-sections -z nostart-stop-gc") for f in (
+            "1.o 3.o", "3.o 1.o", "1.o 4.o 5.o", "1.o 4.o -u g", "--section-start=.text=0x900000 -Tdata=0x800000 1.o 3.o")),
+        *(f"--threads=1 {o} {g} 2.o 3.o" for o in ("-pie", "-shared") for g in (
+            "", "--gc-sections", "--gc-sections -z nostart-stop-gc", "-z nopack-relative-relocs", "--section-start=meta=0x900000")),
+        "-pie --gc-sections 1.o 3.o lib2.so", "-u __start_foo --gc-sections 1.o", "6.o",
+        *(f"-shared -z start-stop-visibility={v} 2.o" for v in ("default", "internal", "hidden", "protected", "x"))]),
     # What sections that are kept without a reference keep: by SHF_ALLOC, SHF_GNU_RETAIN, type and group
     "roots": ([START + "".join(f'.section {n},"{f}",@{t}\n.quad .text.{i}\n.section .text.{i},"ax",@progbits\nret\n'
                                for i, (n, f, t) in enumerate((
@@ -770,6 +880,8 @@ def main():
     p.add_argument("--extra", action="append", default=[], help="an option for LINKER only")
     p.add_argument("-j", type=int, default=8)
     a = p.parse_args()
+    # No case needs large files: an address far away can make one.
+    resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
     cases = [(name, files, [f"{o} {' '.join(f'{i + 1}.o' for i in range(len(files)))} lib.so" for o in PIC])
              for name, files in CASES.items()]
     # In parts, for the cases with many lines

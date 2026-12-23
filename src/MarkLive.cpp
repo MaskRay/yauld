@@ -239,7 +239,8 @@ static inline void markSection(ObjFile &f, u32 s, Vec<Sec *> &stack) {
   atomic<u8> &st = f.state[s];
   if (st.load(relaxed) || st.exchange(Live, relaxed))
     return;
-  if (!(f.secs[s].flags & (SPieces | SEh)) && (f.secs[s].numRel || f.secs[s].group))
+  const Sec &sec = f.secs[s];
+  if (!(sec.flags & (SPieces | SEh)) && (sec.numRel || sec.group || sec.flags & SHasDependents))
     stack.push(&f.secs[s]);
 }
 
@@ -266,6 +267,16 @@ static inline bool markTarget(ObjFile &f, u32 s, u64 off, bool section, Vec<Sec 
     markTarget(f, f.indexOf(s), s->flags & SPieces ? elfSym(ctx, id).value : 0, false, stack);
   } else if (kindOf(ctx, id) == KShared && !(ctx.symState[id] & Weak))
     dsoOf(ctx, id).needed.store(true, relaxed);
+  if (unlikely(!ctx.startStop.empty()) && kindOf(ctx, id) != KDefined)
+    if (auto it = ctx.startStop.find(id); it != ctx.startStop.end())
+      for (Sec *s : it->second)
+        markSection(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), stack);
+}
+
+static std::span<Dependent> dependentsOf(ObjFile &f, u32 s) {
+  auto [begin, end] = std::equal_range(f.dependents.begin(), f.dependents.end(), Dependent{s, 0},
+                                       [](Dependent a, Dependent b) { return a.on < b.on; });
+  return {begin, end};
 }
 
 static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
@@ -273,7 +284,8 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
     ctx.symFlags[id].fetch_or(flag, relaxed);
 }
 
-// Marks what the relocation refers to. An FDE keeps no code and no members of groups.
+// Marks what the relocation refers to. An FDE keeps no code and nothing that code keeps: members of groups and
+// SHF_LINK_ORDER sections.
 [[gnu::always_inline]] static inline void follow(Ctx &ctx, ObjFile &f, const Rela &r, bool fromFde, Vec<Sec *> &stack) {
   if (r.sym >= f.numSyms)
     fatal(ctx, f.name() + ": invalid symbol index");
@@ -285,29 +297,36 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
       return;
     }
     ctx.symFlags[id].fetch_or(Marked, relaxed);
-    if (!(s->flags & SExec) && !s->group)
+    if (!(s->flags & (SExec | SLinkOrder)) && !s->group)
       markTarget(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), elfSym(ctx, id).value, false, stack);
     return;
   }
   const ElfSym &sym = f.syms[r.sym];
   u32 t = f.secOf(sym);
   u64 off = sym.value + (sym.type() == STT_SECTION ? r.addend : 0);
-  if (t >= firstSec && !(fromFde && (f.secs[t].flags & SExec || f.secs[t].group)))
+  if (t >= firstSec && !(fromFde && (f.secs[t].flags & (SExec | SLinkOrder) || f.secs[t].group)))
     markTarget(f, t, off, sym.type() == STT_SECTION, stack);
 }
 
-// For a group member without SHF_ALLOC: its references need no GOT or PLT entries.
-[[gnu::noinline]] static void followAll(Ctx &ctx, ObjFile &f, const Sec *s, Vec<Sec *> &stack) {
+// For sections without SHF_ALLOC, whose references need no GOT or PLT entries, and sections with dependents. Returns
+// whether the relocations are left to scan().
+[[gnu::noinline]] static bool followUnusual(Ctx &ctx, ObjFile &f, const Sec *s, Vec<Sec *> &stack) {
+  if (s->flags & SHasDependents)
+    for (Dependent d : dependentsOf(f, f.indexOf(s)))
+      markSection(f, d.sec, stack);
+  if (s->flags & SAlloc)
+    return true;
   for (const Rela &r : std::span(f.rels(s), s->numRel))
     follow(ctx, f, r, false, stack);
+  return false;
 }
 
 template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stack) {
   ObjFile &f = *ctx.objs[s->file];
   if (Gc && s->group)
     markSection(f, s->group, stack);
-  if (unlikely(Gc && !(s->flags & SAlloc)))
-    return followAll(ctx, f, s, stack);
+  if (Gc && unlikely((s->flags & (SAlloc | SHasDependents)) != SAlloc) && !followUnusual(ctx, f, s, stack))
+    return;
   const Rela *r = f.rels(s), *end = r + s->numRel;
   const u8 *data = f.data + s->off;
   const u32 first = f.firstGlobal;
@@ -392,8 +411,12 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
 static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
   for (u32 s = firstSec; s < f.numSecs; ++s) {
     u16 fl = f.secs[s].flags;
-    if (!(fl & (SAlloc | SRetain)) && !f.secs[s].group) { // keeps nothing else, not even as a root
-      f.state[s].store(Live, relaxed);
+    if (!(fl & (SAlloc | SRetain | SLinkOrder)) && !f.secs[s].group) {
+      f.state[s].store(Live, relaxed); // keeps nothing that it refers to, not even as a root
+      if (unlikely(fl & SHasDependents))
+        for (Dependent d : dependentsOf(f, s))
+          if (!f.state[d.sec].exchange(Live, relaxed) && f.secs[d.sec].flags & SAlloc)
+            (*ctx.tagged).push(&f.secs[d.sec]); // a scan would keep what it refers to
     } else if (fl & (SRoot | SEh)) {
       if (fl & SPieces && fl & SRoot)
         markTarget(f, s, 0, false, stack);
@@ -556,6 +579,14 @@ void markLive(Ctx &ctx) {
       root(findSymbol(ctx, *s));
     for (const string &s : ctx.arg.undefined)
       root(findSymbol(ctx, s));
+    for (u32 i = 0; ctx.hasStartStop && i < ctx.liveObjs.n; ++i)
+      for (u32 s : ctx.liveObjs[i]->startStop) {
+        Sec *sec = &ctx.liveObjs[i]->secs[s];
+        for (const char *prefix : {"__start_", "__stop_"})
+          if (u32 id = findSymbol(ctx, prefix + ctx.liveObjs[i]->secName(sec));
+              id && !(sec->flags & (SRoot | SLinkOrder)))
+            ctx.startStop[id].push(sec);
+      }
     withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? m.run<Scan, true>() : m.run<Scan, false>(); });
   } else {
     for (u32 id : ctx.symVector)
