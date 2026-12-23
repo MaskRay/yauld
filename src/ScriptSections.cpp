@@ -1,5 +1,5 @@
-// The layout that SECTIONS describes: which input sections an output section has, the order of the output sections, and
-// addresses.
+// The layout that linker scripts describe: which input sections an output section has, and the order of the output
+// sections. Addresses, also those of the default layout.
 #include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>
@@ -704,6 +704,19 @@ void yauld::orderOutputs(Ctx &ctx) {
   assignRegionsAndPhdrs(ctx);
 }
 
+void yauld::describeOutputs(Ctx &ctx) {
+  std::stable_sort(ctx.outs.begin(), ctx.outs.end(), precedes);
+  std::vector<Command> descs;
+  for (OutSec &o : ctx.outs) {
+    auto *in = new InputDesc;
+    in->num = ctx.classRuns[o.cls].n;
+    o.desc = new OutputDesc{o.name, {}, o.cls, {}, {}, {}, {}, {}, {}, {}};
+    o.desc->commands.push_back(in);
+    descs.push_back(o.desc);
+  }
+  ctx.script->commands.insert(ctx.script->commands.begin(), descs.begin(), descs.end());
+}
+
 void yauld::createDescribedPhdrs(Ctx &ctx) {
   const std::vector<PhdrDesc> &descs = ctx.script->phdrs;
   for (const PhdrDesc &d : descs) {
@@ -819,6 +832,10 @@ static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o) {
       d->offset = dot - o.addr;
       dot += d->size;
       addSize(d->size);
+    } else if (!script.hasDescriptions) { // The offsets are known.
+      const u64 size = ctx.classRuns[o.cls].back().end;
+      dot += size;
+      addSize(size);
     } else {
       const InputDesc &in = *std::get<InputDesc *>(c);
       for (RunRef *r = ctx.classRuns[o.cls].begin() + in.first, *end = r + in.num; r != end; ++r) {
@@ -840,7 +857,7 @@ static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o) {
   return changed;
 }
 
-std::pair<int, u32> yauld::assignScriptAddresses(Ctx &ctx) {
+std::pair<int, u32> yauld::assignAddresses(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
   script.hasAddresses = true;
   script.recordedErrors.clear();
@@ -902,10 +919,8 @@ void yauld::checkRegions(Ctx &ctx) {
         error(ctx, "section '" + str(o.name) + "' will not fit in region '" + str(r->name) + "': overflowed by " +
                        std::to_string(addr + o.size - end) + " bytes");
     };
-    if (o.desc) {
-      check(o.desc->region, o.addr);
-      check(o.desc->lmaRegion, loadAddress(ctx, o));
-    }
+    check(o.desc->region, o.addr);
+    check(o.desc->lmaRegion, loadAddress(ctx, o));
   }
 }
 

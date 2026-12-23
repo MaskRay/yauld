@@ -174,15 +174,7 @@ static void writeMap(Ctx &ctx, FILE *file) {
     parts.push_back({o, run, {"", o ? loadAddress(ctx, *o) - o->addr : -addr}});
     return parts.back().text;
   };
-  for (const OutSec &o : ctx.outs) {
-    if (o.desc)
-      break;
-    add(&o, nullptr).line(o.addr, o.size, o.align, "", o.name);
-    for (const RunRef &r : ctx.classRuns[o.cls])
-      add(&o, &r);
-  }
-  // Commands of linker scripts
-  const OutSec *last = ctx.script->hasDescriptions || ctx.outs.empty() ? nullptr : &ctx.outs.back();
+  const OutSec *last = nullptr;
   auto addAssignment = [&](const Assignment &a, const char *indent) {
     if (!a.provide || a.id)
       add(last, nullptr, a.addr).line(a.addr, a.size, 1, indent, a.text);

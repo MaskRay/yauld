@@ -350,7 +350,7 @@ struct OutSec {
   u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
   int load = -1;                       // index into phdrs
   bool relro = false;                  // see isRelro()
-  OutputDesc *desc = nullptr;          // with SECTIONS
+  OutputDesc *desc = nullptr;          // from orderOutputs() or describeOutputs() on
   const u64 *startVA = nullptr;        // from --section-start
   std::vector<string_view> compressed; // the contents, if it has SHF_COMPRESSED
 };

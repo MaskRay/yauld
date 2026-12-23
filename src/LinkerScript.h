@@ -127,7 +127,7 @@ struct NoCrossRefs {
 struct LinkerScript {
   std::vector<Command> commands;
   bool hasSections = false;             // SECTIONS without INSERT, which replaces the default layout
-  bool hasDescriptions = false;         // The output sections have OutSec::desc.
+  bool hasDescriptions = false;         // or another command that takes part in the layout
   std::vector<OutputDesc *> overwrites; // OVERWRITE_SECTIONS
   std::vector<Insertion> insertions;
   std::vector<NoCrossRefs> noCrossRefs;
@@ -165,7 +165,6 @@ void addReferencedSymbols(Ctx &ctx);
 void declareSymbols(Ctx &ctx);
 void defineSymbols(Ctx &ctx);                           // decides which of them are absolute
 void assign(Ctx &ctx, Assignment &a, const OutSec *in); // in: the output section whose braces it is in, or null
-u32 assignSymbols(Ctx &ctx, u64 dot);                   // returns a symbol that has got another value than before, or 0
 void checkScriptConditions(Ctx &ctx);                   // reports recordedErrors
 using SymbolValues = std::vector<std::pair<int, u64>>;  // LinkerSym::cls, offset
 SymbolValues linkerSymValues(Ctx &ctx);
@@ -177,8 +176,9 @@ void matchSections(Ctx &ctx);                 // sets the classes of all input s
 void commitSections(Ctx &ctx);                // sets the attributes of Ctx::outs, after merging
 void addSection(Ctx &ctx, ObjFile &f, u32 i); // for a copy relocation
 void orderOutputs(Ctx &ctx);
-std::pair<int, u32> assignScriptAddresses(Ctx &ctx); // see assignAddresses()
-void createDescribedPhdrs(Ctx &ctx);                 // by PHDRS
+void describeOutputs(Ctx &ctx);                // the same for the default layout
+std::pair<int, u32> assignAddresses(Ctx &ctx); // the output section and the symbol that have changed, or -1 and 0
+void createDescribedPhdrs(Ctx &ctx);           // by PHDRS
 void allocateHeaders(Ctx &ctx);
 void checkRegions(Ctx &ctx);
 void checkCrossRefs(Ctx &ctx); // for NOCROSSREFS

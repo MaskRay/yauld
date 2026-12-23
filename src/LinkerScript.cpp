@@ -204,20 +204,6 @@ u32 yauld::changedSymbol(Ctx &ctx, const SymbolValues &old) {
   return changed;
 }
 
-// The addresses of all sections, which precede the assignments, are known.
-u32 yauld::assignSymbols(Ctx &ctx, u64 dot) {
-  LinkerScript &script = *ctx.script;
-  if (script.commands.empty())
-    return 0;
-  script.hasAddresses = true;
-  script.recordedErrors.clear();
-  script.dot = dot;
-  script.dotBase = ctx.outs.empty() ? betweenSections : ctx.outs.back().cls;
-  const SymbolValues old = linkerSymValues(ctx);
-  forEachAssignment(script, true, [&](Assignment &a) { assign(ctx, a, nullptr); });
-  return changedSymbol(ctx, old);
-}
-
 void yauld::checkScriptConditions(Ctx &ctx) {
   for (const string &message : ctx.script->recordedErrors)
     errorOrWarn(ctx, message);

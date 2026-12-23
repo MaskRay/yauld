@@ -1273,9 +1273,9 @@ static void createPhdrs(Ctx &ctx) {
     // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
     bool isSeparate =
         !ctx.script->hasSections && last >= 0 && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS;
-    if (const OutputDesc *d = o.desc, *p = d && first >= 0 ? ctx.outs[first].desc : nullptr; d)
-      isSeparate |= d->region != (p ? p->region : nullptr) ||
-                    (last >= 0 && (d->lma || d->lmaRegion != (p ? p->lmaRegion : nullptr)));
+    const OutputDesc *d = o.desc, *p = first >= 0 ? ctx.outs[first].desc : nullptr;
+    isSeparate |= d->region != (p ? p->region : nullptr) ||
+                  (last >= 0 && (d->lma || d->lmaRegion != (p ? p->lmaRegion : nullptr)));
     if (load < 0 || incompatible || followsRelro[i] || isSeparate) {
       load = ctx.phdrs.size();
       add(PT_LOAD, flags = f);
@@ -1303,8 +1303,7 @@ static void createPhdrs(Ctx &ctx) {
       note = -1;
       continue;
     }
-    if (note < 0 || ctx.outs[ctx.phdrs[note].last].align != ctx.outs[i].align ||
-        (ctx.outs[i].desc && ctx.outs[i].desc->lma)) {
+    if (note < 0 || ctx.outs[ctx.phdrs[note].last].align != ctx.outs[i].align || ctx.outs[i].desc->lma) {
       note = ctx.phdrs.size();
       add(PT_NOTE, PF_R);
     }
@@ -1335,40 +1334,6 @@ void yauld::placeSynthetics(Ctx &ctx) {
       p.va = ctx.outs[p.out].addr + ctx.synFile->secOff[firstSec + s];
 }
 
-// Returns the output section and the symbol that have changed, or -1 and 0.
-static std::pair<int, u32> assignAddresses(Ctx &ctx) {
-  if (ctx.script->hasDescriptions)
-    return assignScriptAddresses(ctx);
-  u64 dot = ctx.imageBase + ctx.headerSize, tbss = 0;
-  int changed = -1;
-  for (int i = 0; i < int(ctx.outs.size()); ++i) {
-    OutSec &o = ctx.outs[i];
-    if (!(o.flags & SHF_ALLOC))
-      continue;
-    bool isTbss = o.flags & SHF_TLS && o.type == SHT_NOBITS;
-    u64 saved = dot;
-    if (o.startVA)
-      dot = *o.startVA;
-    else if (isTbss)
-      dot = tbss ? tbss : dot;
-    else if (o.load >= 0 && ctx.phdrs[o.load].first == i)
-      dot = loadStart(ctx, ctx.phdrs[o.load], dot);
-    dot = alignTo(dot, o.align);
-    if (o.addr != dot && changed < 0)
-      changed = i;
-    o.addr = dot;
-    if (i == ctx.syn[SynRelroPadding].out) {
-      dot += ctx.synFile->secOff[firstSec + SynRelroPadding]; // The padding itself would make a hole in the file.
-      o.size = alignTo(dot, ctx.commonPageSize) - o.addr;
-    } else
-      dot += o.size;
-    if (isTbss)
-      tbss = std::exchange(dot, saved);
-  }
-  placeSynthetics(ctx);
-  return {changed, assignSymbols(ctx, dot)};
-}
-
 // lld: Writer::resolveShfLinkOrder. Sections with SHF_LINK_ORDER get the order of the sections they are linked to and
 // precede others.
 static void resolveLinkOrder(Ctx &ctx) {
@@ -1376,7 +1341,7 @@ static void resolveLinkOrder(Ctx &ctx) {
   auto sort = [&](OutSec &o, std::span<RunRef> runs) {
     if (std::none_of(runs.begin(), runs.end(), [](const RunRef &r) { return r.linkedTo; }))
       return;
-    if (!o.desc)
+    if (!ctx.script->hasDescriptions)
       outs.push_back(&o);
     using Key = std::tuple<bool, u64, int, u64>;
     std::vector<std::pair<Key, RunRef>> v;
@@ -1404,10 +1369,7 @@ static void resolveLinkOrder(Ctx &ctx) {
     if (!(o.flags & SHF_LINK_ORDER) || !(ctx.arg.sectionHeader || o.flags & SHF_ALLOC))
       continue;
     std::span<RunRef> runs{ctx.classRuns[o.cls].p, ctx.classRuns[o.cls].n};
-    if (!o.desc)
-      sort(o, runs);
-    else
-      forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) { sort(o, runs.subspan(in.first, in.num)); });
+    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) { sort(o, runs.subspan(in.first, in.num)); });
   }
   checkErrorsBeforeMap(ctx);
   for (OutSec *o : outs)
@@ -1431,7 +1393,7 @@ static void checkSections(Ctx &ctx) {
     for (size_t i = 1; i < v.size(); ++i) {
       auto [start, a] = v[i - 1];
       auto [next, b] = v[i];
-      if (next < start + a->size && !(nobits && a->desc && a->desc->inOverlay && b->desc->inOverlay))
+      if (next < start + a->size && !(nobits && a->desc->inOverlay && b->desc->inOverlay))
         errorOrWarn(ctx, "section " + str(a->name) + " " + what + " range overlaps with " + str(b->name) + "\n>>> " +
                              str(a->name) + " range is " + rangeToString(start, a->size) + "\n>>> " + str(b->name) +
                              " range is " + rangeToString(next, b->size));
@@ -2176,7 +2138,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   if (ctx.script->hasDescriptions)
     orderOutputs(ctx);
   else
-    std::stable_sort(ctx.outs.begin(), ctx.outs.end(), precedes);
+    describeOutputs(ctx);
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     OutSec &o = ctx.outs[i];
     ctx.outOfClass[o.cls] = i;

@@ -233,7 +233,7 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
   bool started = !begin;
   u64 pos = 0;
   auto fillGap = [&](u64 from, u64 to) {
-    if (o.desc && o.desc->filler)
+    if (o.desc->filler)
       fillWith(ctx, o.off + from, o.off + to, *o.desc->filler);
     else
       ctx.out.fillGap(o.off + from, o.off + to, filler);
@@ -754,12 +754,18 @@ struct Task {
 };
 } // namespace
 
+// Whether o is one section of the linker, which writeSmall() and others write, and nothing else.
+static bool isSynthetic(Ctx &ctx, const OutSec &o) {
+  const Vec<RunRef> &runs = ctx.classRuns[o.cls];
+  return runs.n == 1 && runs[0].file == ctx.synFile &&
+         placedSize(ctx, *ctx.synFile, ctx.synFile->secs[runs[0].first]) == o.size;
+}
+
 // The contents of one or all sections with input sections
 static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
     const OutSec &o = ctx.outs[i];
-    const Vec<RunRef> &runs = ctx.classRuns[o.cls];
-    if (o.type == SHT_NOBITS || (only && only != &o) || (!o.desc && runs.n == 1 && runs[0].file == ctx.synFile))
+    if (o.type == SHT_NOBITS || (only && only != &o) || isSynthetic(ctx, o))
       continue;
     u64 off = o.off;
     for (u32 k = 0; k < o.compressed.size(); off += o.compressed[k++].size())
@@ -863,7 +869,7 @@ static void groupLocals(Ctx &ctx) {
 
 // BYTE and others, over the gaps that they are in
 static void writeData(Ctx &ctx, const OutSec &o) {
-  for (size_t i = 0; o.desc && o.type != SHT_NOBITS && o.compressed.empty() && i < o.desc->commands.size(); ++i)
+  for (size_t i = 0; o.type != SHT_NOBITS && o.compressed.empty() && i < o.desc->commands.size(); ++i)
     if (auto *d = getAs<DataCommand>(o.desc->commands[i])) {
       ctx.script->dotBase = absoluteBase; // As in lld, `.` has no value here.
       const u64 v = valueOf(ctx, d->expr());
