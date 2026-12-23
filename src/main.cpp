@@ -19,6 +19,7 @@ int main(int argc, char **argv) {
   phase(ctx, "");
   std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
   readFiles(ctx, args);
+  checkOptions(ctx);
   phase(ctx, "open");
   resolveSymbols(ctx);
   phase(ctx, "resolve");

@@ -208,23 +208,15 @@ bool toInteger(const string &s, u64 &v, int base) {
 
 // An option that is not supported yet, and the default that cancels it. The last one of the two wins.
 static constexpr OptId unsupportedOr[][2] = {
-    {OPT_Bsymbolic, OPT_Bno_symbolic},
-    {OPT_Bsymbolic_functions, OPT_Bno_symbolic},
-    {OPT_Bsymbolic_non_weak, OPT_Bno_symbolic},
-    {OPT_Bsymbolic_non_weak_functions, OPT_Bno_symbolic},
-    {OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs},
     {OPT_branch_to_branch, OPT_no_branch_to_branch},
     {OPT_debug_names, OPT_no_debug_names},
-    {OPT_disable_new_dtags, OPT_enable_new_dtags},
     {OPT_execute_only, OPT_no_execute_only},
-    {OPT_export_dynamic, OPT_no_export_dynamic},
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
     {OPT_gdb_index, OPT_no_gdb_index},
     {OPT_icf_all, OPT_icf_none},
     {OPT_icf_safe, OPT_icf_none},
     {OPT_nmagic, OPT_no_nmagic},
     {OPT_no_check_sections, OPT_check_sections},
-    {OPT_no_gnu_unique, OPT_gnu_unique},
     {OPT_no_relax, OPT_relax},
     {OPT_no_rosegment, OPT_rosegment},
     {OPT_no_warn_symbol_ordering, OPT_warn_symbol_ordering},
@@ -240,10 +232,8 @@ static constexpr OptId unsupportedOr[][2] = {
 // The same for the keywords of -z.
 static constexpr const char *unsupportedZOr[][2] = {
     {"norelro", "relro"},
-    {"now", "lazy"},
     {"execstack", "noexecstack"},
     {"nognustack", "noexecstack"},
-    {"nocombreloc", "combreloc"},
     {"nocopyreloc", "copyreloc"},
     {"keep-data-section-prefix", "nokeep-data-section-prefix"},
     {"keep-text-section-prefix", "nokeep-text-section-prefix"},
@@ -252,17 +242,23 @@ static constexpr const char *unsupportedZOr[][2] = {
     {"separate-code", "noseparate-code"},
     {"separate-loadable-segments", "noseparate-code"},
     {"nostart-stop-gc", "start-stop-gc"},
-    {"notext", "text"},
     {"nosectionheader", "sectionheader"},
     {"rel", "rela"},
     {"pac-plt", "nopac-plt"},
 };
 static constexpr string_view unsupportedZ =
-    " dynamic-undefined-weak nodynamic-undefined-weak force-bti force-ibt global hazardplt ifunc-noplt initfirst "
-    "interpose memtag-heap memtag-stack nobtcfi nodefaultlib nodelete nodlopen origin retpolineplt rodynamic "
-    "shstk wxneeded max-page-size common-page-size stack-size start-stop-visibility dead-reloc-in-nonalloc "
+    " force-bti force-ibt hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi retpolineplt rodynamic shstk wxneeded max-page-size common-page-size stack-size start-stop-visibility dead-reloc-in-nonalloc "
     "zicfilp zicfiss gcs memtag-mode bti-report cet-report execute-only-report gcs-report gcs-report-dynamic "
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
+// Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
+static constexpr struct {
+  const char *name;
+  u32 flags, flags1;
+} dynamicFlags[] = {
+    {"global", 0, DF_1_GLOBAL},       {"initfirst", 0, DF_1_INITFIRST}, {"interpose", 0, DF_1_INTERPOSE},
+    {"nodefaultlib", 0, DF_1_NODEFLIB}, {"nodelete", 0, DF_1_NODELETE},   {"nodlopen", 0, DF_1_NOOPEN},
+    {"origin", DF_ORIGIN, DF_1_ORIGIN},
+};
 // Options without any effect on the links that are supported.
 static constexpr OptId noEffect[] = {
     OPT_ignored,
@@ -319,6 +315,10 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     const OptArg *a = last({on, off});
     return a ? a->id == on : value;
   };
+  auto zFlag = [&](const char *on, const char *off, bool value) {
+    const OptArg *a = lastZ({on, off});
+    return a ? a->value == on : value;
+  };
 
   if (OptArg *a = last({OPT_color_diagnostics})) {
     if (a->value == "always" || a->value == "never")
@@ -346,7 +346,8 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.interp = a->value;
   for (auto [id, value] :
        {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),
-        std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init), std::pair(OPT_sysroot, &c.sysroot)})
+        std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init), std::pair(OPT_soname, &c.soname),
+        std::pair(OPT_sysroot, &c.sysroot)})
     if (OptArg *a = last({id}))
       *value = a->value;
   if (OptArg *a = last({OPT_o}); a && !a->value.empty())
@@ -354,6 +355,29 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.ehFrameHdr = flag(OPT_eh_frame_hdr, OPT_no_eh_frame_hdr, false);
   c.gcSections = flag(OPT_gc_sections, OPT_no_gc_sections, false);
   c.pie = flag(OPT_pie, OPT_no_pie, false);
+  c.shared = last({OPT_shared});
+  c.pic = c.pie || c.shared;
+  c.exportDynamic = flag(OPT_export_dynamic, OPT_no_export_dynamic, false) || c.shared;
+  c.newDtags = flag(OPT_enable_new_dtags, OPT_disable_new_dtags, true);
+  c.gnuUnique = flag(OPT_gnu_unique, OPT_no_gnu_unique, true);
+  c.applyDynamicRelocs = flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false);
+  if (OptArg *a = last({OPT_Bno_symbolic, OPT_Bsymbolic_non_weak_functions, OPT_Bsymbolic_functions,
+                        OPT_Bsymbolic_non_weak, OPT_Bsymbolic}))
+    c.symbolic = a->id == OPT_Bsymbolic                      ? Config::All
+                 : a->id == OPT_Bsymbolic_non_weak           ? Config::NonWeak
+                 : a->id == OPT_Bsymbolic_functions          ? Config::Functions
+                 : a->id == OPT_Bsymbolic_non_weak_functions ? Config::NonWeakFunctions
+                                                             : Config::None;
+  c.zNow = zFlag("now", "lazy", false);
+  c.zText = zFlag("text", "notext", true);
+  c.zCombreloc = zFlag("combreloc", "nocombreloc", true);
+  if (OptArg *a = lastZ({"dynamic-undefined-weak", "nodynamic-undefined-weak"}))
+    c.zDynamicUndefined = a->value[0] == 'd';
+  for (auto [name, flags, flags1] : dynamicFlags)
+    if (lastZ({name})) {
+      c.dtFlags |= flags;
+      c.dtFlags1 |= flags1;
+    }
   if (OptArg *a = last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq})) {
     c.printGcSections = a->id != OPT_no_print_gc_sections;
     a->handled = a->id != OPT_print_gc_sections_eq || a->value == "-";
@@ -368,8 +392,10 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
     c.entry = a->value;
+  else
+    c.warnMissingEntry = !c.shared;
   // lld: setUnresolvedSymbolPolicy
-  bool inObjects = true, inShlib = true;
+  bool inObjects = !c.shared, inShlib = !c.shared;
   for (OptArg *a : named)
     if (a->id == OPT_unresolved_symbols) {
       const string &v = a->value;
@@ -403,7 +429,12 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       c.tracedSymbols.push_back(a->value);
     else if (a->id == OPT_wrap)
       c.wrap.push_back(a->value);
-  last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol, OPT_wrap});
+    else if (a->id == OPT_filter)
+      c.filters.push_back(a->value);
+    else if (a->id == OPT_auxiliary)
+      c.auxiliaries.push_back(a->value);
+  last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol, OPT_wrap, OPT_filter,
+        OPT_auxiliary});
   for (auto *names : {&c.undefined, &c.tracedSymbols})
     for (const string &s : *names)
       if (s.find('@') != string::npos)
@@ -438,8 +469,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.gnuHash = a->value != "sysv";
     c.sysvHash = a->value != "gnu";
   }
-  if (OptArg *a = lastZ({"pack-relative-relocs", "nopack-relative-relocs"}))
-    c.relrPack = a->value[0] == 'p';
+  c.relrPack = zFlag("pack-relative-relocs", "nopack-relative-relocs", false);
 
   for (auto [option, byDefault] : unsupportedOr)
     if (OptArg *a = last({option, byDefault}))
@@ -524,4 +554,15 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.lastState = state;
   c.lastInLib = inLib;
   return args;
+}
+
+void checkOptions(Ctx &ctx) {
+  const Config &c = ctx.arg;
+  if (c.pie && c.shared)
+    error(ctx, "-shared and -pie may not be used together");
+  if (!c.shared && !c.filters.empty())
+    error(ctx, "-F may not be used without -shared");
+  if (!c.shared && !c.auxiliaries.empty())
+    error(ctx, "-f may not be used without -shared");
+  checkErrors(ctx);
 }

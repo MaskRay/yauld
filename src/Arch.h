@@ -29,7 +29,7 @@ struct Arch {
   const RelClass *classes; // by relocation type
   u32 numClasses;
   // Relocation types for the dynamic loader
-  u32 symbolicRel, gotRel, pltRel, tlsGotRel;
+  u32 symbolicRel, relativeRel, gotRel, pltRel, tlsGotRel;
   u32 abs32Rel; // stores an unsigned 32-bit address
   u32 maxPageSize, commonPageSize;
   u32 pltHeaderSize, pltEntrySize;

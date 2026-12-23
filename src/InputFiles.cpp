@@ -551,7 +551,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
     nm.len = scanName(nm.p, at);
     nm.out = &f.symId[i];
     if (at)
-      fail(f, "a versioned symbol");
+      unsupported(ctx, f.name() + ": a versioned symbol");
     if (k == nameBatch) {
       internBatch(ctx, batch, k);
       k = 0;

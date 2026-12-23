@@ -340,7 +340,7 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
 static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   u32 st = ctx.symState[id], bind = local         ? STB_LOCAL
                                     : st & Weak   ? STB_WEAK
-                                    : st & Unique ? STB_GNU_UNIQUE
+                                    : st & Unique && ctx.arg.gnuUnique ? STB_GNU_UNIQUE
                                                   : STB_GLOBAL;
   bool defined = (st & KindMask) == KDefined;
   ElfSym s{name, u8(bind << 4), u8(visOf(ctx, id)), 0, 0, 0};
@@ -399,7 +399,7 @@ static void writeHeaders(Ctx &ctx) {
   Ehdr h{};
   memcpy(h.ident, ident, 16);
   h.ident[EI_OSABI] = ctx.osabi;
-  h.type = ctx.arg.pie ? ET_DYN : ET_EXEC;
+  h.type = ctx.arg.pic ? ET_DYN : ET_EXEC;
   h.machine = ctx.arch->machine;
   h.version = EV_CURRENT;
   h.entry = ctx.entryVA;
@@ -447,7 +447,33 @@ static bool isSmall(const OutSec &o) {
   if (o.syn == SynNone)
     return o.cls == OInitArray || o.cls == OFiniArray;
   return o.type != SHT_NOBITS && o.syn != SynEhFrame && o.syn != SynEhFrameHdr && o.syn != SynSymtab &&
-         o.syn != SynStrtab;
+         o.syn != SynStrtab && o.syn != SynRelaDyn;
+}
+
+static u64 gotValue(Ctx &ctx, const GotEntry &g) {
+  if (g.id)
+    return addressOf(ctx.symVA[g.id]);
+  const ObjFile &f = *ctx.liveObjs[g.local.file];
+  return targetVA(ctx, f, {0, 0, g.local.sym, 0}, f.localVA[g.local.sym]);
+}
+
+// The R_*_RELATIVE relocations in .rela.dyn for the words of one section.
+static void writeRelative(Ctx &ctx, const RelativeWords &w) {
+  Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + w.firstRela;
+  ctx.out.prepare((u8 *)out - ctx.out.buf, w.rela.n * sizeof(Rela));
+  u32 type = ctx.arch->relativeRel;
+  if (w.cls < 0) {
+    for (u32 i : w.rela)
+      *out++ = {gotEntryVA(ctx, i + 1), type, 0, i64(gotValue(ctx, ctx.gotEntries[i]))};
+    return;
+  }
+  const ObjFile &f = *ctx.objs[w.sec->file];
+  u64 start = ctx.outs[ctx.outOfClass[w.cls]].addr + w.start;
+  for (u32 i : w.rela) {
+    const Rela &r = f.rels(w.sec)[i];
+    u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym];
+    *out++ = {start + r.offset, type, 0, i64(targetVA(ctx, f, r, sva))};
+  }
 }
 
 static void writeSmall(Ctx &ctx) {
@@ -516,17 +542,16 @@ static void writeSmall(Ctx &ctx) {
     const GotEntry &g = ctx.gotEntries[i];
     if (g.id && ctx.symFlags[g.id].load(relaxed) & Preempt)
       rela.push({gotEntryVA(ctx, i + 1), g.tpOff ? ctx.arch->tlsGotRel : ctx.arch->gotRel, ctx.slots[g.id].dynsym, 0});
-    else if (g.id)
-      write<u64>(got + 8 * i, addressOf(ctx.symVA[g.id]));
-    else {
-      const ObjFile &f = *ctx.liveObjs[g.local.file];
-      Rela r{0, 0, g.local.sym, 0};
-      write<u64>(got + 8 * i, targetVA(ctx, f, r, f.localVA[g.local.sym]));
-    }
+    else if (ctx.arg.relrPack || ctx.arg.applyDynamicRelocs || !isRelative(ctx, g))
+      write<u64>(got + 8 * i, gotValue(ctx, g));
   }
   std::sort(rela.begin(), rela.end(),
             [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
-  copy(SynRelaDyn, rela.p, sizeof(Rela) * rela.n);
+  if (rela.n) {
+    u8 *p = at(SynRelaDyn) + sizeof(Rela) * ctx.numRelative;
+    ctx.out.prepare(p - ctx.out.buf, sizeof(Rela) * rela.n);
+    memcpy(p, rela.p, sizeof(Rela) * rela.n);
+  }
 
   for (const Sec *s : ctx.initFini) {
     const OutSec &o = ctx.outs[ctx.outOfClass[s->osec]];
@@ -543,7 +568,7 @@ static void writeSmall(Ctx &ctx) {
 
 struct Task {
   u64 off; // in the file
-  enum Kind { Range, ShardOf, Eh, Locals, Globals } kind;
+  enum Kind { Range, ShardOf, Eh, Locals, Globals, Relative } kind;
   u32 a;
   u64 begin, end;
 };
@@ -596,6 +621,13 @@ static Vec<Task> makeTasks(Ctx &ctx) {
     v[k].off = synOut(ctx, SynSymtab)->off + v[k].off * sizeof(ElfSym);
   for (u32 c = 0; c < ctx.symChunks.n; ++c)
     v.push({synOut(ctx, SynSymtab)->off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
+  for (u32 i = 0; i < ctx.relativeWords.size();) {
+    u32 n = 0, first = i;
+    while (i < ctx.relativeWords.size() && n < small / sizeof(Rela))
+      n += ctx.relativeWords[i++].rela.n;
+    if (n)
+      v.push({synOut(ctx, SynRelaDyn)->off, Task::Relative, 0, first, i});
+  }
   std::sort(v.begin(), v.end(), [](const Task &a, const Task &b) { return a.off < b.off; });
   return v;
 }
@@ -663,6 +695,10 @@ void writeOutput(Ctx &ctx) {
       break;
     case Task::Globals:
       writeGlobals(ctx, t.a);
+      break;
+    case Task::Relative:
+      for (u32 k = t.begin; k < t.end; ++k)
+        writeRelative(ctx, ctx.relativeWords[k]);
       break;
     }
   });

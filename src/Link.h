@@ -206,8 +206,8 @@ enum : u16 {
 };
 
 // Flag bits of symVA and localVA.
-// Section symbol of a merge section: the addend selects the piece. Global symbol: address of the PLT entry of an
-// undefined symbol, which only calls use.
+// Section symbol of a merge section: the addend selects the piece. Undefined or preemptible symbol: calls use its PLT
+// entry, if it has one.
 constexpr u64 slowVA = 1ull << 63;
 constexpr u64 pcOnlyVA = 1ull << 62; // good for PC-relative use only
 constexpr u64 vaMask = pcOnlyVA - 1;
@@ -344,9 +344,18 @@ struct LinkerSym {
   int out;
 };
 
-// Offsets in one output section, as consecutive elements of Ctx::relativeOffsets.
-struct RelrPart {
+// The words of one section that the dynamic loader adds the load base to.
+struct RelativeWords {
   int cls; // -1: .got
+  u64 start; // offset of the section in the output section
+  const Sec *sec;
+  Vec<u64> relr; // offsets in the output section, for .relr.dyn
+  Vec<u32> rela; // indices of relocations or GOT entries, for .rela.dyn
+  u32 firstRela; // index in .rela.dyn
+};
+// Those of one output section, as consecutive elements of Ctx::relativeWords.
+struct RelativePart {
+  int cls, out;
   u32 first, last;
   u64 addr;
 };
@@ -364,12 +373,18 @@ enum class Unresolved : u8 { Error, Warn, Ignore };
 struct Config {
   string emulation, bfdName; // from -m and OUTPUT_FORMAT
   string output = "a.out", chroot, interp, rpath, dependencyFile, sysroot, entry = "_start", init = "_init",
-         fini = "_fini";
-  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols, wrap;
+         fini = "_fini", soname;
+  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols, wrap, filters, auxiliaries;
   InputState lastState; // at the end of the command line, for dependent libraries
   bool lastInLib = false, dependentLibraries = true;
   string errorHandlingScript;
-  bool pie = false, gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
+  bool pie = false, shared = false, pic = false /* either */, exportDynamic = false, warnMissingEntry = true,
+       newDtags = true, gnuUnique = true, applyDynamicRelocs = false, zNow = false, zText = true, zCombreloc = true;
+  // The definitions of a shared library that its own references bind to.
+  enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
+  int zDynamicUndefined = -1; // -1: for dynamic linking only
+  u32 dtFlags = 0, dtFlags1 = 0;
+  bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
        relrPack = false, tagAll = false, time = false, printGcSections = false, demangle = true,
        allowMultipleDefinition = false, warnCommon = false;
   Unresolved unresolved, unresolvedInShlib;
@@ -488,10 +503,10 @@ struct Ctx {
   Vec<u8> verneed;
   Vec<u32> gnuHash, sysvHash;
   u32 numVerneed = 0, features = 0;
-  // .relr.dyn
-  std::vector<RelrPart> relrParts;
-  std::vector<Vec<u64>> relativeOffsets;
-  std::vector<std::tuple<int, u64, Sec *>> relativeOrder; // class, offset
+  // .relr.dyn, and R_*_RELATIVE relocations in .rela.dyn
+  std::vector<RelativeWords> relativeWords; // by class and start
+  std::vector<RelativePart> relativeParts;
+  u64 numRelr = 0, numRelative = 0;
   Vec<u64> relr;
   // .eh_frame
   u8 ehP2align = 0;
@@ -507,6 +522,9 @@ struct Ctx {
 
   OutputFile out;
 };
+
+// Whether .relr.dyn, instead of .rela.dyn, has the relative relocation at the offset in a section.
+inline bool usesRelr(Ctx &ctx, const Sec &s, u64 off) { return ctx.arg.relrPack && s.p2align && !(off & 1); }
 
 inline string_view symName(Ctx &ctx, u32 id) {
   return {(const char *)(ctx.symKeys[id].name << 16 >> 16), ctx.symKeys[id].len};

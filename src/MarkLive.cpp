@@ -493,18 +493,46 @@ template <class T> static void gather(PerThread<Vec<T>> &from, Vec<T> &to) {
   });
 }
 
+// lld: computeIsPreemptible, for an exported definition with default visibility in a shared library
+static bool isInterposable(Ctx &ctx, u32 id) {
+  bool weak = ctx.symState[id] & Weak;
+  auto isFunc = [&] { return typeOf(ctx, id) == STT_FUNC || typeOf(ctx, id) == STT_GNU_IFUNC; };
+  switch (ctx.arg.symbolic) {
+  case Config::None:
+    return true;
+  case Config::NonWeakFunctions:
+    return weak || !isFunc();
+  case Config::Functions:
+    return !isFunc();
+  case Config::NonWeak:
+    return weak;
+  case Config::All:
+    return false;
+  }
+}
+
 void markLive(Ctx &ctx) {
-  ctx.hasDynsym = ctx.liveDsos.n || ctx.arg.pie;
-  ctx.dynamicUndefined = ctx.liveDsos.n;
-  PerThread<Vec<Sec *>> exportedSecs;
+  ctx.hasDynsym = ctx.liveDsos.n || ctx.arg.pic;
+  ctx.arg.exportDynamic &= ctx.hasDynsym;
+  ctx.dynamicUndefined =
+      ctx.hasDynsym && (ctx.arg.zDynamicUndefined < 0 ? ctx.liveDsos.n || ctx.arg.shared : ctx.arg.zDynamicUndefined);
+  PerThread<Vec<u32>> exported;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 st = ctx.symState[id], kind = st & KindMask;
     if (isHidden(st))
       ctx.symState[id] = st &= ~Exported;
+    else if (kind == KDefined && ctx.arg.exportDynamic && st & UsedInObj)
+      ctx.symState[id] = st |= Exported;
     if (kind == KDefined) {
-      if (st & Exported && ctx.arg.gcSections && ctx.symSec[id])
-        (*exportedSecs).push(ctx.symSec[id]);
-    } else if (!(st & VisMask) && (kind == KShared || (ctx.dynamicUndefined && st & Weak)))
+      if (!(st & Exported))
+        return;
+      if (ctx.arg.gcSections)
+        (*exported).push(id);
+      if (ctx.arg.shared && !(st & VisMask) && isInterposable(ctx, id))
+        ctx.symFlags[id].store(Preempt, relaxed);
+    } else if (!(st & VisMask) &&
+               (kind == KShared || (ctx.dynamicUndefined && (st & Weak || ctx.arg.unresolved == Unresolved::Ignore) &&
+                                    !symName(ctx, id).starts_with("__")))) // addSymbolsOfSections() may define it
       ctx.symFlags[id].store(Preempt, relaxed);
   });
   if (ctx.arg.gcSections) {
@@ -515,23 +543,20 @@ void markLive(Ctx &ctx) {
         markTarget(f, f.indexOf(s), s->flags & SPieces ? elfSym(ctx, id).value : 0, false, m.roots);
       }
     };
-    exportedSecs.each([&](Vec<Sec *> &v) {
-      for (Sec *s : v) {
-        if (s->flags & SPieces)
-          unsupported(ctx, "an exported symbol in a SHF_MERGE section");
-        markSection(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), m.roots);
-      }
+    exported.each([&](Vec<u32> &v) {
+      for (u32 id : v)
+        root(id);
     });
     for (const string *s : {&ctx.arg.entry, &ctx.arg.init, &ctx.arg.fini})
       root(findSymbol(ctx, *s));
     for (const string &s : ctx.arg.undefined)
       root(findSymbol(ctx, s));
-    withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pie ? m.run<Scan, true>() : m.run<Scan, false>(); });
+    withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? m.run<Scan, true>() : m.run<Scan, false>(); });
   } else {
     for (u32 id : ctx.symVector)
       if (kindOf(ctx, id) == KShared && ctx.symState[id] & UsedInObj && !(ctx.symState[id] & Weak))
         dsoOf(ctx, id).needed.store(true, relaxed);
-    withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pie ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
+    withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
   }
   gather(ctx.relative, ctx.relativeSections);
 }
@@ -584,7 +609,7 @@ struct ExactScanner {
 // lld: RelocScan. All decisions that the loop in scan() leaves open.
 void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
   ObjFile &f = *ctx.objs[s->file];
-  const bool pic = ctx.arg.pie;
+  const bool pic = ctx.arg.pic, shared = ctx.arg.shared;
   bool hasRelative = false;
   const Rela *rels = f.rels(s);
   for (u32 i = first; i < last; ++i) {
@@ -630,7 +655,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relocation past the end of the section");
     // Requires a copy relocation or a canonical PLT entry.
     auto fromExecutable = [&] {
-      if (t.undef)
+      if (t.undef || shared)
         needPic();
       else
         unsupported(ctx, ctx.arch->relocName(r.type) + " against " + name() + ", which " + str(dsoOf(ctx, t.id).path) +
@@ -644,6 +669,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       else
         (*localNeeds).push({f.pos, r.sym});
     };
+    if (shared && cls >= CTlsOff && cls <= CTlsLd)
+      unsupported(ctx, ctx.arch->relocName(r.type) + " with -shared");
     switch (cls) {
     case CPc:
     case CPlt:
@@ -667,21 +694,16 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         needPic();
       break;
     case CWord:
-      if (s->flags & SEh && s->flags & SWrite && (t.preempt || (pic && t.inImage())))
+      if (t.preempt ? !pic && t.undef : !pic || !t.inImage())
+        break;
+      if (s->flags & SEh && s->flags & SWrite)
         unsupported(ctx, "a dynamic relocation in .eh_frame" + where());
-      if (t.preempt) {
-        if (s->flags & SWrite && (pic || !t.undef))
-          (*dynRelocs).push({t.id, s, r.offset, r.addend});
-        else if (pic || !t.undef)
-          fromExecutable();
-      } else if (pic && t.inImage()) {
-        if (!(s->flags & SWrite))
-          needPic();
-        else if (!s->p2align || r.offset & 1)
-          unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relative relocation at an odd address");
-        else
-          hasRelative = true;
-      }
+      if (!(s->flags & SWrite) && (ctx.arg.zText || s->flags & SEh))
+        t.preempt ? fromExecutable() : needPic();
+      else if (t.preempt)
+        (*dynRelocs).push({t.id, s, r.offset, r.addend});
+      else
+        hasRelative = true;
       break;
     case CGotRelaxed:
       if (t.inImage() && ctx.arch->relaxesGot(pic, f.data + s->off + r.offset, r)) {
@@ -693,6 +715,13 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       needGot();
       break;
     case CTlsLe:
+      if (shared) {
+        diag(ctx, key,
+             "relocation " + ctx.arch->relocName(r.type) + " against " + symbolName(ctx, f, r.sym) +
+                 " cannot be used with -shared" + where());
+        break;
+      }
+      [[fallthrough]];
     case CTlsOff:
       if (t.preempt)
         unsupported(ctx, ctx.arch->relocName(r.type) + " against preemptible " + name());

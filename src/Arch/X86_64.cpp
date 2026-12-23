@@ -12,6 +12,7 @@ struct X86_64 final : Arch {
     numClasses = X86_64Scan::classes.size();
     relaxesGot = X86_64Scan::relaxesGot;
     symbolicRel = R_X86_64_64;
+    relativeRel = R_X86_64_RELATIVE;
     gotRel = R_X86_64_GLOB_DAT;
     pltRel = R_X86_64_JUMP_SLOT;
     tlsGotRel = R_X86_64_TPOFF64;
@@ -162,6 +163,10 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
   if (r.type == R_X86_64_NONE)
     return false;
   Target t = targetOf(ctx, f, r.sym);
+  // Has the word a relocation in .rela.dyn, which stores the addend?
+  if (r.type == R_X86_64_64 && !ctx.arg.applyDynamicRelocs &&
+      (t.preempt ? !t.undef || ctx.arg.pic : ctx.arg.pic && t.inImage() && !usesRelr(ctx, s, r.offset)))
+    return false;
   u64 sa = targetVA(ctx, f, r, sva);
   auto put32 = [&](u8 *at, i64 v) {
     if (v != i32(v))
@@ -186,12 +191,11 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     storeValue(ctx, f, s, r, loc, sa);
     break;
   case R_X86_64_64:
-    if (!t.preempt || (t.undef && !ctx.arg.pie))
-      write<u64>(loc, sa);
+    write<u64>(loc, t.preempt ? r.addend : sa);
     break;
   case R_X86_64_GOTPCRELX:
   case R_X86_64_REX_GOTPCRELX:
-    if (t.inImage() && X86_64Scan::relaxesGot(ctx.arg.pie, loc, r)) {
+    if (t.inImage() && X86_64Scan::relaxesGot(ctx.arg.pic, loc, r)) {
       u8 op = loc[-2], modRm = loc[-1];
       if (op == 0x8b) { // mov foo@GOTPCREL(%rip), %reg -> lea foo(%rip), %reg
         loc[-2] = 0x8d;
@@ -269,6 +273,8 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
 }
 
 void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at, u64 va) const {
+  // The words that the loop writes: those without a relocation in .rela.dyn.
+  const bool pic = ctx.arg.pic, writesWords = !pic || usesRelr(ctx, s, 0);
   for (; r != end; ++r) {
     u8 *loc = at + r->offset;
     u64 p = va + r->offset;
@@ -278,7 +284,7 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, c
       if (unlikely(v != i32(v)))
         rangeError(ctx, f, s, *r, loc, v, INT32_MIN, INT32_MAX);
       write<u32>(loc, u32(v));
-    } else if (r->type == R_X86_64_64 && likely(!(sva >> 62) && r->offset + 8 <= s.size)) {
+    } else if (r->type == R_X86_64_64 && likely(!(sva >> 62) && r->offset + 8 <= s.size && writesWords && !(pic && r->offset & 1))) {
       write<u64>(loc, sva + r->addend);
     } else {
       checkEnd(ctx, f, s, *r);

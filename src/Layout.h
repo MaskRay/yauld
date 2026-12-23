@@ -39,17 +39,28 @@ inline u64 fileOffset(Ctx &ctx, const Merged &m) {
   return ctx.outs[ctx.outOfClass[m.leader->osec]].off + offsetOf(ctx, *m.leader);
 }
 
+inline bool isRelative(Ctx &ctx, const GotEntry &g) {
+  if (!ctx.arg.pic || g.tpOff)
+    return false;
+  if (!g.id)
+    return targetOf(ctx, *ctx.liveObjs[g.local.file], g.local.sym).inImage();
+  return !(ctx.symFlags[g.id].load(relaxed) & Preempt) && kindOf(ctx, g.id) == KDefined &&
+         (!ctx.symDef[g.id].file || ctx.symSec[g.id]);
+}
+
 // S + A for the value sva of its symbol in symVA or localVA.
 inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
   if (sva & slowVA) {
-    if (r.sym >= f.firstGlobal)
-      return (ctx.arch->classOf(r.type) == CPlt ? addressOf(sva) : 0) + r.addend;
+    if (r.sym >= f.firstGlobal) {
+      u32 slot = ctx.arch->classOf(r.type) == CPlt ? ctx.slots[f.symId[r.sym - f.firstGlobal]].plt : 0;
+      return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
+    }
     const Sec &s = f.secs[f.secIdx[f.syms[r.sym].shndx]];
     u64 off = f.syms[r.sym].value + r.addend;
     if (off < s.size)
       return ctx.outs[ctx.outOfClass[s.osec]].addr + mergedOffset(ctx, f, s, off);
     if (off > s.size)
-      diag(ctx, scanKey(f, &s, 0),
+      diag(ctx, {f.pos, u64((const u8 *)&r - f.data)},
            f.name() + ":(" + f.secName(&s) + "): offset " + hex(off) + " is outside the section");
     return r.addend; // as lld
   }

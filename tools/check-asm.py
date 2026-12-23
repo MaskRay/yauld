@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
-usage: check-asm.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG]"""
+usage: check-asm.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION]"""
 import argparse, concurrent.futures, os, shlex, subprocess, tempfile
 
 
@@ -34,9 +34,9 @@ CASES = {  # the files to link
     "merge-end-symbol": [MERGE + ".quad local\n.quad global\n.quad local8\n.quad global+100\n"],
     "merge-past-section": [MERGE + ".quad .rodata.str1.1+8\n"],
     # .eh_frame takes the alignment of its inputs; each FDE has its own CIE.
-    "eh-frame-cies": [START + '.section .eh_frame,"a",@unwind\n' + "".join(
+    "eh-frame-cies": [START + 'l: ret\n.section .eh_frame,"a",@unwind\n' + "".join(
         f'c{i}: .long 12\n.long 0\n.byte 1\n.asciz "R"\n.byte 1,120,16,27\n.byte 0\n'
-        f".long 16\n.long .-c{i}\n.long _start-.\n.long 1\n.long 0\n" for i in range(N))],
+        f".long 16\n.long .-c{i}\n.long l-.\n.long 1\n.long 0\n" for i in range(N))],
     "init-array": [START + "".join(
         f'.section .init_array.{i * 7919 % N},"aw",@init_array\n.p2align 3\n.quad _start+{i}\n' for i in range(N))],
     "eh-frame-terminator": [START + '.section .eh_frame,"a",@unwind\n.quad _start\n', ".globl a\na: ret\n"],
@@ -45,7 +45,51 @@ CASES = {  # the files to link
                   "local2: nop\n" + HIDDEN.format("c")],
     "duplicate": [".globl _start\n_start: ret\nfoo: nop\n.globl foo\n", ".globl foo\n.data\n.quad 1\nfoo: .quad 2\n"],
 }
-PIC = "-pie", "-pie --gc-sections", "-no-pie", "-no-pie --gc-sections"
+PIC = "-pie", "-pie --gc-sections", "-no-pie", "-no-pie --gc-sections", "-shared", "-shared --gc-sections"
+# Definitions that the output may export, and all references that a shared library may have to them.
+SHARED = (""".globl func, object, protected, hidden, abs, piece
+.weak weak, weakobject, undefweak
+.protected protected
+.hidden hidden
+.type func,@function
+.type weak,@function
+.type protected,@function
+.type object,@object
+.type weakobject,@object
+abs = 0x1234
+.comm common,8,8
+.text
+func: ret
+weak: ret
+protected: ret
+hidden: ret
+local: ret
+""" + "".join(f"call {s}@plt\nmov {s}@gotpcrel(%rip), %rax\nadd {s}@gotpcrel(%rip), %rax\n" for s in (
+    "func", "weak", "protected", "hidden", "local", "object", "weakobject", "undef", "undefweak", "common", "piece", "_end",
+    "__start_sec")) + """mov abs@gotpcrel(%rip), %rax
+lea protected(%rip), %rax
+lea hidden(%rip), %rax
+.section .text.unused,"ax",@progbits
+.globl unused
+unused: call func2@plt
+.data
+.p2align 3
+object: .quad func, weak, protected, hidden, local, object+8, weakobject+1, undef, undefweak, common, abs, piece
+weakobject: .quad .data, .rodata.str+3, _end, __start_sec, __stop_sec, end, _DYNAMIC, __dso_handle
+.byte 0
+.quad local, func, .rodata.str+3
+.section sec,"aw",@progbits
+.quad local
+.section unaligned,"aw",@progbits
+.quad local, func, sec
+.section .rodata.str,"aMS",@progbits,1
+.asciz "ab"
+piece: .asciz "cd"
+.section .init_array,"aw"
+.quad func, local
+.section .debug_x,"",@progbits
+.quad func, undef, local
+""", ".globl func2, func\n.weak weak\nfunc2: ret\nweak: ret\n.data\n.quad func, func2, common\n")
 # References to live, dropped, discarded, undefined and shared symbols, a piece that nothing keeps, and TLS ones.
 NONALLOC = """.section .text.dead,"ax",@progbits
 dead: call _start
@@ -232,6 +276,49 @@ c: .long 1f-.-4, 0
 .p2align 2
 2:
 """], ["1.o 2.o", "2.o 1.o", "1.o 2.o --gc-sections", "1.o 2.o --noinhibit-exec"]),
+    "shared": ([*SHARED, ".globl undef\nundef: ret\n"], [
+        f"{o} 1.o 2.o" for o in (
+            "-shared", "-shared -z nopack-relative-relocs", "-shared -z nopack-relative-relocs --apply-dynamic-relocs",
+            "-shared --apply-dynamic-relocs", "-shared -z nocombreloc -z nopack-relative-relocs", "-shared --gc-sections",
+            "-shared --gc-sections --print-gc-sections", "-shared -Bsymbolic", "-shared -Bsymbolic-functions",
+            "-shared -Bsymbolic-non-weak", "-shared -Bsymbolic-non-weak-functions", "-shared -Bsymbolic -Bno-symbolic",
+            "-shared -soname=a.so -h b.so -rpath x --disable-new-dtags -F f1 --filter=f2 -f a1 --auxiliary=a2",
+            "-shared -z now", "-shared -z now -z lazy -z relro", "-shared -z global",
+            "-shared -z initfirst -z interpose -z nodefaultlib -z nodelete -z nodlopen -z origin", "-shared -e func",
+            "-shared -e none", "-shared -z defs", "-shared --no-undefined --warn-unresolved-symbols",
+            "-shared --unresolved-symbols=report-all", "-shared -z nodynamic-undefined-weak", "-shared -pie",
+            "-shared -z dynamic-undefined-weak lib2.so", "-shared lib2.so", "-shared lib2.so --no-undefined",
+            "-shared --as-needed lib2.so --hash-style=both", "-shared --export-dynamic", "-shared -u func2 --gc-sections",
+            "-shared --noinhibit-exec -z defs", "-shared --init=func --fini=local", "-shared --dynamic-linker=x")] + [
+        f"{o} 1.o 2.o 3.o -e func" for o in (
+            "-pie", "-pie -E", "-pie --export-dynamic -z nopack-relative-relocs", "-no-pie -E lib.so", "-no-pie -E",
+            "-pie -z nopack-relative-relocs --gc-sections", "-pie -z nopack-relative-relocs --apply-dynamic-relocs",
+            "-E --no-export-dynamic -pie -z now", "-pie -z dynamic-undefined-weak", "-F x", "-f x", "-pie -soname=x",
+            "-no-pie -z now lib.so", "-pie -z nodynamic-undefined-weak lib.so", "-Bsymbolic -pie -E")]),
+    # -z notext allows dynamic relocations in sections without SHF_WRITE.
+    "notext": ([START + ".quad _start, func, local, data\nlocal: ret\n.byte 0\n.quad _start, local\n"
+                ".globl data, func\n.data\ndata: .quad 0\n.type func,@function\nfunc: ret\n", ""], [
+        f"{o} 1.o" for o in ("-shared", "-shared -z notext", "-pie -z notext", "-shared -z notext -z text",
+                             "-shared -z notext -z nopack-relative-relocs", "-no-pie -z notext")]),
+    # Not usable in a shared library
+    "need-pic": ([START + "\n".join(f"{i} {s}{o}" for s in (
+        "f", "p", "h", "u", "w", "a", "l", ".data") for i, o in (
+        ("lea", "(%rip), %rax"), ("mov $", ", %eax"), (".long", ""), ("movabs $", ", %rax"))).replace("$ ", "$") + """
+.globl f, p, h, a
+.protected p
+.hidden h
+.weak w
+a = 5
+.type f,@function
+f:
+p:
+h:
+l: ret
+.data
+.long f, p, h, u, w, a, l, .data
+.long f-., p-., h-., u-., w-., a-., l-., .data-.
+""", ""], ["--threads=1 -shared 1.o", "--threads=1 -shared -Bsymbolic 1.o", "--threads=1 -shared --noinhibit-exec 1.o",
+        "--threads=1 -shared -z notext 1.o", "--threads=1 -shared -z defs 1.o"]),
     # Lambdas, nested templates, Rust and D names
     "demangle": ([START + "".join(f"call {s}\n" for s in (
         "_ZZ4mainENKUlvE_clEv", "_Z1fSt6vectorIS_IiEE", "_RNvC1a4main", "_D8demangle4testFZv", "__Z1gv", "._Z1gv")),
@@ -310,7 +397,7 @@ def check(a, name, files, lines):
         for line in lines:
             results = []
             for ld in a.reference, os.path.abspath(a.linker):
-                cmd = [ld, "--hash-style=gnu", "--eh-frame-hdr", "-z", "pack-relative-relocs", "-o", "out",
+                cmd = [ld, *(a.extra if ld != a.reference else []), "--hash-style=gnu", "--eh-frame-hdr", "-z", "pack-relative-relocs", "-o", "out",
                        *shlex.split(line)]
                 r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=20)
                 output = None
@@ -332,6 +419,7 @@ def main():
     p.add_argument("--linker", default="build/bold")
     p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang")
+    p.add_argument("--extra", action="append", default=[], help="an option for LINKER only")
     a = p.parse_args()
     cases = [(name, files, [f"{o} {' '.join(f'{i + 1}.o' for i in range(len(files)))} lib.so" for o in PIC])
              for name, files in CASES.items()]
