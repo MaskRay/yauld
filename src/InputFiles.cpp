@@ -196,10 +196,8 @@ static void internBatch(Ctx &ctx, Name *b, u32 n) {
   }
 }
 
-// lld: llvm::demangle, without Rust and D names
+// lld: llvm::demangle. No Rust and D names; the C++ runtime spells lambdas and nested templates differently.
 string demangle(string_view name) {
-  if (name == "_Dmain")
-    return "D main";
   string s(name);
   size_t start = s.starts_with('.');
   start += s.compare(start, 3, "__Z") == 0;
@@ -542,7 +540,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
       invalid(ctx, f, "symbol name offset");
     u32 shndx = sym.shndx, bind = sym.binding(), type = sym.type();
     if (bind != STB_GLOBAL && bind != STB_WEAK && bind != STB_GNU_UNIQUE)
-      f.invalidBinding = true;
+      f.checkGlobals = true;
     f.symInfo[i] = (sym.other & 3) |
                    (bind == STB_WEAK         ? IWeak
                     : bind == STB_GNU_UNIQUE ? IUnique
@@ -552,7 +550,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
       fail(f, "a value of st_other");
     if (type == STT_SECTION)
       fail(f, "a global section symbol");
-    f.typedUndef |= shndx == SHN_UNDEF && type != STT_NOTYPE && type != STT_TLS;
+    f.checkGlobals |= shndx == SHN_UNDEF && type != STT_NOTYPE && type != STT_TLS;
     f.definesTls |= shndx != SHN_UNDEF && type == STT_TLS;
     if (shndx >= SHN_LORESERVE) {
       if (shndx != SHN_COMMON && shndx != SHN_ABS && shndx != SHN_XINDEX)

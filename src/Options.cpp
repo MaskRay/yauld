@@ -86,7 +86,7 @@ static void expand(Ctx &ctx, const string &a, std::vector<string> &out, std::vec
   active.push_back(real ? real : m.path);
   free(real);
   if (std::count(active.begin(), active.end(), active.back()) > 1)
-    fatal(ctx, "recursive expansion of: '" + m.path + "'");
+    fatal(ctx, "recursive expansion of: '" + active.back() + "'");
   for (const string &t : tokenize(string((const char *)m.data, m.size)))
     expand(ctx, t, out, active);
   active.pop_back();

@@ -280,10 +280,10 @@ bool isWanted(Ctx &ctx, DiagKey key) {
   return r;
 }
 
-void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning) {
+void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning, bool always) {
   auto &diags = ctx.e.diags;
   ctx.e.mutex.lock();
-  isWarning |= ctx.e.noinhibitExec;
+  isWarning |= ctx.e.noinhibitExec && !always;
   diags.push_back({key, msg, isWarning});
   std::push_heap(diags.begin(), diags.end());
   if (!isWarning && ctx.e.limit && diags.size() > ctx.e.limit + 1) {

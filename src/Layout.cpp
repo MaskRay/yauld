@@ -1167,7 +1167,7 @@ static void computeDynamic(Ctx &ctx) {
     }
   for (auto [name, tag] : {std::pair(ctx.arg.init, DT_INIT), std::pair(ctx.arg.fini, DT_FINI)})
     if (u32 id = findSymbol(ctx, name); id && kindOf(ctx, id) == KDefined)
-      add(tag, ctx.symVA[id] & vaMask);
+      add(tag, addressOf(ctx.symVA[id]));
   if (OutSec *o = synOut(ctx, SynVerneed)) {
     add(DT_VERSYM, synAddr(ctx, SynVersym));
     add(DT_VERNEED, o->addr);
@@ -1199,6 +1199,12 @@ static LastSections findLastSections(Ctx &ctx) {
   return r;
 }
 
+[[gnu::noinline]] static u64 absolute(Ctx &ctx, const ObjFile &f, const ElfSym &sym) {
+  if (addressOf(sym.value) != sym.value)
+    unsupported(ctx, f.name() + ": the value " + hex(sym.value) + " of absolute symbol " + (f.strtab + sym.name));
+  return (sym.value & vaMask) | pcOnlyVA;
+}
+
 static void assignValues(Ctx &ctx, const LastSections &last) {
   std::vector<u64> classAddr(ctx.outOfClass.size());
   for (u32 c = 0; c < classAddr.size(); ++c)
@@ -1211,7 +1217,7 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
     auto value = [&](const ElfSym &sym) -> u64 {
       u32 s = f.secOf(sym);
       if (s < firstSec)
-        return (sym.shndx == SHN_UNDEF ? 0 : sym.value) | pcOnlyVA;
+        return s == noSec && sym.shndx != SHN_UNDEF ? absolute(ctx, f, sym) : pcOnlyVA;
       u8 st = f.state[s].load(relaxed);
       if (!(st & Live))
         return pcOnlyVA;
@@ -1297,7 +1303,7 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       ctx.threadPointer = ctx.arch->threadPointer(a.addr, size, p.align);
     }
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
-    ctx.entryVA = kindOf(ctx, id) == KDefined ? ctx.symVA[id] & vaMask : 0;
+    ctx.entryVA = kindOf(ctx, id) == KDefined ? addressOf(ctx.symVA[id]) : 0;
   else if (u64 v; toInteger(ctx.arg.entry, v))
     ctx.entryVA = v;
   else

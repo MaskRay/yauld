@@ -117,16 +117,15 @@ static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
     size = 4;
   }
   if (r.offset + size > s.size)
-    fatal(ctx, locationOf(ctx, f, &s, r.offset) + ": relocation is past the end of the section");
+    unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": a relocation past the end of the section");
 }
 
-// Stores v if r is of a type that takes it as it is.
-static bool storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 p, u64 v) {
+// Stores v in the field of a relocation that changes nothing else.
+static void storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) {
   auto put = [&]<class T>(T, i64 min, u64 max) {
     if (i64(v) < min || (i64(v) > 0 && v > max))
-      rangeError(ctx, f, s, r, p, v, min, max);
+      rangeError(ctx, f, s, r, loc, v, min, max);
     write<T>(loc, T(v));
-    return true;
   };
   switch (r.type) {
   case R_X86_64_PC8:
@@ -150,14 +149,12 @@ static bool storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, 
   case R_X86_64_DTPOFF64:
   case R_X86_64_SIZE64:
     write<u64>(loc, v);
-    return true;
   }
-  return false;
 }
 
 void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const {
   checkEnd(ctx, f, s, r);
-  storeValue(ctx, f, s, r, loc, nonAllocKey | (loc - ctx.out.buf), v);
+  storeValue(ctx, f, s, r, loc, v);
 }
 
 // Everything that relocate() leaves open. Returns whether it has handled the next relocation, too.
@@ -168,7 +165,7 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
   u64 sa = targetVA(ctx, f, r, sva);
   auto put32 = [&](u8 *at, i64 v) {
     if (v != i32(v))
-      rangeError(ctx, f, s, r, p, v, INT32_MIN, INT32_MAX);
+      rangeError(ctx, f, s, r, loc, v, INT32_MIN, INT32_MAX);
     write<u32>(at, u32(v));
   };
   u64 tp = t.undef ? r.addend : sa - ctx.threadPointer;
@@ -180,13 +177,13 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
   case R_X86_64_PC32:
   case R_X86_64_PLT32:
   case R_X86_64_PC64:
-    storeValue(ctx, f, s, r, loc, p, sa - p);
+    storeValue(ctx, f, s, r, loc, sa - p);
     break;
   case R_X86_64_8:
   case R_X86_64_16:
   case R_X86_64_32:
   case R_X86_64_32S:
-    storeValue(ctx, f, s, r, loc, p, sa);
+    storeValue(ctx, f, s, r, loc, sa);
     break;
   case R_X86_64_64:
     if (!t.preempt || (t.undef && !ctx.arg.pie))
@@ -277,9 +274,9 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, c
     u64 p = va + r->offset;
     u64 sva = r->sym >= f.firstGlobal ? ctx.symVA[f.symId[r->sym - f.firstGlobal]] : f.localVA[r->sym];
     if ((r->type == R_X86_64_PC32 || r->type == R_X86_64_PLT32) && likely(!(sva & slowVA) && r->offset + 4 <= s.size)) {
-      i64 v = (sva & vaMask) + r->addend - p;
+      i64 v = addressOf(sva) + r->addend - p;
       if (unlikely(v != i32(v)))
-        rangeError(ctx, f, s, *r, p, v, INT32_MIN, INT32_MAX);
+        rangeError(ctx, f, s, *r, loc, v, INT32_MIN, INT32_MAX);
       write<u32>(loc, u32(v));
     } else if (r->type == R_X86_64_64 && likely(!(sva >> 62) && r->offset + 8 <= s.size)) {
       write<u64>(loc, sva + r->addend);

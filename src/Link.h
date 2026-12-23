@@ -74,6 +74,7 @@ constexpr u32 noRel = ~0u, dead = ~0u;
 struct EhSec {
   Sec *sec;
   Vec<EhPiece> cies, fdes;
+  u32 end = 0; // of the pieces; a terminator may follow
 };
 
 // ObjFile::symInfo
@@ -90,9 +91,8 @@ struct ObjFile {
   u32 id;
   bool extracted;
   bool thin;              // a member of a thin archive; digest() maps it
-  bool typedUndef;        // has an undefined symbol with a type other than STT_NOTYPE and STT_TLS
+  bool checkGlobals;      // bindFile() checks the type and binding of each global symbol
   bool definesTls;        // a global STT_TLS symbol
-  bool invalidBinding;    // of a global symbol
   atomic<u8> digestState; // 0: free, 1: claimed, 2: done, 3: for another target
   const char *problem;    // what makes the file unsupported
   u32 features;           // Arch::featureAnd
@@ -211,6 +211,7 @@ enum : u16 {
 constexpr u64 slowVA = 1ull << 63;
 constexpr u64 pcOnlyVA = 1ull << 62; // good for PC-relative use only
 constexpr u64 vaMask = pcOnlyVA - 1;
+inline u64 addressOf(u64 sva) { return i64(sva << 2) >> 2; } // an absolute symbol may be negative
 
 // Output section classes: input sections of one class make one output section.
 enum OutClass : u16 {

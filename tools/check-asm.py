@@ -24,6 +24,7 @@ local8:
 .p2align 3
 """
 M32 = "# for i386\n"
+G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
 FORMAT = 'OUTPUT_FORMAT("elf64-x86-64-freebsd", elf64-big, elf64-little) OUTPUT_FORMAT(elf64-x86-64)'
 N = 5000  # enough to notice quadratic time in the sanitizer builds
@@ -66,7 +67,7 @@ tls: .zero 4
 .quad _start+1, .text+1, dead+2, .text.dead+3, deadg+4, wlocal+5, w+6, undef+7, a+8, string, .rodata.str+4, abs+9, 0
 .long _start+1, dead+2, wlocal+5, undef+7, a+8, string, .rodata.str+4, abs+9, tls@dtpoff
 .quad tls@dtpoff, tls
-.long undef@size, a@size
+.long a@size
 .quad _start@size
 """ for name in (".debug_info", ".debug_loc", ".debug_ranges", ".debug_names", ".debugx", "other"))
 # The source lines of messages: undefined and duplicate symbols, in code and data, for a version of DWARF.
@@ -206,6 +207,31 @@ OPTIONS = {  # the files, and the command lines that link them
                   ".globl a\n.type a,@object\n.size a,6\n.data\na: .zero 6\n"], [
         f"{pic} {o} 1.o {files}" for pic in ("-pie", "-no-pie") for o in ("", "--gc-sections", "--threads=1")
         for files in ("2.o 3.o", "2.o lib2.so")]),
+    "excluded": ([START + ".section .x,\"axe\",@progbits\n.globl g\n.zero 4\nl: .zero 4\ng: ret\n"
+                  ".section .debug_x,\"\",@progbits\n.quad .x+1, l+2, g+3\n.section other,\"\",@progbits\n"
+                  ".quad .x+1, l+2, g+3\n"], ["1.o", "--gc-sections -pie 1.o"]),
+    "absolute": ([START + ".globl abs\nmov abs@gotpcrel(%rip), %rax\nmov $abs, %rax\n.data\n.p2align 3\n"
+                  ".quad abs+1, l\n"
+                  "l = 0xfffffffffffffff0\n.section .debug_x,\"\",@progbits\n.quad abs, l+1\n",
+                  ".globl abs\nabs = 0xffffffff80000000\n", ".globl abs\nabs = 0x1fffffffffffffff\n"], [
+        "1.o 2.o", "1.o 2.o -pie", "--threads=1 1.o 3.o"]),
+    # The LSDA of an FDE is in a group that another file provides.
+    "discarded-lsda": ([START + G, G + """.text
+f: ret
+.section .eh_frame,"a",@unwind
+c: .long 1f-.-4, 0
+.byte 1
+.asciz "zPLR"
+.byte 1,120,16,7,27
+.long .text-.
+.byte 27,27
+.p2align 2
+1: .long 2f-.-4, .-c, f-., 1
+.byte 4
+.long .gcc_except_table.g-.
+.p2align 2
+2:
+"""], ["1.o 2.o", "2.o 1.o", "1.o 2.o --gc-sections", "1.o 2.o --noinhibit-exec"]),
     # The debug section of a live group keeps sections.
     "nonalloc-group": ([START + """call g
 .section .text.g,"axG",@progbits,g,comdat
@@ -241,8 +267,8 @@ string: .asciz "string"
                       '.section .b,"aM",@progbits,4\n.short 1\n',
                       START + '.section .c,"awM",@progbits,4\n.long 7,7,8\n.data\n.quad .c+8\n'
                       '.section .c,"aM",@progbits,4,unique,1\n.long 7,8\n', ""], [
-        f"{o} {files}" for o in ("", "--noinhibit-exec", "--gc-sections --noinhibit-exec", "--threads=1")
-        for files in ("1.o", "2.o", "1.o 3.o", "4.o")]),
+        f"--threads=1 {o} {files}" for o in ("", "--noinhibit-exec", "--gc-sections --noinhibit-exec")
+        for files in ("1.o", "2.o", "1.o 3.o", "4.o", "4.o 3.o 2.o")]),
     "sysroot": ([START + "call a\n", ".globl a\na: ret\n"], [
         "1.o --sysroot=root -L=/lib -la", "1.o --sysroot root/ -L =lib -la", "1.o --sysroot=root -L/lib -la",
         "1.o -L=root/lib -la", "1.o --sysroot=root root/lib/s1", "1.o --sysroot=root root/lib/s2", "1.o root/lib/s2",

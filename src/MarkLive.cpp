@@ -8,18 +8,24 @@
 
 // Pieces of merge sections
 
-static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &hash) {
+// Returns whether the last string has an end.
+static bool splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &hash) {
   Sec &s = *m.sec;
   auto where = [&] { return f.name() + ":(" + f.secName(&s) + "): "; };
-  if (s.size % s.entsize)
-    fatal(ctx, where() + "SHF_MERGE section size (" + std::to_string(s.size) + ") must be a multiple of sh_entsize (" +
-                   std::to_string(s.entsize) + ")");
+  if (s.size % s.entsize) {
+    diag(ctx, {f.pos, f.indexOf(&s)},
+         where() + "SHF_MERGE section size (" + std::to_string(s.size) + ") must be a multiple of sh_entsize (" +
+             std::to_string(s.entsize) + ")",
+         false, true);
+    return true; // the link fails
+  }
   if (s.flags & SWrite)
     diag(ctx, {f.pos, f.indexOf(&s)}, where() + "writable SHF_MERGE section is not supported");
   const u8 *p = f.data + s.off;
   u32 live = !(s.flags & SAlloc) || !ctx.arg.gcSections, ent = s.entsize;
+  bool terminated = true;
   off.n = hash.n = 0;
-  auto add = [&](u32 o, u32 len) {
+  auto add = [&](u32 o, u32 len) __attribute__((always_inline)) {
     off.push(o);
     hash.push((u32(XXH3_64bits(p + o, len)) & ~1u) | live);
   };
@@ -28,9 +34,8 @@ static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
       add(o, ent);
   } else {
     auto isNull = [&](u32 o) { return std::all_of(p + o, p + o + ent, [](u8 c) { return !c; }); };
-    bool terminated = isNull(s.size - ent);
+    terminated = isNull(s.size - ent);
     if (!terminated) { // as lld, one piece that nothing keeps
-      diag(ctx, {2ull << 32 | f.pos, f.indexOf(&s)}, where() + "string is not null terminated");
       off.push(ent);
       hash.push(0);
     }
@@ -55,6 +60,7 @@ static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
   m.p2align = s.p2align;
   m.key = u64(s.osec) << 48 | u64(s.entsize) << 32 |
           (s.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain)) << 8 | (s.flags & SStrings ? s.p2align : 0);
+  return terminated;
 }
 
 u32 pieceAt(const Merge &m, u64 off) {
@@ -104,6 +110,7 @@ static void splitEh(Ctx &ctx, ObjFile &f, EhSec &eh) {
       eh.cies.push(piece);
     off += size;
   }
+  eh.end = off;
 }
 
 // Binding
@@ -117,6 +124,7 @@ struct Binder {
     u32 sym;
   };
   PerThread<Vec<Duplicate>> duplicates;
+  PerThread<Vec<const Merge *>> unterminated;
   void splitFile(ObjFile &f);
   void bindFile(u32 pos);
 };
@@ -130,8 +138,8 @@ void Binder::splitFile(ObjFile &f) {
         if (u32 s = f.secIdx[read<u32>(f.data + g.off + 4 * i)]; s >= firstSec)
           f.state[s].store(Discarded, relaxed);
   for (Merge &m : f.merges)
-    if (!(f.stateOf(m.sec) & Discarded))
-      splitMerge(ctx, f, m, *offs, *hashes);
+    if (!(f.stateOf(m.sec) & Discarded) && !splitMerge(ctx, f, m, *offs, *hashes))
+      (*unterminated).push(&m);
   for (EhSec &eh : f.ehs)
     if (!(f.stateOf(eh.sec) & Discarded))
       splitEh(ctx, f, eh);
@@ -159,10 +167,9 @@ void Binder::bindFile(u32 pos) {
       fatal(ctx, withoutRecovery(ctx, msg));
     diag(ctx, {pos, i}, msg);
   };
-  const bool isUnusual = f.typedUndef || f.invalidBinding;
   for (u32 i = 0; i < n; ++i) {
     u8 info = f.symInfo[i];
-    if (unlikely(info & ITls || isUnusual)) {
+    if (unlikely(info & ITls || f.checkGlobals)) {
       checkTls(i);
       checkBinding(i);
     }
@@ -189,16 +196,14 @@ void Binder::bindFile(u32 pos) {
   }
 }
 
-// Whether two definitions of the symbol are no error: absolute ones with the same value, and in crti.o of glibc before
-// 2.32, .gnu.linkonce.t.__x86.get_pc_thunk.bx.
+// Whether two definitions of the symbol are no error: absolute ones with the same value.
 static bool mayRepeat(Ctx &ctx, u32 id, const ElfSym &sym) {
   const ElfSym &first = elfSym(ctx, id);
-  return symName(ctx, id) == "__x86.get_pc_thunk.bx" ||
-         (first.shndx == SHN_ABS && sym.shndx == SHN_ABS && sym.value && first.value == sym.value);
+  return first.shndx == SHN_ABS && sym.shndx == SHN_ABS && sym.value && first.value == sym.value;
 }
 
 void bindSymbols(Ctx &ctx) {
-  Binder b{ctx, {}, {}, {}, {}};
+  Binder b{ctx, {}, {}, {}, {}, {}};
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { b.bindFile(i); });
   // The messages need the sections of all symbols. They come after those of bindFile().
   b.duplicates.each([&](Vec<Binder::Duplicate> &v) {
@@ -208,6 +213,13 @@ void bindSymbols(Ctx &ctx) {
         diag(ctx, key, duplicateSymbol(ctx, *d.file, d.sym));
   });
   checkErrors(ctx);
+  b.unterminated.each([&](Vec<const Merge *> &v) {
+    for (const Merge *m : v) {
+      ObjFile &f = *ctx.objs[m->sec->file];
+      diag(ctx, {f.pos, f.indexOf(m->sec)}, f.name() + ":(" + f.secName(m->sec) + "): string is not null terminated");
+    }
+  });
+  reportDiags(ctx);
   b.nonPrevailing.each([&](Vec<u32> &v) {
     for (u32 id : v) {
       ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KUndef;
@@ -260,17 +272,33 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
     ctx.symFlags[id].fetch_or(flag, relaxed);
 }
 
-// The references of a group member without SHF_ALLOC keep sections. They need no GOT or PLT entries.
-[[gnu::noinline]] static void followNonAlloc(Ctx &ctx, ObjFile &f, const Sec *s, Vec<Sec *> &stack) {
-  for (const Rela &r : std::span(f.rels(s), s->numRel)) {
-    if (r.sym >= f.numSyms)
-      fatal(ctx, f.name() + ": invalid symbol index");
-    if (r.sym >= f.firstGlobal)
-      firstReference(ctx, f.symId[r.sym - f.firstGlobal], stack);
-    else if (const ElfSym &sym = f.syms[r.sym]; f.secOf(sym) >= firstSec)
-      markTarget(f, f.secOf(sym), sym.value + (sym.type() == STT_SECTION ? r.addend : 0), sym.type() == STT_SECTION,
-                 stack);
+// Marks what the relocation refers to. An FDE keeps no code and no members of groups.
+[[gnu::always_inline]] static inline void follow(Ctx &ctx, ObjFile &f, const Rela &r, bool fromFde, Vec<Sec *> &stack) {
+  if (r.sym >= f.numSyms)
+    fatal(ctx, f.name() + ": invalid symbol index");
+  if (r.sym >= f.firstGlobal) {
+    u32 id = f.symId[r.sym - f.firstGlobal];
+    Sec *s = ctx.symSec[id];
+    if (!fromFde || !s) {
+      firstReference(ctx, id, stack);
+      return;
+    }
+    ctx.symFlags[id].fetch_or(Marked, relaxed);
+    if (!(s->flags & SExec) && !s->group)
+      markTarget(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), elfSym(ctx, id).value, false, stack);
+    return;
   }
+  const ElfSym &sym = f.syms[r.sym];
+  u32 t = f.secOf(sym);
+  u64 off = sym.value + (sym.type() == STT_SECTION ? r.addend : 0);
+  if (t >= firstSec && !(fromFde && (f.secs[t].flags & SExec || f.secs[t].group)))
+    markTarget(f, t, off, sym.type() == STT_SECTION, stack);
+}
+
+// For a group member without SHF_ALLOC: its references need no GOT or PLT entries.
+[[gnu::noinline]] static void followAll(Ctx &ctx, ObjFile &f, const Sec *s, Vec<Sec *> &stack) {
+  for (const Rela &r : std::span(f.rels(s), s->numRel))
+    follow(ctx, f, r, false, stack);
 }
 
 template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stack) {
@@ -278,7 +306,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
   if (Gc && s->group)
     markSection(f, s->group, stack);
   if (unlikely(Gc && !(s->flags & SAlloc)))
-    return followNonAlloc(ctx, f, s, stack);
+    return followAll(ctx, f, s, stack);
   const Rela *r = f.rels(s), *end = r + s->numRel;
   const u8 *data = f.data + s->off;
   const u32 first = f.firstGlobal;
@@ -372,34 +400,13 @@ static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
   }
   for (EhSec &eh : f.ehs) {
     const Rela *rels = f.rels(eh.sec);
-    auto reference = [&](const Rela &r, bool fromFde) {
-      if (r.sym >= f.numSyms)
-        fatal(ctx, f.name() + ": invalid symbol index");
-      if (r.sym >= f.firstGlobal) {
-        u32 id = f.symId[r.sym - f.firstGlobal];
-        Sec *s = ctx.symSec[id];
-        if (!fromFde || !s) {
-          firstReference(ctx, id, stack);
-          return;
-        }
-        ctx.symFlags[id].fetch_or(Marked, relaxed);
-        if (!(s->flags & SExec) && !s->group)
-          markTarget(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), elfSym(ctx, id).value, false, stack);
-        return;
-      }
-      const ElfSym &sym = f.syms[r.sym];
-      u32 t = f.secOf(sym);
-      u64 off = sym.value + (sym.type() == STT_SECTION ? r.addend : 0);
-      if (t >= firstSec && !(fromFde && (f.secs[t].flags & SExec || f.secs[t].group)))
-        markTarget(f, t, off, sym.type() == STT_SECTION, stack);
-    };
     for (EhPiece &c : eh.cies)
       if (c.rel != noRel)
-        reference(rels[c.rel], false);
+        follow(ctx, f, rels[c.rel], false, stack);
     for (EhPiece &d : eh.fdes)
       if (d.rel != noRel)
         for (u32 i = d.rel; i < eh.sec->numRel && rels[i].offset < d.off + d.size; ++i)
-          reference(rels[i], true);
+          follow(ctx, f, rels[i], true, stack);
   }
 }
 
@@ -548,8 +555,7 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
     const ElfSym &s = f.syms[sym];
     u32 sec = f.secOf(s);
     u8 st = f.state[sec].load(relaxed);
-    bool discarded = st & Discarded || (sec >= firstSec && !(st & Live) && f.secs[sec].flags & SPieces);
-    t.undef = s.shndx == SHN_UNDEF || discarded;
+    t.undef = s.shndx == SHN_UNDEF || (sec != noSec && !(st & Live));
     t.absolute = sec < firstSec || t.undef;
     t.tls = s.type() == STT_TLS;
     return t;
@@ -605,7 +611,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     };
     auto where = [&] {
       return "\n>>> defined in " + (t.id ? fileOf(ctx, t.id) : f.name()) +
-             referencedBy(ctx, f, s, r.offset, t.id ? symName(ctx, t.id) : f.strtab + f.syms[r.sym].name);
+             referencedBy(ctx, f, s, r.offset, rawName(ctx, f, r.sym));
     };
     auto needPic = [&] {
       if (!isWanted(ctx, key))
@@ -621,7 +627,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         continue;
     }
     if (r.offset >= s->size)
-      fatal(ctx, locationOf(ctx, f, s, r.offset) + ": relocation is past the end of the section");
+      unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relocation past the end of the section");
     // Requires a copy relocation or a canonical PLT entry.
     auto fromExecutable = [&] {
       if (t.undef)
@@ -725,11 +731,7 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
     if (!(f.stateOf(eh.sec) & Live))
       continue;
     const Rela *rels = f.rels(eh.sec);
-    u64 end = 0; // of the pieces; a terminator may follow
-    for (const Vec<EhPiece> *v : {&eh.cies, &eh.fdes})
-      if (v->n)
-        end = std::max(end, u64((*v)[v->n - 1].off) + (*v)[v->n - 1].size);
-    for (u32 i = eh.sec->numRel; i && rels[i - 1].offset >= end; --i)
+    for (u32 i = eh.sec->numRel; i && rels[i - 1].offset >= eh.end; --i)
       if (ctx.arch->classOf(rels[i - 1].type) != CNone)
         diag(ctx, scanKey(f, eh.sec, i - 1), ".eh_frame: relocation is not in any piece");
     // Most relocations: PC-relative to a local symbol of a live section, for which scanRange() has nothing to do.

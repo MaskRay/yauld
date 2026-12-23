@@ -58,67 +58,44 @@ u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym) {
   return ctx.gotEntries.n - (ctx.localNeeds.end() - it) + 1;
 }
 
-void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u64 p, i64 v, i64 min, u64 max) {
+void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min, u64 max) {
   // lld: getErrorPlace, for which .eh_frame is one section
   bool eh = s.flags & SEh;
   string msg =
-      (eh ? "<internal>:(.eh_frame+" + hex(p - synAddr(ctx, SynEhFrame)) + ")" : locationOf(ctx, f, &s, r.offset)) +
+      (eh ? "<internal>:(.eh_frame+" + hex(loc - synAt(ctx, SynEhFrame)) + ")" : locationOf(ctx, f, &s, r.offset)) +
       ": relocation " + ctx.arch->relocName(r.type) + " out of range: " + std::to_string(v) + " is not in [" +
-      std::to_string(min) + ", " + std::to_string(max) + "]" + (s.flags & SAlloc ? "; references " : "");
+      std::to_string(min) + ", " + std::to_string(max) + "]";
   const ElfSym &sym = f.syms[r.sym];
-  if (!(s.flags & SAlloc))
-    ;
-  else if (sym.type() == STT_SECTION)
-    msg += "section '" + f.secName(&f.secs[f.secOf(sym)]) + "'";
-  else
-    msg += "'" + symbolName(ctx, f, r.sym) + "'";
+  bool isSection = sym.type() == STT_SECTION, alloc = s.flags & SAlloc;
+  if (alloc)
+    msg += "; references " +
+           (isSection ? "section '" + f.secName(&f.secs[f.secOf(sym)]) : "'" + symbolName(ctx, f, r.sym)) + "'";
   if (string source = eh ? "" : sourceOf(ctx, f, &s, r.offset, ""); !source.empty())
     msg += "\n>>> referenced by " + source;
-  if (sym.type() != STT_SECTION && s.flags & SAlloc)
+  if (alloc && !isSection)
     msg += "\n>>> defined in " + (r.sym < f.firstGlobal ? f.name() : fileOf(ctx, f.symId[r.sym - f.firstGlobal]));
   if (f.secName(&s).starts_with(".debug"))
     msg += "; consider recompiling with -fdebug-types-section to reduce size of debug sections";
-  diag(ctx, {p}, msg);
+  diag(ctx, {u64(loc - ctx.out.buf)}, msg);
 }
 
 // Input sections
 
-// lld: Symbol::getVA. S + A for a relocation of a section without SHF_ALLOC. `defined` is false if the symbol is
-// undefined or in a section that is not in the output.
-static u64 nonAllocTarget(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva, bool &defined) {
-  const ElfSym *sym = &f.syms[r.sym];
-  const Sec *s;
-  defined = false;
-  if (r.sym >= f.firstGlobal) {
-    u32 id = f.symId[r.sym - f.firstGlobal];
-    if (kindOf(ctx, id) != KDefined)
-      return r.addend;
-    s = ctx.symSec[id];
-    if (ctx.symDef[id].file)
-      sym = &elfSym(ctx, id);
-  } else {
-    if (sym->shndx == SHN_UNDEF)
-      return r.addend;
-    u32 i = f.secOf(*sym);
-    s = i == noSec ? nullptr : &f.secs[i];
-  }
-  if (s && !(ctx.objs[s->file]->stateOf(s) & Live))
-    return r.addend;
-  defined = true;
-  return targetVA(ctx, f, r, sva) - (s && sym->type() == STT_TLS ? ctx.tlsBase : 0);
-}
-
 // lld: InputSection::relocateNonAlloc
 static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   const Arch &arch = *ctx.arch;
-  string name = f.secName(&s);
+  string_view name = className(ctx, s.osec);
   bool isDebug = name.starts_with(".debug");
   // The address of what is not in the output
   u64 tombstone = name == ".debug_loc" || name == ".debug_ranges" ? 1 : name == ".debug_names" ? ~0ull : 0;
+  // References to strings mostly go to the piece after the last one.
+  const Merge *last = nullptr;
+  u64 lastVA = 0;
+  u32 k = 0;
   for (const Rela &r : std::span(f.rels(&s), s.numRel)) {
     u8 *loc = at + r.offset;
     if (unlikely(r.sym >= f.numSyms))
-      fatal(ctx, f.name() + ": invalid symbol index");
+      failFile(ctx, f, "invalid symbol index");
     u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym], v = sva + r.addend;
     if (likely(!(sva >> 62) && r.offset + 8 <= s.size)) {
       if (r.type == arch.symbolicRel) {
@@ -130,18 +107,40 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
         continue;
       }
     }
+    if (sva == slowVA && r.type == arch.abs32Rel && r.offset + 4 <= s.size) {
+      const ElfSym &sym = f.syms[r.sym];
+      const Sec &t = f.secs[f.secOf(sym)];
+      if (u64 off = sym.value + r.addend; off < t.size) {
+        const Merge &m = f.merges[t.relOff];
+        if (&m != last) {
+          last = &m;
+          lastVA = ctx.outs[ctx.outOfClass[t.osec]].addr + offsetOf(ctx, *mergedOf(ctx, f, t).leader);
+          k = 0;
+        }
+        auto inPiece = [&] { return m.off[k] <= off && off < m.off[k + 1]; };
+        if (!inPiece() && !(++k < m.numPieces && inPiece()))
+          k = pieceAt(m, off);
+        if (v = lastVA + m.out[k] + (off - m.off[k]); v <= UINT32_MAX) {
+          write<u32>(loc, u32(v));
+          continue;
+        }
+      }
+    }
     RelClass cls = arch.classOf(r.type);
     if (cls == CNone)
       continue;
-    bool defined, isAbs = cls == CAbs || cls == CWord || cls == CTlsOff;
-    DiagKey key{nonAllocKey | (loc - ctx.out.buf)};
-    v = nonAllocTarget(ctx, f, r, sva, defined);
+    Target t = targetOf(ctx, f, r.sym);
+    bool defined = !t.undef && (!t.id || kindOf(ctx, t.id) == KDefined),
+         isAbs = cls == CAbs || cls == CWord || cls == CTlsOff;
+    DiagKey key{u64(loc - ctx.out.buf)};
+    v = defined ? targetVA(ctx, f, r, sva) - (t.tls && !t.absolute ? ctx.tlsBase : 0) : r.addend;
     if (isAbs && isDebug && !defined)
       v = r.type == arch.abs32Rel ? u32(tombstone) : tombstone;
     else if (cls == CSize) {
-      u32 id = r.sym < f.firstGlobal ? 0 : f.symId[r.sym - f.firstGlobal];
-      bool hasSize = id ? ctx.symDef[id].file && kindOf(ctx, id) >= KShared : defined;
-      v = r.addend + (hasSize ? (id ? elfSym(ctx, id) : f.syms[r.sym]).size : 0);
+      // lld reads a stale field for a symbol that is not in the output.
+      if (t.undef)
+        unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": the size of a symbol that is not in the output");
+      v = r.addend + (t.id ? elfSym(ctx, t.id) : f.syms[r.sym]).size;
     } else if (cls == CPc) {
       v -= offsetOf(ctx, s) + r.offset;
       diag(ctx, key,
@@ -261,7 +260,7 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
       }
       const Rela &r = rels[d.rel];
       u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym];
-      *entry++ = {i32((sva & vaMask) + r.addend - hdr), i32(va + d.out - hdr)};
+      *entry++ = {i32(addressOf(sva) + r.addend - hdr), i32(va + d.out - hdr)};
     }
   }
 }
@@ -332,7 +331,7 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
     if (s.shndx < SHN_LORESERVE) {
       u32 sec = f.secIdx[s.shndx];
       s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f, f.secs[sec]);
-      s.value = (f.localVA[i] & vaMask) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
+      s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
     }
     *out++ = s;
   }
@@ -348,7 +347,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   if (!ctx.symDef[id].file) {
     if (defined) {
       s.shndx = ctx.linkerSyms[ctx.symDef[id].sym].out < 0 ? 1 : ctx.linkerSyms[ctx.symDef[id].sym].out + 1;
-      s.value = ctx.symVA[id] & vaMask;
+      s.value = addressOf(ctx.symVA[id]);
     } else
       s.info |= typeOf(ctx, id);
     return s;
@@ -361,7 +360,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   if (defined) {
     const Sec *sec = ctx.symSec[id];
     s.shndx = sec ? shndxOf(ctx, *ctx.objs[sec->file], *sec) : u16(SHN_ABS);
-    s.value = (ctx.symVA[id] & vaMask) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
+    s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
     s.size = def.size;
   }
   return s;
@@ -518,7 +517,7 @@ static void writeSmall(Ctx &ctx) {
     if (g.id && ctx.symFlags[g.id].load(relaxed) & Preempt)
       rela.push({gotEntryVA(ctx, i + 1), g.tpOff ? ctx.arch->tlsGotRel : ctx.arch->gotRel, ctx.slots[g.id].dynsym, 0});
     else if (g.id)
-      write<u64>(got + 8 * i, ctx.symVA[g.id] & vaMask);
+      write<u64>(got + 8 * i, addressOf(ctx.symVA[g.id]));
     else {
       const ObjFile &f = *ctx.liveObjs[g.local.file];
       Rela r{0, 0, g.local.sym, 0};

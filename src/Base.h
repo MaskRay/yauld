@@ -233,10 +233,11 @@ void errorOrWarn(Ctx &ctx, const string &msg);
 void fatalOrWarn(Ctx &ctx, const string &msg); // from any thread
 // The message of an error that ends the link although lld goes on with --noinhibit-exec.
 string withoutRecovery(Ctx &ctx, const string &msg);
-void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning = false); // from any thread
-bool isWanted(Ctx &ctx, DiagKey key);                                        // whether diag() would keep the message
-void reportDiags(Ctx &ctx);                                                  // prints them
-void checkErrors(Ctx &ctx); // prints them, and exits if there was any error
+// From any thread; an error is a warning with --noinhibit-exec unless it is `always` one.
+void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning = false, bool always = false);
+bool isWanted(Ctx &ctx, DiagKey key); // whether diag() would keep the message
+void reportDiags(Ctx &ctx);           // prints them
+void checkErrors(Ctx &ctx);           // prints them, and exits if there was any error
 // Changes a mapped input file, to go on after an error.
 void makeWritable(const void *p, size_t size);
 template <class T> void overwrite(const void *at, T v) {

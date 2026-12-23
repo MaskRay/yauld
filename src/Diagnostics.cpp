@@ -20,13 +20,13 @@ void printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
   puts((fileName(ctx, file) + ": " + what + " " + str(symName(ctx, id))).c_str());
 }
 
-string symbolName(Ctx &ctx, const ObjFile &f, u32 sym) {
-  return demangle(ctx, sym < f.firstGlobal ? string_view(f.strtab + f.syms[sym].name)
-                                           : symName(ctx, f.symId[sym - f.firstGlobal]));
+string_view rawName(Ctx &ctx, const ObjFile &f, u32 sym) {
+  return sym < f.firstGlobal ? string_view(f.strtab + f.syms[sym].name) : symName(ctx, f.symId[sym - f.firstGlobal]);
 }
+string symbolName(Ctx &ctx, const ObjFile &f, u32 sym) { return demangle(ctx, rawName(ctx, f, sym)); }
 
 // The name of the symbol whose range contains the offset, or an empty string.
-static string enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, int type, bool demangled = true) {
+static string_view enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, int type) {
   for (u32 i = 0; i < f.numSyms; ++i) {
     const ElfSym *sym = &f.syms[i];
     if (i >= f.firstGlobal) {
@@ -37,15 +37,13 @@ static string enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off,
     } else if (f.secOf(*sym) != f.indexOf(s))
       continue;
     if (sym->value <= off && off - sym->value < sym->size && (type == STT_NOTYPE || type == sym->type()))
-      return demangled           ? symbolName(ctx, f, i)
-             : i < f.firstGlobal ? f.strtab + sym->name
-                                 : str(symName(ctx, f.symId[i - f.firstGlobal]));
+      return rawName(ctx, f, i);
   }
   return "";
 }
 
 string locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
-  string function = enclosingSymbol(ctx, f, s, off, STT_FUNC);
+  string function = demangle(ctx, enclosingSymbol(ctx, f, s, off, STT_FUNC));
   return f.name() + ":(" + (function.empty() ? "" : "function " + function + ": ") + f.secName(s) + "+" + hex(off) +
          ")";
 }
@@ -79,7 +77,7 @@ string sourceOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view n
 }
 
 string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
-  string symbol = enclosingSymbol(ctx, f, s, off, STT_NOTYPE);
+  string symbol = demangle(ctx, enclosingSymbol(ctx, f, s, off, STT_NOTYPE));
   return str(f.member.empty() ? f.path : f.member) + ":(" + (symbol.empty() ? f.secName(s) + "+" + hex(off) : symbol) +
          ")" + (f.member.empty() ? "" : " in archive " + str(f.path));
 }
@@ -272,7 +270,7 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
     SymDef d = id ? ctx.symDef[id] : SymDef{r.file->id, r.sym};
     bool inObject = d.file && !(d.file & dsoBit); // the first reference, or the definition in a discarded section
     const ObjFile &f = inObject ? *ctx.objs[d.file] : *r.file;
-    string_view name = id ? symName(ctx, id) : string_view(r.file->strtab + r.file->syms[r.sym].name);
+    string_view name = rawName(ctx, *r.file, r.sym);
     string msg = inObject ? discardedMessage(ctx, f, d.sym) : "";
     if (!msg.empty())
       suggest = false;
@@ -283,7 +281,7 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
     size_t shown = std::min<size_t>(uses.size(), 3);
     for (const UndefRef *use : std::span(uses).first(shown)) {
       // Without line numbers, the variable that contains the reference may have a declaration.
-      string variable = enclosingSymbol(ctx, *use->file, use->sec, use->off, STT_NOTYPE, false);
+      string_view variable = enclosingSymbol(ctx, *use->file, use->sec, use->off, STT_NOTYPE);
       msg += referencedBy(ctx, *use->file, use->sec, use->off, variable.empty() ? name : variable);
     }
     if (uses.size() > shown)
