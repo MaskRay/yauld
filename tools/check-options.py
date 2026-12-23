@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Compares the messages and exit codes of bold and lld for command lines with errors, warnings, and aliases."""
 import argparse
+import concurrent.futures
 import difflib
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,6 +72,19 @@ p.add_argument("--linker", default=os.path.join(os.path.dirname(os.path.abspath(
 p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
 p.add_argument("--clang", default="/home/ray/Stable/bin/clang")
 a = p.parse_args()
+
+
+def run(case):
+    out = []
+    with tempfile.TemporaryDirectory() as d:
+        shutil.copytree(".", d, dirs_exist_ok=True)
+        for l in linkers:
+            r = subprocess.run([l, *shlex.split(case)], capture_output=True, text=True, cwd=d)
+            text = (r.stdout + r.stderr).replace(l, "LINKER").replace("ld.lld: ", "").replace("bold: ", "")
+            out.append([*text.splitlines(), f"exit {r.returncode}"])
+    return out
+
+
 linkers = [os.path.abspath(a.reference), os.path.abspath(a.linker)]
 failed = 0
 with tempfile.TemporaryDirectory() as d:
@@ -80,12 +95,9 @@ with tempfile.TemporaryDirectory() as d:
     open("rsp", "w").write('--hash-style=gnu "a b" @nested')
     open("nested", "w").write("-z foo")
     cases = ["", *CASES.strip().splitlines()]
-    for case in cases:
-        out = []
-        for l in linkers:
-            r = subprocess.run([l, *shlex.split(case)], capture_output=True, text=True)
-            text = (r.stdout + r.stderr).replace(l, "LINKER").replace("ld.lld: ", "").replace("bold: ", "")
-            out.append([*text.splitlines(), f"exit {r.returncode}"])
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(run, cases))
+    for case, out in zip(cases, results):
         if out[0] != out[1]:
             failed += 1
             print("$", case, *list(difflib.unified_diff(*out, "lld", "bold", n=0, lineterm=""))[2:], sep="\n  ")

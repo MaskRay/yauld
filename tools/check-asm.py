@@ -615,13 +615,17 @@ def main():
     p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang")
     p.add_argument("--extra", action="append", default=[], help="an option for LINKER only")
+    p.add_argument("-j", type=int, default=8)
     a = p.parse_args()
     cases = [(name, files, [f"{o} {' '.join(f'{i + 1}.o' for i in range(len(files)))} lib.so" for o in PIC])
              for name, files in CASES.items()]
+    # In parts, for the cases with many lines
+    cases = [(name, files, lines[i:i + 16], *rest)
+             for name, files, lines, *rest in cases + [(name, *case) for name, case in OPTIONS.items()]
+             for i in range(0, len(lines), 16)]
     failed = False
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for same, report in pool.map(lambda case: check(a, *case),
-                                     cases + [(name, *case) for name, case in OPTIONS.items()]):
+    with concurrent.futures.ThreadPoolExecutor(a.j) as pool:
+        for same, report in pool.map(lambda case: check(a, *case), cases):
             failed |= not same
             print(report)
     raise SystemExit(failed)

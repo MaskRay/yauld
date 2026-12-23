@@ -179,11 +179,11 @@ enum : u32 {
   DsoDefined = 1 << 13, // in some shared library
   TypeShift = 14,       // STT_* of the last weak reference to a KLazy symbol, or of an undefined one without a file
   TypeMask = 15 << TypeShift,
-  Versioned = 1 << 22,       // inserted with a name that contains '@'
+  IsCommon = 1 << 18,        // KDefined, by a common symbol; until addCommonSections()
   VersionLocal = 1 << 19,    // VER_NDX_LOCAL, by a version script or --exclude-libs
   VersionAssigned = 1 << 20, // by a pattern of a version script that is no glob
   InDynamicList = 1 << 21,
-  IsCommon = 1 << 18, // KDefined, by a common symbol; until addCommonSections()
+  Versioned = 1 << 22, // inserted with a name that contains '@'
 };
 struct Common {
   u64 align, size;
@@ -277,8 +277,8 @@ enum Synthetic {
   SynRelroPadding,
   SynRelaPlt,
   SynPlt,
-  SynIplt,
   SynPltSec, // what calls use with IBT
+  SynIplt,
   SynGnuProperty,
   SynSymtab,
   SynShstrtab,

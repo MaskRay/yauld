@@ -165,7 +165,8 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
 }
 
 // Everything that relocate() leaves open. Returns whether it has handled the next relocation, too.
-static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 p, u64 sva) {
+[[gnu::noinline]] static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 p,
+                                           u64 sva) {
   if (r.type == R_X86_64_NONE)
     return false;
   Target t = targetOf(ctx, f, r.sym);

@@ -539,18 +539,20 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
     if (type == STT_SECTION)
       fail(f, "a global section symbol");
     f.checkGlobals |= shndx == SHN_UNDEF && type != STT_NOTYPE && type != STT_TLS;
-    f.definesTls |= shndx != SHN_UNDEF && type == STT_TLS;
-    f.definesIfunc |= type == STT_GNU_IFUNC;
     if (shndx >= SHN_LORESERVE) {
       if (shndx != SHN_COMMON && shndx != SHN_ABS && shndx != SHN_XINDEX)
         invalid(ctx, f, "section index: 0");
       f.symInfo[i] |= shndx == SHN_COMMON ? ICommon : IAbs;
     } else if (shndx >= f.numShdrs)
       invalid(ctx, f, "section index: " + std::to_string(shndx));
-    if (type == STT_GNU_IFUNC && (shndx == SHN_UNDEF || shndx >= SHN_LORESERVE))
-      fail(f, "an STT_GNU_IFUNC symbol without a section");
-    if (type == STT_TLS && shndx == SHN_COMMON)
-      fail(f, "a common STT_TLS symbol");
+    if (unlikely(type >= STT_TLS)) {
+      f.definesTls |= shndx != SHN_UNDEF && type == STT_TLS;
+      f.definesIfunc |= type == STT_GNU_IFUNC;
+      if (type == STT_GNU_IFUNC && (shndx == SHN_UNDEF || shndx >= SHN_LORESERVE))
+        fail(f, "an STT_GNU_IFUNC symbol without a section");
+      if (type == STT_TLS && shndx == SHN_COMMON)
+        fail(f, "a common STT_TLS symbol");
+    }
     const char *name = f.strtab + sym.name;
     u32 len = scanName(name, at);
     if (unlikely(at)) // insertGlobal() interns it
