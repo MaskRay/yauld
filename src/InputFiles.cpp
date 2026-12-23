@@ -193,7 +193,7 @@ static void internBatch(Ctx &ctx, Name *b, u32 n) {
   }
 }
 
-string demangle(Ctx &ctx, string_view name) {
+string demangle(string_view name) {
   string s(name);
   if (s.starts_with("_Z")) {
     int status;
@@ -204,6 +204,7 @@ string demangle(Ctx &ctx, string_view name) {
   }
   return s;
 }
+string demangle(Ctx &ctx, string_view name) { return ctx.arg.demangle ? demangle(name) : str(name); }
 
 // Files
 
@@ -313,8 +314,10 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (type == SHT_SYMTAB) {
       if (f.syms)
         return "more than one symbol table";
-      if (!inFile(sh.offset, sh.size, f.size) || sh.link >= n || sh.info > sh.size / sizeof(ElfSym))
+      if (!inFile(sh.offset, sh.size, f.size) || sh.link >= n)
         return "invalid symbol table";
+      if (!sh.info || sh.info > sh.size / sizeof(ElfSym))
+        return "invalid sh_info in symbol table";
       f.syms = (const ElfSym *)(f.data + sh.offset);
       f.numSyms = sh.size / sizeof(ElfSym);
       f.firstGlobal = sh.info;
@@ -420,7 +423,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
       if (!inFile(sh.offset, sh.size, f.size))
         return "a section extends past the end of the file";
       if (s.relOff)
-        return save(string("(") + (names + f.shdrs[sh.info].name) +
+        return save(string(":(") + (names + f.shdrs[sh.info].name) +
                     "): multiple relocation sections to one section are not supported")
             .data();
       if (!(s.flags & SAlloc) && sh.size)
@@ -432,8 +435,12 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
       s.relOff = sh.offset;
       s.numRel = sh.size / sizeof(Rela);
     } else if (sh.type == SHT_GROUP) {
-      if (!inFile(sh.offset, sh.size, f.size) || sh.size < 4 || sh.info >= f.numSyms)
-        return "invalid section group";
+      if (!inFile(sh.offset, sh.size, f.size))
+        return "a section extends past the end of the file";
+      if (sh.info >= f.numSyms)
+        return "invalid symbol index";
+      if (sh.size < 4)
+        return "empty SHT_GROUP";
       const u8 *w = f.data + sh.offset;
       u32 flag = read<u32>(w), num = sh.size / 4 - 1, head = 0, prev = 0;
       if (flag > GRP_COMDAT)
@@ -442,7 +449,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
       for (u32 k = 1; k <= num; ++k) {
         u32 m = read<u32>(w + 4 * k);
         if (m >= n)
-          return "invalid section group";
+          return save("invalid section index in group: " + std::to_string(m)).data();
         hasAlloc |= f.secs[f.secIdx[m]].flags & SAlloc;
       }
       for (u32 k = 1; hasAlloc && k <= num; ++k)
@@ -479,7 +486,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
   for (u32 i = 0; i < first; ++i) {
     const ElfSym &sym = f.syms[i];
     if (sym.name >= f.strtabSize)
-      return "invalid symbol name";
+      return "invalid symbol name offset";
     u32 shndx = sym.shndx;
     if (shndx < SHN_LORESERVE ? shndx >= f.numShdrs : shndx != SHN_ABS && shndx != SHN_XINDEX)
       return "invalid section index";
@@ -505,10 +512,10 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
   for (u32 i = 0; i < numGlobals; ++i) {
     const ElfSym &sym = f.syms[first + i];
     if (sym.name >= f.strtabSize)
-      return "invalid symbol name";
+      return "invalid symbol name offset";
     u32 shndx = sym.shndx, bind = sym.binding(), type = sym.type();
     if (bind != STB_GLOBAL && bind != STB_WEAK && bind != STB_GNU_UNIQUE)
-      return "invalid symbol binding";
+      return save("symbol (" + std::to_string(first + i) + ") has invalid binding: " + std::to_string(bind)).data();
     f.symInfo[i] = (sym.other & 3) |
                    (bind == STB_WEAK         ? IWeak
                     : bind == STB_GNU_UNIQUE ? IUnique
@@ -674,7 +681,7 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
       continue;
     const char *name = f.strtab + sym.name;
     if (sym.name >= strtabSize)
-      return "invalid symbol name";
+      return "invalid symbol name offset";
     batch[k++] = {name, scanName(name, at), 0, &f.symId[i - f.firstGlobal]};
     if (k == nameBatch) {
       internBatch(ctx, batch, k);
@@ -700,7 +707,7 @@ template <class T> bool digestNow(Ctx &ctx, T &f) {
   if (f.digestState.load(relaxed) || !f.digestState.compare_exchange_strong(free, 1, relaxed))
     return false;
   if (const char *problem = digest(ctx, f))
-    fatal(ctx, f.name() + ": " + problem);
+    failFile(ctx, f, problem);
   f.digestState.store(2, release);
   return true;
 }
@@ -719,6 +726,22 @@ static ObjFile *newObj(const u8 *data, u64 size, string_view path, string_view m
   f->path = path;
   f->member = member;
   return f;
+}
+
+// Whether it has the magic number. Checks what follows it.
+static bool isElf(Ctx &ctx, const string &name, const u8 *p, u64 size) {
+  if (size < SELFMAG || memcmp(p, ELFMAG, SELFMAG))
+    return false;
+  if (size < EI_NIDENT || (p[EI_DATA] != ELFDATA2LSB && p[EI_DATA] != ELFDATA2MSB))
+    fatal(ctx, name + ": corrupted ELF file: invalid data encoding");
+  if (p[EI_CLASS] != ELFCLASS32 && p[EI_CLASS] != ELFCLASS64)
+    fatal(ctx, name + ": corrupted ELF file: invalid file class");
+  if (size < (p[EI_CLASS] == ELFCLASS64 ? sizeof(Ehdr) : sizeof(Elf32_Ehdr)))
+    fatal(ctx, name + ": corrupted ELF file: file is too short");
+  return true;
+}
+static u16 elfType(const u8 *p) {
+  return p[16 + (p[EI_DATA] == ELFDATA2MSB)] | p[17 - (p[EI_DATA] == ELFDATA2MSB)] << 8;
 }
 
 static bool isThin(const Mapped &m) { return m.size >= 8 && !memcmp(m.data, "!<thin>\n", 8); }
@@ -770,10 +793,13 @@ static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
     if (data.starts_with(bitcodeMagic))
       unsupported(ctx, m.path + "(" + str(name) + "): LLVM bitcode");
     // The size of a member that is no object file is 0.
-    bool isObj = size >= 20 && data.starts_with(ELFMAG) && data[16] == ET_REL;
-    if (!isObj && wholeArchive)
-      fatal(ctx,
-            m.path + "(" + str(name) + "): " + (data.starts_with(ELFMAG) ? "unknown file type" : "not an ELF file"));
+    string fullName = m.path + "(" + str(name) + ")";
+    const u8 *p = (const u8 *)data.data();
+    bool isObj = size >= 20 && data.starts_with(ELFMAG) && elfType(p) == ET_REL;
+    if (wholeArchive && !isElf(ctx, fullName, p, size))
+      fatal(ctx, fullName + ": not an ELF file");
+    if (wholeArchive && !isObj)
+      fatal(ctx, fullName + ": unknown file type");
     m.members.push_back(newObj((const u8 *)data.data(), isObj ? size : 0, path, name));
   }
 }
@@ -917,8 +943,8 @@ static void addFile(Ctx &ctx, Arg &a) {
     return;
   }
   ctx.inputBytes += m.size;
-  if (head.size() == 20 && head.starts_with(ELFMAG)) {
-    u16 type = read<u16>(m.data + 16);
+  if (isElf(ctx, m.path, m.data, m.size)) {
+    u16 type = elfType(m.data);
     if (type == ET_REL) {
       ctx.items.push_back({InputItem::Obj, addObj(ctx, newObj(m.data, m.size, path, {}))});
       return;

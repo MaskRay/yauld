@@ -1,5 +1,6 @@
 // Symbol resolution: serial and exact as in lld, while other threads digest the files.
 #include "InputFiles.h"
+#include "MarkLive.h"
 #include <algorithm>
 
 const ElfSym &elfSym(Ctx &ctx, u32 id) {
@@ -30,7 +31,7 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
   if (ctx.arg.trace)
     puts(f.name().c_str());
   if (f.problem)
-    fatal(ctx, f.name() + ": " + f.problem);
+    failFile(ctx, f, f.problem);
   for (Group &g : f.groups)
     if (g.sig) {
       g.kept = !(ctx.symState[g.sig] & ComdatKept);
@@ -261,7 +262,7 @@ void checkSharedReferences(Ctx &ctx) {
           for (u32 j = e->firstGlobal; !ok && j < e->numSyms; ++j)
             ok = defines(*e, j);
         if (!ok)
-          diag(ctx, u64(k) << 32 | i,
+          diag(ctx, {k, i},
                "undefined reference: " + demangle(ctx, name) + "@" + want + "\n>>> referenced by " + str(d.path) +
                    " (disallowed by --no-allow-shlib-undefined)");
         continue;
@@ -271,14 +272,13 @@ void checkSharedReferences(Ctx &ctx) {
       if ((!undefined && !(kind == KDefined && isHidden(st))) || definedByDso(name))
         continue;
       if (undefined)
-        diag(ctx, u64(k) << 32 | i,
+        diag(ctx, {k, i},
              "undefined reference: " + demangle(ctx, name) + "\n>>> referenced by " + str(d.path) +
                  " (disallowed by --no-allow-shlib-undefined)");
       else
-        diag(ctx, u64(k) << 32 | i,
-             "non-exported symbol '" + demangle(ctx, name) + "' in '" +
-                 (ctx.symDef[id].file ? ctx.objs[ctx.symDef[id].file]->name() : "<internal>") +
-                 "' is referenced by DSO '" + str(d.path) + "'");
+        diag(ctx, {k, i},
+             "non-exported symbol '" + demangle(ctx, name) + "' in '" + fileOf(ctx, id) + "' is referenced by DSO '" +
+                 str(d.path) + "'");
     }
   });
   checkErrors(ctx);

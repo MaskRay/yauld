@@ -66,7 +66,7 @@ static u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
     if (off < s.size)
       return ctx.outs[ctx.outOfClass[s.osec]].addr + mergedOffset(ctx, f, s, off);
     if (off > s.size)
-      diag(ctx, u64(f.pos) << 32 | s.off,
+      diag(ctx, scanKey(f, &s, 0),
            f.name() + ":(" + f.secName(&s) + "): offset " + hex(off) + " is outside the section");
     return r.addend; // as lld
   }
@@ -75,12 +75,15 @@ static u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
 
 [[gnu::cold, gnu::noinline]] static void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, i64 v,
                                                     i64 min, u64 max) {
-  string to = r.sym >= f.firstGlobal ? "'" + demangle(ctx, symName(ctx, f.symId[r.sym - f.firstGlobal])) + "'"
-              : f.syms[r.sym].type() == STT_SECTION ? "a section"
-                                                    : "'" + demangle(ctx, f.strtab + f.syms[r.sym].name) + "'";
-  diag(ctx, u64(f.pos) << 32 | u32(s.off + r.offset),
-       locationOf(f, &s, r.offset) + ": relocation " + relocName(r.type) + " out of range: " + std::to_string(v) +
-           " is not in [" + std::to_string(min) + ", " + std::to_string(max) + "]; references " + to);
+  string msg = locationOf(ctx, f, &s, r.offset) + ": relocation " + relocName(r.type) +
+               " out of range: " + std::to_string(v) + " is not in [" + std::to_string(min) + ", " +
+               std::to_string(max) + "]; references ";
+  if (const ElfSym &sym = f.syms[r.sym]; sym.type() == STT_SECTION)
+    msg += "section '" + f.secName(&f.secs[f.secOf(sym)]) + "'";
+  else
+    msg += "'" + symbolName(ctx, f, r.sym) + "'\n>>> defined in " +
+           (r.sym < f.firstGlobal ? f.name() : fileOf(ctx, f.symId[r.sym - f.firstGlobal]));
+  diag(ctx, {ctx.outs[ctx.outOfClass[s.osec]].addr + f.secOff[f.indexOf(&s)] + r.offset}, msg);
 }
 
 // Everything that relocate() leaves open. Returns whether it has handled the next relocation, too.
@@ -187,13 +190,14 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
       memcpy(loc - 3, r8 ? "\x49\xc7" : "\x48\xc7", 2);
       loc[-1] = 0xc0 | reg;
     } else
-      fatal(ctx, locationOf(f, &s, r.offset) + ": R_X86_64_GOTTPOFF must be used in MOVQ or ADDQ instructions only");
+      fatal(ctx,
+            locationOf(ctx, f, &s, r.offset) + ": R_X86_64_GOTTPOFF must be used in MOVQ or ADDQ instructions only");
     put32(loc, tp + 4);
     break;
   }
   case R_X86_64_TLSGD:
     if (r.offset < 4 || r.offset + 12 > s.size)
-      unsupported(ctx, locationOf(f, &s, r.offset) + ": this R_X86_64_TLSGD sequence");
+      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSGD sequence");
     if (t.preempt) { // -> mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
       put32(loc + 8, gotEntryVA(ctx, ctx.slots[t.id].tlsIe) + r.addend - p - 8);
@@ -204,7 +208,7 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     return true;
   case R_X86_64_TLSLD: // -> mov %fs:0, %rax with padding
     if (r.offset < 3 || r.offset + 10 > s.size || (loc[4] != 0xe8 && loc[4] != 0xff))
-      unsupported(ctx, locationOf(f, &s, r.offset) + ": this R_X86_64_TLSLD sequence");
+      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSLD sequence");
     if (loc[4] == 0xff)
       *(loc++ - 3) = 0x66;
     memcpy(loc - 3, "\x66\x66\x66\x64\x48\x8b\x04\x25\0\0\0", 12);
@@ -234,7 +238,7 @@ static void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, co
                      ? 8
                      : 4;
       if (r->offset + size > s.size)
-        fatal(ctx, locationOf(f, &s, r->offset) + ": relocation is past the end of the section");
+        fatal(ctx, locationOf(ctx, f, &s, r->offset) + ": relocation is past the end of the section");
       r += relocateSlow(ctx, f, s, *r, loc, p, sva);
     }
   }
@@ -388,7 +392,7 @@ static u32 shndxOf(Ctx &ctx, const ObjFile &f, const Sec &s) {
 
 static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
   if (!ctx.tlsBase)
-    diag(ctx, f.pos, f.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
+    diag(ctx, {f.pos}, f.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
   return ctx.tlsBase;
 }
 

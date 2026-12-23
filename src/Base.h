@@ -200,20 +200,26 @@ struct Mutex {
 
 // Diagnostics. fatal() ends the link. diag() collects errors of parallel loops, which checkErrors() prints in the order
 // of their keys.
+// The order of messages from parallel code.
+struct DiagKey {
+  u64 major, minor = 0;
+  auto operator<=>(const DiagKey &) const = default;
+};
 struct ErrorHandler {
   bool color = false, fatalWarnings = false, suppressWarnings = false;
   bool separate = false;     // the last message had several lines: a blank line follows it
   u64 count = 0, limit = 20; // of errors; limit 0: none
   string tempFile;           // removed if the link fails
   Mutex mutex;
-  std::vector<std::pair<u64, string>> diags;
+  std::vector<std::pair<DiagKey, string>> diags;
   atomic<bool> dying{false};
 };
 [[noreturn]] void fatal(Ctx &ctx, const string &msg);
 void error(Ctx &ctx, const string &msg); // checkErrors() or fatal() ends the link
 [[noreturn]] void unsupported(Ctx &ctx, const string &what);
 void warn(Ctx &ctx, const string &msg);
-void diag(Ctx &ctx, u64 key, const string &msg);
-void checkErrors(Ctx &ctx);
+void diag(Ctx &ctx, DiagKey key, const string &msg); // an error; from any thread
+void reportDiags(Ctx &ctx);                          // prints them
+void checkErrors(Ctx &ctx);                          // prints them, and exits if there was any error
 string hex(u64 v);
 inline string str(string_view s) { return string(s); }

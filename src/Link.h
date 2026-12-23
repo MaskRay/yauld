@@ -120,7 +120,8 @@ struct ObjFile {
   u64 localNameSize;
 
   string name() const {
-    return member.empty() ? str(path) : str(path) + "(" + str(member.substr(member.rfind('/') + 1)) + ")";
+    return member.empty() ? str(path)
+                          : str(path) + "(" + str(thin ? member : member.substr(member.rfind('/') + 1)) + ")";
   }
   const Rela *rels(const Sec *s) const { return (const Rela *)(data + s->relOff); }
   u32 indexOf(const Sec *s) const { return u32(s - secs); }
@@ -498,6 +499,11 @@ constexpr u32 symChunkSize = 4096;
 template <class F> void parallelForSymbols(Ctx &ctx, F &&f) {
   parallelFor(ctx, ctx.symVector.n, [&](size_t i) { f(ctx.symVector[i]); }, symChunkSize);
 }
+// problem: starts with ":(" if it names a section
+template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &f, const char *problem) {
+  fatal(ctx, f.name() + (problem[0] == ':' ? "" : ": ") + problem);
+}
+string demangle(string_view name);
 string demangle(Ctx &ctx, string_view name); // as it is with --no-demangle
 
 inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; } // of a KShared symbol

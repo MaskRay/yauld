@@ -58,22 +58,25 @@ static void splitEh(Ctx &ctx, ObjFile &f, EhSec &eh) {
   Sec &s = *eh.sec;
   const u8 *p = f.data + s.off;
   const Rela *rels = f.rels(&s);
+  u32 off = 0;
   auto corrupt = [&](const char *why) {
-    fatal(ctx, string("corrupted .eh_frame: ") + why + "\n>>> defined in " + f.name());
+    fatal(ctx, string("corrupted .eh_frame: ") + why + "\n>>> defined in " + placeOf(ctx, f, &s, off));
   };
   for (u32 i = 1; i < s.numRel; ++i)
     if (rels[i - 1].offset > rels[i].offset)
       unsupported(ctx, f.name() + ": .eh_frame with unsorted relocations");
   eh.fdes.reserve(s.numRel / 2 + 1);
-  for (u32 off = 0, rel = 0; off < s.size;) {
+  for (u32 rel = 0; off < s.size;) {
     if (s.size - off < 4)
       corrupt("CIE/FDE too small");
     u64 size = read<u32>(p + off);
     if (!size)
       break;
     size += 4;
-    if (size > s.size - off || size < 8)
-      corrupt("CIE/FDE ends past the end of the section");
+    if (size > s.size - off)
+      corrupt(size == u64(UINT32_MAX) + 4 ? "CIE/FDE too large" : "CIE/FDE ends past the end of the section");
+    if (size < 8)
+      corrupt("CIE is too small");
     while (rel < s.numRel && rels[rel].offset < off)
       ++rel;
     EhPiece piece{off, u32(size), rel < s.numRel && rels[rel].offset < off + size ? rel : noRel, 0, dead};
@@ -96,6 +99,12 @@ namespace {
 struct Binder {
   Ctx &ctx;
   PerThread<Vec<u32>> nonPrevailing, offs, hashes;
+  struct Duplicate {
+    DiagKey key;
+    u32 id, sym; // of the file
+    ObjFile *file;
+  };
+  PerThread<Vec<Duplicate>> duplicates;
   void splitFile(ObjFile &f);
   void bindFile(u32 pos);
 };
@@ -125,10 +134,9 @@ void Binder::bindFile(u32 pos) {
     if (f.syms[first + i].type() == STT_NOTYPE || kindOf(ctx, id) < KShared || !ctx.symDef[id].file ||
         (elfSym(ctx, id).type() == STT_TLS) == bool(f.symInfo[i] & ITls))
       return;
-    SymDef d = ctx.symDef[id];
-    diag(ctx, u64(pos) << 32 | i,
-         "TLS attribute mismatch: " + demangle(ctx, symName(ctx, id)) + "\n>>> in " +
-             (d.file & dsoBit ? dsoOf(ctx, id).name() : ctx.objs[d.file]->name()) + "\n>>> in " + f.name());
+    diag(ctx, {pos, i},
+         "TLS attribute mismatch: " + demangle(ctx, symName(ctx, id)) + "\n>>> in " + fileOf(ctx, id) + "\n>>> in " +
+             f.name());
   };
   for (u32 i = 0; i < n; ++i) {
     u8 info = f.symInfo[i];
@@ -150,22 +158,19 @@ void Binder::bindFile(u32 pos) {
         if (!(info & ITls))
           ctx.symFlags[id].store(Plain, relaxed);
       }
-    } else if (!(info & IWeak) && !(ctx.symState[id] & Weak) && kindOf(ctx, id) == KDefined) {
-      auto at = [](const ObjFile &f, const ElfSym &sym) {
-        u32 s = f.secOf(sym);
-        return "\n>>> defined at " + (s < firstSec ? f.name() : locationOf(f, &f.secs[s], sym.value));
-      };
-      diag(ctx, u64(pos) << 32 | i,
-           "duplicate symbol: " + demangle(ctx, symName(ctx, id)) +
-               (d.file ? at(*ctx.objs[d.file], elfSym(ctx, id)) : "\n>>> defined at <internal>") +
-               at(f, f.syms[first + i]));
-    }
+    } else if (!(info & IWeak) && !(ctx.symState[id] & Weak) && kindOf(ctx, id) == KDefined)
+      (*duplicates).push({{pos, i}, id, first + i, &f});
   }
 }
 
 void bindSymbols(Ctx &ctx) {
-  Binder b{ctx, {}, {}, {}};
+  Binder b{ctx, {}, {}, {}, {}};
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { b.bindFile(i); });
+  // The messages need the sections of all symbols.
+  b.duplicates.each([&](Vec<Binder::Duplicate> &v) {
+    for (auto &d : v)
+      diag(ctx, d.key, duplicateSymbol(ctx, d.id, *d.file, d.sym));
+  });
   checkErrors(ctx);
   b.nonPrevailing.each([&](Vec<u32> &v) {
     for (u32 id : v)
@@ -249,7 +254,7 @@ template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stac
     auto abs64Fits = [&] { return s->flags & SWrite && s->p2align && !(r->offset & 1); };
     if (r->sym >= first) {
       if (unlikely(r->sym >= f.numSyms))
-        fatal(ctx, f.name() + ": invalid symbol index in a relocation");
+        fatal(ctx, f.name() + ": invalid symbol index");
       u32 id = f.symId[r->sym - first];
       u16 fl = ctx.symFlags[id].load(relaxed);
       if (Gc && !(fl & Marked))
@@ -331,7 +336,7 @@ static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
     const Rela *rels = f.rels(eh.sec);
     auto reference = [&](const Rela &r, bool fromFde) {
       if (r.sym >= f.numSyms)
-        fatal(ctx, f.name() + ": invalid symbol index in a relocation");
+        fatal(ctx, f.name() + ": invalid symbol index");
       if (r.sym >= f.firstGlobal) {
         u32 id = f.symId[r.sym - f.firstGlobal];
         Sec *s = ctx.symSec[id];
@@ -516,65 +521,6 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   return t;
 }
 
-string relocName(u32 type) {
-  static const char *const names[] = {"R_X86_64_NONE",
-                                      "R_X86_64_64",
-                                      "R_X86_64_PC32",
-                                      "R_X86_64_GOT32",
-                                      "R_X86_64_PLT32",
-                                      "R_X86_64_COPY",
-                                      "R_X86_64_GLOB_DAT",
-                                      "R_X86_64_JUMP_SLOT",
-                                      "R_X86_64_RELATIVE",
-                                      "R_X86_64_GOTPCREL",
-                                      "R_X86_64_32",
-                                      "R_X86_64_32S",
-                                      "R_X86_64_16",
-                                      "R_X86_64_PC16",
-                                      "R_X86_64_8",
-                                      "R_X86_64_PC8",
-                                      "R_X86_64_DTPMOD64",
-                                      "R_X86_64_DTPOFF64",
-                                      "R_X86_64_TPOFF64",
-                                      "R_X86_64_TLSGD",
-                                      "R_X86_64_TLSLD",
-                                      "R_X86_64_DTPOFF32",
-                                      "R_X86_64_GOTTPOFF",
-                                      "R_X86_64_TPOFF32",
-                                      "R_X86_64_PC64",
-                                      "R_X86_64_GOTOFF64",
-                                      "R_X86_64_GOTPC32",
-                                      "R_X86_64_GOT64",
-                                      "R_X86_64_GOTPCREL64",
-                                      "R_X86_64_GOTPC64",
-                                      "R_X86_64_GOTPLT64",
-                                      "R_X86_64_PLTOFF64",
-                                      "R_X86_64_SIZE32",
-                                      "R_X86_64_SIZE64",
-                                      "R_X86_64_GOTPC32_TLSDESC",
-                                      "R_X86_64_TLSDESC_CALL",
-                                      "R_X86_64_TLSDESC",
-                                      "R_X86_64_IRELATIVE",
-                                      "R_X86_64_RELATIVE64",
-                                      "",
-                                      "",
-                                      "R_X86_64_GOTPCRELX",
-                                      "R_X86_64_REX_GOTPCRELX"};
-  return type < std::size(names) && *names[type] ? names[type] : "Unknown (" + std::to_string(type) + ")";
-}
-
-string locationOf(const ObjFile &f, const Sec *s, u64 off) {
-  return f.name() + ":(" + f.secName(s) + "+" + hex(off) + ")";
-}
-
-struct UndefRef {
-  u64 key;
-  u32 id, sym; // id: 0 for a local symbol
-  ObjFile *file;
-  Sec *sec;
-  u64 off;
-};
-
 namespace {
 struct ExactScanner {
   Ctx &ctx;
@@ -583,9 +529,16 @@ struct ExactScanner {
   PerThread<Vec<LocalNeed>> localNeeds;
   void scanRange(Sec *s, u32 first, u32 last); // of its relocations
   void scanEhFrames(ObjFile &f);
-  void reportUndefined();
 };
 } // namespace
+
+// Whether relocatable files may have the relocation: others are for the dynamic loader, or not in the psABI.
+static bool isKnown(u32 type) {
+  constexpr u64 dynamicOnly = 1 << R_X86_64_COPY | 1 << R_X86_64_GLOB_DAT | 1 << R_X86_64_JUMP_SLOT |
+                              1 << R_X86_64_RELATIVE | 1 << R_X86_64_DTPMOD64 | u64(0x1f) << R_X86_64_TLSDESC |
+                              u64(0xf) << 46;
+  return type <= 50 && !(dynamicOnly >> type & 1);
+}
 
 // lld: RelocScan. All decisions that the loop in scan() leaves open.
 void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
@@ -598,25 +551,31 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     if (r.type == R_X86_64_NONE)
       continue;
     if (r.sym >= f.numSyms)
-      fatal(ctx, f.name() + ": invalid symbol index in a relocation");
-    if (r.offset >= s->size)
-      fatal(ctx, locationOf(f, s, r.offset) + ": relocation is past the end of the section");
+      fatal(ctx, f.name() + ": invalid symbol index");
+    DiagKey key = scanKey(f, s, i);
+    if (!isKnown(r.type)) {
+      diag(ctx, key, "unknown relocation (" + std::to_string(r.type) + ") against symbol " + symbolName(ctx, f, r.sym));
+      continue;
+    }
     Target t = targetOf(ctx, f, r.sym);
-    auto name = [&] { return t.id ? "symbol '" + demangle(ctx, symName(ctx, t.id)) + "'" : string("local symbol"); };
-    auto where = [&] { return "\n>>> referenced by " + locationOf(f, s, r.offset); };
-    auto error = [&](const string &msg) { diag(ctx, u64(f.pos) << 32 | u32(s->off + r.offset), msg + where()); };
-    auto needPic = [&] {
-      error("relocation " + relocName(r.type) + " cannot be used against " + name() + "; recompile with -fPIC");
+    auto name = [&] {
+      string s = symbolName(ctx, f, r.sym);
+      return s.empty() ? "local symbol" : "symbol '" + s + "'";
     };
-    if (t.discarded) {
-      error("relocation refers to a discarded section: " + f.secName(&f.secs[f.secOf(f.syms[r.sym])]) +
-            "\n>>> defined in " + f.name());
-      continue;
-    }
+    auto where = [&] {
+      return "\n>>> defined in " + (t.id ? fileOf(ctx, t.id) : f.name()) + referencedBy(ctx, f, s, r.offset);
+    };
+    auto needPic = [&] {
+      diag(ctx, key,
+           "relocation " + relocName(r.type) + " cannot be used against " + name() + "; recompile with -fPIC" +
+               where());
+    };
     if (t.undef && r.sym && !(t.id && ctx.symState[t.id] & Weak)) {
-      (*undefRefs).push({u64(f.pos) << 32 | u32(s->off + r.offset), t.id, r.sym, &f, s, r.offset});
+      (*undefRefs).push({key, r.sym, &f, s, r.offset});
       continue;
     }
+    if (r.offset >= s->size)
+      fatal(ctx, locationOf(ctx, f, s, r.offset) + ": relocation is past the end of the section");
     // Requires a copy relocation or a canonical PLT entry.
     auto fromExecutable = [&] {
       if (t.undef)
@@ -647,7 +606,9 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         else if (pic || !t.undef)
           fromExecutable();
       } else if (pic && (t.absolute || t.tls) && !t.undef)
-        error("relocation " + relocName(r.type) + " cannot refer to absolute symbol: " + name());
+        diag(ctx, key,
+             "relocation " + relocName(r.type) + " cannot refer to absolute symbol: " + symbolName(ctx, f, r.sym) +
+                 where());
       break;
     case R_X86_64_8:
     case R_X86_64_16:
@@ -671,7 +632,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         if (!(s->flags & SWrite))
           needPic();
         else if (!s->p2align || r.offset & 1)
-          unsupported(ctx, locationOf(f, s, r.offset) + ": R_X86_64_RELATIVE at an odd address");
+          unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": R_X86_64_RELATIVE at an odd address");
         hasRelative = true;
       }
       break;
@@ -752,33 +713,6 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
   }
 }
 
-void ExactScanner::reportUndefined() {
-  Vec<UndefRef> refs;
-  gather(undefRefs, refs);
-  std::sort(refs.begin(), refs.end(), [](const UndefRef &a, const UndefRef &b) { return a.key < b.key; });
-  std::vector<std::pair<u64, u32>> order; // symbol, number of references
-  std::vector<string> msgs;
-  for (const UndefRef &r : refs) {
-    u64 symbol = r.id ? r.id : u64(r.file->id) << 32 | r.sym;
-    u32 k = std::find_if(order.begin(), order.end(), [&](auto &o) { return o.first == symbol; }) - order.begin();
-    if (k == order.size()) {
-      if (k == 20)
-        continue;
-      const char *vis[] = {"", "internal ", "hidden ", "protected "};
-      order.push_back({symbol, 0});
-      msgs.push_back(string("undefined ") + vis[r.id ? visOf(ctx, r.id) : 0] +
-                     "symbol: " + demangle(ctx, r.id ? symName(ctx, r.id) : r.file->strtab + r.file->syms[r.sym].name));
-    }
-    if (++order[k].second <= 3)
-      msgs[k] += "\n>>> referenced by " + locationOf(*r.file, r.sec, r.off);
-  }
-  for (u32 k = 0; k < order.size(); ++k) {
-    if (order[k].second > 3)
-      msgs[k] += "\n>>> referenced " + std::to_string(order[k].second - 3) + " more times";
-    diag(ctx, k, msgs[k]);
-  }
-}
-
 void scanExact(Ctx &ctx) {
   if (ctx.arg.tagAll) {
     // Checks the fast loop against this one: forget what it found.
@@ -798,6 +732,9 @@ void scanExact(Ctx &ctx) {
   x.localNeeds.each([&](Vec<LocalNeed> &v) { ctx.localNeeds.insert(ctx.localNeeds.end(), v.begin(), v.end()); });
   std::sort(ctx.localNeeds.begin(), ctx.localNeeds.end());
   ctx.localNeeds.erase(std::unique(ctx.localNeeds.begin(), ctx.localNeeds.end()), ctx.localNeeds.end());
-  x.reportUndefined();
+  reportDiags(ctx);
+  Vec<UndefRef> undefRefs;
+  gather(x.undefRefs, undefRefs);
+  reportUndefined(ctx, undefRefs);
   checkErrors(ctx);
 }

@@ -187,16 +187,21 @@ void fatal(Ctx &ctx, const string &msg) {
 }
 void unsupported(Ctx &ctx, const string &what) { fatal(ctx, what + " is not supported yet"); }
 
-void diag(Ctx &ctx, u64 key, const string &msg) {
+void diag(Ctx &ctx, DiagKey key, const string &msg) {
   ctx.e.mutex.lock();
   ctx.e.diags.emplace_back(key, msg);
   ctx.e.mutex.unlock();
 }
 
-void checkErrors(Ctx &ctx) {
+void reportDiags(Ctx &ctx) {
   std::sort(ctx.e.diags.begin(), ctx.e.diags.end());
   for (auto &[key, msg] : ctx.e.diags)
     error(ctx, msg);
+  ctx.e.diags.clear();
+}
+
+void checkErrors(Ctx &ctx) {
+  reportDiags(ctx);
   if (ctx.e.count)
     quit(ctx);
 }

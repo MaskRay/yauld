@@ -53,6 +53,10 @@ def compare(conf, args, out):
         kind = "refused"
     elif want[0]:
         kind = "rejected by both" if got[0] else "WRONGLY ACCEPTED"
+        if got[0] and got[1] != want[1]:
+            want = link(conf["reference"], args + ["--threads=1"], out)  # with more threads the order varies
+            if got[1] != want[1]:
+                kind = "rejected with other messages"
     elif got[0]:
         kind = "WRONGLY REJECTED"
     elif got != want:
@@ -63,7 +67,7 @@ def compare(conf, args, out):
             f.write(b"\xff" * (len(want[2] or b"") + 4096))
         if link(conf["linker"], args, out) != want:
             kind = "DIFFERENT REPLACED"
-    return {"kind": kind, "machine": (want[2] or b"")[18:20] == b"\x3e\0", "want": want[1][:500], "got": got[1][:500],
+    return {"kind": kind, "machine": (want[2] or b"")[18:20] == b"\x3e\0", "want": want[1][:5000], "got": got[1][:5000],
             "status": want[0]}
 
 
@@ -124,9 +128,11 @@ def main():
                 test = re.sub(r"\.dir(/.*)?$", "", rec["cwd"].split("/obj/test/")[-1])
                 args = " ".join(re.sub(r"^/\S*/", "", s) for s in rec["args"])
                 print(f"  {x['kind']}: {test}: {args[:160]}")
-                for who in ("want", "got"):
-                    if x[who] and x["kind"] != "same":
-                        print(f"    {who}: " + x[who].split("\n")[0][:200])
+                want, got = (x[who].splitlines() for who in ("want", "got"))
+                n = next((i for i, (w, g) in enumerate(zip(want, got)) if w != g), min(len(want), len(got)))
+                for who, lines in ("want", want), ("got", got):
+                    if x["kind"] != "same" and n < len(lines):
+                        print(f"    {who}: {lines[n][:200]}")
     sys.exit(bad)
 
 

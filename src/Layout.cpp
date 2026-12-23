@@ -641,54 +641,54 @@ constexpr u8 ehAbs = 0, ehPcRel = 0x10; // DW_EH_PE_*
 
 u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie) {
   const u8 *data = f.data + s.off, *p = data + cie.off, *end = p + cie.size;
-  auto corrupt = [&](const string &why) {
-    fatal(ctx, "corrupted .eh_frame: " + why + "\n>>> defined in " + locationOf(f, &s, p - data));
+  auto corrupt = [&](const u8 *at, const string &why) {
+    fatal(ctx, "corrupted .eh_frame: " + why + "\n>>> defined in " + placeOf(ctx, f, &s, at - data));
   };
   auto byte = [&]() -> u8 {
     if (p >= end)
-      corrupt("unexpected end of CIE");
+      corrupt(p, "unexpected end of CIE");
     return *p++;
   };
   auto leb = [&] {
-    while (byte() & 0x80)
-      ;
+    const u8 *start = p;
+    while (p < end)
+      if (!(*p++ & 0x80))
+        return;
+    corrupt(start, "corrupted CIE (failed to read LEB128)");
   };
   p += 8;
-  if (u8 version = byte(); version != 1 && version != 3) {
-    --p;
-    corrupt("FDE version 1 or 3 expected, but got " + std::to_string(version));
-  }
-  u8 version = p[-1];
-  const char *aug = (const char *)p;
-  size_t len = strnlen(aug, end - p);
-  if (p + len == end)
-    corrupt("corrupted CIE (failed to read string)");
-  p += len + 1;
+  u8 version = byte();
+  if (version != 1 && version != 3)
+    corrupt(p - 1, "FDE version 1 or 3 expected, but got " + std::to_string(version));
+  const u8 *aug = p;
+  p += strnlen((const char *)p, end - p) + 1;
+  if (p > end)
+    corrupt(aug, "corrupted CIE (failed to read string)");
   leb();
   leb();
   if (version == 1)
     byte();
   else
     leb();
-  for (; *aug; ++aug) {
-    if (*aug == 'R')
+  for (const u8 *c = aug; *c; ++c) {
+    if (*c == 'R')
       return byte();
-    if (*aug == 'z')
+    if (*c == 'z')
       leb();
-    else if (*aug == 'L')
+    else if (*c == 'L')
       byte();
-    else if (*aug == 'P') {
+    else if (*c == 'P') {
       u8 enc = byte();
       if ((enc & 0xf0) == 0x50)
-        corrupt("DW_EH_PE_aligned encoding is not supported");
+        corrupt(p - 1, "DW_EH_PE_aligned encoding is not supported");
       u32 size = ehPointerSize(enc);
       if (!size)
-        corrupt("unknown FDE encoding");
+        corrupt(p - 1, "unknown FDE encoding");
       if (size >= end - p)
-        corrupt("corrupted CIE");
+        corrupt(p - 1, "corrupted CIE");
       p += size;
-    } else if (*aug != 'B' && *aug != 'S' && *aug != 'G')
-      corrupt("unknown .eh_frame augmentation string: " + string(aug));
+    } else if (*c != 'B' && *c != 'S' && *c != 'G')
+      corrupt(aug, string("unknown .eh_frame augmentation string: ") + (const char *)aug);
   }
   return ehAbs;
 }

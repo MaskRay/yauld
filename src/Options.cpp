@@ -405,7 +405,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     u64 n = 0;
     if (!toInteger(a->value, n) || !n || n > ~0u)
       error(ctx, a->spelling + ": expected a positive integer, but got '" + a->value + "'");
-    if (!toInteger(a->value, n, 10)) // the default of the option
+    if (a->value != "all" && !toInteger(a->value, n, 10)) // the default of the option
       error(ctx, "--thinlto-jobs: invalid job count: " + a->value);
     c.threads = std::min<u64>(n, INT32_MAX);
   } else

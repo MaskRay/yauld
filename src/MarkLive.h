@@ -31,5 +31,23 @@ inline void setGotRelaxed(Ctx &ctx) {
 
 u32 pieceAt(const Merge &m, u64 off);
 void scanExact(Ctx &ctx);
+
+// Diagnostics
+inline DiagKey scanKey(const ObjFile &f, const Sec *s, u32 rel) { // as lld with one thread: .eh_frame first
+  return {u64(s->flags & SEh ? 0 : 1) << 32 | f.pos, u64(f.indexOf(s)) << 32 | rel};
+}
+struct UndefRef {
+  DiagKey key;
+  u32 sym; // of the file
+  const ObjFile *file;
+  const Sec *sec;
+  u64 off;
+};
+void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs);
+string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym); // f has the second definition
 string relocName(u32 type);
-string locationOf(const ObjFile &f, const Sec *s, u64 off);
+string fileOf(Ctx &ctx, u32 id); // that defines the symbol, or the first one that refers to it
+string symbolName(Ctx &ctx, const ObjFile &f, u32 sym);
+string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off);      // a.o:(symbol), or a.o:(.text+0x1)
+string locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off);   // a.o:(.text+0x1), or with its function
+string referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off); // the lines of a message
