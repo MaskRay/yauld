@@ -3,6 +3,7 @@
 #include "OutputFile.h"
 #include <algorithm>
 #include <cerrno>
+#include <unordered_map>
 
 void writeDependencyFile(Ctx &ctx) {
   FILE *f = fopen(ctx.arg.dependencyFile.c_str(), "w");
@@ -709,6 +710,33 @@ static Vec<Task> makeTasks(Ctx &ctx) {
   return v;
 }
 
+// Without an STT_FILE symbol, localized symbols follow the other local symbols of their file.
+static void groupLocals(Ctx &ctx) {
+  ElfSym *tab = (ElfSym *)(ctx.out.buf + synOut(ctx, SynSymtab)->off);
+  std::vector<std::vector<ElfSym>> groups;
+  std::unordered_map<u32, u32> groupOf; // by the id of the file
+  auto group = [&](u32 file) -> std::vector<ElfSym> & {
+    auto [it, inserted] = groupOf.try_emplace(file, groups.size());
+    if (inserted)
+      groups.emplace_back();
+    return groups[it->second];
+  };
+  u32 i = 1;
+  for (ObjFile *f : ctx.liveObjs)
+    if (f->numLocals) {
+      group(f->id).assign(tab + i, tab + i + f->numLocals);
+      i += f->numLocals;
+    }
+  if (i == ctx.numLocalSyms)
+    return;
+  for (u32 id : ctx.symVector)
+    if (symtabPart(ctx, id) == Localized)
+      group(ctx.symDef[id].file).push_back(tab[i++]);
+  ElfSym *out = tab + 1;
+  for (auto &g : groups)
+    out = std::copy(g.begin(), g.end(), out);
+}
+
 void writeOutput(Ctx &ctx) {
   ctx.out.open(ctx, ctx.fileSize);
   Vec<Task> tasks = makeTasks(ctx);
@@ -749,6 +777,8 @@ void writeOutput(Ctx &ctx) {
     }
   });
   checkErrors(ctx);
+  if (!ctx.hasFileSym && synOut(ctx, SynSymtab))
+    groupLocals(ctx);
   phase(ctx, "write");
 
   ctx.out.close(ctx);

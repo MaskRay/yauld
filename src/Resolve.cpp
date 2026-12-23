@@ -1,4 +1,5 @@
 // Symbol resolution: serial and exact as in lld, while other threads digest the files.
+#include "Glob.h"
 #include "InputFiles.h"
 #include "MarkLive.h"
 #include <algorithm>
@@ -16,6 +17,10 @@ static u32 insertId(Ctx &ctx, u32 id) {
   return id;
 }
 u32 insertSymbol(Ctx &ctx, string_view name) { return insertId(ctx, intern(ctx, name)); }
+
+void traceSymbol(Ctx &ctx, u32 id, const string &file, const char *what) {
+  puts((file + ": " + what + " " + str(symName(ctx, id))).c_str());
+}
 
 template <class T> static void waitDigest(Ctx &ctx, T &f) {
   while (f.digestState.load(acquire) != 2)
@@ -54,6 +59,8 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
     if ((st & KindMask) != KDefined || (st & BindingMask && !(info & (IWeak | IUnique)))) {
       st = (st & ~(KindMask | BindingMask)) | KDefined | bindingOf(info);
       ctx.symDef[id] = {f.id, f.firstGlobal + i};
+      if (unlikely(st & Traced))
+        traceSymbol(ctx, id, f.name(), "definition of");
     }
     ctx.symState[id] = st;
   }
@@ -65,6 +72,9 @@ static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
   u32 st = mergeVisibility(ctx.symState[id], info & IVis), kind = st & KindMask, binding = bindingOf(info);
   ObjFile *extract = nullptr;
   bool fromObj = !(ref.file & dsoBit);
+  if (unlikely(st & Traced && ref.file))
+    traceSymbol(ctx, id, fromObj ? ctx.objs[ref.file]->name() : str(ctx.dsos[ref.file & ~dsoBit]->path),
+                "reference to");
   if (kind == KNone || (kind == KShared && info & IVis)) {
     st = (st & ~(KindMask | BindingMask)) | KUndef | binding;
     ctx.symDef[id] = ref;
@@ -76,6 +86,8 @@ static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
   } else if (fromObj && kind != KDefined) {
     if (binding != Weak || !(st & Referenced))
       st = (st & ~BindingMask) | binding;
+    if (!ctx.symDef[id].file) // --undefined
+      ctx.symDef[id] = ref;
   }
   ctx.symState[id] = st;
   return extract;
@@ -95,16 +107,14 @@ static void run(Ctx &ctx) {
           prefetch(&ctx.symState[f.symId[i + 8]]);
         if (!(f.symInfo[i] & IDefined))
           continue;
-        u32 id = insertId(ctx, f.symId[i]), st = ctx.symState[id];
-        if ((st & KindMask) == KNone) {
-          ctx.symState[id] = (st & ~BindingMask) | KLazy;
+        u32 id = insertId(ctx, f.symId[i]), st = ctx.symState[id], kind = st & KindMask;
+        if (kind == KUndef && !(st & Weak))
+          extract = &f;
+        else if (kind == KNone || kind == KUndef) {
+          ctx.symState[id] = (st & ~KindMask) | KLazy;
           ctx.symDef[id] = {f.id, f.firstGlobal + i};
-        } else if ((st & KindMask) == KUndef) {
-          if (st & Weak) {
-            ctx.symState[id] = (st & ~KindMask) | KLazy;
-            ctx.symDef[id] = {f.id, f.firstGlobal + i};
-          } else
-            extract = &f;
+          if (unlikely(st & Traced))
+            traceSymbol(ctx, id, f.name(), "lazy definition of");
         }
       }
     } else {
@@ -153,6 +163,8 @@ static void addShared(Ctx &ctx, DsoFile &f) {
       continue;
     }
     u32 st = ctx.symState[id] | Exported, kind = st & KindMask;
+    if (unlikely(st & Traced))
+      traceSymbol(ctx, id, str(f.path), "shared definition of");
     if (kind == KNone || (!(st & VisMask) && (kind == KUndef || kind == KLazy))) {
       if (kind == KNone)
         st = (st & ~BindingMask) | binding;
@@ -189,7 +201,38 @@ static void addVersionString(Ctx &ctx) {
   ctx.liveObjs.push(f);
 }
 
+// lld: handleUndefined
+static void require(Ctx &ctx, u32 id) {
+  ctx.symState[id] |= UsedInObj;
+  if (kindOf(ctx, id) == KLazy) {
+    beginObject(ctx, *ctx.objs[ctx.symDef[id].file]);
+    run(ctx);
+  }
+}
+
+static void requireGlob(Ctx &ctx, const string &pattern) {
+  GlobPattern glob;
+  if (string message = glob.parse(pattern); !message.empty())
+    return error(ctx, "--undefined-glob: " + message + ": " + pattern);
+  Vec<u32> matched;
+  for (u32 id : ctx.symVector)
+    if (Kind kind = kindOf(ctx, id);
+        kind != KNone && (kind == KLazy || !(ctx.symState[id] & UsedInObj)) && glob.match(symName(ctx, id)))
+      matched.push(id);
+  for (u32 id : matched)
+    require(ctx, id);
+}
+
 void resolveSymbols(Ctx &ctx) {
+  for (const string &s : ctx.arg.tracedSymbols)
+    ctx.symState[insertSymbol(ctx, s)] |= Traced;
+  for (const string &s : ctx.arg.undefined) {
+    u32 id = insertSymbol(ctx, s);
+    resolveUndefined(ctx, id, 0, {0, 0});
+    ctx.symState[id] |= Referenced;
+    if (ctx.symState[id] & Traced)
+      traceSymbol(ctx, id, "<internal>", "reference to");
+  }
   parallelRun(ctx, [&] {
     if (threadId) {
       while (digestNext(ctx))
@@ -210,16 +253,13 @@ void resolveSymbols(Ctx &ctx) {
         ctx.resolveStack.push({&f, 0, true});
       run(ctx);
     }
-    if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted) {
-      ctx.symState[id] |= UsedInObj;
-      if (kindOf(ctx, id) == KLazy) {
-        beginObject(ctx, *ctx.objs[ctx.symDef[id].file]);
-        run(ctx);
-      }
-    }
+    if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
+      require(ctx, id);
+    for (const string &s : ctx.arg.undefinedGlobs)
+      requireGlob(ctx, s);
   });
   addVersionString(ctx);
-  if (ctx.arg.trace)
+  if (ctx.arg.trace || !ctx.arg.tracedSymbols.empty())
     fflush(stdout);
 }
 

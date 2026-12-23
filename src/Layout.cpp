@@ -14,6 +14,8 @@ static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u3
   ctx.symDef[id] = {0, u32(ctx.linkerSyms.size())};
   ctx.symFlags[id].store(ctx.symFlags[id].load(relaxed) & ~Preempt, relaxed);
   ctx.linkerSyms.push_back({id, base, cls, -1});
+  if (ctx.symState[id] & Traced)
+    traceSymbol(ctx, id, "<internal>", "definition of");
   return true;
 }
 
@@ -377,6 +379,8 @@ static void demoteSymbols(Ctx &ctx) {
     else if (kind == KShared && !dsoOf(ctx, id).needed.load(relaxed))
       st = (st & ~(KindMask | BindingMask)) | KUndef | Weak;
     ctx.symState[id] = st;
+    if (unlikely(st & Traced && (st & KindMask) == KUndef && kind != KUndef))
+      traceSymbol(ctx, id, kind == KDefined ? fileOf(ctx, id) : "<internal>", "reference to");
     // lld: isPreemptible, also for undefined symbols that are not weak
     if ((st & KindMask) != KDefined && !(st & VisMask) && ((st & KindMask) == KShared || ctx.dynamicUndefined) &&
         !(ctx.symFlags[id].load(relaxed) & Preempt))
@@ -1138,7 +1142,7 @@ static void computeDynamic(Ctx &ctx) {
       add(tag, ctx.outs[o].addr);
       add(sizeTag, ctx.outs[o].size);
     }
-  for (auto [name, tag] : {std::pair("_init", DT_INIT), std::pair("_fini", DT_FINI)})
+  for (auto [name, tag] : {std::pair(ctx.arg.init, DT_INIT), std::pair(ctx.arg.fini, DT_FINI)})
     if (u32 id = findSymbol(ctx, name); id && kindOf(ctx, id) == KDefined)
       add(tag, ctx.symVA[id] & vaMask);
   if (OutSec *o = synOut(ctx, SynVerneed)) {
@@ -1264,11 +1268,9 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       ctx.tlsOffset = a.addr + size + ((-a.addr - size) & (p.align - 1));
     }
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
-    ctx.entryVA = ctx.symVA[id] & vaMask;
-  else {
+    ctx.entryVA = kindOf(ctx, id) == KDefined ? ctx.symVA[id] & vaMask : 0;
+  else if (!ctx.arg.entryIsNumber)
     warn(ctx, "cannot find entry symbol " + ctx.arg.entry + "; not setting start address");
-    ctx.entryVA = 0;
-  }
 }
 
 void layoutOutput(Ctx &ctx) {

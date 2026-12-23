@@ -209,7 +209,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_Bsymbolic_functions, OPT_Bno_symbolic},
     {OPT_Bsymbolic_non_weak, OPT_Bno_symbolic},
     {OPT_Bsymbolic_non_weak_functions, OPT_Bno_symbolic},
-    {OPT_allow_multiple_definition, OPT_no_allow_multiple_definition},
     {OPT_allow_shlib_undefined, OPT_no_allow_shlib_undefined},
     {OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs},
     {OPT_branch_to_branch, OPT_no_branch_to_branch},
@@ -271,7 +270,6 @@ static constexpr string_view unsupportedZ[] = {"dynamic-undefined-weak",
                                                "interpose",
                                                "memtag-heap",
                                                "memtag-stack",
-                                               "muldefs",
                                                "nobtcfi",
                                                "nodefaultlib",
                                                "nodelete",
@@ -388,13 +386,37 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     a->handled = a->id != OPT_print_gc_sections_eq || a->value == "-";
   }
   c.trace = last({OPT_trace});
+  c.allowMultipleDefinition = flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
+  c.allowMultipleDefinition |= bool(lastZ({"muldefs"}));
+  if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
+    c.entry = a->value;
+  if (u64 v; toInteger(c.entry, v)) {
+    c.entryIsNumber = true;
+    ctx.entryVA = v;
+  }
+  if (OptArg *a = last({OPT_init}))
+    c.init = a->value;
+  if (OptArg *a = last({OPT_fini}))
+    c.fini = a->value;
+  if (OptArg *a = last({OPT_sysroot}))
+    c.sysroot = a->value;
   c.tagAll = last({OPT_tag_all_sections});
   for (OptArg &a : opts)
     if (a.id == OPT_rpath)
       c.rpath += (c.rpath.empty() ? "" : ":") + a.value;
     else if (a.id == OPT_library_path)
-      c.searchPaths.push_back(a.value.starts_with('=') ? a.value.substr(1) : a.value); // =: relative to --sysroot
-  last({OPT_rpath, OPT_library_path});
+      c.searchPaths.push_back(a.value.starts_with('=') ? joinPath(c.sysroot, a.value.substr(1)) : a.value);
+    else if (a.id == OPT_undefined)
+      c.undefined.push_back(a.value);
+    else if (a.id == OPT_undefined_glob)
+      c.undefinedGlobs.push_back(a.value);
+    else if (a.id == OPT_trace_symbol)
+      c.tracedSymbols.push_back(a.value);
+  last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol});
+  for (auto *names : {&c.undefined, &c.tracedSymbols})
+    for (const string &s : *names)
+      if (s.find('@') != string::npos)
+        unsupported(ctx, "the versioned symbol " + s + " in an option");
   for (OptArg &a : opts)
     if (a.id == OPT_plugin_opt_eq) {
       a.handled = true;
@@ -456,12 +478,12 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   auto positionalError = [&](const char *message) { args.push_back({.name = "", .error = message}); };
   std::vector<InputState> states;
   InputState state;
-  bool inGroup = false;
+  bool inGroup = false, inLib = false;
   for (OptArg &a : opts)
     switch (a.id) {
     case OPT_input:
     case OPT_library:
-      args.push_back({std::move(a.value), a.id == OPT_library, state});
+      args.push_back({std::move(a.value), a.id == OPT_library, state, inLib});
       break;
     case OPT_as_needed:
     case OPT_no_as_needed:
@@ -491,6 +513,14 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       if (inGroup == (a.id == OPT_start_group))
         positionalError(inGroup ? "nested --start-group" : "stray --end-group");
       inGroup = a.id == OPT_start_group;
+      break;
+    case OPT_start_lib:
+    case OPT_end_lib:
+      if (inLib == (a.id == OPT_start_lib))
+        positionalError(inLib ? "nested --start-lib" : "stray --end-lib");
+      if (inGroup && a.id == OPT_start_lib)
+        positionalError("may not nest --start-lib in --start-group");
+      inGroup = inLib = a.id == OPT_start_lib;
       break;
     default:
       if (!a.handled)

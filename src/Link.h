@@ -166,6 +166,7 @@ enum : u32 {
   Referenced = 1 << 9, // undefined in some object
   Exported = 1 << 10,
   ComdatKept = 1 << 11, // signature of a kept COMDAT group
+  Traced = 1 << 12,     // --trace-symbol
 };
 struct SymKey {
   u64 name; // pointer; hash bits 48-63 on top
@@ -338,10 +339,12 @@ struct FdeEntry {
 };
 
 struct Config {
-  string output = "a.out", chroot, interp, rpath, dependencyFile, entry = "_start";
-  std::vector<string> searchPaths;
+  string output = "a.out", chroot, interp, rpath, dependencyFile, sysroot, entry = "_start", init = "_init",
+         fini = "_fini";
+  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols;
   bool pie = false, gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
        relrPack = false, tagAll = false, time = false, printGcSections = false, demangle = true,
+       allowMultipleDefinition = false, entryIsNumber = false,
        emulation = false; // -m is given
   int threads = 0;
 };
@@ -516,8 +519,9 @@ string_view className(Ctx &ctx, u32 c);
 
 // Phases
 u32 intern(Ctx &ctx, string_view name);
-u32 insertSymbol(Ctx &ctx, string_view name); // interns and appends to symVector
-u32 findSymbol(Ctx &ctx, string_view name);   // 0 if there is none
+void traceSymbol(Ctx &ctx, u32 id, const string &file, const char *what); // for --trace-symbol
+u32 insertSymbol(Ctx &ctx, string_view name);                             // interns and appends to symVector
+u32 findSymbol(Ctx &ctx, string_view name);                               // 0 if there is none
 void resolveSymbols(Ctx &ctx);
 void addSymbolsOfLinker(Ctx &ctx);
 void writeDependencyFile(Ctx &ctx);

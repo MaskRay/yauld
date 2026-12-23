@@ -18,10 +18,12 @@ struct Arg {
   string name; // a path, or the name of a library
   bool isLibrary = false;
   InputState state = {};
-  string error = {}; // reported when its turn comes
+  bool inLib = false; // between --start-lib and --end-lib
+  string error = {};  // reported when its turn comes
   Mapped file = {};
 };
 
+string joinPath(const string &dir, string_view name);
 std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv); // does not return for --help, --version, and -v
 void mapFile(Mapped &m);
 void readFiles(Ctx &ctx, std::vector<Arg> &args);

@@ -715,6 +715,13 @@ template bool digestNow(Ctx &ctx, ObjFile &);
 template bool digestNow(Ctx &ctx, DsoFile &);
 
 static bool exists(const string &p) { return !access(p.c_str(), F_OK); }
+string joinPath(const string &dir, string_view name) {
+  if (dir.empty())
+    return str(name);
+  while (dir.ends_with('/') && name.starts_with('/'))
+    name.remove_prefix(1);
+  return dir + (dir.ends_with('/') || name.starts_with('/') ? "" : "/") + str(name);
+}
 static string chrooted(Ctx &ctx, const string &p) {
   return !ctx.arg.chroot.empty() && p[0] == '/' ? ctx.arg.chroot + p : p;
 }
@@ -811,7 +818,7 @@ static void openArg(Ctx &ctx, Arg &a) {
   if (a.isLibrary) {
     path.clear();
     for (const string &dir : ctx.arg.searchPaths) {
-      string base = dir + (dir.ends_with('/') ? "" : "/");
+      string base = joinPath(dir, "");
       if (a.name[0] == ':') {
         if (exists(base + a.name.substr(1)))
           path = base + a.name.substr(1);
@@ -842,9 +849,24 @@ static u32 addObj(Ctx &ctx, ObjFile *f) {
 
 static void addFile(Ctx &ctx, Arg &a);
 
+static bool isUnder(string path, const string &dir) {
+  struct stat want, st;
+  if (dir.empty() || stat(dir.c_str(), &want))
+    return false;
+  for (;;) {
+    if (!stat(path.empty() ? "/" : path.c_str(), &st) && st.st_dev == want.st_dev && st.st_ino == want.st_ino)
+      return true;
+    size_t slash = path.rfind('/');
+    if (slash == string::npos)
+      return false;
+    path.resize(slash);
+  }
+}
+
 static void readScript(Ctx &ctx, const Arg &a) {
   string_view s((const char *)a.file.data, a.file.size);
   InputState state = a.state;
+  bool underSysroot = isUnder(a.file.path, ctx.arg.sysroot);
   auto next = [&]() -> string_view {
     for (;;) {
       size_t i = s.find_first_not_of(" \t\r\n;");
@@ -871,8 +893,14 @@ static void readScript(Ctx &ctx, const Arg &a) {
   auto add = [&](string_view tok) {
     if (tok.starts_with('"'))
       tok = tok.substr(1, tok.size() - 2);
-    Arg b{str(tok), false, state};
-    if (tok.starts_with("-l")) {
+    Arg b{str(tok), false, state, a.inLib};
+    if (tok[0] == '=')
+      b.name = (ctx.arg.sysroot.empty() ? "" : ctx.arg.sysroot + "/") + str(tok.substr(1));
+    else if (tok[0] == '/' && underSysroot) {
+      b.name = ctx.arg.sysroot + b.name;
+      if (!exists(b.name))
+        fatal(ctx, a.file.path + ": cannot find " + str(tok) + " inside " + ctx.arg.sysroot);
+    } else if (tok.starts_with("-l")) {
       b.name = tok.substr(2);
       b.isLibrary = true;
     } else if (tok[0] != '/') {
@@ -946,7 +974,7 @@ static void addFile(Ctx &ctx, Arg &a) {
   if (isElf(ctx, m.path, m.data, m.size)) {
     u16 type = elfType(m.data);
     if (type == ET_REL) {
-      ctx.items.push_back({InputItem::Obj, addObj(ctx, newObj(m.data, m.size, path, {}))});
+      ctx.items.push_back({a.inLib ? InputItem::Lazy : InputItem::Obj, addObj(ctx, newObj(m.data, m.size, path, {}))});
       return;
     }
     if (type == ET_DYN) {

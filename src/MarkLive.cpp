@@ -150,6 +150,8 @@ void Binder::bindFile(u32 pos) {
     if (!wins && d.file && (d.file & dsoBit || ctx.objs[d.file]->definesTls))
       checkTls(i);
     if (f.state[s].load(relaxed) & Discarded) {
+      if (unlikely(ctx.symState[id] & Traced))
+        traceSymbol(ctx, id, f.name(), "reference to");
       if (wins)
         (*nonPrevailing).push(id);
     } else if (wins) {
@@ -158,7 +160,8 @@ void Binder::bindFile(u32 pos) {
         if (!(info & ITls))
           ctx.symFlags[id].store(Plain, relaxed);
       }
-    } else if (!(info & IWeak) && !(ctx.symState[id] & Weak) && kindOf(ctx, id) == KDefined)
+    } else if (!(info & IWeak) && !(ctx.symState[id] & Weak) && kindOf(ctx, id) == KDefined &&
+               !ctx.arg.allowMultipleDefinition)
       (*duplicates).push({{pos, i}, id, first + i, &f});
   }
 }
@@ -173,8 +176,11 @@ void bindSymbols(Ctx &ctx) {
   });
   checkErrors(ctx);
   b.nonPrevailing.each([&](Vec<u32> &v) {
-    for (u32 id : v)
+    for (u32 id : v) {
       ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KUndef;
+      if (ctx.symState[id] & Traced)
+        traceSymbol(ctx, id, fileOf(ctx, id), "reference to");
+    }
   });
 }
 
@@ -477,7 +483,9 @@ void markLive(Ctx &ctx) {
         markSection(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), m.roots);
       }
     });
-    for (string_view s : {string_view(ctx.arg.entry), string_view("_init"), string_view("_fini")})
+    for (const string *s : {&ctx.arg.entry, &ctx.arg.init, &ctx.arg.fini})
+      root(findSymbol(ctx, *s));
+    for (const string &s : ctx.arg.undefined)
       root(findSymbol(ctx, s));
     ctx.arg.pie ? m.run<true>() : m.run<false>();
   } else {

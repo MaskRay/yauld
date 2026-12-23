@@ -1,3 +1,4 @@
+ELF/archive-as-start-lib.s
 ELF/archive.s
 ELF/avoid-empty-program-headers.s
 ELF/bad-archive.s
@@ -6,6 +7,7 @@ ELF/bss.s
 ELF/chroot.s
 ELF/comdat-binding2.s
 ELF/comdat-discarded-error.s
+ELF/comdat-discarded-lazy.s
 ELF/comdat-local-signature.s
 ELF/default-output.s
 ELF/defined-tls_get_addr.s
@@ -28,8 +30,10 @@ ELF/error-limit.test
 ELF/exclude-discarded-error.s
 ELF/exclude-discarded-error2.s
 ELF/gc-sections-eh.s
+ELF/gc-sections-group.s
 ELF/gc-sections-no-undef-error.s
 ELF/gc-sections-string.s
+ELF/gc-sections-undefined.s
 ELF/global_offset_table.s
 ELF/gnu-build-attributes.s
 ELF/gnu-ifunc-empty.s
@@ -38,6 +42,7 @@ ELF/help.s
 ELF/ignore-plugin.test
 ELF/init-fini-progbits.s
 ELF/init_fini_priority.s
+ELF/interconnected-lazy.s
 ELF/invalid-cie-length.s
 ELF/invalid-cie-length2.s
 ELF/invalid-cie-length3.s
@@ -50,6 +55,7 @@ ELF/invalid/bad-reloc-target.test
 ELF/invalid/data-encoding.test
 ELF/invalid/dynamic-section-broken.test
 ELF/invalid/eh-frame-hdr-no-out.s
+ELF/invalid/entsize.yaml
 ELF/invalid/executable.s
 ELF/invalid/invalid-binding.test
 ELF/invalid/invalid-e_shnum.test
@@ -76,6 +82,7 @@ ELF/merge.s
 ELF/no-discard-this_module.s
 ELF/no-line-parser-errors-if-empty-section.s
 ELF/no-line-parser-errors-if-no-section.s
+ELF/no-obj.s
 ELF/no-symtab.s
 ELF/note-alignment.s
 ELF/note-noalloc2.s
@@ -95,10 +102,14 @@ ELF/section-layout.s
 ELF/section-name.s
 ELF/silent-ignore.test
 ELF/start-group.s
+ELF/start-lib.s
 ELF/stdout.s
 ELF/string-table.s
+ELF/sysroot.s
 ELF/threads.s
+ELF/trace-ar.s
 ELF/undef-broken-debug.test
+ELF/undef-multi.s
 ELF/undef-not-suggest.test
 ELF/undef-start.s
 ELF/undef-suggest-extern-c.s
