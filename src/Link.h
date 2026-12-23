@@ -835,7 +835,6 @@ void writeMapAndCref(Ctx &ctx);
 FILE *openReport(Ctx &ctx, const string &path, const char *cannotOpen = "cannot open ");
 void closeReport(Ctx &ctx, FILE *f, const string &path);
 void reportExtractions(Ctx &ctx); // for --warn-backrefs, --print-archive-stats and --why-extract
-void checkErrorsBeforeMap(Ctx &ctx);
 
 void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call
 } // namespace yauld

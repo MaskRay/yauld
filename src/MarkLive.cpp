@@ -932,5 +932,5 @@ void yauld::scanExact(Ctx &ctx) {
   Vec<UndefRef> undefRefs;
   gather(x.undefRefs, undefRefs);
   reportUndefined(ctx, undefRefs);
-  checkErrorsBeforeMap(ctx);
+  reportDiags(ctx);
 }

@@ -1281,6 +1281,15 @@ ASSERT(. > 1, "dot"); t = ALIGN(., 32);
         'p1 = 1; p5 = 1; late = 1; ASSERT(0, "first"); ASSERT(d < b, "not shown"); ASSERT(p1 == 2, "second");', "moving.t":
         "p1 = p5 + 1; p5 = p1 + 1; late = p1;", "bad-constant.t": "p1 = CONSTANT(FOO);", "bad-name.t": "p1 = @;",
         "bad-end.t": "p1 = 1; p5 = 1; late = 1; /* no end"}),
+    "layout-errors": (["""
+.globl _start
+_start: call nosuch
+.data
+.quad 1
+.section foo,"aw"
+.quad 2, alsonot
+"""], [f"--threads=1 {o} 1.o" for o in ("--section-start=.data=0x500000 --section-start=foo=0x500004", "--section-start=.data=0x1000",
+        "--section-start=foo=0x500004 -Tdata=0x500000 --noinhibit-exec", "--defsym x=y", "-shared --section-start=foo=0x10", "--gc-sections --icf=none -e nosuch")]),
     "just-symbols": ([START + ".globl own\nown: call f\nmov v@gotpcrel(%rip), %rax\nlea v(%rip), %rax\n.data\n.quad v, f\n",
         ".globl f, v\nf: call undef\nlocal: ret\n.data\n.quad 1\n.type v,@object\n.size v,8\nv: .quad local\n.comm c,8,8\n"], [
         f"{o} 1.o --just-symbols{s}2.o" for o in ("-no-pie", "-pie -z notext", "-shared -z notext --cref", "--gc-sections -Map=-") for s in ("=", " ")] + [

@@ -481,6 +481,7 @@ ELF/linkerscript/symbol-only-flags.test
 ELF/linkerscript/symbol-only.test
 ELF/linkerscript/symbol-pie.s
 ELF/linkerscript/symbol-reserved.s
+ELF/linkerscript/symbolreferenced.s
 ELF/linkerscript/symbols-non-alloc.test
 ELF/linkerscript/symbols.s
 ELF/linkerscript/synthetic-relsec-layout.s

@@ -573,5 +573,5 @@ void yauld::checkSharedReferences(Ctx &ctx) {
              isWarning);
     }
   });
-  checkErrorsBeforeMap(ctx);
+  reportDiags(ctx);
 }

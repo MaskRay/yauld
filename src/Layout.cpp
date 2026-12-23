@@ -1371,7 +1371,6 @@ static void resolveLinkOrder(Ctx &ctx) {
     std::span<RunRef> runs{ctx.classRuns[o.cls].p, ctx.classRuns[o.cls].n};
     forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) { sort(o, runs.subspan(in.first, in.num)); });
   }
-  checkErrorsBeforeMap(ctx);
   for (OutSec *o : outs)
     o->size = placeOrdered(ctx, o->cls);
 }
@@ -1777,7 +1776,6 @@ static void finalizeAddresses(Ctx &ctx) {
       errorOrWarn(ctx, "section '" + str(o.name) + "' address (" + hex(o.addr) + ") is smaller than image base (" +
                            hex(ctx.imageBase) + "); specify --image-base");
   }
-  checkErrorsBeforeMap(ctx);
   checkScriptConditions(ctx);
 }
 
@@ -2021,12 +2019,6 @@ static void createSyntheticSections(Ctx &ctx) {
     f.names[firstSec + SynBssRelRo] = ".data.rel.ro.bss";
 }
 
-// The map is also written if symbols are undefined, and SECTIONS may make sections overlap in addition.
-void yauld::checkErrorsBeforeMap(Ctx &ctx) {
-  if (ctx.arg.mapFile.empty() && !ctx.arg.cref && !ctx.script->hasDescriptions)
-    checkErrors(ctx);
-}
-
 void yauld::layoutOutput(Ctx &ctx) {
   createSyntheticSections(ctx);
   if (ctx.script->hasDescriptions)
@@ -2055,7 +2047,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   checkSharedReferences(ctx);
   phase(ctx, "symbols");
   u64 ehSize = layoutEhFrame(ctx);
-  checkErrorsBeforeMap(ctx);
+  reportDiags(ctx);
   phase(ctx, "eh_frame");
 
   bool usesGotSym = ctx.needsGotBase;
