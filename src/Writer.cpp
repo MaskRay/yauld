@@ -185,18 +185,26 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   }
 }
 
-static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
-  if (likely(!(s.flags & SCompressed)))
+[[gnu::noinline]] static void writeUnusual(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
+  if (!(s.flags & SCompressed))
     memcpy(at, f.data + s.off, s.size);
   else if (const char *e = decompress(f, f.headerOf(&s), at)) {
     memset(at, 0, s.size); // of the file that is overwritten
     decompress(f, f.headerOf(&s), at);
-    diag(ctx, {u64(at - ctx.out.buf)}, f.name() + ":(" + f.secName(&s) + "): decompress failed: " + e);
+    diag(ctx, {u64(at - ctx.out.buf)}, f.place(&s) + ": decompress failed: " + e);
   }
   if (!(s.flags & SAlloc))
     return relocateNonAlloc(ctx, f, s, at);
-  if (unlikely(s.flags & SRedirected))
+  if (s.flags & SRedirected)
     return relocateRedirected(ctx, f, s, at, va);
+  const Rela *r = f.rels(&s);
+  ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
+}
+
+static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
+  if (unlikely((s.flags & (SAlloc | SCompressed | SRedirected)) != SAlloc))
+    return writeUnusual(ctx, f, s, at, va);
+  memcpy(at, f.data + s.off, s.size);
   const Rela *r = f.rels(&s);
   ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
 }
@@ -337,17 +345,6 @@ static void writeEhFrameHdr(Ctx &ctx) {
 
 // Symbol tables
 
-// As in lld, what -z nosectionheader leaves out has no section index.
-static u32 shndxOf(Ctx &ctx, int out) {
-  return !ctx.arg.sectionHeader && !(ctx.outs[out].flags & SHF_ALLOC) ? u32(SHN_XINDEX) : out + 1;
-}
-
-static u32 shndxOf(Ctx &ctx, const Sec &s) {
-  if (unlikely(s.osec == OStripped))
-    return SHN_ABS;
-  return s.flags & SEh ? ctx.outOfSyn[SynEhFrame] + 1 : shndxOf(ctx, ctx.outOfClass[s.osec]);
-}
-
 static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
   if (!ctx.tlsBase)
     diag(ctx, {f.pos}, f.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
@@ -379,7 +376,7 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
     } else
       s.name = 0;
     if (u32 sec = f.secOf(f.syms[i])) {
-      s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f.secs[sec]);
+      s.shndx = sec < firstSec ? u16(SHN_ABS) : ctx.shndxOfClass[f.secs[sec].osec];
       s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
       if (isCanonical(ctx, f, i))
         setCanonical(ctx, s);
@@ -426,7 +423,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
     }
   } else if (defined) {
     const Sec *sec = ctx.symSec[id];
-    s.shndx = sec ? shndxOf(ctx, *sec) : u16(SHN_ABS);
+    s.shndx = sec ? ctx.shndxOfClass[sec->osec] : u16(SHN_ABS);
     s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
     s.size = def.size;
     if (def.type() == STT_GNU_IFUNC && ctx.symFlags[id].load(relaxed) & NeedAddress)
@@ -525,12 +522,6 @@ static void writeHeaders(Ctx &ctx) {
     *s++ = {o.shName, o.type, o.flags, o.addr, o.off, o.size, o.link, o.info, o.align, o.entsize};
 }
 
-// Sections that writeSmall() writes.
-static bool isSmall(const OutSec &o) {
-  return o.syn != SynNone && o.type != SHT_NOBITS && o.syn != SynEhFrame && o.syn != SynEhFrameHdr &&
-         o.syn != SynSymtab && o.syn != SynStrtab && o.syn != SynRelaDyn;
-}
-
 // The addend of its dynamic relocation or, if it has none, its contents.
 static u64 gotValue(Ctx &ctx, const GotEntry &g) {
   if (g.use == GotTlsLd || (g.use == GotTlsGd && !g.second) || ctx.symFlags[g.id].load(relaxed) & Preempt)
@@ -587,7 +578,7 @@ static void writeIfuncs(Ctx &ctx, Rela *rela) {
     string_view s = nameOfIfunc(ctx, i);
     ctx.out.prepare((u8 *)sym - ctx.out.buf, sizeof(ElfSym));
     ctx.out.prepare((u8 *)names + name - ctx.out.buf, s.size() + 1);
-    *sym++ = {name, STT_GNU_IFUNC, 0, u16(shndxOf(ctx, f.secs[f.secOf(def)])), i.resolver, def.size};
+    *sym++ = {name, STT_GNU_IFUNC, 0, u16(ctx.shndxOfClass[f.secs[f.secOf(def)].osec]), i.resolver, def.size};
     memcpy(names + name, s.data(), s.size());
     names[name + s.size()] = 0;
     name += s.size() + 1;
@@ -634,7 +625,8 @@ static void writeSmall(Ctx &ctx) {
       continue;
     fillGap(end, o.off);
     end = o.off + o.size;
-    if (isSmall(o)) {
+    if (o.syn != SynNone && o.syn != SynEhFrame && o.syn != SynEhFrameHdr && o.syn != SynSymtab && o.syn != SynStrtab &&
+        o.syn != SynRelaDyn) {
       ctx.out.prepare(o.off, o.size);
       ctx.out.fillGap(o.off, end);
     }
@@ -653,19 +645,20 @@ static void writeSmall(Ctx &ctx) {
       memcpy(at(s), p, n);
   };
   copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);
-  if (u8 *p = at(SynBuildId)) {
-    const u32 note[] = {4, u32(ctx.arg.buildId->size()), NT_GNU_BUILD_ID, 0x554e47};
-    static_assert(sizeof note == buildIdOffset);
-    memcpy(p, note, sizeof note);
-    memcpy(p + sizeof note, ctx.arg.buildId->data(), ctx.arg.buildId->size());
-  }
-  if (u8 *p = at(SynPackageNote)) {
-    constexpr u32 FDO_PACKAGING_METADATA = 0xcafe1a7e;
-    const string &s = ctx.arg.packageMetadata;
-    const u32 note[] = {4, u32(s.size() + 1), FDO_PACKAGING_METADATA, 0x4f4446};
-    memcpy(p, note, sizeof note);
-    memcpy(p + sizeof note, s.data(), s.size());
-  }
+  auto writeNote = [&](Synthetic s, u32 type, u32 name, string_view desc) {
+    const u32 header[] = {4, u32(desc.size()), type, name};
+    static_assert(sizeof header == buildIdOffset);
+    if (u8 *p = at(s)) {
+      memcpy(p, header, sizeof header);
+      memcpy(p + sizeof header, desc.data(), desc.size());
+    }
+  };
+  constexpr u32 gnu = 0x554e47, fdo = 0x4f4446, FDO_PACKAGING_METADATA = 0xcafe1a7e;
+  const string &package = ctx.arg.packageMetadata;
+  const u32 property[] = {ctx.arch->featureAnd, 4, ctx.features, 0};
+  writeNote(SynBuildId, NT_GNU_BUILD_ID, gnu, ctx.arg.buildId.value_or(""));
+  writeNote(SynPackageNote, FDO_PACKAGING_METADATA, fdo, {package.c_str(), package.size() + 1});
+  writeNote(SynGnuProperty, NT_GNU_PROPERTY_TYPE_0, gnu, {(const char *)property, sizeof property});
   copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
   copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
   copy(SynVerdef, ctx.verdef.p, ctx.verdef.n);
@@ -674,10 +667,6 @@ static void writeSmall(Ctx &ctx) {
   copy(SynHash, ctx.sysvHash.p, 4 * ctx.sysvHash.n);
   copy(SynRelrDyn, ctx.relr.p, 8 * ctx.relr.n);
   copy(SynDynamic, ctx.dynamicEntries.p, 16 * ctx.dynamicEntries.n);
-  if (u8 *p = at(SynGnuProperty)) {
-    const u32 note[] = {4, 16, NT_GNU_PROPERTY_TYPE_0, 0x554e47, ctx.arch->featureAnd, 4, ctx.features, 0};
-    memcpy(p, note, sizeof note);
-  }
   if (ctx.hasFileSym) {
     u32 i = ctx.symChunks[0].localized - 1;
     ctx.out.prepare(synOut(ctx, SynSymtab)->off + i * sizeof(ElfSym), sizeof(ElfSym));
@@ -741,7 +730,6 @@ struct Task {
   u64 begin, end;
 };
 
-constexpr u64 block = 2 << 20;
 // The contents of one or all sections with input sections
 static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
@@ -749,14 +737,12 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
     if (o.cls < 0 || o.type == SHT_NOBITS || (only && only != &o))
       continue;
     u64 off = o.off;
-    for (string_view &part : ctx.outs[i].compressed) {
-      v.push({off, Task::Compressed, i, u64(&part - o.compressed.data()), 0});
-      off += part.size();
-    }
+    for (u32 k = 0; k < o.compressed.size(); off += o.compressed[k++].size())
+      v.push({off, Task::Compressed, i, k, 0});
     if (!o.compressed.empty())
       continue;
     for (u64 b = 0; b < o.size || !b;) {
-      u64 e = alignTo(o.off + b + 1, block) - o.off;
+      u64 e = alignTo(o.off + b + 1, blockSize) - o.off;
       v.push({o.off + b, Task::Range, i, b, e >= o.size ? ~0ull : e});
       b = e;
     }

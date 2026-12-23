@@ -255,10 +255,6 @@ static constexpr OptId noEffect[] = {
     OPT_xosegment, // all sections are readable
     OPT_no_xosegment,
 };
-// Values that are the default.
-static constexpr std::pair<OptId, const char *> defaultValues[] = {
-    {OPT_rsp_quoting, "posix"},
-};
 
 static u64 sectionAddress(Ctx &ctx, const OptArg &a, string_view s) {
   if (s.starts_with("0x"))
@@ -395,19 +391,22 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     const OptArg *a = lastZ({on, off});
     return a ? a->value == on : value;
   };
-  // The value of the last -z key=value
+  // Calls use(value) for each -z key=value.
+  auto eachZ = [&](string_view key, auto use) {
+    for (OptArg *a : named)
+      if (string_view v = a->value; a->id == OPT_z && v.substr(0, v.find('=')) == key) {
+        a->handled = true;
+        use(str(v.substr(std::min(key.size() + 1, v.size()))));
+      }
+  };
   auto zValue = [&](const string &key) {
     std::optional<u64> r;
-    for (OptArg *a : named)
-      if (a->id == OPT_z && a->value.starts_with(key) &&
-          (a->value.size() == key.size() || a->value[key.size()] == '=')) {
-        a->handled = true;
-        string s = a->value.substr(std::min(key.size() + 1, a->value.size()));
-        if (u64 v; toInteger(s, v))
-          r = v;
-        else
-          error(ctx, "invalid " + key + ": " + s);
-      }
+    eachZ(key, [&](const string &s) {
+      if (u64 v; toInteger(s, v))
+        r = v;
+      else
+        error(ctx, "invalid " + key + ": " + s);
+    });
     return r;
   };
 
@@ -437,7 +436,8 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   if (OptArg *a = last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
     c.interp = a->value;
   for (auto [id, value] : {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),
-                           std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init),
+                           std::pair(OPT_error_handling_script, &c.errorHandlingScript), std::pair(OPT_fini, &c.fini),
+                           std::pair(OPT_init, &c.init), std::pair(OPT_Map, &c.mapFile),
                            std::pair(OPT_print_archive_stats, &c.printArchiveStats), std::pair(OPT_soname, &c.soname),
                            std::pair(OPT_why_extract, &c.whyExtract), std::pair(OPT_sysroot, &c.sysroot)})
     if (OptArg *a = last({id}))
@@ -472,16 +472,13 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       c.dtFlags |= flags;
       c.dtFlags1 |= flags1;
     }
-  if (OptArg *a = last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq})) {
+  if (OptArg *a = last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq}))
     c.printGcSections = a->id == OPT_print_gc_sections ? "-" : a->value;
-  }
   c.trace = last({OPT_trace});
   c.allowMultipleDefinition = flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
   c.allowMultipleDefinition |= bool(lastZ({"muldefs"}));
   c.dependentLibraries = flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
   ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
-  if (OptArg *a = last({OPT_error_handling_script}))
-    c.errorHandlingScript = a->value;
   c.warnBackrefs = flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
@@ -601,28 +598,33 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     parsePackageMetadata(ctx, *a);
   if (OptArg *a = last({OPT_compress_debug_sections}))
     c.debugCompression = parseCompression(ctx, a->value, "--compress-debug-sections");
+  c.stackSize = zValue("stack-size").value_or(0);
+  eachZ("start-stop-visibility", [&](const string &value) {
+    static constexpr const char *names[] = {"default", "internal", "hidden", "protected"}; // by STV_*
+    auto it = std::find(std::begin(names), std::end(names), value);
+    if (it == std::end(names))
+      error(ctx, "unknown -z start-stop-visibility= value '" + value + "'");
+    else
+      c.startStopVisibility = it - names;
+  });
+  eachZ("cet-report", [&](const string &value) {
+    if (value == "none" || value == "warning" || value == "error")
+      c.zCetReport = value == "none" ? Config::NoReport : value == "warning" ? Config::Warning : Config::Error;
+    else
+      errorOrWarn(ctx, "unknown -z cet-report= value '" + value + "'");
+  });
   for (OptArg *a : named)
     if (a->id == OPT_compress_sections) {
       a->handled = true;
       parseCompressSections(ctx, *a);
-    } else if (string_view v = a->value; a->id == OPT_z && v.substr(0, v.find('=')) == "cet-report") {
-      a->handled = true;
-      string_view value = v.substr(std::min(v.size(), strlen("cet-report=")));
-      if (value == "none" || value == "warning" || value == "error")
-        c.zCetReport = value == "none" ? Config::NoReport : value == "warning" ? Config::Warning : Config::Error;
-      else
-        errorOrWarn(ctx, "unknown -z cet-report= value '" + str(value) + "'");
-    } else if (string_view key = "dead-reloc-in-nonalloc";
-               a->id == OPT_z && (v == key || v.starts_with(str(key) + "="))) {
-      a->handled = true;
-      parseDeadRelocValue(ctx, v.substr(std::min(key.size() + 1, v.size())));
-    } else if (a->id == OPT_warn_backrefs_exclude) {
+    }
+  eachZ("dead-reloc-in-nonalloc", [&](const string &value) { parseDeadRelocValue(ctx, value); });
+  for (OptArg *a : named)
+    if (a->id == OPT_warn_backrefs_exclude) {
       a->handled = true;
       if (string e = c.warnBackrefsExclude.emplace_back().parse(save(a->value)); !e.empty())
         error(ctx, a->spelling + ": " + e + ": " + a->value);
     }
-  if (OptArg *a = last({OPT_Map}))
-    c.mapFile = a->value;
   if (last({OPT_print_map}))
     c.mapFile = "-";
   c.cref = last({OPT_cref});
@@ -643,18 +645,6 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.gnuStack = a->value[0] == 'e'         ? Config::ExecStack
                  : a->value == "nognustack" ? Config::NoGnuStack
                                             : Config::NoExecStack;
-  c.stackSize = zValue("stack-size").value_or(0);
-  const string visibility = "start-stop-visibility=";
-  for (OptArg *a : named)
-    if (a->id == OPT_z && a->value.starts_with(visibility)) {
-      static constexpr const char *names[] = {"default", "internal", "hidden", "protected"}; // by STV_*
-      auto it = std::find(std::begin(names), std::end(names), a->value.substr(visibility.size()));
-      if (it == std::end(names))
-        error(ctx, "unknown -z " + visibility + " value '" + a->value.substr(visibility.size()) + "'");
-      else
-        c.startStopVisibility = it - names;
-      a->handled = true;
-    }
   c.maxPageSize = zValue("max-page-size");
   c.commonPageSize = zValue("common-page-size");
   if (OptArg *a = last({OPT_image_base}))
@@ -688,9 +678,8 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       a->handled = a->value == byDefault;
   for (OptId id : noEffect)
     last({id});
-  for (auto [id, value] : defaultValues)
-    if (OptArg *a = last({id}))
-      a->handled = a->value == value;
+  if (OptArg *a = last({OPT_rsp_quoting}))
+    a->handled = a->value == "posix";
   for (OptArg *a : named) {
     if (a->id != OPT_z || a->handled)
       continue;
@@ -777,29 +766,13 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
 
 // lld: readSecurityNotes. The output has the features that all files have.
 void yauld::combineFeatures(Ctx &ctx) {
-  const Config &c = ctx.arg;
-  ctx.features = ~0u;
-  bool any = false;
-  for (ObjFile *f : ctx.liveObjs) {
-    if (!f->shdrs || f->isBinary) // made by the linker
-      continue;
-    any = true;
-    auto check = [&](u32 bit, const char *property) {
-      if (!(f->features & bit) && c.zCetReport) {
-        string message = f->name() + ": -z cet-report: file does not have " + property + " property";
-        c.zCetReport == Config::Error ? error(ctx, message) : warn(ctx, message);
-      }
-    };
-    check(GNU_PROPERTY_X86_FEATURE_1_IBT, "GNU_PROPERTY_X86_FEATURE_1_IBT");
-    check(GNU_PROPERTY_X86_FEATURE_1_SHSTK, "GNU_PROPERTY_X86_FEATURE_1_SHSTK");
-    if (c.zForceIbt && !(f->features & GNU_PROPERTY_X86_FEATURE_1_IBT) && !c.zCetReport)
-      warn(ctx, f->name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
-    ctx.features &= f->features | (c.zForceIbt ? GNU_PROPERTY_X86_FEATURE_1_IBT : 0);
-  }
-  if (!any)
-    ctx.features = 0;
-  if (c.zShstk)
-    ctx.features |= GNU_PROPERTY_X86_FEATURE_1_SHSTK;
+  u32 all = ~0u, n = 0;
+  for (ObjFile *f : ctx.liveObjs)
+    if (f->isObject()) {
+      all &= ctx.arch->featuresOf(ctx, *f);
+      ++n;
+    }
+  ctx.features = (n ? all : 0) | ctx.arch->addedFeatures(ctx.arg);
 }
 
 // Options that depend on the target

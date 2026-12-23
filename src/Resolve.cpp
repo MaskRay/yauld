@@ -290,19 +290,26 @@ static void moveBinaryFiles(Ctx &ctx) {
     ctx.liveObjs[i]->pos = i;
 }
 
+// An object of the linker with n sections, which have no section headers
+static ObjFile *addInternalObj(Ctx &ctx, u32 n) {
+  ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
+  f->path = "<internal>";
+  f->id = ctx.objs.size();
+  f->numSecs = firstSec + n;
+  f->secs = alloc<Sec>(f->numSecs);
+  f->state = alloc<atomic<u8>>(f->numSecs);
+  f->secOff = alloc<u64>(f->numSecs);
+  ctx.objs.push_back(f);
+  return f;
+}
+
 // lld's version string is the last input of .comment.
 static void addVersionString(Ctx &ctx) {
   const char *env = getenv("LLD_VERSION");
   string_view s = save(env && *env ? env : "Linker: LLD 24.0.0");
-  ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
+  ObjFile *f = addInternalObj(ctx, 1);
   f->data = (const u8 *)s.data();
-  f->path = "<internal>";
-  f->id = ctx.objs.size();
   f->pos = ctx.liveObjs.n;
-  f->numSecs = firstSec + 1;
-  f->secs = alloc<Sec>(f->numSecs);
-  f->state = alloc<atomic<u8>>(f->numSecs);
-  f->secOff = alloc<u64>(f->numSecs);
   Sec &sec = f->secs[firstSec];
   sec.size = s.size() + 1;
   sec.file = f->id;
@@ -311,7 +318,6 @@ static void addVersionString(Ctx &ctx) {
   sec.flags = SMerge | SStrings | SPieces;
   sec.type = SHT_PROGBITS;
   f->merges.push({&sec, f->data, 0, 0, nullptr, nullptr, nullptr, 0, 0});
-  ctx.objs.push_back(f);
   ctx.liveObjs.push(f);
 }
 
@@ -326,13 +332,7 @@ void addCommonSections(Ctx &ctx) {
           ctx.commonSyms.push(id);
         }
   }
-  ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
-  f->path = "<internal>";
-  f->id = ctx.objs.size();
-  f->numSecs = firstSec + ctx.commonSyms.n;
-  f->secs = alloc<Sec>(f->numSecs);
-  f->state = alloc<atomic<u8>>(f->numSecs);
-  f->secOff = alloc<u64>(f->numSecs);
+  ObjFile *f = addInternalObj(ctx, ctx.commonSyms.n);
   for (u32 i = 0; i < ctx.commonSyms.n; ++i) {
     u32 id = ctx.commonSyms[i];
     const Common &c = ctx.commons[id];
@@ -355,7 +355,6 @@ void addCommonSections(Ctx &ctx) {
     overwrite(&sym.value, u64(0));
     overwrite(&sym.size, c.size);
   }
-  ctx.objs.push_back(f);
   ctx.liveObjs.push(nullptr);
   for (u32 i = ctx.liveObjs.n - 1; i; --i) {
     ctx.liveObjs[i] = ctx.liveObjs[i - 1];
@@ -528,7 +527,8 @@ void resolveSymbols(Ctx &ctx) {
   for (const string &s : ctx.arg.undefinedGlobs)
     requireGlob(ctx, s);
   addWrappedSymbols(ctx);
-  moveBinaryFiles(ctx);
+  if (ctx.hasBinary)
+    moveBinaryFiles(ctx);
   addVersionString(ctx);
   if (ctx.arg.trace || !ctx.arg.tracedSymbols.empty())
     fflush(stdout);

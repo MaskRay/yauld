@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
   if (!ctx.arg.dependencyFile.empty())
     writeDependencyFile(ctx);
   yauld::combineFeatures(ctx);
-  ctx.arch = ctx.arch->withPltOf(ctx.arg);
+  ctx.arch = ctx.arch->withPltOf(ctx.arg, ctx.features);
   setPageSizes(ctx);
   phase(ctx, "bind");
   markLive(ctx);

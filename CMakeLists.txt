@@ -44,6 +44,6 @@ if(SANITIZE)
   target_link_options(yauld PRIVATE -fsanitize=${SANITIZE})
 else()
   # Without the C++ library, starting takes 0.3 ms less.
-  target_link_options(yauld PRIVATE -no-pie -static-libstdc++ -static-libgcc)
+  target_link_options(yauld PRIVATE -no-pie -static-libstdc++ -static-libgcc -Wl,--as-needed)
   target_compile_options(yauld PRIVATE -fno-pie)
 endif()

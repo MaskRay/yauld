@@ -920,7 +920,10 @@ fn: _ZN1a1bEi: ret
         *(f"--pack-dyn-relocs={o} -shared 1.o -z undefs -z notext" for o in (
             "none", "relr", "relr -z pack-relative-relocs", "relr -z nopack-relative-relocs", "x",
             "x -z pack-relative-relocs")),
-        *(f"3.o {o} endian" for o in ("-EL", "-EB", "-EB -EL", "-EL -EB"))]),
+        *(f"3.o {o} endian" for o in ("-EL", "-EB", "-EB -EL", "-EL -EB")),
+        "/ / missing missing",  # A directory has a size but no contents.
+        *(f"3.o -z {o}" for o in (
+            "start-stop-visibility", "dead-reloc-in-nonalloc=x -z cet-report=y -z start-stop-visibility=z"))]),
     "glibc": ([START + "call f\n.data\n.p2align 3\n.quad _start\n", ".globl f\nf: ret\n"], [
         f"-pie {o} 1.o lib2.so" for o in ("", "-z nopack-relative-relocs",
         "-z nopack-relative-relocs --pack-dyn-relocs=relr")],

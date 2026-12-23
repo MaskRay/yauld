@@ -321,7 +321,6 @@ static void fail(ObjFile &f, const string &what) {
     f.problem = save(what + " is not supported yet").data();
 }
 
-// Fills f.secs. Returns what is invalid, or null.
 // Gives a section with SHF_COMPRESSED its size and alignment without compression.
 static const char *readCompressionHeader(ObjFile &f, Sec &s, const char *name) {
   if (s.size < sizeof(Elf64_Chdr))
@@ -359,6 +358,7 @@ static const char *decompressAllocated(ObjFile &f, u64 extra) {
   return nullptr;
 }
 
+// Fills f.secs. Returns what is invalid, or null.
 static const char *digestSections(Ctx &ctx, ObjFile &f) {
   u32 n = f.numShdrs, numGroups = 0, numMerges = 0;
   u64 extra = 0; // size of compressed sections with SHF_ALLOC
@@ -587,7 +587,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
   for (Sec *s = f.secs + firstSec, *e = f.secs + num; s != e; ++s) {
     if (s->type == SHT_NOTE && !s->group)
       s->flags |= SRoot;
-    if (s->flags & SLinkOrder && !(s->flags & SRetain))
+    if (unlikely(hasLinkOrder) && (s->flags & (SLinkOrder | SRetain)) == SLinkOrder)
       s->flags &= ~SRoot;
     if (s->flags & SPieces) {
       s->relOff = f.merges.n;
@@ -919,6 +919,9 @@ static bool isElf(Ctx &ctx, const string &name, const u8 *p, u64 size) {
 static u16 elfType(const u8 *p) {
   return p[16 + (p[EI_DATA] == ELFDATA2MSB)] | p[17 - (p[EI_DATA] == ELFDATA2MSB)] << 8;
 }
+static bool isObject(string_view s) {
+  return s.size() >= 20 && s.starts_with(ELFMAG) && elfType((const u8 *)s.data()) == ET_REL;
+}
 
 static bool isThin(const Mapped &m) { return m.size >= 8 && !memcmp(m.data, "!<thin>\n", 8); }
 static bool isArchive(const Mapped &m) { return isThin(m) || (m.size >= 8 && !memcmp(m.data, "!<arch>\n", 8)); }
@@ -969,7 +972,7 @@ static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
     if (data.starts_with(bitcodeMagic))
       unsupported(ctx, m.path + "(" + str(name) + "): LLVM bitcode");
     const u8 *p = (const u8 *)data.data();
-    bool isObj = size >= 20 && data.starts_with(ELFMAG) && elfType(p) == ET_REL;
+    bool isObj = isObject(data);
     if (wholeArchive && !isObj) {
       string fullName = m.path + "(" + str(name) + ")";
       fatal(ctx, fullName + (isElf(ctx, fullName, p, size) ? ": unknown file type" : ": not an ELF file"));
@@ -1047,10 +1050,7 @@ static ObjFile *wrapBinary(const Mapped &m) {
   shdrs[3] = {15, SHT_STRTAB, 0, 0, strOff, strtab.size(), 0, 0, 1, 0};
   Ehdr eh = {};
   memcpy(eh.ident, ELFMAG "\2\1\1", 7);
-  eh.type = ET_REL;
-  eh.version = 1;
   eh.shoff = shOff;
-  eh.ehsize = sizeof(Ehdr);
   eh.shentsize = sizeof(Shdr);
   eh.shnum = 4;
   eh.shstrndx = 3;
@@ -1194,6 +1194,7 @@ static void addFile(Ctx &ctx, Arg &a) {
     return ctx.lastOrder;
   };
   if (a.state.isBinary) {
+    ctx.hasBinary = true;
     ObjFile *f = wrapBinary(m);
     f->order = nextOrder();
     ctx.inputBytes += f->size;
@@ -1332,13 +1333,15 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
     if (same[i] == i)
       openArg(ctx, args[i]);
   });
-  for (u32 i = 0; i < args.size(); ++i)
-    if (const Arg &first = args[same[i]]; same[i] == i)
+  for (u32 i = 0; i < args.size(); ++i) {
+    if (same[i] == i)
       continue;
-    else if (!first.file.error && first.error.empty() && isArchive(first.file))
-      args[i].file = first.file;
-    else // has contents of its own, which overwrite() may change
-      openArg(ctx, args[i]);
+    Mapped &m = args[i].file = args[same[i]].file;
+    args[i].error = args[same[i]].error;
+    // An object has contents of its own, which overwrite() may change.
+    if (!m.error && isObject({(const char *)m.data, m.size}))
+      mapFile(m);
+  }
   for (Arg &a : args)
     addFile(ctx, a);
   checkErrors(ctx);
@@ -1358,8 +1361,8 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
 
   if (!ctx.arch)
     fatal(ctx, "target emulation unknown: -m or at least one .o file required");
-  for (ObjFile *f : ctx.objs)
-    if (f && f->isBinary)
+  for (u32 i = 1; ctx.hasBinary && i < ctx.objs.size(); ++i)
+    if (ObjFile *f = ctx.objs[i]; f->isBinary)
       ((Ehdr *)f->data)->machine = ctx.arch->machine;
   if (ctx.osabi == ELFOSABI_OPENBSD)
     unsupported(ctx, "ELFOSABI_OPENBSD");

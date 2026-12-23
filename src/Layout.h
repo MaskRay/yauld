@@ -5,14 +5,17 @@ inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? null
 inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? 0 : ctx.outs[ctx.outOfSyn[s]].addr; }
 constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
 inline u8 *synAt(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? nullptr : ctx.out.buf + synOut(ctx, s)->off; }
-inline bool usesPltSec(Ctx &ctx) { return ctx.features & ctx.arch->pltSecFeature; }
+// As in lld, what -z nosectionheader leaves out has no section index.
+inline u32 shndxOf(Ctx &ctx, int out) {
+  return !ctx.arg.sectionHeader && out >= 0 && !(ctx.outs[out].flags & SHF_ALLOC) ? u32(SHN_XINDEX) : out + 1;
+}
 // Slots after those of pltSyms are for ifuncs.
 inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
   if (unlikely(slot > ctx.pltSyms.n))
     return synAddr(ctx, SynIplt) + ctx.arch->pltEntrySize * u64(slot - 1 - ctx.pltSyms.n);
   u64 off = ctx.arch->pltEntrySize * u64(slot - 1);
-  return usesPltSec(ctx) ? synAddr(ctx, SynPltSec) + ctx.arch->pltSecHeaderSize + off
-                         : synAddr(ctx, SynPlt) + ctx.arch->pltHeaderSize + off;
+  return ctx.arch->pltSec ? synAddr(ctx, SynPltSec) + ctx.arch->pltSecHeaderSize + off
+                          : synAddr(ctx, SynPlt) + ctx.arch->pltHeaderSize + off;
 }
 inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) {
   return synAddr(ctx, SynGotPlt) + 8 * (ctx.numGotPlt - ctx.pltSyms.n + u64(slot - 1));
@@ -78,7 +81,7 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
       return ctx.outs[ctx.outOfClass[s.osec]].addr + mergedOffset(ctx, f, s, off);
     if (off > s.size)
       diag(ctx, {f.pos, u64((const u8 *)&r - f.data)},
-           f.name() + ":(" + f.secName(&s) + "): offset " + hex(off) + " is outside the section");
+           f.place(&s) + ": offset " + hex(off) + " is outside the section");
     return r.addend; // as lld
   }
   return addressOf(sva) + r.addend;

@@ -14,7 +14,7 @@ using namespace yauld;
 // Returns whether the last string has an end.
 static bool splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &hash) {
   Sec &s = *m.sec;
-  auto where = [&] { return f.name() + ":(" + f.secName(&s) + "): "; };
+  auto where = [&] { return f.place(&s) + ": "; };
   if (s.size % s.entsize) {
     diag(ctx, {f.pos, f.indexOf(&s)},
          where() + "SHF_MERGE section size (" + std::to_string(s.size) + ") must be a multiple of sh_entsize (" +
@@ -225,7 +225,7 @@ void bindSymbols(Ctx &ctx) {
   b.unterminated.each([&](Vec<const Merge *> &v) {
     for (const Merge *m : v) {
       ObjFile &f = *ctx.objs[m->sec->file];
-      diag(ctx, {f.pos, f.indexOf(m->sec)}, f.name() + ":(" + f.secName(m->sec) + "): string is not null terminated");
+      diag(ctx, {f.pos, f.indexOf(m->sec)}, f.place(m->sec) + ": string is not null terminated");
     }
   });
   reportDiags(ctx);
@@ -275,7 +275,9 @@ static inline bool markTarget(ObjFile &f, u32 s, u64 off, bool section, Vec<Sec 
   if (Sec *s = ctx.symSec[id]) {
     ObjFile &f = *ctx.objs[s->file];
     markTarget(f, f.indexOf(s), s->flags & SPieces ? elfSym(ctx, id).value : 0, false, stack);
-  } else if (kindOf(ctx, id) == KShared && !(ctx.symState[id] & Weak))
+    return;
+  }
+  if (kindOf(ctx, id) == KShared && !(ctx.symState[id] & Weak))
     dsoOf(ctx, id).needed.store(true, relaxed);
   if (unlikely(!ctx.startStop.empty()) && kindOf(ctx, id) != KDefined)
     if (auto it = ctx.startStop.find(id); it != ctx.startStop.end())

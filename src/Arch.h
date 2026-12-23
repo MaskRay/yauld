@@ -40,10 +40,10 @@ struct Arch {
   u32 abs32Rel;                    // stores an unsigned 32-bit address
   u32 maxPageSize, commonPageSize; // the defaults, as imageBase
   u64 imageBase;
+  bool pltSec; // Symbols have the address of an entry in .plt.sec. .plt only binds lazily.
   u32 pltHeaderSize, pltEntrySize;
   u32 pltSecHeaderSize; // Not 0: entries jump to the header, also those in .iplt.
   u32 featureAnd;       // the type of the GNU property that is the AND of all files
-  u32 pltSecFeature;    // its bit that asks for .plt.sec
   u8 trap;              // fills gaps in code
   // For --branch-to-branch
   i32 branchAddend;                                         // of a relocation whose target is the symbol itself
@@ -66,8 +66,12 @@ struct Arch {
                         u64 va) const = 0;
   // Stores the value of a relocation in a section without SHF_ALLOC.
   virtual void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const = 0;
-  virtual void writePlt(Ctx &ctx) const = 0;                // and .plt.sec, .iplt, .got.plt
-  virtual const Arch *withPltOf(const Config &c) const = 0; // the one with the kind of PLT that the options ask for
+  virtual void writePlt(Ctx &ctx) const = 0; // and .plt.sec, .iplt, .got.plt
+  // The one with the kind of PLT that the options and ctx.features ask for
+  virtual const Arch *withPltOf(const Config &c, u32 features) const = 0;
+  // Bits of the GNU property featureAnd: those that the options add, and those of a file. Reports what the file lacks.
+  virtual u32 addedFeatures(const Config &c) const = 0;
+  virtual u32 featuresOf(Ctx &ctx, const ObjFile &f) const = 0;
 };
 
 const Arch *getX86_64();

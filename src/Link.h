@@ -159,6 +159,8 @@ struct ObjFile {
   u32 secOf(const ElfSym &s) const { return secIdx[headerOf(s)]; }
   u32 headerOf(const Sec *s) const; // section header index
   string secName(const Sec *s) const;
+  string place(const Sec *s) const { return name() + ":(" + secName(s) + ")"; }
+  bool isObject() const { return shdrs && !isBinary; } // in lld's objectFiles
 };
 constexpr u16 noName = 0xffff;
 
@@ -347,11 +349,6 @@ struct OutPhdr {
   int first, last; // indices into outs; first -1: starts at the ELF header, -2: only the program headers, -3: empty
 };
 
-struct OrderedSec {
-  Sec *sec;
-  u32 linkedTo; // index in ObjFile::secs, or 0
-};
-
 // The sections of one file in one output section. Its size depends on where it starts only until the largest alignment
 // so far is reached, hence the segments.
 struct Run {
@@ -365,7 +362,8 @@ struct Run {
 struct RunRef {
   ObjFile *file;
   u64 end;
-  u32 first, last; // indices of its first and last section in ObjFile::secs
+  u32 first, last;  // indices of its first and last section in ObjFile::secs
+  u32 linkedTo = 0; // of a single section with SHF_LINK_ORDER: index in ObjFile::secs
 };
 
 struct Shard {
@@ -613,9 +611,10 @@ struct Ctx {
   // Resolution, on the main thread while others digest files
   alignas(64) Vec<ResolveFrame> resolveStack;
   Vec<u32> symVector;
-  Vec<ObjFile *> liveObjs; // lld's objectFiles: in the order of extraction
+  Vec<ObjFile *> liveObjs; // in the order of extraction, between those of the linker
   Vec<DsoFile *> liveDsos;
   std::unordered_map<string_view, DsoFile *> sonames;
+  bool hasBinary = false;                  // some ObjFile::isBinary
   std::unordered_map<u32, Common> commons; // by symbol id
   Vec<u32> commonSyms;                     // with a section in the first of liveObjs, in this order
   struct Wrapped {
@@ -640,11 +639,10 @@ struct Ctx {
   // Layout
   std::vector<OutSec> outs;
   std::vector<OutPhdr> phdrs;
-  std::vector<Vec<RunRef>> classRuns; // by class, in address order
-  // By class: the sections if they are not in the order of the input, but by priority or by SHF_LINK_ORDER. Each is a
-  // RunRef.
-  std::vector<std::vector<OrderedSec>> ordered;
-  std::vector<int> outOfClass; // class -> index into outs
+  // By class, in address order. Has one section per entry if that is not the order of the input.
+  std::vector<Vec<RunRef>> classRuns;
+  std::vector<int> outOfClass;   // class -> index into outs
+  std::vector<u32> shndxOfClass; // class -> section index of symbols
   int outOfSyn[numSynthetics];
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;

@@ -15,18 +15,14 @@ struct Jump {
 };
 } // namespace
 
-static Redirect *findRedirect(Ctx &ctx, const Sec *s, u32 rel) {
-  if (!(s->flags & SRedirected))
-    return nullptr;
-  std::vector<Redirect> &v = ctx.redirects.find(s)->second;
-  auto it = std::lower_bound(v.begin(), v.end(), rel, [](const Redirect &r, u32 rel) { return r.index < rel; });
-  return it != v.end() && it->index == rel ? &*it : nullptr;
-}
-
 // What a relocation refers to at present
 static Redirect current(Ctx &ctx, const Sec *s, u32 rel) {
-  if (Redirect *r = findRedirect(ctx, s, rel))
-    return *r;
+  if (s->flags & SRedirected) {
+    std::vector<Redirect> &v = ctx.redirects.find(s)->second;
+    auto it = std::lower_bound(v.begin(), v.end(), rel, [](const Redirect &r, u32 rel) { return r.index < rel; });
+    if (it != v.end() && it->index == rel)
+      return *it;
+  }
   return {rel, s->file, ctx.objs[s->file]->rels(s)[rel]};
 }
 
@@ -37,24 +33,15 @@ static bool isSectionSymbol(Ctx &ctx, const Redirect &r) {
 // The jump at the symbol of r plus addend, if there is one. Its sec is null if not.
 static Jump jumpAt(Ctx &ctx, const Redirect &r, i64 addend) {
   ObjFile &f = *ctx.objs[r.file];
-  Sec *s;
-  u64 value;
-  if (Target t = targetOf(ctx, f, r.rela.sym); t.preempt || t.ifunc || t.undef || t.absolute)
+  const Target t = targetOf(ctx, f, r.rela.sym);
+  if (t.preempt || t.ifunc || t.undef || t.absolute || (t.id && (kindOf(ctx, t.id) != KDefined || !ctx.symSec[t.id])))
     return {};
-  if (r.rela.sym >= f.firstGlobal) {
-    u32 id = f.symId[r.rela.sym - f.firstGlobal];
-    s = ctx.symSec[id];
-    if (!s || kindOf(ctx, id) != KDefined)
-      return {};
-    value = elfSym(ctx, id).value;
-  } else {
-    s = &f.secs[f.secOf(f.syms[r.rela.sym])];
-    value = f.syms[r.rela.sym].value;
-  }
+  const ElfSym &sym = t.id ? elfSym(ctx, t.id) : f.syms[r.rela.sym];
+  Sec *s = t.id ? ctx.symSec[t.id] : &f.secs[f.secOf(sym)];
   if ((s->flags & (SExec | SWrite | SPieces | SEh | SNobits)) != SExec)
     return {};
   const ObjFile &g = *ctx.objs[s->file];
-  u64 off = value + addend;
+  u64 off = sym.value + addend;
   const Rela *rels = g.rels(s);
   if (off >= s->size || !ctx.arch->isJump(g.data + s->off + off))
     return {};

@@ -35,7 +35,6 @@ static u8 *shardBuffer() {
   static thread_local u8 *buf = alloc<u8>(2 * shardSize);
   return buf;
 }
-static string_view copyOf(const u8 *p, size_t n) { return {(char *)memcpy(alloc<u8>(n), p, n), n}; }
 
 static string_view deflateShard(Ctx &ctx, string_view in, int level, int flush) {
   static thread_local z_stream s;
@@ -52,7 +51,7 @@ static string_view deflateShard(Ctx &ctx, string_view in, int level, int flush) 
   s.next_out = shardBuffer();
   s.avail_out = 2 * shardSize;
   deflate(&s, flush);
-  return copyOf(shardBuffer(), s.next_out - shardBuffer());
+  return save({(char *)shardBuffer(), size_t(s.next_out - shardBuffer())});
 }
 
 static string_view zstdShard(string_view in, int level) {
@@ -65,7 +64,7 @@ static string_view zstdShard(string_view in, int level) {
   while (ZSTD_compressStream2(c, &to, &from, ZSTD_e_end))
     if (to.pos == to.size)
       to.size = to.size * 3 / 2;
-  return copyOf(shardBuffer(), to.pos);
+  return save({(char *)shardBuffer(), to.pos});
 }
 
 std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression c) {

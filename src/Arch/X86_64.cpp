@@ -6,7 +6,7 @@ namespace {
 struct X86_64 final : Arch {
   // Retpolines are indirect jumps by means of a return, which is not predicted. With -z now they never bind lazily.
   enum PltKind { Jump, Retpoline, RetpolineNow } plt;
-  X86_64(PltKind plt) : plt(plt) {
+  X86_64(PltKind plt, bool sec) : plt(plt) {
     machine = EM_X86_64;
     emulations = {"elf_x86_64", "elf_amd64"};
     outputFormat = "elf64-x86-64";
@@ -26,11 +26,11 @@ struct X86_64 final : Arch {
     abs32Rel = R_X86_64_32;
     maxPageSize = commonPageSize = 4096;
     imageBase = 0x200000;
-    pltHeaderSize = plt == Jump ? 16 : plt == Retpoline ? 48 : 32;
+    pltSec = sec;
+    pltHeaderSize = sec || plt == Jump ? 16 : plt == Retpoline ? 48 : 32;
     pltEntrySize = plt == Retpoline ? 32 : 16;
-    pltSecHeaderSize = plt == Jump ? 0 : pltHeaderSize;
+    pltSecHeaderSize = plt == Jump ? 0 : plt == Retpoline ? 48 : 32;
     featureAnd = GNU_PROPERTY_X86_FEATURE_1_AND;
-    pltSecFeature = GNU_PROPERTY_X86_FEATURE_1_IBT;
     trap = 0xcc; // int3
     branchAddend = -4;
     jumpField = 1;
@@ -52,18 +52,38 @@ struct X86_64 final : Arch {
   void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const override;
   void writePlt(Ctx &ctx) const override;
   void writeRetpolines(Ctx &ctx) const;
-  const Arch *withPltOf(const Config &c) const override;
+  const Arch *withPltOf(const Config &c, u32 features) const override;
+  u32 addedFeatures(const Config &c) const override { return c.zShstk ? GNU_PROPERTY_X86_FEATURE_1_SHSTK : 0; }
+  u32 featuresOf(Ctx &ctx, const ObjFile &f) const override;
 };
 } // namespace
 
 const Arch *getX86_64() {
-  static const X86_64 arch(X86_64::Jump);
+  static const X86_64 arch(X86_64::Jump, false);
   return &arch;
 }
 
-const Arch *X86_64::withPltOf(const Config &c) const {
-  static const X86_64 lazy(Retpoline), now(RetpolineNow);
-  return !c.zRetpolineplt ? this : c.zNow ? &now : &lazy;
+const Arch *X86_64::withPltOf(const Config &c, u32 features) const {
+  static const X86_64 arch(!c.zRetpolineplt ? Jump
+                           : c.zNow         ? RetpolineNow
+                                            : Retpoline,
+                           features & GNU_PROPERTY_X86_FEATURE_1_IBT);
+  return &arch;
+}
+
+u32 X86_64::featuresOf(Ctx &ctx, const ObjFile &f) const {
+  const Config &c = ctx.arg;
+  auto check = [&](u32 bit, const char *property) {
+    if (!(f.features & bit) && c.zCetReport) {
+      string message = f.name() + ": -z cet-report: file does not have " + property + " property";
+      c.zCetReport == Config::Error ? error(ctx, message) : warn(ctx, message);
+    }
+  };
+  check(GNU_PROPERTY_X86_FEATURE_1_IBT, "GNU_PROPERTY_X86_FEATURE_1_IBT");
+  check(GNU_PROPERTY_X86_FEATURE_1_SHSTK, "GNU_PROPERTY_X86_FEATURE_1_SHSTK");
+  if (c.zForceIbt && !(f.features & GNU_PROPERTY_X86_FEATURE_1_IBT) && !c.zCetReport)
+    warn(ctx, f.name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
+  return f.features | (c.zForceIbt ? GNU_PROPERTY_X86_FEATURE_1_IBT : 0);
 }
 
 string X86_64::relocName(u32 type) const {
@@ -433,7 +453,7 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, c
 }
 
 void X86_64::writeRetpolines(Ctx &ctx) const {
-  const Synthetic syn = usesPltSec(ctx) ? SynPltSec : SynPlt; // As in lld, .plt remains empty next to .plt.sec.
+  const Synthetic syn = pltSec ? SynPltSec : SynPlt; // As in lld, .plt remains empty next to .plt.sec.
   u8 *header = synAt(ctx, syn);
   if (!header)
     return;
@@ -472,7 +492,7 @@ void X86_64::writeRetpolines(Ctx &ctx) const {
   for (u32 i = 0; i < ctx.ifuncs.n; ++i)
     writeEntry(synAt(ctx, SynIplt) + pltEntrySize * u64(i), ctx.ifuncs[i].plt, i);
   for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
-    writeEntry(header + pltHeaderSize + pltEntrySize * u64(i), i + 1, i);
+    writeEntry(header + pltSecHeaderSize + pltEntrySize * u64(i), i + 1, i);
     if (plt == Retpoline)
       write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), pltEntryVA(ctx, i + 1) + 17);
   }
@@ -488,7 +508,7 @@ void X86_64::writePlt(Ctx &ctx) const {
   // Jumps through a slot of .got.plt.
   auto writeJump = [&](u8 *p, u32 slot, u32 index) {
     u64 entry = pltEntryVA(ctx, slot), got = gotPltEntryVA(ctx, slot);
-    if (usesPltSec(ctx)) {
+    if (pltSec) {
       memcpy(p, "\xf3\x0f\x1e\xfa\xff\x25\0\0\0\0\x66\x0f\x1f\x44\0", 16);
       write<u32>(p + 6, u32(got - entry - 10));
     } else {
@@ -508,13 +528,13 @@ void X86_64::writePlt(Ctx &ctx) const {
   for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
     u64 lazyEntry = lazy + 16 + 16 * u64(i);
     u8 *p = header + 16 + 16 * u64(i);
-    if (usesPltSec(ctx)) {
+    if (pltSec) {
       memcpy(p, "\xf3\x0f\x1e\xfa\x68\0\0\0\0\xe9\0\0\0\0\x66\x90", 16);
       write<u32>(p + 5, i);
       write<u32>(p + 10, u32(lazy - lazyEntry - 14));
       p = synAt(ctx, SynPltSec) + 16 * u64(i);
     }
     writeJump(p, i + 1, i);
-    write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), lazyEntry + (usesPltSec(ctx) ? 0 : 6));
+    write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), lazyEntry + (pltSec ? 0 : 6));
   }
 }
