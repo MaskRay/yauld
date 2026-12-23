@@ -413,7 +413,7 @@ static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
     u16 fl = f.secs[s].flags;
     if (!(fl & (SAlloc | SRetain | SLinkOrder)) && !f.secs[s].group) {
       f.state[s].store(Live, relaxed); // keeps nothing that it refers to, not even as a root
-      if (unlikely(fl & SHasDependents))
+      if (unlikely(fl & SHasDependents) && f.secs[s].osec != OStripped)
         for (Dependent d : dependentsOf(f, s))
           if (!f.state[d.sec].exchange(Live, relaxed) && f.secs[d.sec].flags & SAlloc)
             (*ctx.tagged).push(&f.secs[d.sec]); // a scan would keep what it refers to
@@ -603,7 +603,7 @@ void printGcSections(Ctx &ctx) {
       printf("removing unused section %s:(COMMON)\n", fileOf(ctx, ctx.commonSyms[i]).c_str());
   for (ObjFile *f : ctx.liveObjs)
     for (u32 h = 1; h < f->numShdrs; ++h)
-      if (u32 s = f->secIdx[h]; s >= firstSec && !f->state[s].load(relaxed))
+      if (u32 s = f->secIdx[h]; s >= firstSec && !f->state[s].load(relaxed) && f->secs[s].osec != OStripped)
         printf("removing unused section %s:(%s)\n", f->name().c_str(), f->shstrtab + f->shdrs[h].name);
   fflush(stdout);
 }

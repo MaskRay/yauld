@@ -16,10 +16,23 @@
 
 // Output section classes
 
-static const char *const knownClasses[] = {".text",       ".rodata",     ".data.rel.ro",   ".data",
-                                           ".bss",        ".bss.rel.ro", ".tbss",          ".tdata",
-                                           ".init_array", ".fini_array", ".preinit_array", ".gcc_except_table",
-                                           ".eh_frame",   ".comment",    ".init",          ".fini"};
+static const char *const knownClasses[] = {".text",
+                                           ".rodata",
+                                           ".data.rel.ro",
+                                           ".data",
+                                           ".bss",
+                                           ".bss.rel.ro",
+                                           ".tbss",
+                                           ".tdata",
+                                           ".init_array",
+                                           ".fini_array",
+                                           ".preinit_array",
+                                           ".gcc_except_table",
+                                           ".eh_frame",
+                                           ".comment",
+                                           ".init",
+                                           ".fini",
+                                           ""};
 
 u32 numClasses(Ctx &ctx) { return ctx.classNames.size(); }
 string_view className(Ctx &ctx, u32 c) { return ctx.classNames[c]; }
@@ -419,6 +432,12 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
                 (type == SHT_NOBITS ? SNobits : 0) | (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0) |
                 (shf & shfLarge ? SLarge : 0) | (shf & SHF_LINK_ORDER ? SLinkOrder : 0);
     hasLinkOrder |= shf & SHF_LINK_ORDER;
+    if (ctx.arg.stripDebug && !(shf & SHF_ALLOC) && startsWith(name, ".debug")) {
+      flags = 0;
+      s.size = s.entsize = s.p2align = 0;
+      s.type = SHT_PROGBITS;
+      s.osec = OStripped;
+    }
     if (s.osec == OEhFrame) {
       flags |= SEh;
     } else if (flags & SMerge && sh.size && sh.entsize && !(flags & SLinkOrder)) {
@@ -563,6 +582,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
 
   f.localLen = alloc<u16>(first);
   f.localVA = alloc<u64>(first);
+  const bool discardAll = ctx.arg.discard == Config::DiscardAll || ctx.arg.stripAll;
   bool at = false;
   for (u32 i = 0; i < first; ++i) {
     const ElfSym &sym = f.syms[i];
@@ -582,11 +602,12 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
         fail(f, "an STT_GNU_IFUNC symbol without a section");
     }
     f.localLen[i] = noName;
-    if (sym.type() == STT_SECTION || undef)
+    if (sym.type() == STT_SECTION || undef || discardAll)
       continue;
     f.hasFile |= sym.type() == STT_FILE;
     const char *name = f.strtab + sym.name;
-    if (name[0] == '.' && name[1] == 'L' && f.secs[f.secIdx[shndx]].flags & SMerge)
+    if (name[0] == '.' && name[1] == 'L' && ctx.arg.discard != Config::DiscardNone &&
+        (ctx.arg.discard == Config::DiscardLocals || f.secs[f.secIdx[shndx]].flags & SMerge))
       continue;
     u32 len = scanName(name, at);
     if (len >= noName)
@@ -1183,7 +1204,8 @@ void addDependentLibraries(Ctx &ctx) {
 
 void readFiles(Ctx &ctx, std::vector<Arg> &args) {
   for (string_view s : knownClasses) {
-    ctx.classOf[s] = ctx.classNames.size();
+    if (!s.empty())
+      ctx.classOf[s] = ctx.classNames.size();
     ctx.classNames.push_back(s);
   }
   if (args.empty() && !ctx.e.count)

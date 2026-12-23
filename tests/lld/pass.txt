@@ -40,6 +40,7 @@ ELF/common.s
 ELF/compatible-section-types.s
 ELF/conflict-abs.s
 ELF/conflict-debug-variable-file-index.s
+ELF/conflict-debug-variable.s
 ELF/conflict-debug-variable2.s
 ELF/conflict-variable-linkage-name.s
 ELF/conflict.s
@@ -63,7 +64,9 @@ ELF/defined-tls_get_addr.s
 ELF/dependency-file.s
 ELF/deplibs-colon-prefix.s
 ELF/deplibs-corrupt.s
+ELF/discard-locals.s
 ELF/discard-merge-locals.s
+ELF/discard-none.s
 ELF/dso-undef-extract-lazy.s
 ELF/dso-undef-size.s
 ELF/dso_handle.s
@@ -146,6 +149,7 @@ ELF/gc-sections-shared.s
 ELF/gc-sections-startstop-hint.s
 ELF/gc-sections-startstop.s
 ELF/gc-sections-string.s
+ELF/gc-sections-strip-debug.s
 ELF/gc-sections-tls.s
 ELF/gc-sections-undefined.s
 ELF/gc-sections-weak.s
@@ -287,9 +291,11 @@ ELF/relro-omagic.s
 ELF/relro-tls.s
 ELF/relro.s
 ELF/resolution-shared.s
+ELF/resolution.s
 ELF/section-align-0.test
 ELF/section-layout.s
 ELF/section-name.s
+ELF/section-symbol.s
 ELF/section-symbols.test
 ELF/sectionstart-noallochdr.s
 ELF/sectionstart.s
@@ -312,6 +318,7 @@ ELF/startstop.s
 ELF/static-error.s
 ELF/stdout.s
 ELF/string-table.s
+ELF/strip-debug.s
 ELF/symbols.s
 ELF/symver-archive.s
 ELF/symver-non-default.s

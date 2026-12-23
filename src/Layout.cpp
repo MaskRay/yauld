@@ -360,7 +360,7 @@ static void layoutInputs(Ctx &ctx) {
   });
   std::vector<u32> order;
   for (u32 c = 0; c < nc; ++c)
-    if (info[c].entsize >= 0)
+    if (info[c].entsize >= 0 && c != OStripped)
       order.push_back(c);
   std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return info[a].first < info[b].first; });
   ctx.outOfClass.assign(nc, -1);
@@ -1155,7 +1155,7 @@ static void assignAddresses(Ctx &ctx) {
 static void resolveLinkOrder(Ctx &ctx) {
   std::vector<OutSec *> outs;
   for (OutSec &o : ctx.outs) {
-    if (!(o.flags & SHF_LINK_ORDER) || ctx.ordered[o.cls].empty())
+    if (!(o.flags & SHF_LINK_ORDER) || ctx.ordered[o.cls].empty() || !(ctx.arg.sectionHeader || o.flags & SHF_ALLOC))
       continue;
     outs.push_back(&o);
     using Key = std::tuple<bool, u64, int, u64>;
@@ -1164,7 +1164,7 @@ static void resolveLinkOrder(Ctx &ctx) {
       const ObjFile &f = *ctx.objs[s.sec->file];
       Key key{true, 0, 0, 0};
       if (s.linkedTo) {
-        if (!(f.state[s.linkedTo].load(relaxed) & Live))
+        if (!(f.state[s.linkedTo].load(relaxed) & Live) || f.secs[s.linkedTo].osec == OStripped)
           error(ctx, f.name() + ":(" + f.secName(s.sec) + "): sh_link points to discarded section " +
                          (f.state[s.linkedTo].load(relaxed) & Discarded
                               ? "<internal>:()"
@@ -1290,13 +1290,17 @@ static void assignFileOffsets(Ctx &ctx) {
     if (ctx.arg.separate != Config::NoSeparate && i == lastExec)
       off = alignTo(off, ctx.maxPageSize);
   }
+  u32 num = 1;
   for (OutSec &o : ctx.outs)
-    if (!(o.flags & SHF_ALLOC)) {
+    if (o.flags & SHF_ALLOC)
+      ++num;
+    else if (ctx.arg.sectionHeader) {
+      ++num;
       o.off = alignTo(off, o.align);
       off = o.off + o.size;
     }
   ctx.shdrOff = alignTo(off, 8);
-  ctx.fileSize = ctx.shdrOff + (ctx.outs.size() + 1) * sizeof(Shdr);
+  ctx.fileSize = ctx.shdrOff + num * sizeof(Shdr); // as in lld also with -z nosectionheader
 }
 
 // Relative relocations
@@ -1786,9 +1790,9 @@ void layoutOutput(Ctx &ctx) {
   add(SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 16, 0, arch.pltEntrySize * numPlt, numPlt && usesPltSec(ctx));
   add(SynIplt, ".iplt", SHT_PROGBITS, AX, 16, 0, arch.pltEntrySize * ctx.ifuncs.n, ctx.ifuncs.n);
   add(SynGnuProperty, ".note.gnu.property", SHT_NOTE, A, 8, 0, 32, ctx.features);
-  add(SynSymtab, ".symtab", SHT_SYMTAB, 0, 8, 24, 24 * u64(ctx.numSymtab), true);
-  add(SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 1, 0, 0, true);
-  add(SynStrtab, ".strtab", SHT_STRTAB, 0, 1, 0, ctx.strtabSize, true);
+  add(SynSymtab, ".symtab", SHT_SYMTAB, 0, 8, 24, 24 * u64(ctx.numSymtab), !ctx.arg.stripAll);
+  add(SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 1, 0, 0, ctx.arg.sectionHeader);
+  add(SynStrtab, ".strtab", SHT_STRTAB, 0, 1, 0, ctx.strtabSize, !ctx.arg.stripAll);
   // As in lld, --section-start takes a section out of what the padding is for.
   auto needsRelro = [&](const OutSec &o) {
     return isRelro(ctx, o) && !(o.type == SHT_NOBITS && o.flags & SHF_TLS) && !startOf(ctx, o.name);
@@ -1797,6 +1801,8 @@ void layoutOutput(Ctx &ctx) {
       std::any_of(ctx.outs.begin(), ctx.outs.end(), needsRelro) && !startOf(ctx, ".relro_padding"));
 
   for (OutSec &o : ctx.outs) {
+    if (!ctx.arg.sectionHeader && !(o.flags & SHF_ALLOC))
+      o.type = SHT_NOBITS; // is not in the output
     o.startVA = startOf(ctx, o.name);
     o.rank = rankOf(ctx, o);
   }
@@ -1809,7 +1815,8 @@ void layoutOutput(Ctx &ctx) {
     (o.cls >= 0 ? ctx.outOfClass[o.cls] : ctx.outOfSyn[o.syn]) = i;
     o.shName = ctx.shstrtab.add(o.name);
   }
-  synOut(ctx, SynShstrtab)->size = ctx.shstrtab.data.size();
+  if (OutSec *o = synOut(ctx, SynShstrtab))
+    o->size = ctx.shstrtab.data.size();
   auto link = [&](Synthetic from, Synthetic to) {
     if (synOut(ctx, from) && synOut(ctx, to))
       synOut(ctx, from)->link = ctx.outOfSyn[to] + 1;
@@ -1831,7 +1838,8 @@ void layoutOutput(Ctx &ctx) {
     o->info = ctx.verdef.n / verdefSize;
   if (OutSec *o = synOut(ctx, SynVerneed))
     o->info = ctx.numVerneed;
-  synOut(ctx, SynSymtab)->info = ctx.numLocalSyms;
+  if (OutSec *o = synOut(ctx, SynSymtab))
+    o->info = ctx.numLocalSyms;
   if (OutSec *o = synOut(ctx, SynRelaPlt)) {
     o->info = ctx.outOfSyn[SynGotPlt] + 1;
     o->flags |= SHF_INFO_LINK;

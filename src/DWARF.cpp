@@ -64,7 +64,7 @@ DWARFObject::DWARFObject(Ctx &ctx, const ObjFile &file) : ctx(ctx), file(file) {
     const Sec &s = file.secs[file.secIdx[i]];
     if (file.secIdx[i] < firstSec || file.stateOf(&s) & Discarded)
       continue;
-    string_view name = file.shstrtab + file.shdrs[i].name, data((const char *)file.data + s.off, s.size);
+    string_view name = file.shstrtab + file.shdrs[i].name, data((const char *)file.data + s.off, file.shdrs[i].size);
     if (name == ".debug_abbrev")
       abbrevSection = data;
     else if (name == ".debug_str")

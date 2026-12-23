@@ -227,7 +227,6 @@ static constexpr OptId unsupportedOr[][2] = {
 // The same for the keywords of -z.
 static constexpr const char *unsupportedZOr[][2] = {
     {"mark-plt", "nomark-plt"},
-    {"nosectionheader", "sectionheader"},
     {"rel", "rela"},
     {"pac-plt", "nopac-plt"},
 };
@@ -496,6 +495,14 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.checkSections = flag(OPT_check_sections, OPT_no_check_sections, true);
   c.zRelro = zFlag("relro", "norelro", true) && !c.nmagic && !c.omagic;
   c.zLrodataAfterBss = zFlag("lrodata-after-bss", "nolrodata-after-bss", true);
+  if (OptArg *a = last({OPT_discard_all, OPT_discard_locals, OPT_discard_none}))
+    c.discard = a->id == OPT_discard_all      ? Config::DiscardAll
+                : a->id == OPT_discard_locals ? Config::DiscardLocals
+                                              : Config::DiscardNone;
+  c.sectionHeader = zFlag("sectionheader", "nosectionheader", true);
+  OptArg *strip = last({OPT_strip_all, OPT_strip_debug});
+  c.stripAll = !c.sectionHeader || (strip && strip->id == OPT_strip_all);
+  c.stripDebug = c.stripAll || strip;
   c.zStartStopGC = zFlag("start-stop-gc", "nostart-stop-gc", true);
   c.zKeepTextPrefix = zFlag("keep-text-section-prefix", "nokeep-text-section-prefix", false);
   c.zKeepDataPrefix = zFlag("keep-data-section-prefix", "nokeep-data-section-prefix", false);

@@ -601,7 +601,7 @@ string: .asciz "string"
         *(f"--threads=1 {o} 1.o 3.o" for o in ("", "--noinhibit-exec", "-w", "--fatal-warnings")),
         "--threads=1 2.o", "--threads=1 2.o --noinhibit-exec"]),
     "lines": ([LINES.format(4, 11), LINES.format(5, 12), ".globl dup\n.text\ndup: ret\n"], [
-        f"--threads=1 {o} {files}" for o in ("", "--vs-diagnostics", "--noinhibit-exec --gc-sections", "-z muldefs")
+        f"--threads=1 {o} {files}" for o in ("", "--vs-diagnostics", "--noinhibit-exec --gc-sections", "-z muldefs", "-S")
         for files in ("1.o", "2.o", "1.o 2.o", "2.o 3.o", "3.o 1.o")]),
     "merge-errors": ([START + '.section .a,"MS",@progbits,2\n.short 1\n',
                       START + '.data\n.quad .a+2,.a+1\n.section .a,"aMS",@progbits,2\n.short 1,2\n',
@@ -682,6 +682,59 @@ string: .asciz "string"
                                                        "--gc-sections", "-n --gc-sections")),
         *(f"--threads=1 {o} 6.o" for o in ("", "--image-base=5", "-z max-page-size=3", "--noinhibit-exec", "-z execstack", "-z nognustack"))]),
     "range-negative": ([START + ".long _start-0x7fffffff\n", ""], ["1.o"]),
+    # --strip-*, --discard-* and -z nosectionheader with references to and symbols of what is removed
+    "strip": ([""".globl _start, gd, gt
+.text
+_start: ret
+l: .quad .debug_x, ld, gd
+gt: .quad .Lm
+.section .debug_x,"",@progbits
+.quad 1
+ld: .quad 2
+gd: .quad l
+.section .debug_str,"MS",@progbits,1
+.asciz "abc"
+.section .debug_g,"G",@progbits,g,comdat
+.quad 3
+.section .text.g,"axG",@progbits,g,comdat
+.globl g
+g: ret
+.section nonalloc,"",@progbits
+.quad ld
+nl: .quad 1
+.section .debugalloc,"a",@progbits
+.quad 7
+.section .rodata.s,"aMS",@progbits,1
+.Lm: .asciz "q"
+.file "a.c"
+""", """.globl f
+.type f,@gnu_indirect_function
+f: ret
+.text
+.quad f
+call f
+.section .debug_x,"",@progbits
+.quad 9
+y: .quad y,x
+.globl x
+x:
+.section nonalloc,"",@progbits
+.quad 1
+nl: .quad nl
+.data
+.quad nl, y, x, .Lt
+.section .rodata.n,"MS",@progbits,1
+.Lt: .asciz "zz"
+.section c_ident,"",@progbits
+.quad __start_c_ident, __stop_c_ident
+.section .text.L,"ax",@progbits
+.Lk: ret
+.quad .Lk
+""", LINK_ORDER.replace("PIC", "#"), ""], [
+        f"{m} {o} {f}" for m in ("", "-pie -z notext", "-shared -Bsymbolic -z notext", "--gc-sections --print-gc-sections")
+        for o in ("-s", "-S", "-S -s", "-x", "-X", "--discard-none", "-X --discard-none", "-z nosectionheader", "-s -z separate-code",
+                  "-z nosectionheader -z sectionheader", "-z nosectionheader -z separate-loadable-segments")
+        for f in ("1.o 2.o", "2.o 1.o", "3.o")]),
     # Symbols of sections whose index is 65280 or more, one of them the value of SHN_ABS
     "many-sections": ([START + "call f; call hot; lea s(%rip), %rax; mov tls@gottpoff(%rip), %rax\n.data\n.quad .L.s+2, .rodata.str+2, local, ifunc, g\n"
                        ".altmacro\n.rept 65600\n.section .text.\\+,\"ax\",@progbits\nl\\+: ret\n.endr\n"

@@ -258,6 +258,7 @@ enum OutClass : u16 {
   OComment,
   OInit,
   OFini,
+  OStripped, // has no output section: symbols become absolute
   numKnownClasses
 };
 
@@ -473,6 +474,8 @@ struct Config {
        zStartStopGC = true, zKeepTextPrefix = false, zKeepDataPrefix = false;
   enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;
   enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
+  enum : u8 { DiscardDefault, DiscardNone, DiscardLocals, DiscardAll } discard = DiscardDefault;
+  bool stripDebug = false, stripAll = false /* implies stripDebug */, sectionHeader = true;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,

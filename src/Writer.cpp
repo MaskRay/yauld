@@ -316,8 +316,15 @@ static void writeEhFrameHdr(Ctx &ctx) {
 
 // Symbol tables
 
-static u32 shndxOf(Ctx &ctx, const ObjFile &f, const Sec &s) {
-  return s.flags & SEh ? ctx.outOfSyn[SynEhFrame] + 1 : ctx.outOfClass[s.osec] + 1;
+// As in lld, what -z nosectionheader leaves out has no section index.
+static u32 shndxOf(Ctx &ctx, int out) {
+  return !ctx.arg.sectionHeader && !(ctx.outs[out].flags & SHF_ALLOC) ? u32(SHN_XINDEX) : out + 1;
+}
+
+static u32 shndxOf(Ctx &ctx, const Sec &s) {
+  if (unlikely(s.osec == OStripped))
+    return SHN_ABS;
+  return s.flags & SEh ? ctx.outOfSyn[SynEhFrame] + 1 : shndxOf(ctx, ctx.outOfClass[s.osec]);
 }
 
 static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
@@ -351,7 +358,7 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
     } else
       s.name = 0;
     if (u32 sec = f.secOf(f.syms[i])) {
-      s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f, f.secs[sec]);
+      s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f.secs[sec]);
       s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
       if (isCanonical(ctx, f, i))
         setCanonical(ctx, s);
@@ -376,7 +383,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
       s.shndx = isTls || (l.base == LinkerSym::Bss && l.out < 0) ? u16(SHN_ABS)
                 : l.out == -2                                    ? u16(SHN_XINDEX)
                 : l.out < 0                                      ? 1
-                                                                 : l.out + 1;
+                                                                 : shndxOf(ctx, l.out);
       s.value = isTls ? 0 : addressOf(ctx.symVA[id]);
     } else
       s.info |= typeOf(ctx, id);
@@ -398,7 +405,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
     }
   } else if (defined) {
     const Sec *sec = ctx.symSec[id];
-    s.shndx = sec ? shndxOf(ctx, *ctx.objs[sec->file], *sec) : u16(SHN_ABS);
+    s.shndx = sec ? shndxOf(ctx, *sec) : u16(SHN_ABS);
     s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
     s.size = def.size;
     if (def.type() == STT_GNU_IFUNC && ctx.symFlags[id].load(relaxed) & NeedAddress)
@@ -445,13 +452,15 @@ static void writeHeaders(Ctx &ctx) {
   h.version = EV_CURRENT;
   h.entry = ctx.entryVA;
   h.phoff = sizeof(Ehdr);
-  h.shoff = ctx.shdrOff;
   h.ehsize = sizeof(Ehdr);
   h.phentsize = sizeof(Phdr);
   h.phnum = ctx.phdrs.size();
   h.shentsize = sizeof(Shdr);
-  h.shnum = ctx.outs.size() + 1;
-  h.shstrndx = ctx.outOfSyn[SynShstrtab] + 1;
+  if (ctx.arg.sectionHeader) {
+    h.shoff = ctx.shdrOff;
+    h.shnum = ctx.outs.size() + 1;
+    h.shstrndx = ctx.outOfSyn[SynShstrtab] + 1;
+  }
   write<Ehdr>(ctx.out.buf, h);
   Phdr *p = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
   Phdr *lastLoad = nullptr;
@@ -488,6 +497,8 @@ static void writeHeaders(Ctx &ctx) {
     lastLoad->memsz = std::max(lastLoad->memsz, lastLoad->filesz);
   }
   ctx.out.fillGap((u8 *)p - ctx.out.buf, ctx.headerSize);
+  if (!ctx.arg.sectionHeader)
+    return;
   Shdr *s = (Shdr *)(ctx.out.buf + ctx.shdrOff) + 1;
   for (const OutSec &o : ctx.outs)
     *s++ = {o.shName, o.type, o.flags, o.addr, o.off, o.size, o.link, o.info, o.align, o.entsize};
@@ -540,7 +551,7 @@ static void writeRelative(Ctx &ctx, const RelativeWords &w) {
 // What the ifuncs have in .rela.dyn, .got.plt, .symtab and .strtab
 static void writeIfuncs(Ctx &ctx, Rela *rela) {
   ctx.out.prepare((u8 *)rela - ctx.out.buf, ctx.ifuncs.n * sizeof(Rela));
-  ElfSym *sym = (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
+  ElfSym *sym = ctx.arg.stripAll ? nullptr : (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
   char *names = (char *)synAt(ctx, SynStrtab);
   u32 name = ctx.resolverNames;
   for (const Ifunc &i : ctx.ifuncs) {
@@ -548,14 +559,14 @@ static void writeIfuncs(Ctx &ctx, Rela *rela) {
     *rela++ = {slot, ctx.arch->irelativeRel, 0, i64(i.resolver)};
     if (ctx.arg.applyDynamicRelocs)
       write<u64>(synAt(ctx, SynGotPlt) + (slot - synAddr(ctx, SynGotPlt)), i.resolver);
-    if (!i.isCanonical)
+    if (!i.isCanonical || ctx.arg.stripAll)
       continue;
     const ObjFile &f = fileOfIfunc(ctx, i);
     const ElfSym &def = i.id ? elfSym(ctx, i.id) : f.syms[i.local.sym];
     string_view s = nameOfIfunc(ctx, i);
     ctx.out.prepare((u8 *)sym - ctx.out.buf, sizeof(ElfSym));
     ctx.out.prepare((u8 *)names + name - ctx.out.buf, s.size() + 1);
-    *sym++ = {name, STT_GNU_IFUNC, 0, u16(shndxOf(ctx, f, f.secs[f.secOf(def)])), i.resolver, def.size};
+    *sym++ = {name, STT_GNU_IFUNC, 0, u16(shndxOf(ctx, f.secs[f.secOf(def)])), i.resolver, def.size};
     memcpy(names + name, s.data(), s.size());
     names[name + s.size()] = 0;
     name += s.size() + 1;
@@ -607,9 +618,11 @@ static void writeSmall(Ctx &ctx) {
       ctx.out.fillGap(o.off, end);
     }
   }
-  fillGap(end, ctx.shdrOff + sizeof(Shdr));
-  ctx.out.fillGap(synOut(ctx, SynSymtab)->off, synOut(ctx, SynSymtab)->off + sizeof(ElfSym));
-  ctx.out.fillGap(synOut(ctx, SynStrtab)->off, synOut(ctx, SynStrtab)->off + 1);
+  fillGap(end, ctx.arg.sectionHeader ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
+  if (!ctx.arg.stripAll) {
+    ctx.out.fillGap(synOut(ctx, SynSymtab)->off, synOut(ctx, SynSymtab)->off + sizeof(ElfSym));
+    ctx.out.fillGap(synOut(ctx, SynStrtab)->off, synOut(ctx, SynStrtab)->off + 1);
+  }
   if (OutSec *o = synOut(ctx, SynEhFrame))
     ctx.out.fillGap(o->off + o->size - 4, o->off + o->size);
   writeHeaders(ctx);
@@ -709,6 +722,8 @@ static Vec<Task> makeTasks(Ctx &ctx) {
   }
   for (u32 i = 0; i < ctx.mergedSecs.n; ++i) {
     const Merged &m = *ctx.mergedSecs[i];
+    if (ctx.outs[ctx.outOfClass[m.leader->osec]].type == SHT_NOBITS) // -z nosectionheader
+      continue;
     for (u32 s = 0; s < 32; ++s)
       if (m.shards[s].size)
         v.push({fileOffset(ctx, m) + m.shards[s].off, Task::ShardOf, i, s, 0});
@@ -736,12 +751,14 @@ static Vec<Task> makeTasks(Ctx &ctx) {
     for (; k < v.n; ++k)
       v[k].off += eh->off;
   }
-  u32 k = v.n;
-  perFile(Task::Locals, small / sizeof(ElfSym), [](ObjFile &f) { return f.numLocals; });
-  for (; k < v.n; ++k)
-    v[k].off = synOut(ctx, SynSymtab)->off + v[k].off * sizeof(ElfSym);
-  for (u32 c = 0; c < ctx.symChunks.n; ++c)
-    v.push({synOut(ctx, SynSymtab)->off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
+  if (OutSec *symtab = synOut(ctx, SynSymtab)) {
+    u32 k = v.n;
+    perFile(Task::Locals, small / sizeof(ElfSym), [](ObjFile &f) { return f.numLocals; });
+    for (; k < v.n; ++k)
+      v[k].off = symtab->off + v[k].off * sizeof(ElfSym);
+    for (u32 c = 0; c < ctx.symChunks.n; ++c)
+      v.push({symtab->off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
+  }
   for (u32 i = 0; i < ctx.relativeWords.size() && ctx.numRelative;) {
     u32 n = 0, first = i;
     while (i < ctx.relativeWords.size() && n < small / sizeof(Rela))
@@ -828,7 +845,7 @@ void writeOutput(Ctx &ctx) {
     }
   });
   checkErrors(ctx);
-  if (!ctx.hasFileSym || ctx.numResolvers)
+  if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers))
     groupLocals(ctx);
   phase(ctx, "write");
 
