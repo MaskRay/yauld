@@ -1052,6 +1052,19 @@ nl: .quad nl
         [*(f"{o} {i}.o" for i in range(1, 17) for o in ("", "-pie")), *(f"--noinhibit-exec {i}.o" for i in (1, 2, 3, 6, 7, 8, 9, 10, 11, 15, 16)),
          "2.o 2.o", "2.o 13.o"]),
     # SHF_LINK_ORDER, .ctors, and what __start_ symbols keep
+    # A copy and a common symbol of more than 4 GiB. Another one follows each.
+    "large-bss": ([START + ".comm c1,0x123456789,8\n.comm c2,8,8\n.data\n.quad big, small, c1, c2\n",
+                   ".bss\n.globl big, small\n.type big,@object\n.type small,@object\nbig: .zero 0x133333333\n.size big,.-big\n"
+                   "small: .zero 7\n.size small,.-small\n"], ["1.o lib2.so -z notext -no-pie -Map=-"]),
+    # Input sections with the names of the linker's
+    "synthetic-names": ([START + "call f@PLT\nmovq g@GOTPCREL(%rip), %rax\n.data\n.quad _start, f\n" + "".join(
+        f'.section {name},"{flags}",@{type}\n.byte 0\n.p2align {p2}\n.byte 0\n' for name, flags, type, p2 in (
+            (".interp", "a", "progbits", 0), (".got", "aw", "progbits", 4), (".got.plt", "aw", "nobits", 1),
+            (".plt", "ax", "progbits", 5), (".eh_frame_hdr", "a", "progbits", 3), (".relro_padding", "aw", "nobits", 2),
+            (".note.package", "a", "note", 1), (".iplt", "ax", "progbits", 0), (".bss.rel.ro", "aw", "progbits", 0))),
+        functions("f") + ".globl g\ng:\n"],
+        ["1.o -pie --unresolved-symbols=ignore-all", "1.o lib2.so -Map=-", "1.o lib2.so --package-metadata={} -Map=-",
+         "1.o lib2.so -shared -z now --pack-dyn-relocs=relr", "1.o lib2.so -z nosectionheader"]),
     # A section without contents between others in .data and .text
     "nobits-in-progbits": ([START + "".join(
         f'.section .{name},"{flags}",@{type}\n.fill 99, 1, {value}\n'

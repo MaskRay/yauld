@@ -237,7 +237,7 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
       if (off >= end)
         return;
       started = true;
-      if (!(s.flags & SPieces)) {
+      if (!(s.flags & SPieces) && &f != ctx.synFile) {
         ctx.out.prepare(o.off + off, s.size);
         writeSection(ctx, f, s, base + off, o.addr + off);
       }
@@ -338,14 +338,14 @@ static void writeEhFrameHdr(Ctx &ctx) {
       std::unique(from, from + ctx.numFdes, [](const FdeEntry &a, const FdeEntry &b) { return a.pc == b.pc; });
   if (end != from && end[-1].pc == INT32_MAX)
     --end;
-  OutSec &o = *synOut(ctx, SynEhFrameHdr);
-  u8 *p = ctx.out.buf + o.off;
-  ctx.out.prepare(o.off, o.size);
+  const u64 off = ctx.syn[SynEhFrameHdr].off, size = synSec(ctx, SynEhFrameHdr).size;
+  u8 *p = ctx.out.buf + off;
+  ctx.out.prepare(off, size);
   write<u32>(p, 0x3b031b01); // version 1; pcrel sdata4, udata4, datarel sdata4
-  write<u32>(p + 4, u32(synAddr(ctx, SynEhFrame) - o.addr - 4));
+  write<u32>(p + 4, u32(synAddr(ctx, SynEhFrame) - synAddr(ctx, SynEhFrameHdr) - 4));
   write<u32>(p + 8, u32(end - from));
   memcpy(p + 12, from, (end - from) * sizeof(FdeEntry));
-  ctx.out.fillGap(o.off + 12 + (end - from) * sizeof(FdeEntry), o.off + o.size);
+  ctx.out.fillGap(off + 12 + (end - from) * sizeof(FdeEntry), off + size);
 }
 
 // Symbol tables
@@ -359,7 +359,7 @@ static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
 // The address of the ifunc is its PLT entry. The dynamic linker must not call that as a resolver.
 static void setCanonical(Ctx &ctx, ElfSym &s) {
   s.info = (s.info & 0xf0) | STT_FUNC;
-  s.shndx = ctx.outOfSyn[SynIplt] + 1;
+  s.shndx = ctx.syn[SynIplt].out + 1;
   s.size = 0;
 }
 
@@ -421,9 +421,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
     // The dynamic linker takes an undefined function with a value for the address of the function.
     s.value = addressOf(ctx.symVA[id]);
     if (!ctx.slots[id].plt) { // a copy
-      int relro = ctx.outOfClass[OBssRelRo];
-      bool inRelro = relro >= 0 && s.value - ctx.outs[relro].addr < ctx.outs[relro].size;
-      s.shndx = (inRelro ? relro : ctx.outOfClass[OBss]) + 1;
+      s.shndx = ctx.shndxOfClass[ctx.symSec[id]->osec];
       s.size = def.size;
     }
   } else if (defined) {
@@ -442,7 +440,7 @@ static void writeGlobals(Ctx &ctx, u32 c) {
   char *names = (char *)synAt(ctx, SynStrtab);
   SymChunk s = ctx.symChunks[c], e = c + 1 < ctx.symChunks.n
                                          ? ctx.symChunks[c + 1]
-                                         : SymChunk{ctx.numLocalSyms, ctx.numSymtab, synOut(ctx, SynStrtab)->size};
+                                         : SymChunk{ctx.numLocalSyms, ctx.numSymtab, synSec(ctx, SynStrtab).size};
   ctx.out.prepare((u8 *)(tab + s.localized) - ctx.out.buf, (e.localized - s.localized) * sizeof(ElfSym));
   ctx.out.prepare((u8 *)(tab + s.global) - ctx.out.buf, (e.global - s.global) * sizeof(ElfSym));
   ctx.out.prepare((u8 *)names + s.name - ctx.out.buf, e.name - s.name);
@@ -482,7 +480,7 @@ static void writeHeaders(Ctx &ctx) {
   if (ctx.arg.sectionHeader) {
     h.shoff = ctx.shdrOff;
     h.shnum = ctx.outs.size() + 1;
-    h.shstrndx = ctx.outOfSyn[SynShstrtab] + 1;
+    h.shstrndx = ctx.syn[SynShstrtab].out + 1;
   }
   write<Ehdr>(ctx.out.buf, h);
   Phdr *p = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
@@ -551,7 +549,7 @@ static void writeRelative(Ctx &ctx, const RelativeWords &w) {
   Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + w.firstRela;
   ctx.out.prepare((u8 *)out - ctx.out.buf, w.rela.n * sizeof(Rela));
   u32 type = ctx.arch->relativeRel;
-  if (!w.sec) {
+  if (w.sec == &synSec(ctx, SynGot)) {
     for (u32 i : w.rela)
       *out++ = {gotEntryVA(ctx, i + 1), type, 0, i64(gotValue(ctx, ctx.gotEntries[i]))};
     return;
@@ -630,19 +628,23 @@ static void writeSmall(Ctx &ctx) {
       continue;
     fillGap(end, o.off);
     end = o.off + o.size;
-    if (o.syn != SynNone && o.syn != SynEhFrame && o.syn != SynEhFrameHdr && o.syn != SynSymtab && o.syn != SynStrtab &&
-        o.syn != SynRelaDyn) {
-      ctx.out.prepare(o.off, o.size);
-      ctx.out.fillGap(o.off, end);
-    }
   }
   fillGap(end, ctx.arg.sectionHeader ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
-  if (!ctx.arg.stripAll) {
-    ctx.out.fillGap(synOut(ctx, SynSymtab)->off, synOut(ctx, SynSymtab)->off + sizeof(ElfSym));
-    ctx.out.fillGap(synOut(ctx, SynStrtab)->off, synOut(ctx, SynStrtab)->off + 1);
+  for (int i = 0; i < numSynthetics; ++i) {
+    if (ctx.syn[i].out < 0 || ctx.outs[ctx.syn[i].out].type == SHT_NOBITS)
+      continue;
+    const u64 off = ctx.syn[i].off, size = synSec(ctx, Synthetic(i)).size;
+    if (i == SynSymtab)
+      ctx.out.fillGap(off, off + sizeof(ElfSym));
+    else if (i == SynStrtab)
+      ctx.out.fillGap(off, off + 1);
+    else if (i == SynEhFrame)
+      ctx.out.fillGap(off + size - 4, off + size);
+    else if (i != SynEhFrameHdr && i != SynRelaDyn) {
+      ctx.out.prepare(off, size);
+      ctx.out.fillGap(off, off + size);
+    }
   }
-  if (OutSec *o = synOut(ctx, SynEhFrame))
-    ctx.out.fillGap(o->off + o->size - 4, o->off + o->size);
   writeHeaders(ctx);
   auto at = [&](Synthetic s) { return synAt(ctx, s); };
   auto copy = [&](Synthetic s, const void *p, size_t n) {
@@ -674,7 +676,7 @@ static void writeSmall(Ctx &ctx) {
   copy(SynDynamic, ctx.dynamicEntries.p, 16 * ctx.dynamicEntries.n);
   if (ctx.hasFileSym) {
     u32 i = ctx.symChunks[0].localized - 1;
-    ctx.out.prepare(synOut(ctx, SynSymtab)->off + i * sizeof(ElfSym), sizeof(ElfSym));
+    ctx.out.prepare(ctx.syn[SynSymtab].off + i * sizeof(ElfSym), sizeof(ElfSym));
     ((ElfSym *)at(SynSymtab))[i] = {0, STT_FILE, 0, SHN_ABS, 0, 0};
   }
 
@@ -741,7 +743,8 @@ struct Task {
 static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
     const OutSec &o = ctx.outs[i];
-    if (o.cls < 0 || o.type == SHT_NOBITS || (only && only != &o))
+    const Vec<RunRef> &runs = ctx.classRuns[o.cls];
+    if (o.type == SHT_NOBITS || (only && only != &o) || (runs.n == 1 && runs[0].file == ctx.synFile))
       continue;
     u64 off = o.off;
     for (u32 k = 0; k < o.compressed.size(); off += o.compressed[k++].size())
@@ -781,7 +784,7 @@ static Vec<Task> makeTasks(Ctx &ctx) {
       }
     }
   };
-  if (OutSec *eh = synOut(ctx, SynEhFrame)) {
+  if (ctx.syn[SynEhFrame].out >= 0) {
     u32 k = v.n;
     perFile(Task::Eh, 4 * small, [](ObjFile &f) {
       u64 n = 0;
@@ -790,22 +793,23 @@ static Vec<Task> makeTasks(Ctx &ctx) {
       return n;
     });
     for (; k < v.n; ++k)
-      v[k].off += eh->off;
+      v[k].off += ctx.syn[SynEhFrame].off;
   }
-  if (OutSec *symtab = synOut(ctx, SynSymtab)) {
+  if (ctx.syn[SynSymtab].out >= 0) {
+    const u64 off = ctx.syn[SynSymtab].off;
     u32 k = v.n;
     perFile(Task::Locals, small / sizeof(ElfSym), [](ObjFile &f) { return f.numLocals; });
     for (; k < v.n; ++k)
-      v[k].off = symtab->off + v[k].off * sizeof(ElfSym);
+      v[k].off = off + v[k].off * sizeof(ElfSym);
     for (u32 c = 0; c < ctx.symChunks.n; ++c)
-      v.push({symtab->off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
+      v.push({off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
   }
   for (u32 i = 0; i < ctx.relativeWords.size() && ctx.numRelative;) {
     u32 n = 0, first = i;
     while (i < ctx.relativeWords.size() && n < small / sizeof(Rela))
       n += ctx.relativeWords[i++].rela.n;
     if (n)
-      v.push({synOut(ctx, SynRelaDyn)->off, Task::Relative, 0, first, i});
+      v.push({ctx.syn[SynRelaDyn].off, Task::Relative, 0, first, i});
   }
   std::sort(v.begin(), v.end(), [](const Task &a, const Task &b) { return a.off < b.off; });
   return v;
@@ -865,7 +869,8 @@ void yauld::compressSections(Ctx &ctx) {
     }
     if (ctx.e.count)
       continue;
-    if (o.cls < 0)
+    if (std::any_of(ctx.classRuns[o.cls].begin(), ctx.classRuns[o.cls].end(),
+                    [&](const RunRef &r) { return r.file == ctx.synFile; }))
       unsupported(ctx, "--compress-sections for " + str(o.name));
     // Write it to a buffer that takes the place of the output file.
     o.align = 1;

@@ -2,10 +2,11 @@
 #include "MarkLive.h"
 
 namespace yauld {
-inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? nullptr : &ctx.outs[ctx.outOfSyn[s]]; }
-inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? 0 : ctx.outs[ctx.outOfSyn[s]].addr; }
+inline Sec &synSec(Ctx &ctx, Synthetic s) { return ctx.synFile->secs[firstSec + s]; }
+inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.syn[s].out < 0 ? nullptr : &ctx.outs[ctx.syn[s].out]; }
+inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.syn[s].va; }
 constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
-inline u8 *synAt(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? nullptr : ctx.out.buf + synOut(ctx, s)->off; }
+inline u8 *synAt(Ctx &ctx, Synthetic s) { return ctx.syn[s].out < 0 ? nullptr : ctx.out.buf + ctx.syn[s].off; }
 // As in lld, what -z nosectionheader leaves out has no section index.
 inline u32 shndxOf(Ctx &ctx, int out) {
   return !ctx.arg.sectionHeader && out >= 0 && !(ctx.outs[out].flags & SHF_ALLOC) ? u32(SHN_XINDEX) : out + 1;
@@ -45,6 +46,8 @@ inline bool hasPlace(Ctx &ctx, const ObjFile &f, u32 i) {
   return !(s.flags & SPieces) || mergedOf(ctx, f, s).leader == &s;
 }
 inline u64 placedSize(Ctx &ctx, const ObjFile &f, const Sec &s) {
+  if (unlikely(s.size == UINT32_MAX))
+    return ctx.largeSizes.find(&s)->second;
   return s.flags & SPieces ? mergedOf(ctx, f, s).size : s.size;
 }
 inline u64 offsetOf(Ctx &ctx, const Sec &s) { return ctx.objs[s.file]->secOff[ctx.objs[s.file]->indexOf(&s)]; }

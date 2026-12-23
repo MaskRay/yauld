@@ -290,13 +290,13 @@ static void moveBinaryFiles(Ctx &ctx) {
     ctx.liveObjs[i]->pos = i;
 }
 
-// An object of the linker with n sections, which have no section headers
-static ObjFile *addInternalObj(Ctx &ctx, u32 n) {
+ObjFile *yauld::addInternalObj(Ctx &ctx, u32 n) {
   ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
   f->path = "<internal>";
   f->id = ctx.objs.size();
   f->numSecs = firstSec + n;
   f->secs = alloc<Sec>(f->numSecs);
+  f->names = alloc<string_view>(f->numSecs);
   f->state = alloc<atomic<u8>>(f->numSecs);
   f->secOff = alloc<u64>(f->numSecs);
   ctx.objs.push_back(f);
@@ -314,6 +314,7 @@ static void addVersionString(Ctx &ctx) {
   sec.size = s.size() + 1;
   sec.file = f->id;
   sec.osec = OComment;
+  f->names[firstSec] = ".comment";
   sec.entsize = 1;
   sec.flags = SMerge | SStrings | SPieces;
   sec.type = SHT_PROGBITS;
@@ -336,14 +337,13 @@ void yauld::addCommonSections(Ctx &ctx) {
   for (u32 i = 0; i < ctx.commonSyms.n; ++i) {
     u32 id = ctx.commonSyms[i];
     const Common &c = ctx.commons[id];
-    if (c.size > UINT32_MAX)
-      unsupported(ctx, "a common symbol of 4 GiB or more");
     if (c.align & (c.align - 1))
       errorOrWarn(ctx, fileOf(ctx, id) + ":(COMMON): sh_addralign is not a power of 2");
     Sec &s = f->secs[firstSec + i];
-    s.size = c.size;
+    setSize(ctx, s, c.size);
     s.file = f->id;
     s.osec = OBss;
+    f->names[firstSec + i] = "COMMON";
     s.flags = SAlloc | SWrite | SNobits;
     s.type = SHT_NOBITS;
     s.p2align = c.align & (c.align - 1) ? 0 : __builtin_ctzll(c.align | 1ull << 32);

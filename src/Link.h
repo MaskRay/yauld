@@ -38,11 +38,10 @@ struct Sec {
 };
 static_assert(sizeof(Sec) == 32);
 
-constexpr u64 shfLarge = 0x10000000; // SHF_X86_64_LARGE, unused on the other targets
-// SHT_GNU_SFRAME does not fit in a byte.
-constexpr u32 shtSframe = 0x6ffffff4;
-constexpr u8 sframeType = 0xf0;
-inline u32 secType(u8 t) { return t == sframeType ? shtSframe : t; }
+constexpr u64 shfLarge = 0x10000000;  // SHF_X86_64_LARGE, unused on the other targets
+constexpr u32 shtSframe = 0x6ffffff4; // SHT_GNU_SFRAME
+// Sec::type is the lowest byte of a type. For GNU types that is 0xf0 or more.
+inline u32 secType(u8 t) { return t >= 0xf0 ? 0x6fffff00 | t : t; }
 // Input sections of these types can be mixed in an output section, which then has type SHT_PROGBITS.
 inline bool mergesToProgbits(u32 t) {
   return t == SHT_NOBITS || t == SHT_PROGBITS || t == SHT_INIT_ARRAY || t == SHT_PREINIT_ARRAY || t == SHT_FINI_ARRAY ||
@@ -53,7 +52,7 @@ inline bool mergesToProgbits(u32 t) {
 enum : u8 { Live = 1, Discarded = 2 };
 
 // Indices into ObjFile::secs that name no section: symbols in them are absolute or undefined.
-enum : u32 { noSec = 0, discardedSec = 1, firstSec = 2 };
+constexpr u32 noSec = 0, discardedSec = 1, firstSec = 2;
 
 struct Group {
   u32 sig; // symbol id; 0 if it is not a COMDAT group
@@ -116,7 +115,8 @@ struct ObjFile {
   u32 features;           // Arch::featureAnd
   u32 pos;                // in liveObjs
 
-  const Shdr *shdrs;
+  const Shdr *shdrs;  // null for the files of the linker, which have
+  string_view *names; // the names of secs instead
   const char *shstrtab;
   u32 numShdrs, numSecs;
   const u32 *shndxTable; // of the SHT_SYMTAB_SHNDX section: section header indices of the symbols with SHN_XINDEX
@@ -322,8 +322,12 @@ enum Synthetic {
   SynSymtab,
   SynShstrtab,
   SynStrtab,
-  numSynthetics,
-  SynNone = -1
+  numSynthetics
+};
+// Where a section of the linker is in the output. Its size is that of synSec().
+struct SynPlace {
+  int out = -1; // index into outs; -1: is not needed
+  u64 va = 0, off = 0;
 };
 
 struct Compression {
@@ -336,8 +340,7 @@ struct Redirect {
 };
 struct OutSec {
   string_view name;
-  int cls = -1; // class of its input sections, or
-  int syn = SynNone;
+  int cls = -1; // of its input sections
   u32 type = 0, align = 1, rank = 0, link = 0, info = 0, shName = 0;
   u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
   int load = -1;                       // index into phdrs
@@ -399,9 +402,8 @@ struct Ifunc {
 };
 // A symbol of a shared library that the output defines, in .bss or .bss.rel.ro.
 struct CopiedSym {
-  u32 id, cls;
-  u64 off;
-  u32 align;
+  u32 id;
+  u32 sec;    // index in Ctx::copyFile
   bool alias; // of the previous one, which has the relocation
 };
 struct DynSym {
@@ -435,14 +437,14 @@ struct LinkerSym {
 
 // The words of one section that the dynamic loader adds the load base to.
 struct RelativeWords {
-  const Sec *sec; // null: .got
+  const Sec *sec; // may be .got
   Vec<u64> relr;  // offsets in the section, for .relr.dyn
   Vec<u32> rela;  // indices of relocations or GOT entries, for .rela.dyn
   u32 firstRela;  // index in .rela.dyn
 };
 // Those of one output section, as consecutive elements of Ctx::relativeWords.
 struct RelativePart {
-  int cls, out; // cls -1: .got
+  int cls, out;
   u32 first, last;
   u64 addr;
 };
@@ -644,7 +646,10 @@ struct Ctx {
   std::vector<Vec<RunRef>> classRuns;
   std::vector<int> outOfClass;   // class -> index into outs
   std::vector<u32> shndxOfClass; // class -> section index of symbols
-  int outOfSyn[numSynthetics];
+  ObjFile *synFile = nullptr;    // has the synthetic sections
+  ObjFile *copyFile = nullptr;   // has the sections for copy relocations
+  SynPlace syn[numSynthetics];
+  std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
   u64 tlsBase = 0, threadPointer = 0, headerSize = 0, shdrOff = 0, fileSize = 0, imageBase = 0, entryVA = 0;
@@ -761,6 +766,13 @@ inline u32 typeOf(Ctx &ctx, u32 id) {
 
 u32 numClasses(Ctx &ctx);
 string_view className(Ctx &ctx, u32 c);
+u32 internClass(Ctx &ctx, string_view name);
+inline void setSize(Ctx &ctx, Sec &s, u64 size) { // of a section in a file of the linker
+  s.size = std::min<u64>(size, UINT32_MAX);
+  if (unlikely(s.size == UINT32_MAX))
+    ctx.largeSizes[&s] = size;
+}
+ObjFile *addInternalObj(Ctx &ctx, u32 n); // a file of the linker with n sections
 
 // Phases
 u32 intern(Ctx &ctx, string_view name);

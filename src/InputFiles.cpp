@@ -34,7 +34,7 @@ static bool isSectionPrefix(string_view prefix, string_view name) {
   return name.starts_with(prefix) && (name.size() == prefix.size() || name[prefix.size()] == '.');
 }
 
-static u32 internClass(Ctx &ctx, string_view name) {
+u32 yauld::internClass(Ctx &ctx, string_view name) {
   auto [cached, isNew] = (*ctx.classCache).try_emplace(name);
   if (isNew) {
     ctx.classMutex.lock();
@@ -287,7 +287,9 @@ static void mapThin(Ctx &ctx, ObjFile &f) {
 // Digest
 
 u32 ObjFile::headerOf(const Sec *s) const { return std::find(secIdx, secIdx + numShdrs, indexOf(s)) - secIdx; }
-string ObjFile::secName(const Sec *s) const { return shstrtab + shdrs[headerOf(s)].name; }
+string ObjFile::secName(const Sec *s) const {
+  return shdrs ? shstrtab + shdrs[headerOf(s)].name : str(names[indexOf(s)]);
+}
 
 static bool inFile(u64 off, u64 size, u64 fileSize) { return off <= fileSize && size <= fileSize - off; }
 
@@ -333,7 +335,7 @@ static const char *readCompressionHeader(ObjFile &f, Sec &s, const char *name) {
   if (h.ch_type != ELFCOMPRESS_ZLIB && h.ch_type != ELFCOMPRESS_ZSTD)
     return save(string(":(") + name + "): unsupported compression type (" + std::to_string(h.ch_type) + ")").data();
   u32 align = h.ch_addralign;
-  if (h.ch_size > UINT32_MAX || (align & (align - 1)))
+  if (h.ch_size >= UINT32_MAX || (align & (align - 1)))
     fail(f, "the size or alignment of a compressed section");
   s.size = h.ch_size;
   s.p2align = align ? __builtin_ctz(align) : 0;
@@ -451,12 +453,10 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     s.osec = classify(ctx, name);
     s.entsize = sh.entsize;
     s.p2align = sh.addralign ? __builtin_ctzll(sh.addralign) : 0;
-    s.type = type;
-    if (type == shtSframe)
-      s.type = sframeType;
-    else if (!mergesToProgbits(type))
+    s.type = u8(type);
+    if (type != shtSframe && !mergesToProgbits(type))
       fail(f, "section type " + hex(type) + " of " + name);
-    if (sh.size > UINT32_MAX || sh.entsize > UINT16_MAX || (sh.addralign & (sh.addralign - 1)) ||
+    if (sh.size >= UINT32_MAX || sh.entsize > UINT16_MAX || (sh.addralign & (sh.addralign - 1)) ||
         sh.addralign > UINT32_MAX)
       fail(f, "the size or alignment of a section");
     u16 flags = (shf & SHF_ALLOC ? SAlloc : 0) | (shf & SHF_WRITE ? SWrite : 0) | (shf & SHF_EXECINSTR ? SExec : 0) |
