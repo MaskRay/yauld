@@ -1,4 +1,4 @@
-#include "Base.h"
+#include "Link.h"
 #include <algorithm>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -6,7 +6,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
-#include <vector>
 
 // Arena
 
@@ -20,18 +19,23 @@ static char *arenaBase;
 static atomic<size_t> arenaUsed;
 thread_local ArenaChunk arenaChunk;
 
+[[noreturn]] static void outOfMemory() {
+  fputs("bold: error: out of memory\n", stderr);
+  _exit(1);
+}
+
 void arenaInit() {
   arenaBase =
       (char *)mmap(nullptr, arenaSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (arenaBase == MAP_FAILED)
-    fatal("cannot reserve memory");
+    outOfMemory();
   arenaUsed = -(uintptr_t)arenaBase % chunkSize;
 }
 
 static char *carve(size_t size) {
   size_t off = arenaUsed.fetch_add(size, relaxed);
   if (off + size > arenaSize)
-    fatal("out of memory");
+    outOfMemory();
 #ifdef BOLD_ASAN
   __asan_poison_memory_region(arenaBase + off, size);
 #endif
@@ -53,118 +57,109 @@ void *arenaSlow(size_t size) {
 
 // Pool
 
-int numThreads = 1;
 thread_local int threadId;
-static void (*jobFn)(void *);
-static void *jobArg;
-// Epoch in the high half; whether threads may join the job (bit 31) and how many have in the low half.
-static atomic<u64> jobState;
-static atomic<u32> numSleeping;
-static constexpr u64 joinable = 1u << 31;
 
-static u32 *epochWord() { return (u32 *)&jobState + 1; }
+struct WorkerArg {
+  ThreadPool *pool;
+  int id;
+};
 
-static void *worker(void *id) {
-  threadId = int((intptr_t)id);
+void *ThreadPool::work(void *p) {
+  ThreadPool &pool = *((WorkerArg *)p)->pool;
+  threadId = ((WorkerArg *)p)->id;
   u32 seen = 0;
   for (;;) {
-    u64 s = jobState.load(acquire);
-    for (int spin = 0; u32(s >> 32) == seen; s = jobState.load(acquire)) {
+    u64 s = pool.state.load(acquire);
+    for (int spin = 0; u32(s >> 32) == seen; s = pool.state.load(acquire)) {
       if (++spin < 4000) {
         _mm_pause();
         continue;
       }
-      numSleeping.fetch_add(1);
-      syscall(SYS_futex, epochWord(), FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
-      numSleeping.fetch_sub(1);
+      pool.numSleeping.fetch_add(1);
+      syscall(SYS_futex, pool.epochWord(), FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+      pool.numSleeping.fetch_sub(1);
       spin = 0;
     }
     seen = u32(s >> 32);
     while (s & joinable && u32(s >> 32) == seen)
-      if (jobState.compare_exchange_weak(s, s + 1, acquire, acquire)) {
-        jobFn(jobArg);
-        jobState.fetch_sub(1, release);
+      if (pool.state.compare_exchange_weak(s, s + 1, acquire, acquire)) {
+        pool.fn(pool.fnArg);
+        pool.state.fetch_sub(1, release);
         break;
       }
   }
 }
 
-void poolStart(int threads) {
+void ThreadPool::start(Ctx &ctx, int threads) {
   numThreads = threads;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   for (int i = 1; i < threads; ++i) {
     pthread_t t;
-    if (pthread_create(&t, &attr, worker, (void *)(intptr_t)i))
-      fatal("cannot create a thread");
+    if (pthread_create(&t, &attr, work, new (alloc<WorkerArg>()) WorkerArg{this, i}))
+      fatal(ctx, "cannot create a thread");
   }
 }
 
-void poolRun(void (*f)(void *), void *arg) {
+void ThreadPool::run(void (*f)(void *), void *arg) {
   if (numThreads == 1)
     return f(arg);
-  jobFn = f;
-  jobArg = arg;
-  u64 epoch = (jobState.load(relaxed) >> 32) + 1;
-  jobState.store(epoch << 32 | joinable);
+  fn = f;
+  fnArg = arg;
+  u64 epoch = (state.load(relaxed) >> 32) + 1;
+  state.store(epoch << 32 | joinable);
   if (numSleeping.load())
     syscall(SYS_futex, epochWord(), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
   f(arg);
-  jobState.fetch_and(~joinable, relaxed);
-  spinUntil([] { return !u32(jobState.load(acquire)); });
+  state.fetch_and(~joinable, relaxed);
+  spinUntil([&] { return !u32(state.load(acquire)); });
 }
 
 // Diagnostics
 
-bool colorDiagnostics;
-void (*cleanupOnError)();
-static Mutex diagMutex;
-static std::vector<std::pair<u64, string>> diags;
-static atomic<bool> dying;
-
-static void print(const char *color, const char *kind, const string &msg) {
-  string s = string("bold: ") + (colorDiagnostics ? color : "") + kind + ": " + (colorDiagnostics ? "\033[0m" : "") +
-             msg + "\n";
+static void print(Ctx &ctx, const char *color, const char *kind, const string &msg) {
+  string s = string("bold: ") + (ctx.e.color ? color : "") + kind + ": " + (ctx.e.color ? "\033[0m" : "") + msg + "\n";
   fwrite(s.data(), 1, s.size(), stderr);
 }
 
-[[noreturn]] static void quit() {
-  if (cleanupOnError)
-    cleanupOnError();
+[[noreturn]] static void quit(Ctx &ctx) {
+  if (!ctx.e.tempFile.empty())
+    unlink(ctx.e.tempFile.c_str());
   fflush(stdout);
   _exit(1);
 }
 
-void fatal(const string &msg) {
-  if (dying.exchange(true))
+void fatal(Ctx &ctx, const string &msg) {
+  if (ctx.e.dying.exchange(true))
     for (;;)
       pause();
-  print("\033[0;31m", "error", msg);
-  quit();
+  print(ctx, "\033[0;31m", "error", msg);
+  quit(ctx);
 }
-void unsupported(const string &what) { fatal(what + " is not supported yet"); }
-void warn(const string &msg) { print("\033[0;35m", "warning", msg); }
+void unsupported(Ctx &ctx, const string &what) { fatal(ctx, what + " is not supported yet"); }
+void warn(Ctx &ctx, const string &msg) { print(ctx, "\033[0;35m", "warning", msg); }
 
-void diag(u64 key, const string &msg) {
-  diagMutex.lock();
-  diags.emplace_back(key, msg);
-  diagMutex.unlock();
+void diag(Ctx &ctx, u64 key, const string &msg) {
+  ctx.e.mutex.lock();
+  ctx.e.diags.emplace_back(key, msg);
+  ctx.e.mutex.unlock();
 }
 
-void checkErrors() {
+void checkErrors(Ctx &ctx) {
+  auto &diags = ctx.e.diags;
   if (diags.empty())
     return;
   std::sort(diags.begin(), diags.end());
   size_t n = 0;
   for (auto &[key, msg] : diags) {
-    print("\033[0;31m", "error", msg);
+    print(ctx, "\033[0;31m", "error", msg);
     if (++n == 20 && diags.size() > 20) {
-      print("\033[0;31m", "error", "too many errors emitted, stopping now");
+      print(ctx, "\033[0;31m", "error", "too many errors emitted, stopping now");
       break;
     }
   }
-  quit();
+  quit(ctx);
 }
 
 string hex(u64 v) {

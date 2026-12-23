@@ -12,46 +12,30 @@
 #include <unordered_map>
 #include <xxhash.h>
 
-Options opt;
-std::vector<ObjFile *> objs(1);
-std::vector<DsoFile *> dsos;
-std::vector<InputItem> items;
-std::vector<string> dependencies;
-SymKey *symKeys;
-u32 *symState;
-SymDef *symDef;
-atomic<u16> *symFlags;
-Sec **symSec;
-u64 *symVA;
-u32 symBound;
-static u64 inputBytes;
-
 // Output section classes
 
 static const char *const knownClasses[] = {".text",       ".rodata",     ".data.rel.ro",   ".data",
                                            ".bss",        ".bss.rel.ro", ".tbss",          ".tdata",
                                            ".init_array", ".fini_array", ".preinit_array", ".gcc_except_table",
                                            ".eh_frame",   ".comment",    ".init",          ".fini"};
-static std::vector<string> classNames(std::begin(knownClasses), std::end(knownClasses));
-static Mutex classMutex;
 
-u32 numClasses() { return classNames.size(); }
-string_view className(u32 c) { return classNames[c]; }
+u32 numClasses(Ctx &ctx) { return ctx.classNames.size(); }
+string_view className(Ctx &ctx, u32 c) { return ctx.classNames[c]; }
 
 static bool isSectionPrefix(string_view prefix, string_view name) {
   return name.starts_with(prefix) && (name.size() == prefix.size() || name[prefix.size()] == '.');
 }
 
-static u32 internClass(string_view name) {
+static u32 internClass(Ctx &ctx, string_view name) {
   for (string_view p :
        {".ltext", ".ldata", ".lrodata", ".lbss", ".sbss", ".sdata", ".srodata", ".gnu.build.attributes"})
     if (isSectionPrefix(p, name))
       name = p;
-  classMutex.lock();
-  u32 c = std::find(classNames.begin(), classNames.end(), name) - classNames.begin();
-  if (c == classNames.size())
-    classNames.emplace_back(name);
-  classMutex.unlock();
+  ctx.classMutex.lock();
+  u32 c = std::find(ctx.classNames.begin(), ctx.classNames.end(), name) - ctx.classNames.begin();
+  if (c == ctx.classNames.size())
+    ctx.classNames.emplace_back(name);
+  ctx.classMutex.unlock();
   return c;
 }
 
@@ -62,7 +46,7 @@ template <size_t N> static bool isPrefix(const char *s, const char (&p)[N]) {
 }
 template <size_t N> static bool isName(const char *s, const char (&p)[N]) { return !memcmp(s, p, N); }
 
-static u32 classify(const char *s) {
+static u32 classify(Ctx &ctx, const char *s) {
   if (s[0] == '.')
     switch (s[1]) {
     case 't':
@@ -106,62 +90,59 @@ static u32 classify(const char *s) {
         return OComment;
       break;
     }
-  return internClass(s);
+  return internClass(ctx, s);
 }
 
 // Names
 
-static atomic<u32> *buckets;
-static u32 bucketMask;
-static atomic<u32> nextId{1};
-static thread_local u32 idsNext, idsEnd;
 static constexpr u32 idBatch = 256;
 
-static u32 newId() {
-  if (idsNext == idsEnd) {
-    idsNext = nextId.fetch_add(idBatch, relaxed);
-    idsEnd = idsNext + idBatch;
-    if (idsEnd > symBound)
-      fatal("too many symbols");
+static u32 newId(Ctx &ctx) {
+  Ctx::IdRange &ids = *ctx.freeSymIds;
+  if (ids.next == ids.end) {
+    ids.next = ctx.nextSymId.fetch_add(idBatch, relaxed);
+    ids.end = ids.next + idBatch;
+    if (ids.end > ctx.symBound)
+      fatal(ctx, "too many symbols");
   }
-  return idsNext++;
+  return ids.next++;
 }
 
-static u32 lookup(const char *p, u32 len, u32 tag, u32 id, u32 end) {
-  for (; id != end; id = symKeys[id].next.load(relaxed)) {
-    SymKey &k = symKeys[id];
+static u32 lookup(Ctx &ctx, const char *p, u32 len, u32 tag, u32 id, u32 end) {
+  for (; id != end; id = ctx.symKeys[id].next.load(relaxed)) {
+    SymKey &k = ctx.symKeys[id];
     if (k.name >> 48 == tag && k.len == len && !memcmp((char *)(k.name << 16 >> 16), p, len))
       return id;
   }
   return 0;
 }
 
-static u32 intern(const char *p, u32 len, u64 hash) {
-  atomic<u32> &bucket = buckets[hash & bucketMask];
+static u32 intern(Ctx &ctx, const char *p, u32 len, u64 hash) {
+  atomic<u32> &bucket = ctx.symBuckets[hash & ctx.symBucketMask];
   u32 tag = hash >> 48, end = 0, mine = 0;
   u32 head = bucket.load(acquire);
   for (;;) {
-    if (u32 id = lookup(p, len, tag, head, end)) {
+    if (u32 id = lookup(ctx, p, len, tag, head, end)) {
       if (mine)
-        --idsNext;
+        --(*ctx.freeSymIds).next;
       return id;
     }
     if (!mine) {
-      mine = newId();
-      symKeys[mine].name = u64(tag) << 48 | u64(p);
-      symKeys[mine].len = len;
+      mine = newId(ctx);
+      ctx.symKeys[mine].name = u64(tag) << 48 | u64(p);
+      ctx.symKeys[mine].len = len;
     }
-    symKeys[mine].next.store(head, relaxed);
+    ctx.symKeys[mine].next.store(head, relaxed);
     end = head;
     if (bucket.compare_exchange_strong(head, mine, release, acquire))
       return mine;
   }
 }
 
-u32 intern(string_view s) { return intern(s.data(), s.size(), XXH3_64bits(s.data(), s.size())); }
-u32 findSymbol(string_view s) {
+u32 intern(Ctx &ctx, string_view s) { return intern(ctx, s.data(), s.size(), XXH3_64bits(s.data(), s.size())); }
+u32 findSymbol(Ctx &ctx, string_view s) {
   u64 hash = XXH3_64bits(s.data(), s.size());
-  return lookup(s.data(), s.size(), hash >> 48, buckets[hash & bucketMask].load(acquire), 0);
+  return lookup(ctx, s.data(), s.size(), hash >> 48, ctx.symBuckets[hash & ctx.symBucketMask].load(acquire), 0);
 }
 
 struct Name {
@@ -173,20 +154,20 @@ struct Name {
 constexpr u32 nameBatch = 32;
 
 // Interleaves the cache misses of up to nameBatch lookups.
-static void internBatch(Name *b, u32 n) {
+static void internBatch(Ctx &ctx, Name *b, u32 n) {
   for (u32 i = 0; i < n; ++i) {
     b[i].hash = XXH3_64bits(b[i].p, b[i].len);
-    prefetch(&buckets[b[i].hash & bucketMask]);
+    prefetch(&ctx.symBuckets[b[i].hash & ctx.symBucketMask]);
   }
   for (u32 i = 0; i < n; ++i)
-    prefetch(&symKeys[buckets[b[i].hash & bucketMask].load(acquire)]);
+    prefetch(&ctx.symKeys[ctx.symBuckets[b[i].hash & ctx.symBucketMask].load(acquire)]);
   for (u32 i = 0; i < n; ++i) {
-    u32 id = buckets[b[i].hash & bucketMask].load(acquire);
-    if (id && symKeys[id].name >> 48 == b[i].hash >> 48)
-      prefetch((char *)(symKeys[id].name << 16 >> 16));
+    u32 id = ctx.symBuckets[b[i].hash & ctx.symBucketMask].load(acquire);
+    if (id && ctx.symKeys[id].name >> 48 == b[i].hash >> 48)
+      prefetch((char *)(ctx.symKeys[id].name << 16 >> 16));
   }
   for (u32 i = 0; i < n; ++i)
-    *b[i].out = intern(b[i].p, b[i].len, b[i].hash);
+    *b[i].out = intern(ctx, b[i].p, b[i].len, b[i].hash);
 }
 
 // The length of a name, and whether it contains '@'. Reads whole aligned blocks.
@@ -264,7 +245,7 @@ static void fail(ObjFile &f, const string &what) {
 }
 
 // Fills f.secs. Returns what is invalid, or null.
-static const char *digestSections(ObjFile &f) {
+static const char *digestSections(Ctx &ctx, ObjFile &f) {
   u32 n = f.numShdrs, numGroups = 0, numMerges = 0;
   const char *names = f.shstrtab;
   f.secIdx = alloc<u32>(n);
@@ -329,7 +310,7 @@ static const char *digestSections(ObjFile &f) {
     s.off = sh.offset;
     s.size = sh.size;
     s.file = f.id;
-    s.osec = classify(name);
+    s.osec = classify(ctx, name);
     s.entsize = sh.entsize;
     s.p2align = sh.addralign ? __builtin_ctzll(sh.addralign) : 0;
     s.type = type;
@@ -364,7 +345,7 @@ static const char *digestSections(ObjFile &f) {
         flags |= SRoot;
       if (startsWith(name, ".ctors") || startsWith(name, ".dtors"))
         fail(f, ".ctors");
-      if (startsWith(name, "__libc_") && opt.gcSections)
+      if (startsWith(name, "__libc_") && ctx.arg.gcSections)
         fail(f, "a section named __libc_*");
     }
     s.flags = flags;
@@ -435,7 +416,7 @@ static const char *digestSections(ObjFile &f) {
   return nullptr;
 }
 
-static const char *digestSymbols(ObjFile &f) {
+static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
   u32 first = f.firstGlobal, numGlobals = f.numSyms - first;
 
   f.localLen = alloc<u16>(first);
@@ -498,18 +479,18 @@ static const char *digestSymbols(ObjFile &f) {
     if (at)
       fail(f, "a versioned symbol");
     if (k == nameBatch) {
-      internBatch(batch, k);
+      internBatch(ctx, batch, k);
       k = 0;
     }
   }
-  internBatch(batch, k);
+  internBatch(ctx, batch, k);
   for (Group &g : f.groups)
     if (g.sig)
-      g.sig = g.sig >= first ? f.symId[g.sig - first] : intern(string_view(f.strtab + f.syms[g.sig].name));
+      g.sig = g.sig >= first ? f.symId[g.sig - first] : intern(ctx, string_view(f.strtab + f.syms[g.sig].name));
   return nullptr;
 }
 
-static const char *digest(ObjFile &f) {
+static const char *digest(Ctx &ctx, ObjFile &f) {
   const Ehdr &eh = *(const Ehdr *)f.data;
   if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.ident[EI_DATA] != ELFDATA2LSB ||
       eh.machine != EM_X86_64)
@@ -533,12 +514,12 @@ static const char *digest(ObjFile &f) {
   for (u32 i = 0; i < f.numShdrs; ++i)
     if (f.shdrs[i].name >= namesSize)
       return "invalid section name";
-  if (const char *problem = digestSections(f))
+  if (const char *problem = digestSections(ctx, f))
     return problem;
-  return f.syms ? digestSymbols(f) : nullptr;
+  return f.syms ? digestSymbols(ctx, f) : nullptr;
 }
 
-static const char *digest(DsoFile &f) {
+static const char *digest(Ctx &ctx, DsoFile &f) {
   const Ehdr &eh = *(const Ehdr *)f.data;
   if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.machine != EM_X86_64 ||
       !inFile(eh.shoff, u64(eh.shnum) * sizeof(Shdr), f.size))
@@ -612,36 +593,35 @@ static const char *digest(DsoFile &f) {
     const char *name = f.strtab + sym.name;
     batch[k++] = {name, scanName(name, at), 0, &f.symId[i - f.firstGlobal]};
     if (k == nameBatch) {
-      internBatch(batch, k);
+      internBatch(ctx, batch, k);
       k = 0;
     }
   }
-  internBatch(batch, k);
+  internBatch(ctx, batch, k);
   return nullptr;
 }
 
 // Digest order: shared libraries first, one of them would otherwise be the last to finish.
-static atomic<u32> nextDigest;
 
-bool digestNext() {
-  for (u32 i; (i = nextDigest.fetch_add(1, relaxed)) < dsos.size() + objs.size() - 1;) {
-    if (i < dsos.size() ? digestNow(*dsos[i]) : digestNow(*objs[i - dsos.size() + 1]))
+bool digestNext(Ctx &ctx) {
+  for (u32 i; (i = ctx.nextDigest.fetch_add(1, relaxed)) < ctx.dsos.size() + ctx.objs.size() - 1;) {
+    if (i < ctx.dsos.size() ? digestNow(ctx, *ctx.dsos[i]) : digestNow(ctx, *ctx.objs[i - ctx.dsos.size() + 1]))
       return true;
   }
   return false;
 }
 
-template <class T> bool digestNow(T &f) {
+template <class T> bool digestNow(Ctx &ctx, T &f) {
   u8 free = 0;
   if (f.digestState.load(relaxed) || !f.digestState.compare_exchange_strong(free, 1, relaxed))
     return false;
-  if (const char *problem = digest(f))
-    fatal(f.name() + ": " + problem);
+  if (const char *problem = digest(ctx, f))
+    fatal(ctx, f.name() + ": " + problem);
   f.digestState.store(2, release);
   return true;
 }
-template bool digestNow(ObjFile &);
-template bool digestNow(DsoFile &);
+template bool digestNow(Ctx &ctx, ObjFile &);
+template bool digestNow(Ctx &ctx, DsoFile &);
 
 // Files
 
@@ -687,7 +667,9 @@ struct Arg {
 };
 
 static bool exists(const string &p) { return !access(p.c_str(), F_OK); }
-static string chrooted(const string &p) { return !opt.chroot.empty() && p[0] == '/' ? opt.chroot + p : p; }
+static string chrooted(Ctx &ctx, const string &p) {
+  return !ctx.arg.chroot.empty() && p[0] == '/' ? ctx.arg.chroot + p : p;
+}
 
 static ObjFile *newObj(const u8 *data, u64 size, string_view path, string_view member) {
   ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
@@ -700,7 +682,7 @@ static ObjFile *newObj(const u8 *data, u64 size, string_view path, string_view m
 
 static bool isArchive(const Mapped &m) { return m.size >= 8 && !memcmp(m.data, "!<arch>\n", 8); }
 
-static void readMembers(Mapped &m) {
+static void readMembers(Ctx &ctx, Mapped &m) {
   string_view path = save(m.path);
   const char *base = (const char *)m.data;
   string_view longNames;
@@ -709,7 +691,7 @@ static void readMembers(Mapped &m) {
     u64 size = strtoull(string(h + 48, 10).c_str(), nullptr, 10);
     pos += 60;
     if (size > m.size - pos)
-      fatal(m.path + ": truncated archive");
+      fatal(ctx, m.path + ": truncated archive");
     string_view name(h, 16), data(base + pos, size);
     pos += size + (size & 1);
     if (name.starts_with("// ")) {
@@ -721,7 +703,7 @@ static void readMembers(Mapped &m) {
     if (name[0] == '/') {
       u64 off = strtoull(string(name.substr(1)).c_str(), nullptr, 10);
       if (off >= longNames.size())
-        fatal(m.path + ": invalid archive member name");
+        fatal(ctx, m.path + ": invalid archive member name");
       name = longNames.substr(off);
       name = name.substr(0, name.find('\n'));
     }
@@ -734,11 +716,11 @@ static void readMembers(Mapped &m) {
   }
 }
 
-static void openArg(Arg &a) {
+static void openArg(Ctx &ctx, Arg &a) {
   string path = a.name;
   if (a.isLibrary) {
     path.clear();
-    for (const string &dir : opt.searchPaths) {
+    for (const string &dir : ctx.arg.searchPaths) {
       string base = dir + (dir.ends_with('/') ? "" : "/");
       if (a.name[0] == ':') {
         if (exists(base + a.name.substr(1)))
@@ -752,25 +734,23 @@ static void openArg(Arg &a) {
         break;
     }
     if (path.empty())
-      fatal("unable to find library -l" + a.name);
+      fatal(ctx, "unable to find library -l" + a.name);
   }
-  a.file.path = chrooted(path);
+  a.file.path = chrooted(ctx, path);
   mapFile(a.file);
   if (!a.file.error && isArchive(a.file))
-    readMembers(a.file);
+    readMembers(ctx, a.file);
 }
 
-static std::unordered_map<string, std::vector<u32>> archives; // lazy members by path
-
-static u32 addObj(ObjFile *f) {
-  f->id = objs.size();
-  objs.push_back(f);
+static u32 addObj(Ctx &ctx, ObjFile *f) {
+  f->id = ctx.objs.size();
+  ctx.objs.push_back(f);
   return f->id;
 }
 
-static void addFile(Arg &a);
+static void addFile(Ctx &ctx, Arg &a);
 
-static void readScript(const Arg &a) {
+static void readScript(Ctx &ctx, const Arg &a) {
   string_view s((const char *)a.file.data, a.file.size);
   bool asNeeded = a.asNeeded;
   auto next = [&]() -> string_view {
@@ -781,7 +761,7 @@ static void readScript(const Arg &a) {
         break;
       i = s.find("*/");
       if (i == string_view::npos)
-        fatal(a.file.path + ": unclosed comment");
+        fatal(ctx, a.file.path + ": unclosed comment");
       s.remove_prefix(i + 2);
     }
     size_t n = s.empty()             ? 0
@@ -794,7 +774,7 @@ static void readScript(const Arg &a) {
   };
   auto expect = [&](string_view want) {
     if (string_view t = next(); t != want)
-      fatal(a.file.path + ": " + str(want) + " expected, but got " + str(t));
+      fatal(ctx, a.file.path + ": " + str(want) + " expected, but got " + str(t));
   };
   auto add = [&](string_view tok) {
     if (tok.starts_with('"'))
@@ -813,21 +793,21 @@ static void readScript(const Arg &a) {
         b.name = ":" + b.name;
       }
     }
-    openArg(b);
-    addFile(b);
+    openArg(ctx, b);
+    addFile(ctx, b);
   };
   for (string_view tok; !(tok = next()).empty();) {
     if (tok == "OUTPUT_FORMAT") {
       expect("(");
       if (string_view t = next(); t != "elf64-x86-64")
-        unsupported(a.file.path + ": OUTPUT_FORMAT(" + str(t) + ")");
+        unsupported(ctx, a.file.path + ": OUTPUT_FORMAT(" + str(t) + ")");
       expect(")");
     } else if (tok == "GROUP" || tok == "INPUT") {
       expect("(");
       for (int depth = 1; depth;) {
         tok = next();
         if (tok.empty())
-          fatal(a.file.path + ": unexpected end of file");
+          fatal(ctx, a.file.path + ": unexpected end of file");
         if (tok == "AS_NEEDED" && depth == 1) {
           expect("(");
           asNeeded = true;
@@ -839,42 +819,42 @@ static void readScript(const Arg &a) {
           add(tok);
       }
     } else
-      unsupported(a.file.path + ": linker script command " + str(tok));
+      unsupported(ctx, a.file.path + ": linker script command " + str(tok));
   }
 }
 
-static void addFile(Arg &a) {
+static void addFile(Ctx &ctx, Arg &a) {
   Mapped &m = a.file;
   if (m.error)
-    fatal("cannot open " + m.path + ": " + strerror(m.error));
-  if (std::find(dependencies.begin(), dependencies.end(), m.path) == dependencies.end())
-    dependencies.push_back(m.path);
+    fatal(ctx, "cannot open " + m.path + ": " + strerror(m.error));
+  if (std::find(ctx.dependencies.begin(), ctx.dependencies.end(), m.path) == ctx.dependencies.end())
+    ctx.dependencies.push_back(m.path);
   string_view head((const char *)m.data, std::min<u64>(m.size, 20)), path = save(m.path);
   if (head.starts_with("!<thin>\n"))
-    unsupported(m.path + ": thin archive");
+    unsupported(ctx, m.path + ": thin archive");
   if (isArchive(m)) {
-    std::vector<u32> &shared = archives[m.path];
+    std::vector<u32> &shared = ctx.archives[m.path];
     std::vector<u32> members;
     if (shared.empty() || a.wholeArchive) {
-      inputBytes += m.size;
+      ctx.inputBytes += m.size;
       for (ObjFile *f : m.members)
         if (!f->size)
-          warn(m.path + ": archive member '" + str(f->member) + "' is neither ET_REL nor LLVM bitcode");
+          warn(ctx, m.path + ": archive member '" + str(f->member) + "' is neither ET_REL nor LLVM bitcode");
         else
-          members.push_back(addObj(f));
+          members.push_back(addObj(ctx, f));
       if (!a.wholeArchive)
         shared = members;
     } else
       members = shared;
     for (u32 id : members)
-      items.push_back({a.wholeArchive ? InputItem::Obj : InputItem::Lazy, id});
+      ctx.items.push_back({a.wholeArchive ? InputItem::Obj : InputItem::Lazy, id});
     return;
   }
-  inputBytes += m.size;
+  ctx.inputBytes += m.size;
   if (head.size() == 20 && head.starts_with(ELFMAG)) {
     u16 type = read<u16>(m.data + 16);
     if (type == ET_REL) {
-      items.push_back({InputItem::Obj, addObj(newObj(m.data, m.size, path, {}))});
+      ctx.items.push_back({InputItem::Obj, addObj(ctx, newObj(m.data, m.size, path, {}))});
       return;
     }
     if (type == ET_DYN) {
@@ -884,16 +864,16 @@ static void addFile(Arg &a) {
       f->path = path;
       f->soname = a.isLibrary ? path.substr(path.rfind('/') + 1) : path;
       f->asNeeded = a.asNeeded;
-      f->id = dsos.size();
-      items.push_back({InputItem::Dso, f->id});
-      dsos.push_back(f);
+      f->id = ctx.dsos.size();
+      ctx.items.push_back({InputItem::Dso, f->id});
+      ctx.dsos.push_back(f);
       return;
     }
-    fatal(m.path + ": unknown file type");
+    fatal(ctx, m.path + ": unknown file type");
   }
   if (head.starts_with("BC\xC0\xDE"))
-    unsupported(m.path + ": LLVM bitcode");
-  readScript(a);
+    unsupported(ctx, m.path + ": LLVM bitcode");
+  readScript(ctx, a);
 }
 
 // Command line
@@ -931,7 +911,7 @@ static std::vector<string> tokenize(const string &s) {
   return v;
 }
 
-static void expand(const string &a, std::vector<string> &out) {
+static void expand(Ctx &ctx, const string &a, std::vector<string> &out) {
   if (a[0] != '@') {
     out.push_back(a);
     return;
@@ -939,16 +919,17 @@ static void expand(const string &a, std::vector<string> &out) {
   Mapped m{a.substr(1)};
   mapFile(m);
   if (m.error)
-    fatal("cannot open " + m.path + ": " + strerror(m.error));
+    fatal(ctx, "cannot open " + m.path + ": " + strerror(m.error));
   for (const string &t : tokenize(string((const char *)m.data, m.size)))
-    expand(t, out);
+    expand(ctx, t, out);
 }
 
-void readFiles(int argc, char **argv) {
+void readFiles(Ctx &ctx, int argc, char **argv) {
+  ctx.classNames.assign(std::begin(knownClasses), std::end(knownClasses));
   std::vector<string> av;
   for (int i = 1; i < argc; ++i)
     if (argv[i][0])
-      expand(argv[i], av);
+      expand(ctx, argv[i], av);
 
   std::vector<Arg> args;
   bool asNeeded = false, wholeArchive = false, gnuHash = false, ehFrameHdr = false;
@@ -965,7 +946,7 @@ void readFiles(int argc, char **argv) {
     a.remove_prefix(name.size());
     if (a.empty()) {
       if (i + 1 == av.size())
-        fatal(av[i] + ": missing argument");
+        fatal(ctx, av[i] + ": missing argument");
       value = av[++i];
       return true;
     }
@@ -977,7 +958,7 @@ void readFiles(int argc, char **argv) {
   auto flag = [&](string_view name) { return av[i] == "--" + str(name) || av[i] == "-" + str(name); };
   auto need = [&](std::initializer_list<string_view> ok, const char *option) {
     if (std::find(ok.begin(), ok.end(), value) == ok.end())
-      unsupported("option " + string(option) + " " + value);
+      unsupported(ctx, "option " + string(option) + " " + value);
   };
   for (; i < av.size(); ++i) {
     const string &a = av[i];
@@ -988,17 +969,17 @@ void readFiles(int argc, char **argv) {
       if (v.empty() && ++i < av.size())
         v = av[i];
       if (a[1] == 'L')
-        opt.searchPaths.push_back(v);
+        ctx.arg.searchPaths.push_back(v);
       else
         args.push_back({v, true, asNeeded, wholeArchive, {}});
     } else if (flag("pie") || flag("pic-executable"))
-      opt.pie = true;
+      ctx.arg.pie = true;
     else if (flag("no-pie"))
-      opt.pie = false;
+      ctx.arg.pie = false;
     else if (flag("gc-sections"))
-      opt.gcSections = true;
+      ctx.arg.gcSections = true;
     else if (flag("no-gc-sections"))
-      opt.gcSections = false;
+      ctx.arg.gcSections = false;
     else if (flag("as-needed"))
       asNeeded = true;
     else if (flag("no-as-needed"))
@@ -1017,22 +998,22 @@ void readFiles(int argc, char **argv) {
     else if (flag("eh-frame-hdr"))
       ehFrameHdr = true;
     else if (flag("trace") || a == "-t")
-      opt.trace = true;
+      ctx.arg.trace = true;
     else if (flag("print-gc-sections"))
-      opt.printGcSections = true;
+      ctx.arg.printGcSections = true;
     else if (flag("time-phases"))
-      opt.time = true;
+      ctx.arg.time = true;
     else if (flag("tag-all-sections"))
-      opt.tagAll = true;
+      ctx.arg.tagAll = true;
     else if (flag("color-diagnostics"))
-      colorDiagnostics = true;
+      ctx.e.color = true;
     else if (valued("color-diagnostics")) {
       need({"always", "never", "auto"}, "--color-diagnostics");
-      colorDiagnostics = value == "always" || (value == "auto" && isatty(2));
+      ctx.e.color = value == "always" || (value == "auto" && isatty(2));
     } else if (a == "-z" && i + 1 < av.size()) {
       value = av[++i];
       if (value == "pack-relative-relocs")
-        opt.relrPack = true;
+        ctx.arg.relrPack = true;
       else
         need({"relro", "lazy", "noexecstack"}, "-z");
     } else if (valued("hash-style")) {
@@ -1041,31 +1022,31 @@ void readFiles(int argc, char **argv) {
     } else if (valued("m"))
       need({"elf_x86_64"}, "-m");
     else if (valued("dynamic-linker"))
-      opt.interp = value;
+      ctx.arg.interp = value;
     else if (valued("dependency-file"))
-      opt.dependencyFile = value;
+      ctx.arg.dependencyFile = value;
     else if (valued("chroot"))
-      opt.chroot = value;
+      ctx.arg.chroot = value;
     else if (valued("rpath"))
-      opt.rpath += (opt.rpath.empty() ? "" : ":") + value;
+      ctx.arg.rpath += (ctx.arg.rpath.empty() ? "" : ":") + value;
     else if (valued("threads")) {
       threads = atoi(value.c_str());
       if (threads <= 0)
-        fatal("--threads: expected a positive integer, but got '" + value + "'");
+        fatal(ctx, "--threads: expected a positive integer, but got '" + value + "'");
     } else if (valued("o"))
-      opt.output = value;
+      ctx.arg.output = value;
     else if (valued("output"))
-      opt.output = value;
+      ctx.arg.output = value;
     else
-      unsupported("option " + a);
+      unsupported(ctx, "option " + a);
   }
   if (args.empty())
-    fatal("no input files");
+    fatal(ctx, "no input files");
   if (!gnuHash || !ehFrameHdr)
-    unsupported(string("linking without ") + (gnuHash ? "--eh-frame-hdr" : "--hash-style=gnu"));
+    unsupported(ctx, string("linking without ") + (gnuHash ? "--eh-frame-hdr" : "--hash-style=gnu"));
   if (!threads)
     threads = std::min(16u, std::thread::hardware_concurrency());
-  poolStart(std::min(threads, maxThreads));
+  ctx.pool.start(ctx, std::min(threads, maxThreads));
 
   // An archive that is listed again shares its members.
   std::unordered_map<string, u32> firstUse;
@@ -1074,24 +1055,24 @@ void readFiles(int argc, char **argv) {
     same[i] = args[i].wholeArchive
                   ? i
                   : firstUse.try_emplace((args[i].isLibrary ? "-l" : "") + args[i].name, i).first->second;
-  parallelFor(args.size(), [&](size_t i) {
+  parallelFor(ctx, args.size(), [&](size_t i) {
     if (same[i] == i)
-      openArg(args[i]);
+      openArg(ctx, args[i]);
   });
   for (u32 i = 0; i < args.size(); ++i)
     if (same[i] != i)
       args[i].file = args[same[i]].file;
   for (Arg &a : args)
-    addFile(a);
+    addFile(ctx, a);
 
-  symBound = inputBytes / 12 + 65536 + idBatch * numThreads;
-  symKeys = allocBound<SymKey>(symBound);
-  symState = allocBound<u32>(symBound);
-  symDef = allocBound<SymDef>(symBound);
-  symFlags = allocBound<atomic<u16>>(symBound);
-  symSec = allocBound<Sec *>(symBound);
-  symVA = allocBound<u64>(symBound);
-  u32 n = std::bit_ceil(u32(inputBytes / 1024 | 1023));
-  buckets = allocBound<atomic<u32>>(n);
-  bucketMask = n - 1;
+  ctx.symBound = ctx.inputBytes / 12 + 65536 + idBatch * ctx.pool.numThreads;
+  ctx.symKeys = allocBound<SymKey>(ctx.symBound);
+  ctx.symState = allocBound<u32>(ctx.symBound);
+  ctx.symDef = allocBound<SymDef>(ctx.symBound);
+  ctx.symFlags = allocBound<atomic<u16>>(ctx.symBound);
+  ctx.symSec = allocBound<Sec *>(ctx.symBound);
+  ctx.symVA = allocBound<u64>(ctx.symBound);
+  u32 n = std::bit_ceil(u32(ctx.inputBytes / 1024 | 1023));
+  ctx.symBuckets = allocBound<atomic<u32>>(n);
+  ctx.symBucketMask = n - 1;
 }

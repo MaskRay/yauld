@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -31,6 +32,8 @@ using i64 = int64_t;
 using std::atomic;
 using std::string;
 using std::string_view;
+
+struct Ctx;
 
 constexpr auto relaxed = std::memory_order_relaxed;
 constexpr auto acquire = std::memory_order_acquire;
@@ -84,7 +87,7 @@ struct [[gnu::packed]] Rela {
 static_assert(sizeof(Ehdr) == 64 && sizeof(Shdr) == 64 && sizeof(Phdr) == 56 && sizeof(ElfSym) == 24 &&
               sizeof(Rela) == 24);
 
-// Memory is never freed and starts out as zeros.
+// Memory is never freed and starts out as zeros. Like malloc() this is state of the process, not of a link.
 void arenaInit();
 void *arenaSlow(size_t size);
 struct ArenaChunk {
@@ -145,38 +148,34 @@ template <class T> struct Vec {
   T pop() { return p[--n]; }
 };
 
-// Thread 0 is the main thread; the pool has numThreads - 1 workers.
 constexpr int maxThreads = 256;
-extern int numThreads;
-extern thread_local int threadId;
-void poolStart(int threads);
-// Runs f(arg) on the main thread and on every worker that shows up before the main thread is done with it.
-void poolRun(void (*f)(void *), void *arg);
+extern thread_local int threadId; // 0: the main thread
+struct alignas(64) ThreadPool {
+  int numThreads = 1;
+  // Starts threads - 1 workers.
+  void start(Ctx &ctx, int threads);
+  // Runs f(arg) on the main thread and on every worker that shows up before the main thread is done with it.
+  void run(void (*f)(void *), void *arg);
 
-template <class F> void parallelRun(F &&f) {
-  poolRun([](void *a) { (*(std::remove_reference_t<F> *)a)(); }, &f);
-}
-template <class F> void parallelFor(size_t n, F &&f, size_t grain = 1) {
-  if (numThreads == 1 || n <= grain) {
-    for (size_t i = 0; i < n; ++i)
-      f(i);
-    return;
-  }
-  atomic<size_t> next{0};
-  parallelRun([&] {
-    for (size_t i; (i = next.fetch_add(grain, relaxed)) < n;)
-      for (size_t e = i + grain < n ? i + grain : n; i < e; ++i)
-        f(i);
-  });
-}
+private:
+  static void *work(void *arg);
+  void (*fn)(void *) = nullptr;
+  void *fnArg = nullptr;
+  // Epoch in the high half; whether threads may join the job (bit 31) and how many have in the low half.
+  atomic<u64> state{0};
+  atomic<u32> numSleeping{0};
+  static constexpr u64 joinable = 1u << 31;
+  u32 *epochWord() { return (u32 *)&state + 1; }
+};
+
 template <class T> struct alignas(64) PerThread {
   struct alignas(64) Slot {
     T v{};
   } slots[maxThreads];
   T &operator*() { return slots[threadId].v; }
   template <class F> void each(F &&f) {
-    for (int i = 0; i < numThreads; ++i)
-      f(slots[i].v);
+    for (Slot &s : slots)
+      f(s.v);
   }
 };
 
@@ -200,12 +199,17 @@ struct Mutex {
 
 // Diagnostics. fatal() ends the link. diag() collects errors of parallel loops, which checkErrors() prints in the order
 // of their keys.
-extern bool colorDiagnostics;
-extern void (*cleanupOnError)();
-[[noreturn]] void fatal(const string &msg);
-[[noreturn]] void unsupported(const string &what);
-void warn(const string &msg);
-void diag(u64 key, const string &msg);
-void checkErrors();
+struct ErrorHandler {
+  bool color = false;
+  string tempFile; // removed if the link fails
+  Mutex mutex;
+  std::vector<std::pair<u64, string>> diags;
+  atomic<bool> dying{false};
+};
+[[noreturn]] void fatal(Ctx &ctx, const string &msg);
+[[noreturn]] void unsupported(Ctx &ctx, const string &what);
+void warn(Ctx &ctx, const string &msg);
+void diag(Ctx &ctx, u64 key, const string &msg);
+void checkErrors(Ctx &ctx);
 string hex(u64 v);
 inline string str(string_view s) { return string(s); }

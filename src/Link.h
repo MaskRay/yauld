@@ -1,15 +1,8 @@
 // The data model shared by all phases.
 #pragma once
 #include "Base.h"
-#include <vector>
-
-struct Options {
-  string output = "a.out", chroot, interp, rpath, dependencyFile, entry = "_start";
-  std::vector<string> searchPaths;
-  bool pie = false, gcSections = false, trace = false, relrPack = false, tagAll = false, time = false,
-       printGcSections = false;
-};
-extern Options opt;
+#include "OutputFile.h"
+#include <unordered_map>
 
 // Section flags. Everything later phases ask about an input section.
 enum : u16 {
@@ -187,45 +180,10 @@ enum : u16 {
   NeedMask = NeedGot | NeedPlt | NeedTlsIe,
 };
 
-extern SymKey *symKeys;
-extern u32 *symState;
-extern SymDef *symDef;
-extern atomic<u16> *symFlags;
-extern Sec **symSec;
-extern u64 *symVA;
-extern u32 symBound;
-extern Vec<u32> symVector;
-
 // Flag bits of symVA and localVA.
 constexpr u64 mergeSectionVA = 1ull << 63; // section symbol of a merge section: the addend selects the piece
 constexpr u64 pcOnlyVA = 1ull << 62;       // good for PC-relative use only
 constexpr u64 vaMask = pcOnlyVA - 1;
-
-inline string_view symName(u32 id) { return {(const char *)(symKeys[id].name << 16 >> 16), symKeys[id].len}; }
-inline Kind kindOf(u32 id) { return Kind(symState[id] & KindMask); }
-inline u32 visOf(u32 id) { return (symState[id] & VisMask) >> VisShift; }
-inline bool isHidden(u32 st) {
-  return (st & VisMask) == STV_HIDDEN << VisShift || (st & VisMask) == STV_INTERNAL << VisShift;
-}
-inline u32 mergeVisibility(u32 st, u32 vis) {
-  u32 old = (st & VisMask) >> VisShift;
-  return vis && (!old || vis < old) ? (st & ~VisMask) | vis << VisShift : st;
-}
-constexpr u32 symChunkSize = 4096;
-template <class F> void parallelForSymbols(F &&f) {
-  parallelFor(symVector.n, [&](size_t i) { f(symVector[i]); }, symChunkSize);
-}
-string demangle(string_view name);
-
-extern std::vector<ObjFile *> objs; // objs[0] is null
-extern std::vector<DsoFile *> dsos;
-inline DsoFile &dsoOf(u32 id) { return *dsos[symDef[id].file & ~dsoBit]; } // of a KShared symbol
-extern Vec<ObjFile *> liveObjs; // lld's objectFiles: in the order of extraction
-extern Vec<DsoFile *> liveDsos;
-extern std::vector<string> dependencies;
-
-// The file, symbol table entry and type of a symbol that an object or a shared library defines or references.
-const ElfSym &elfSym(u32 id);
 
 // Output section classes: input sections of one class make one output section.
 enum OutClass : u16 {
@@ -247,21 +205,299 @@ enum OutClass : u16 {
   OFini,
   numKnownClasses
 };
-u32 numClasses();
-string_view className(u32 c);
+
+// R_X86_64_64 against a preemptible symbol.
+struct DynReloc {
+  u32 sym;
+  const Sec *sec;
+  u64 off; // in the section
+  i64 addend;
+};
+// A local symbol that needs a GOT slot.
+struct LocalNeed {
+  u32 file, sym; // file: position in liveObjs
+  auto operator<=>(const LocalNeed &) const = default;
+};
+
+enum Synthetic {
+  SynInterp,
+  SynDynsym,
+  SynVersym,
+  SynVerneed,
+  SynGnuHash,
+  SynDynamic,
+  SynDynstr,
+  SynRelaDyn,
+  SynRelrDyn,
+  SynEhFrameHdr,
+  SynEhFrame,
+  SynGot,
+  SynGotPlt,
+  SynRelroPadding,
+  SynRelaPlt,
+  SynPlt,
+  SynPltSec, // what calls use with IBT
+  SynGnuProperty,
+  SynSymtab,
+  SynShstrtab,
+  SynStrtab,
+  numSynthetics,
+  SynNone = -1
+};
+
+struct OutSec {
+  string_view name;
+  int cls = -1; // class of its input sections, or
+  int syn = SynNone;
+  u32 type = 0, align = 1, rank = 0, link = 0, info = 0, shName = 0;
+  u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
+  bool relro = false;
+  int load = -1; // index into phdrs
+};
+struct OutPhdr {
+  u32 type, flags, align;
+  int first, last; // indices into outs; first -1: starts at the ELF header, -2: only the program headers, -3: empty
+};
+
+// The sections of one file in one output section. Its size depends on where it starts only until the largest alignment
+// so far is reached, hence the segments.
+struct Run {
+  u32 cls, numSegs;
+  struct {
+    u64 size;
+    u32 p2;
+  } segs[8];
+  u64 start;
+};
+struct RunRef {
+  ObjFile *file;
+  u64 end;
+};
+
+struct Shard {
+  struct Piece {
+    const u8 *p;
+    u32 len, off;
+  };
+  Vec<Piece> pieces;
+  u64 off, size;
+};
+struct Merged {
+  u8 p2align;
+  Sec *leader;
+  u64 size;
+  Vec<Merge *> members;
+  Shard shards[32];
+};
+
+struct Slots {
+  u32 got, plt, tlsIe, dynsym; // index + 1
+};
+struct GotEntry {
+  u32 id;          // or
+  LocalNeed local; // if id is 0
+  bool tpOff;
+};
+struct DynSym {
+  u32 id, name;
+};
+
+// Range of .symtab and .strtab that a chunk of symVector owns.
+struct SymChunk {
+  u32 localized, global; // first indices in .symtab
+  u64 name;
+};
+struct LinkerSym {
+  u32 id;
+  enum Base { Header, GotPlt, Bss, End, Etext, Edata, Dynamic, ClassStart, ClassEnd } base;
+  u32 cls;
+  int out;
+};
+
+// Offsets in one output section, as consecutive elements of Ctx::relativeOffsets.
+struct RelrPart {
+  int cls; // -1: .got
+  u32 first, last;
+  u64 addr;
+};
+struct FdeEntry {
+  i32 pc, fde;
+};
+
+struct Config {
+  string output = "a.out", chroot, interp, rpath, dependencyFile, entry = "_start";
+  std::vector<string> searchPaths;
+  bool pie = false, gcSections = false, trace = false, relrPack = false, tagAll = false, time = false,
+       printGcSections = false;
+};
+
+struct StringTable {
+  string data = string(1, '\0');
+  std::unordered_map<string, u32> offsets;
+  u32 add(string_view s) {
+    auto [it, inserted] = offsets.try_emplace(string(s), data.size());
+    if (inserted)
+      data.append(s) += '\0';
+    return it->second;
+  }
+};
+
+// The inputs in lld's order. Members of an archive that is listed twice appear twice, but are digested once.
+struct InputItem {
+  enum { Obj, Lazy, Dso } kind;
+  u32 id;
+};
+
+// An object that is being parsed, or a lazy one whose names are being inserted.
+struct ResolveFrame {
+  ObjFile *f;
+  u32 next;
+  bool lazy;
+};
+
+// Everything that belongs to a link. Phases fill it in order.
+struct Ctx {
+  ErrorHandler e;
+  ThreadPool pool;
+  Config arg;
+  double lastPhase = 0;
+
+  // Input files
+  std::vector<InputItem> items;
+  std::vector<ObjFile *> objs{nullptr};
+  std::vector<DsoFile *> dsos;
+  std::vector<string> dependencies;
+  std::unordered_map<string, std::vector<u32>> archives; // lazy members by path
+  u64 inputBytes = 0;
+  atomic<u32> nextDigest{0};
+  Mutex classMutex;
+  std::vector<string> classNames;
+
+  // Symbols: the hash table of names, and arrays by id
+  atomic<u32> *symBuckets = nullptr;
+  u32 symBucketMask = 0, symBound = 0;
+  atomic<u32> nextSymId{1};
+  struct IdRange {
+    u32 next, end;
+  };
+  PerThread<IdRange> freeSymIds;
+  SymKey *symKeys = nullptr;
+  u32 *symState = nullptr;
+  SymDef *symDef = nullptr;
+  atomic<u16> *symFlags = nullptr;
+  Sec **symSec = nullptr;
+  u64 *symVA = nullptr;
+
+  // Resolution
+  Vec<ResolveFrame> resolveStack;
+  Vec<u32> symVector;
+  Vec<ObjFile *> liveObjs; // lld's objectFiles: in the order of extraction
+  Vec<DsoFile *> liveDsos;
+
+  // Scan
+  PerThread<Vec<Sec *>> tagged;      // left to the exact scan
+  PerThread<Vec<Sec *>> relative;    // gathered in relativeSections
+  Vec<Sec *> relativeSections;       // sections with relocations that become R_X86_64_RELATIVE, unordered
+  Vec<DynReloc> dynRelocs;           // unordered
+  std::vector<LocalNeed> localNeeds; // sorted
+  atomic<bool> gotRelaxed{false};    // some GOTPCRELX does not use its GOT slot
+  bool hasDynsym = false;
+
+  // Layout
+  std::vector<OutSec> outs;
+  std::vector<OutPhdr> phdrs;
+  std::vector<Vec<RunRef>> classRuns; // by class, in address order
+  Vec<Sec *> initFini;                // sections of .init_array and .fini_array
+  std::vector<int> outOfClass;        // class -> index into outs
+  int outOfSyn[numSynthetics];
+  Vec<Merged *> mergedSecs;
+  std::vector<LinkerSym> linkerSyms;
+  u64 tlsBase = 0, tlsOffset = 0, headerSize = 0, shdrOff = 0, fileSize = 0, imageBase = 0, entryVA = 0;
+
+  // Contents of synthetic sections
+  Slots *slots = nullptr;
+  Vec<GotEntry> gotEntries; // ends with those of localNeeds
+  Vec<u32> pltSyms;
+  Vec<DynSym> dynSyms;
+  StringTable dynstr, shstrtab;
+  Vec<std::pair<i64, u64>> dynamicEntries;
+  Vec<u8> verneed;
+  Vec<u32> gnuHash;
+  u32 numVerneed = 0, features = 0;
+  // .relr.dyn
+  std::vector<RelrPart> relrParts;
+  std::vector<Vec<u64>> relativeOffsets;
+  std::vector<std::tuple<int, u64, Sec *>> relativeOrder; // class, offset
+  Vec<u64> relr;
+  // .eh_frame
+  u8 ehP2align = 0;
+  u32 numFdes = 0;
+  Vec<u32> firstFde; // by position in liveObjs
+  FdeEntry *fdeEntries = nullptr;
+  // .symtab
+  Vec<SymChunk> symChunks;
+  u32 numLocalSyms = 0, numSymtab = 0;
+  u64 strtabSize = 0;
+  bool hasFileSym = false;
+
+  OutputFile out;
+};
+
+inline string_view symName(Ctx &ctx, u32 id) {
+  return {(const char *)(ctx.symKeys[id].name << 16 >> 16), ctx.symKeys[id].len};
+}
+inline Kind kindOf(Ctx &ctx, u32 id) { return Kind(ctx.symState[id] & KindMask); }
+inline u32 visOf(Ctx &ctx, u32 id) { return (ctx.symState[id] & VisMask) >> VisShift; }
+inline bool isHidden(u32 st) {
+  return (st & VisMask) == STV_HIDDEN << VisShift || (st & VisMask) == STV_INTERNAL << VisShift;
+}
+inline u32 mergeVisibility(u32 st, u32 vis) {
+  u32 old = (st & VisMask) >> VisShift;
+  return vis && (!old || vis < old) ? (st & ~VisMask) | vis << VisShift : st;
+}
+
+template <class F> void parallelRun(Ctx &ctx, F &&f) {
+  ctx.pool.run([](void *a) { (*(std::remove_reference_t<F> *)a)(); }, &f);
+}
+template <class F> void parallelFor(Ctx &ctx, size_t n, F &&f, size_t grain = 1) {
+  if (ctx.pool.numThreads == 1 || n <= grain) {
+    for (size_t i = 0; i < n; ++i)
+      f(i);
+    return;
+  }
+  atomic<size_t> next{0};
+  parallelRun(ctx, [&] {
+    for (size_t i; (i = next.fetch_add(grain, relaxed)) < n;)
+      for (size_t e = i + grain < n ? i + grain : n; i < e; ++i)
+        f(i);
+  });
+}
+constexpr u32 symChunkSize = 4096;
+template <class F> void parallelForSymbols(Ctx &ctx, F &&f) {
+  parallelFor(ctx, ctx.symVector.n, [&](size_t i) { f(ctx.symVector[i]); }, symChunkSize);
+}
+string demangle(string_view name);
+
+inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; } // of a KShared symbol
+
+// The file, symbol table entry and type of a symbol that an object or a shared library defines or references.
+const ElfSym &elfSym(Ctx &ctx, u32 id);
+
+u32 numClasses(Ctx &ctx);
+string_view className(Ctx &ctx, u32 c);
 
 // Phases
-u32 intern(string_view name);
-u32 insertSymbol(string_view name); // interns and appends to symVector
-u32 findSymbol(string_view name);   // 0 if there is none
-void readFiles(int argc, char **argv);
-void resolveSymbols();
-void addSymbolsOfLinker();
-void writeDependencyFile();
-void bindSymbols();
-void markLive();
-void printGcSections();
-void checkSharedReferences();
-void layoutOutput();
-void writeOutput();
-void phase(const char *name); // --time-phases: reports the time since the last call
+u32 intern(Ctx &ctx, string_view name);
+u32 insertSymbol(Ctx &ctx, string_view name); // interns and appends to symVector
+u32 findSymbol(Ctx &ctx, string_view name);   // 0 if there is none
+void readFiles(Ctx &ctx, int argc, char **argv);
+void resolveSymbols(Ctx &ctx);
+void addSymbolsOfLinker(Ctx &ctx);
+void writeDependencyFile(Ctx &ctx);
+void bindSymbols(Ctx &ctx);
+void markLive(Ctx &ctx);
+void printGcSections(Ctx &ctx);
+void checkSharedReferences(Ctx &ctx);
+void layoutOutput(Ctx &ctx);
+void writeOutput(Ctx &ctx);
+void phase(Ctx &ctx, const char *name); // --time-phases: reports the time since the last call
