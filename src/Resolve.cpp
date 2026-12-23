@@ -4,6 +4,8 @@
 #include "MarkLive.h"
 #include <algorithm>
 
+using namespace yauld;
+
 static const ElfSym &symOf(Ctx &ctx, SymDef d) {
   return d.file & dsoBit ? ctx.dsos[d.file & ~dsoBit]->syms[d.sym] : ctx.objs[d.file]->syms[d.sym];
 }
@@ -530,5 +532,5 @@ void checkSharedReferences(Ctx &ctx) {
              isWarning);
     }
   });
-  checkErrors(ctx);
+  checkErrorsBeforeMap(ctx);
 }

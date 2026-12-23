@@ -383,6 +383,7 @@ struct Ifunc {
 struct CopiedSym {
   u32 id, cls;
   u64 off;
+  u32 align;
   bool alias; // of the previous one, which has the relocation
 };
 struct DynSym {
@@ -477,6 +478,8 @@ struct Config {
   enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
   enum : u8 { DiscardDefault, DiscardNone, DiscardLocals, DiscardAll } discard = DiscardDefault;
   enum : u8 { NoHash, XXH3, BLAKE3 } buildIdHash = NoHash;
+  string mapFile;
+  bool cref = false;
   std::optional<string> buildId; // to be overwritten if there is a hash
   bool stripDebug = false, stripAll = false /* implies stripDebug */, sectionHeader = true;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
@@ -723,7 +726,15 @@ void printGcSections(Ctx &ctx);
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
+
 namespace yauld {
 void writeBuildId(Ctx &ctx);
+void writeMapAndCref(Ctx &ctx);
+// The map is also written if symbols are undefined.
+inline void checkErrorsBeforeMap(Ctx &ctx) {
+  if (ctx.arg.mapFile.empty() && !ctx.arg.cref)
+    checkErrors(ctx);
 }
+} // namespace yauld
+
 void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call

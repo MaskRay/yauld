@@ -6,6 +6,8 @@
 #include <span>
 #include <xxhash.h>
 
+using namespace yauld;
+
 // Pieces of merge sections
 
 // Returns whether the last string has an end.
@@ -904,5 +906,5 @@ void scanExact(Ctx &ctx) {
   Vec<UndefRef> undefRefs;
   gather(x.undefRefs, undefRefs);
   reportUndefined(ctx, undefRefs);
-  checkErrors(ctx);
+  checkErrorsBeforeMap(ctx);
 }

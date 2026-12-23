@@ -6,6 +6,8 @@
 #include <unordered_map>
 #include <utility>
 
+using namespace yauld;
+
 // Symbols that the linker defines
 
 static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u32 cls = 0) {
@@ -230,10 +232,6 @@ static void commit(ClassInfo &c, const ClassInfo &d) {
   c.p2align = std::max(c.p2align, d.p2align);
   if (c.entsize != d.entsize)
     c.entsize = 0;
-}
-
-static u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {
-  return s.flags & SPieces ? mergedOf(ctx, f, s).p2align : s.p2align;
 }
 
 static u64 place(const Run &r, u64 pos) {
@@ -525,7 +523,7 @@ static void copySymbol(Ctx &ctx, u32 id) {
     ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined | UsedInObj;
     if (ctx.symFlags[id].load(relaxed) & NeedPlt)
       unsupported(ctx, "a call to " + str(symName(ctx, id)) + ", which has a copy relocation");
-    ctx.copiedSyms.push({id, cls, off, alias});
+    ctx.copiedSyms.push({id, cls, off, u32(align), alias});
   };
   define(id, false);
   // The aliases move, too.
@@ -1177,12 +1175,12 @@ static void resolveLinkOrder(Ctx &ctx) {
       v.push_back({key, s});
     }
     std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first < b.first; });
-    for (size_t i = 0; i < v.size(); ++i)
+    for (size_t i = 0; i < v.size() && !ctx.e.count; ++i) // lld's map has them unsorted after an error
       ctx.ordered[o.cls][i] = v[i].second;
     if (!std::get<0>(v[0].first))
       o.link = std::get<2>(v[0].first) + 1;
   }
-  checkErrors(ctx);
+  checkErrorsBeforeMap(ctx);
   for (OutSec *o : outs)
     o->size = placeOrdered(ctx, o->cls);
   for (RelativePart &p : ctx.relativeParts)
@@ -1197,24 +1195,11 @@ static void checkAddresses(Ctx &ctx) {
     if (o.flags & SHF_ALLOC && o.addr < ctx.imageBase)
       errorOrWarn(ctx, "section '" + str(o.name) + "' address (" + hex(o.addr) + ") is smaller than image base (" +
                            hex(ctx.imageBase) + "); specify --image-base");
-  checkErrors(ctx);
-  u64 end = 0;
-  for (OutSec &o : ctx.outs)
-    if (o.flags & SHF_ALLOC) {
-      if (o.addr + o.size < o.addr)
-        errorOrWarn(ctx, "section " + str(o.name) + " at " + hex(o.addr) + " of size " + hex(o.size) +
-                             " exceeds available address space");
-      end = std::max(end, o.addr + o.size);
-    }
-  checkErrors(ctx);
-  if (end > vaMask)
-    unsupported(ctx, "an address of 2^62 or more");
-  if (ctx.gotRelaxed && end > INT32_MAX && !(ctx.arg.pic && end - ctx.imageBase <= INT32_MAX))
-    unsupported(ctx, "relaxed GOT relocations at addresses of 2 GiB or more");
+  checkErrorsBeforeMap(ctx);
 }
 
 // lld: Writer::checkSections. The load addresses are the virtual ones.
-static void checkOverlaps(Ctx &ctx) {
+static void checkSections(Ctx &ctx) {
   auto range = [](u64 start, u64 size) {
     char buf[60];
     snprintf(buf, sizeof buf, "[0x%lX, 0x%lX]", start, start + size - 1);
@@ -1234,10 +1219,24 @@ static void checkOverlaps(Ctx &ctx) {
                              " range is " + range(b.*start, b.size));
     }
   };
+  for (const OutSec &o : ctx.outs)
+    if (o.flags & SHF_ALLOC && o.addr + o.size < o.addr)
+      errorOrWarn(ctx, "section " + str(o.name) + " at " + hex(o.addr) + " of size " + hex(o.size) +
+                           " exceeds available address space");
   check("file", &OutSec::off, true, false);
   check("virtual address", &OutSec::addr, false, true);
   check("load address", &OutSec::addr, false, false);
-  checkErrors(ctx);
+}
+
+static void checkSupported(Ctx &ctx) {
+  u64 end = 0;
+  for (const OutSec &o : ctx.outs)
+    if (o.flags & SHF_ALLOC)
+      end = std::max(end, o.addr + o.size);
+  if (end > vaMask)
+    unsupported(ctx, "an address of 2^62 or more");
+  if (ctx.gotRelaxed && end > INT32_MAX && !(ctx.arg.pic && end - ctx.imageBase <= INT32_MAX))
+    unsupported(ctx, "relaxed GOT relocations at addresses of 2 GiB or more");
 }
 
 // The addresses and the size of PT_PHDR keep the space for the program headers.
@@ -1696,6 +1695,9 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
                               : s.out < 0 ? ctx.imageBase + noSection
                                           : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
   }
+}
+
+static void assignEntry(Ctx &ctx) {
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
     ctx.entryVA = kindOf(ctx, id) == KDefined ? addressOf(ctx.symVA[id]) : 0;
   else if (u64 v; toInteger(ctx.arg.entry, v))
@@ -1728,7 +1730,7 @@ void layoutOutput(Ctx &ctx) {
   checkSharedReferences(ctx);
   phase(ctx, "symbols");
   u64 ehSize = layoutEhFrame(ctx);
-  checkErrors(ctx);
+  checkErrorsBeforeMap(ctx);
   phase(ctx, "eh_frame");
 
   bool usesGotSym = ctx.needsGotBase;
@@ -1869,10 +1871,14 @@ void layoutOutput(Ctx &ctx) {
   LastSections last = findLastSections(ctx);
   removeEmptyLoads(ctx);
   assignFileOffsets(ctx);
-  if (ctx.arg.checkSections)
-    checkOverlaps(ctx);
   phase(ctx, "addresses");
   assignValues(ctx, last);
+  writeMapAndCref(ctx);
+  if (ctx.arg.checkSections)
+    checkSections(ctx);
+  checkErrors(ctx);
+  checkSupported(ctx);
+  assignEntry(ctx);
   if (ctx.hasDynsym)
     computeDynamic(ctx);
   phase(ctx, "values");

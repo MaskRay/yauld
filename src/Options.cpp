@@ -529,6 +529,11 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.discard = a->id == OPT_discard_all      ? Config::DiscardAll
                 : a->id == OPT_discard_locals ? Config::DiscardLocals
                                               : Config::DiscardNone;
+  if (OptArg *a = last({OPT_Map}))
+    c.mapFile = a->value;
+  if (last({OPT_print_map}))
+    c.mapFile = "-";
+  c.cref = last({OPT_cref});
   if (OptArg *a = last({OPT_build_id}))
     parseBuildId(ctx, a->value);
   c.sectionHeader = zFlag("sectionheader", "nosectionheader", true);

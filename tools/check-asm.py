@@ -231,6 +231,76 @@ local: .quad 5
 .section .tbss,"awT",@nobits
 local2: .quad 0
 """
+MAP = """.file "m.c"
+.globl _start, _ZN1x1yEv, weakd, hid, ifn
+.hidden hid
+.weak weakd
+_start: .quad cp, cpro, fn, ifn, cp2
+call _ZN1a1bEi@plt
+mov com2@GOTPCREL(%rip),%rax
+.cfi_startproc
+nop
+.cfi_endproc
+_ZN1x1yEv: weakd: nop
+loc: nop
+.Lx: nop
+.type ifn,@gnu_indirect_function
+ifn: ret
+.section .text.a,"ax",@progbits
+hid: .cfi_startproc
+ ret
+.cfi_endproc
+.section .rodata.str1.1,"aMS",@progbits,1
+s1: .asciz "abc"
+s2: .asciz "bc"
+.section .rodata.cst8,"aM",@progbits,8
+.quad 5
+.section .rodata,"a"
+ro: .quad 1
+.comm com1,4,4
+.comm com2,64,32
+.local lcom
+.comm lcom,8,8
+.bss
+.globl b1
+b1: .zero 5
+.section .tbss,"awT",@nobits
+t1: .long 0
+.section .data.rel.ro,"aw"
+.quad .text
+.section .init_array.5,"aw",@init_array
+.quad loc
+.section .init_array,"aw",@init_array
+ia: .quad loc
+.section nonal,"",@progbits
+na: .quad 1
+.section .debug_str,"MS",@progbits,1
+.asciz "dd"
+.globl abs
+abs=0x1234
+.symver _ZN1x1yEv, vv@V1
+.section .text.empty,"ax",@progbits
+em:
+""", """.globl b2, com1
+.text
+b2: .cfi_startproc
+.cfi_personality 0x1b, pers
+ret
+.cfi_endproc
+pers: ret
+.weak weakd
+weakd: nop
+mov __start_nonal(%rip),%eax
+mov _end(%rip),%eax
+.section .rodata.str1.1,"aMS",@progbits,1
+.asciz "abc"
+.asciz "zz"
+.comm com1,16,16
+.comm com3,1,1
+.weak cp2
+"""
+PROPERTY = '.section .note.gnu.property,"a",@note\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,3,0\n'
+
 # Definitions that the output may export, and all references that a shared library may have to them.
 SHARED = (""".globl func, object, protected, hidden, abs, piece
 .weak weak, weakobject, undefweak
@@ -682,6 +752,63 @@ string: .asciz "string"
                                                        "--gc-sections", "-n --gc-sections")),
         *(f"--threads=1 {o} 6.o" for o in ("", "--image-base=5", "-z max-page-size=3", "--noinhibit-exec", "-z execstack", "-z nognustack"))]),
     "range-negative": ([START + ".long _start-0x7fffffff\n", ""], ["1.o"]),
+    # Every kind of line of the map; undefined symbols and errors that come before and after it
+    "map": ([MAP[0], MAP[1], """.globl _start
+_start: ret
+.weak fn
+.quad 0
+.data
+.quad fn
+""", """.globl _start,lib2
+_start: .quad hidd, __start_nonal, _end, __ehdr_start, _GLOBAL_OFFSET_TABLE_
+call _ZN1a1bEi
+call fn
+call __wrap_fn
+.quad lib2, lib2b
+.weak unusedweak
+.quad unusedweak
+lib2: nop
+.section nonal,"a"
+.byte 1
+.section .tdata,"awT",@progbits
+.long 1,2
+.globl t2,t3
+t2: .long 1
+.section .tbss,"awT",@nobits
+t3: .long 0
+""", """.globl hidd,lib2b,dead,__wrap_fn
+.hidden hidd
+__wrap_fn: hidd: lib2b: nop
+.section .text.dead,"ax"
+dead: ret
+.globl vv2
+vv2: nop
+.symver vv2,vz@@V1
+""", ".quad nosuch\n.data\n.quad .text\n", LINK_ORDER.replace("PIC", "#"),
+             *(s + PROPERTY for s in MAP),
+             """.globl cp, cp2, cpro, fn, _ZN1a1bEi
+.type cp,@object
+.type cp2,@object
+.type cpro,@object
+.type fn,@function
+.type _ZN1a1bEi,@function
+.data
+cp: cp2: .quad 1
+.size cp,8
+.size cp2,8
+.section .rodata,"a"
+.p2align 5
+cpro: .quad 2,3
+.size cpro,16
+.text
+fn: _ZN1a1bEi: ret
+"""], [
+        f"--threads=1 {m} {o} {f}" for m in ("", "-pie -z notext", "-shared -z notext", "--gc-sections -z notext -s --no-demangle",
+                                             "-z nosectionheader -z notext", "--wrap=fn --hash-style=both -z notext")
+        for o in ("-M", "-Map=- --cref -z separate-code", "--cref --build-id --eh-frame-hdr --section-start=.data=0x201000 -M")
+        for f in ("1.o 2.o lib2.so", "2.o 1.o lib2.so", "3.o --as-needed lib2.so", "4.o --start-lib 5.o --end-lib lib2.so",
+                  "4.o 1.o -z muldefs 5.o --as-needed lib2.so", "7.o 6.o", "8.o 9.o lib2.so", "6.o --section-start=.text=0x10 --section-start=.data=0xfffffffffffffffc")
+    ] + ["-Map=/nonexistent/x 1.o 2.o lib2.so"]),
     # The hash is of chunks of 1 MiB.
     "build-id": ([START + ".data\n.fill 300000, 8, 0x1234567\n", START], [
         f"{o} {f}" for o in ("--build-id", "--build-id=fast", "--build-id=md5", "--build-id=tree -shared", "--build-id --build-id=none",

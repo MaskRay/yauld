@@ -106,3 +106,10 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
     return NotInSymtab;
   return isLocalized(st) ? Localized : Global;
 }
+
+namespace yauld {
+bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym); // the address of an ifunc is its PLT entry
+inline u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {
+  return s.flags & SPieces ? mergedOf(ctx, f, s).p2align : s.p2align;
+}
+} // namespace yauld

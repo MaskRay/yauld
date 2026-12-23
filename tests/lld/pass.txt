@@ -68,6 +68,7 @@ ELF/deplibs-corrupt.s
 ELF/discard-locals.s
 ELF/discard-merge-locals.s
 ELF/discard-none.s
+ELF/driver-access.test
 ELF/dso-undef-extract-lazy.s
 ELF/dso-undef-size.s
 ELF/dso_handle.s
@@ -234,9 +235,14 @@ ELF/local-got.s
 ELF/local-undefined-symbol.s
 ELF/local.s
 ELF/magic-page-combo-warn.s
+ELF/map-file-copy.s
+ELF/map-file.s
+ELF/map-gc-sections.s
 ELF/merge-align.s
+ELF/merge-entsize.s
 ELF/merge-gc-piece.s
 ELF/merge-gc-piece2.s
+ELF/merge-string-align.s
 ELF/merge-string-align2.s
 ELF/merge-string-empty.s
 ELF/merge-string-large.s
@@ -271,6 +277,7 @@ ELF/pre_init_fini_array_missing.s
 ELF/progname.s
 ELF/program-header-layout.s
 ELF/pt-gnu-property.s
+ELF/push-state.s
 ELF/rel-offset.s
 ELF/relative-dynamic-reloc-pie.s
 ELF/relative-dynamic-reloc.s
@@ -404,6 +411,7 @@ ELF/weak-undef-no-dynamic-linker.s
 ELF/weak-undef-rw.s
 ELF/weak-undef-shared.s
 ELF/weak-undef-shared2.s
+ELF/whole-archive-name.s
 ELF/whole-archive.s
 ELF/wrap-defined.s
 ELF/wrap-drop-shared-original.s

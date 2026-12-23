@@ -59,9 +59,12 @@ LocalNeed *findLocalNeed(Ctx &ctx, LocalSym local) {
   return it != ctx.localNeeds.end() && it->local == local ? &*it : nullptr;
 }
 
-// Is the address of a local ifunc its PLT entry?
-static bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym) {
-  LocalNeed *need = f.syms[sym].type() == STT_GNU_IFUNC ? findLocalNeed(ctx, {f.pos, sym}) : nullptr;
+bool yauld::isCanonical(Ctx &ctx, const ObjFile &f, u32 sym) {
+  if (f.syms[sym].type() != STT_GNU_IFUNC)
+    return false;
+  if (sym >= f.firstGlobal)
+    return ctx.symFlags[f.symId[sym - f.firstGlobal]].load(relaxed) & NeedAddress;
+  LocalNeed *need = findLocalNeed(ctx, {f.pos, sym});
   return need && need->flags & NeedAddress;
 }
 
