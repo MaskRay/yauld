@@ -415,9 +415,11 @@ struct SymChunk {
   u32 localized, global; // first indices in .symtab
   u64 name;
 };
+// What the value of a symbol or an expression is relative to, if it is not a class of output section
+enum Base : int { absoluteBase = -1, betweenSections = -2 /* `.` */, elfHeader = -3, programHeaders = -4 };
 struct LinkerSym {
   u32 id;
-  enum Base {
+  enum Kind {
     Header,
     GotPlt,
     Bss,
@@ -429,10 +431,14 @@ struct LinkerSym {
     ClassEnd,
     TlsBase,
     RelaDyn,
-    RelaDynEnd
-  } base;
-  u32 cls;
-  int out; // -1: the ELF header, or none; -2: the program headers, which have no section index
+    RelaDynEnd,
+    Assigned // by a linker script or --defsym
+  } kind;
+  int cls;                 // see Base, below
+  string_view script = {}; // Assigned: where
+  int syn = -1;            // a Synthetic
+  bool end = false;        // at the end of the section
+  u64 offset = 0;          // otherwise, from its start
 };
 
 // The words of one section that the dynamic loader adds the load base to.
@@ -457,6 +463,7 @@ struct InputState {
   bool asNeeded = false, wholeArchive = false, isStatic = false, isBinary = false;
 };
 struct Arg;
+struct LinkerScript;
 
 enum class Unresolved : u8 { Error, Warn, Ignore };
 // Matches the names of symbols, in a version script or a dynamic list.
@@ -471,8 +478,7 @@ struct VersionDef {
 };
 struct Config {
   string emulation, bfdName; // from -m and OUTPUT_FORMAT
-  string output = "a.out", chroot, interp, rpath, dependencyFile, sysroot, entry = "_start", init = "_init",
-         fini = "_fini", soname;
+  string output, chroot, interp, rpath, dependencyFile, sysroot, entry, init = "_init", fini = "_fini", soname;
   std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols, wrap, filters, auxiliaries, excludeLibs,
       versionScripts, dynamicLists;
   std::vector<VersionDef> versions = {{"local", {}, {}}, {"global", {}, {}}}; // by version index
@@ -485,6 +491,7 @@ struct Config {
        relax = true, zText = true, zCombreloc = true, zCopyreloc = true;
   // The definitions of a shared library that its own references bind to.
   enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
+  bool nostdlib = false;     // SEARCH_DIR has no effect
   bool symbolicList = false; // --dynamic-list: as All for symbols that are not in the list
   // The layout
   std::vector<std::pair<string, u64>> sectionStarts; // --section-start
@@ -565,6 +572,7 @@ struct Ctx {
   ThreadPool pool;
   Config arg;
   const Arch *arch = nullptr; // from -m or the first file
+  LinkerScript *script;
   double lastPhase = 0;
 
   std::unordered_map<const ObjFile *, dwarf::DWARFCache *> dwarfCaches; // for messages; guarded by e.mutex
@@ -772,7 +780,8 @@ inline void setSize(Ctx &ctx, Sec &s, u64 size) { // of a section in a file of t
   if (unlikely(s.size == UINT32_MAX))
     ctx.largeSizes[&s] = size;
 }
-ObjFile *addInternalObj(Ctx &ctx, u32 n); // a file of the linker with n sections
+u32 addUndefined(Ctx &ctx, string_view name, u8 info = 0); // a reference, as from -u
+ObjFile *addInternalObj(Ctx &ctx, u32 n);                  // a file of the linker with n sections
 
 // Phases
 u32 intern(Ctx &ctx, string_view name);

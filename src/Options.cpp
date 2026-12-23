@@ -250,7 +250,6 @@ static constexpr OptId noEffect[] = {
     OPT_merge_exidx_entries,
     OPT_no_merge_exidx_entries,
     OPT_mmap_output_file,
-    OPT_nostdlib,
     OPT_no_mmap_output_file,
     OPT_warn_ifunc_textrel,
     OPT_no_warn_ifunc_textrel,
@@ -477,6 +476,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   if (OptArg *a = last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq}))
     c.printGcSections = a->id == OPT_print_gc_sections ? "-" : a->value;
   c.trace = last({OPT_trace});
+  c.nostdlib = last({OPT_nostdlib});
   c.allowMultipleDefinition = flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
   c.allowMultipleDefinition |= bool(lastZ({"muldefs"}));
   c.dependentLibraries = flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
@@ -485,8 +485,6 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
     c.entry = a->value;
-  else
-    c.warnMissingEntry = !c.shared;
   // lld: setUnresolvedSymbolPolicy
   bool inObjects = !c.shared, inShlib = !c.shared;
   for (OptArg *a : named)
@@ -708,7 +706,16 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     switch (a.id) {
     case OPT_input:
     case OPT_library:
-      args.push_back({std::move(a.value), a.id == OPT_library, state, inLib, inGroup ? c.numGroups : 0});
+    case OPT_script:
+    case OPT_default_script:
+    case OPT_defsym:
+      args.push_back({std::move(a.value),
+                      a.id == OPT_input     ? Arg::File
+                      : a.id == OPT_library ? Arg::Library
+                      : a.id == OPT_script  ? Arg::Script
+                      : a.id == OPT_defsym  ? Arg::Defsym
+                                            : Arg::DefaultScript,
+                      state, inLib, inGroup ? c.numGroups : 0});
       break;
     case OPT_as_needed:
     case OPT_no_as_needed:
@@ -803,7 +810,13 @@ void yauld::setPageSizes(Ctx &ctx) {
 }
 
 void yauld::checkOptions(Ctx &ctx) {
-  const Config &c = ctx.arg;
+  Config &c = ctx.arg;
+  // The files may have ENTRY and OUTPUT.
+  c.warnMissingEntry = !c.entry.empty() || !c.shared;
+  if (c.entry.empty())
+    c.entry = "_start";
+  if (c.output.empty())
+    c.output = "a.out";
   if (c.pie && c.shared)
     error(ctx, "-shared and -pie may not be used together");
   if (!c.shared && !c.filters.empty())

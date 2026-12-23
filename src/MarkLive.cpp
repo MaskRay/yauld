@@ -3,6 +3,7 @@
 #include "MarkLive.h"
 #include "Arch/Scan.h"
 #include "Compress.h"
+#include "LinkerScript.h"
 #include <algorithm>
 #include <span>
 #include <xxhash.h>
@@ -235,6 +236,8 @@ void yauld::bindSymbols(Ctx &ctx) {
       traceSymbol(ctx, id, ctx.symState[id], ctx.symDef[id].file, "reference to");
     }
   });
+  declareSymbols(ctx);
+  addSymbolsOfLinker(ctx);
   assignVersions(ctx);
   reportExtractions(ctx);
   checkErrors(ctx);
@@ -593,6 +596,8 @@ void yauld::markLive(Ctx &ctx) {
       root(findSymbol(ctx, *s));
     for (const string &s : ctx.arg.undefined)
       root(findSymbol(ctx, s));
+    for (string_view s : ctx.script->referencedSymbols)
+      root(findSymbol(ctx, s));
     for (u32 i = 0; ctx.hasStartStop && i < ctx.liveObjs.n; ++i)
       for (u32 s : ctx.liveObjs[i]->startStop) {
         Sec *sec = &ctx.liveObjs[i]->secs[s];
@@ -637,8 +642,10 @@ Target yauld::targetOf(Ctx &ctx, u32 id) {
   t.preempt = fl & Preempt;
   t.undef = kind != KDefined && kind != KShared;
   t.tls = type == STT_TLS;
-  // Symbols that the linker defines all have a section.
-  t.absolute = t.undef || (kind == KDefined && ctx.symDef[id].file && !ctx.symSec[id] && !isOfDso(ctx, id));
+  t.absolute = t.undef || (kind == KDefined && !isOfDso(ctx, id) &&
+                           (ctx.symDef[id].file ? !ctx.symSec[id]
+                                                : ctx.linkerSyms[ctx.symDef[id].sym].kind == LinkerSym::Assigned &&
+                                                      ctx.linkerSyms[ctx.symDef[id].sym].cls == absoluteBase));
   t.ifunc = type == STT_GNU_IFUNC && !t.preempt && !t.absolute;
   return t;
 }
@@ -768,7 +775,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
           need(NeedPlt);
         else if (pic || !t.undef)
           needAddress();
-      } else if (pic && (t.absolute || t.tls) && !t.undef)
+      } else if (pic && (t.absolute || t.tls) && !t.undef && !(t.id && !ctx.symDef[t.id].file)) // not of a script
         diag(ctx, key,
              "relocation " + ctx.arch->relocName(r.type) +
                  " cannot refer to absolute symbol: " + symbolName(ctx, f, r.sym) + where());

@@ -1,6 +1,6 @@
 // Symbol resolution: serial and exact as in lld, while other threads digest the files.
 #include "Glob.h"
-#include "InputFiles.h"
+#include "LinkerScript.h"
 #include "MarkLive.h"
 #include <algorithm>
 
@@ -374,6 +374,15 @@ static void require(Ctx &ctx, u32 id, const char *option) {
   }
 }
 
+u32 yauld::addUndefined(Ctx &ctx, string_view name, u8 info) {
+  u32 id = insertSymbol(ctx, save(str(name)));
+  if (ObjFile *extract = resolveUndefined(ctx, id, info, {0, 0})) {
+    beginObject(ctx, *extract, id);
+    run(ctx);
+  }
+  return id;
+}
+
 static void requireGlob(Ctx &ctx, const string &pattern) {
   GlobPattern glob;
   if (string message = glob.parse(pattern); !message.empty())
@@ -390,24 +399,17 @@ static void requireGlob(Ctx &ctx, const string &pattern) {
 // lld: addWrappedSymbols
 static void addWrappedSymbols(Ctx &ctx) {
   std::unordered_set<string_view> seen;
-  auto addUndefined = [&](const string &name, u32 binding) {
-    u32 id = insertSymbol(ctx, save(name));
-    if (ObjFile *extract = resolveUndefined(ctx, id, binding & Weak ? IWeak : binding & Unique ? IUnique : 0, {0, 0})) {
-      beginObject(ctx, *extract, id);
-      run(ctx);
-    }
-    return id;
-  };
+  auto infoOf = [&](u32 id) -> u8 { return ctx.symState[id] & Weak ? IWeak : ctx.symState[id] & Unique ? IUnique : 0; };
   for (const string &name : ctx.arg.wrap) {
     u32 sym = findSymbol(ctx, name);
     if (!seen.insert(name).second || !sym || kindOf(ctx, sym) == KNone)
       continue;
-    u32 wrap = addUndefined("__wrap_" + name, ctx.symState[sym]);
+    u32 wrap = addUndefined(ctx, "__wrap_" + name, infoOf(sym));
     if (u32 real = findSymbol(ctx, "__real_" + name); real && kindOf(ctx, real) != KNone) {
-      addUndefined(name, ctx.symState[sym]);
+      addUndefined(ctx, name, infoOf(sym));
       ctx.symState[sym] = (ctx.symState[sym] & ~BindingMask) | (ctx.symState[real] & BindingMask);
     }
-    ctx.wrapped.push({sym, addUndefined("__real_" + name, 0), wrap});
+    ctx.wrapped.push({sym, addUndefined(ctx, "__real_" + name), wrap});
   }
 }
 
@@ -417,7 +419,9 @@ static void combineVersions(Ctx &ctx, std::unordered_map<u32, u32> &map) {
     map.try_emplace(id, by);
     ctx.symState[id] &= ~(KindMask | UsedInObj | Exported);
   };
-  auto isDefined = [&](u32 id) { return (ctx.symState[id] & (KindMask | IsCommon)) == KDefined; };
+  auto isDefined = [&](u32 id) {
+    return (ctx.symState[id] & (KindMask | IsCommon)) == KDefined && ctx.symDef[id].file;
+  };
   for (u32 id : ctx.symVector) {
     if (!(ctx.symState[id] & Versioned))
       continue;
@@ -526,6 +530,7 @@ void yauld::resolveSymbols(Ctx &ctx) {
     require(ctx, id, "--entry");
   for (const string &s : ctx.arg.undefinedGlobs)
     requireGlob(ctx, s);
+  addReferencedSymbols(ctx);
   addWrappedSymbols(ctx);
   if (ctx.hasBinary)
     moveBinaryFiles(ctx);

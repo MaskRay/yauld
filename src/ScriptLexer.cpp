@@ -3,70 +3,84 @@
 
 using namespace yauld;
 
-size_t ScriptLexer::lineOf(const char *p) const { return 1 + std::count(all.data(), p, '\n'); }
-
-void ScriptLexer::setError(const string &msg, bool showLine) {
+void ScriptLexer::setError(const string &msg) {
   if (ctx.e.count)
     return;
-  string s = str(path) + ":" + std::to_string(lineOf(last.empty() ? all.data() : last.data())) + ": " + msg;
-  if (showLine && !last.empty()) {
-    size_t at = last.data() - all.data(), begin = at ? all.rfind('\n', at - 1) + 1 : 0;
-    s += "\n>>> " + str(all.substr(begin, all.find_first_of("\r\n", begin) - begin)) + "\n>>> " +
+  string s = location() + ": " + msg;
+  if (!prevTok.empty()) {
+    size_t at = prevTok.data() - cur.all.data(), begin = at ? cur.all.rfind('\n', at - 1) + 1 : 0;
+    s += "\n>>> " + str(cur.all.substr(begin, cur.all.find_first_of("\r\n", begin) - begin)) + "\n>>> " +
          string(at - begin, ' ') + "^";
   }
   error(ctx, s);
 }
 
 void ScriptLexer::skipSpace() {
-  for (;;) {
-    size_t n = std::min(rest.find_first_not_of(" \t\n\v\f\r"), rest.size());
-    rest.remove_prefix(n);
-    if (rest.starts_with("/*")) {
-      size_t e = rest.find("*/", 2);
-      if (e == string_view::npos)
+  string_view &s = cur.rest;
+  for (size_t n;; s.remove_prefix(n)) {
+    if (s.starts_with("/*")) {
+      n = s.find("*/", 2);
+      if (n == string_view::npos)
         setError("unclosed comment in a linker script");
-      rest.remove_prefix(e == string_view::npos ? rest.size() : e + 2);
-    } else if (rest.starts_with("#"))
-      rest.remove_prefix(std::min(rest.find('\n'), rest.size() - 1) + 1);
-    else
+      n = std::min(n, s.size() - 2) + 2;
+    } else if (s.starts_with("#"))
+      n = std::min(s.find('\n'), s.size() - 1) + 1;
+    else if (n = std::min(s.find_first_not_of(" \t\n\v\f\r"), s.size()); !n)
       return;
+    cur.line += std::count(s.data(), s.data() + n, '\n');
   }
 }
 
+static bool isOneOf(char c, const char *chars) { return c && strchr(chars, c); }
+
 string_view ScriptLexer::peek() {
-  if (!tok.empty())
+  string_view &s = cur.rest;
+  if (!tok.empty() && tokState == state)
     return tok;
+  if (!tok.empty())
+    s = {tok.data(), s.size() + size_t(s.data() - tok.data())};
+  tok = {};
+  tokState = state;
   skipSpace();
-  eof = rest.empty();
+  eof = s.empty();
   if (eof)
     return tok;
   size_t n = 0;
-  if (rest[0] == '"') {
-    n = rest.find('"', 1) + 1;
+  if (s[0] == '"') {
+    n = s.find('"', 1) + 1;
     if (!n) {
-      error(ctx, str(path) + ":" + std::to_string(lineOf(rest.data())) + ": unclosed quote");
+      error(ctx, str(cur.path) + ":" + std::to_string(cur.line) + ": unclosed quote");
       return {};
     }
-  } else {
-    // A colon ends a token, unlike the :: of a C++ name.
-    for (; n < rest.size(); ++n)
-      if (rest.substr(n).starts_with("::"))
+  } else if (state != Version && (s.starts_with("<<=") || s.starts_with(">>=")))
+    n = 3;
+  else if (state != Version && s.size() > 1 && s[1] == '=' && isOneOf(s[0], "+-*/!&^|"))
+    n = 2;
+  else {
+    // In a version script a colon ends a token, unlike the :: of a C++ name.
+    for (; n < s.size(); ++n)
+      if (state == Version && s.substr(n).starts_with("::"))
         ++n;
-      else if (!isalnum((unsigned char)rest[n]) && !strchr("_.$/\\~=+[]*?-!^", rest[n]))
+      else if (!isalnum((unsigned char)s[n]) && !isOneOf(s[n], state == Expression ? "_.$"
+                                                               : state == Script   ? "_.$/\\~=+[]*?-!^:"
+                                                                                   : "_.$/\\~=+[]*?-!^"))
         break;
+    if (state == Expression && !n && s.size() > 1 &&
+        ((s[0] == s[1] && isOneOf(s[0], "<>&|=")) || (s[1] == '=' && isOneOf(s[0], "<>"))))
+      n = 2;
     n = std::max<size_t>(n, 1);
   }
-  tok = rest.substr(0, n);
-  rest.remove_prefix(n);
+  tok = s.substr(0, n);
+  s.remove_prefix(n);
   return tok;
 }
 
 string_view ScriptLexer::next() {
-  string_view r = peek();
-  if (!r.empty())
-    last = r;
+  prevTok = peek();
+  if (!prevTok.empty())
+    prevLine = cur.line;
   tok = {};
-  return r;
+  return prevTok;
 }
 
 bool ScriptLexer::consume(string_view want) {
@@ -87,7 +101,9 @@ bool ScriptLexer::until(string_view end, string_view &tok) {
   tok = next();
   if (tok == end)
     return false;
-  if (atEnd())
-    setError("unexpected EOF", false);
+  if (atEnd()) {
+    prevTok = {};
+    setError("unexpected EOF");
+  }
   return !ctx.e.count;
 }

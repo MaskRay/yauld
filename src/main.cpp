@@ -1,5 +1,5 @@
 #include "Arch.h"
-#include "InputFiles.h"
+#include "LinkerScript.h"
 #include <ctime>
 
 using namespace yauld;
@@ -18,6 +18,7 @@ void yauld::phase(Ctx &ctx, const char *name) {
 int main(int argc, char **argv) {
   arenaInit();
   Ctx &ctx = *new Ctx;
+  ctx.script = new LinkerScript;
   ctx.arg.time = getenv("YAULD_TIME");
   phase(ctx, "");
   std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
@@ -27,7 +28,6 @@ int main(int argc, char **argv) {
   phase(ctx, "open");
   resolveSymbols(ctx);
   phase(ctx, "resolve");
-  addSymbolsOfLinker(ctx);
   bindSymbols(ctx);
   if (!ctx.arg.dependencyFile.empty())
     writeDependencyFile(ctx);

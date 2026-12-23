@@ -18,7 +18,12 @@ string yauld::fileName(Ctx &ctx, u32 file) {
   return !file ? "<internal>" : file & dsoBit ? ctx.dsos[file & ~dsoBit]->name() : ctx.objs[file]->name();
 }
 
-string yauld::fileOf(Ctx &ctx, u32 id) { return fileName(ctx, ctx.symDef[id].file); }
+string yauld::fileOf(Ctx &ctx, u32 id) {
+  SymDef d = ctx.symDef[id];
+  if (!d.file && kindOf(ctx, id) == KDefined && !ctx.linkerSyms[d.sym].script.empty())
+    return str(ctx.linkerSyms[d.sym].script);
+  return fileName(ctx, d.file);
+}
 
 void yauld::printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
   puts((fileName(ctx, file) + ": " + what + " " + str(fullName(ctx, id))).c_str());

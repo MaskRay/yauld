@@ -2,25 +2,36 @@
 #include "Link.h"
 
 namespace yauld {
-// Splits a version script or a dynamic list into tokens. After an error, all of them are empty.
+// Splits a linker script, a version script or a dynamic list into tokens. After an error, all of them are empty.
 class ScriptLexer {
 public:
-  ScriptLexer(Ctx &ctx, string_view path, string_view data) : ctx(ctx), path(path), all(data), rest(data) {}
+  ScriptLexer(Ctx &ctx, string_view path, string_view data) : ctx(ctx), cur{path, data, data} {}
 
 protected:
+  // The characters of a token depend on what is being read.
+  enum State : u8 { Script, Expression, Version };
+  struct Buffer {
+    string_view path, all, rest;
+    u32 line = 1; // of rest
+  };
   Ctx &ctx;
-  void setError(const string &msg, bool showLine = true); // reports the first one only
+  Buffer cur; // INCLUDE replaces it for a while
+  string_view tok /* that peek() has read */, prevTok /* that next() has returned */;
+  u32 prevLine = 1;
+  State state = Script;
+  bool eof = false;
+
+  void setError(const string &msg); // reports the first one only
+  string location() const { return str(cur.path) + ":" + std::to_string(prevLine); }
   bool atEnd() const { return eof || ctx.e.count; }
   string_view peek();
   string_view next();
-  bool consume(string_view tok);
+  bool consume(string_view want);
   void expect(string_view want);
   bool until(string_view end, string_view &tok); // false if the next token is `end`
 
 private:
-  string_view path, all, rest, tok /* that peek() has read */, last /* that next() has returned */;
-  bool eof = false;
-  size_t lineOf(const char *p) const;
+  State tokState = Script; // when tok was read
   void skipSpace();
 };
 inline string_view unquote(string_view s) {

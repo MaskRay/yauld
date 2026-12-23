@@ -255,7 +255,8 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
     write<u32>(at, u32(v));
   };
   const bool shared = ctx.arg.shared;
-  u64 tp = t.undef ? r.addend : sa - ctx.threadPointer;
+  // As in lld, the value of a script's symbol that is not STT_TLS is an offset in the TLS segment.
+  u64 tp = t.undef ? r.addend : sa - ctx.threadPointer + (t.tls ? 0 : ctx.tlsBase);
   if (t.tls && !t.undef)
     sa -= ctx.tlsBase; // for relocation types that are not for TLS
   switch (r.type) {

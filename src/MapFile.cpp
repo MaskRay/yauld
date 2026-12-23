@@ -1,5 +1,6 @@
 // --Map, --print-map and --cref (lld: MapFile.cpp)
 #include "Layout.h"
+#include "LinkerScript.h"
 #include <algorithm>
 #include <cerrno>
 #include <unordered_map>
@@ -182,6 +183,11 @@ static void writeMap(Ctx &ctx, FILE *file) {
   fputs("             VMA              LMA     Size Align Out     In      Symbol\n", file);
   for (const Part &p : parts)
     fwrite(p.text.s.data(), 1, p.text.s.size(), file);
+  Text t;
+  for (const Assignment *a : ctx.script->commands)
+    if (a->id || !a->provide)
+      t.line(a->addr, a->size, 1, "", a->text);
+  fwrite(t.s.data(), 1, t.s.size(), file);
 }
 
 // For each global symbol the file that defines it and the others that refer to it

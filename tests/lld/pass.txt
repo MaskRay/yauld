@@ -60,6 +60,7 @@ ELF/copy-rel-large.s
 ELF/copy-rel-tls.s
 ELF/copy-rel-version.s
 ELF/copy-relocation-zero-addr.s
+ELF/cref.s
 ELF/ctors_dtors_priority.s
 ELF/debug-dead-reloc-tls.s
 ELF/debug-gc.s
@@ -68,6 +69,9 @@ ELF/debug-line-str.s
 ELF/debug-relocation-none.test
 ELF/default-output.s
 ELF/defined-tls_get_addr.s
+ELF/defsym-dynamic.s
+ELF/defsym-reserved-syms.s
+ELF/defsym.s
 ELF/dependency-file.s
 ELF/deplibs-colon-prefix.s
 ELF/deplibs-corrupt.s
@@ -137,6 +141,7 @@ ELF/exclude-libs-versym.s
 ELF/executable-undefined-ignoreall.s
 ELF/executable-undefined-protected-ignoreall.s
 ELF/export-dynamic-symbol.s
+ELF/export-symbols.s
 ELF/filter.s
 ELF/gc-absolute.s
 ELF/gc-collect-undefined.s
@@ -168,6 +173,7 @@ ELF/gc-sections-synthetic.s
 ELF/gc-sections-tls.s
 ELF/gc-sections-undefined.s
 ELF/gc-sections-weak.s
+ELF/gc-sections-with-provide.s
 ELF/global-offset-table-position-redef-err.s
 ELF/global-offset-table-position.s
 ELF/global_offset_table.s
@@ -232,9 +238,23 @@ ELF/invalid/undefined-local-symbol-in-dso.test
 ELF/invalid/verdef-no-symtab.test
 ELF/invalid/x86-64-tlsdesc-gd.s
 ELF/lazy-arch-conflict.s
+ELF/linkerscript/defsym.s
+ELF/linkerscript/dynamic-sym.s
+ELF/linkerscript/entry.s
+ELF/linkerscript/group.s
 ELF/linkerscript/huge-temporary-file.s
+ELF/linkerscript/include-mid-construct.s
 ELF/linkerscript/input-relative.s
+ELF/linkerscript/lazy-symbols.test
+ELF/linkerscript/linker-script-in-search-path.s
+ELF/linkerscript/linkerscript.s
+ELF/linkerscript/outputarch.test
 ELF/linkerscript/plugin.test
+ELF/linkerscript/searchdir.s
+ELF/linkerscript/symbol-assign-type.s
+ELF/linkerscript/symbol-location.s
+ELF/linkerscript/symbol-name.test
+ELF/linkerscript/synthetic-symbols3.test
 ELF/linkerscript/version-linker-symbol.s
 ELF/linkorder-err.s
 ELF/linkorder-err2.s
@@ -381,6 +401,7 @@ ELF/undef-suggest-version.s
 ELF/undef-with-plt-addr.s
 ELF/undef.s
 ELF/undefined-glob.s
+ELF/undefined-opt.s
 ELF/user_def_init_array_start.s
 ELF/verdef-defaultver.s
 ELF/verdef-dependency.s
@@ -420,6 +441,7 @@ ELF/vs-diagnostics-undefined-symbol-1.s
 ELF/vs-diagnostics-undefined-symbol-2.s
 ELF/vs-diagnostics-undefined-symbol-3.s
 ELF/vs-diagnostics-versionscript.s
+ELF/warn-backrefs.s
 ELF/warn-common.s
 ELF/warn-unresolved-symbols-hidden.s
 ELF/warnings.s
@@ -436,6 +458,8 @@ ELF/weak-undef-shared.s
 ELF/weak-undef-shared2.s
 ELF/whole-archive-name.s
 ELF/whole-archive.s
+ELF/why-extract.s
+ELF/wrap-chain.s
 ELF/wrap-defined.s
 ELF/wrap-drop-shared-original.s
 ELF/wrap-dynamic-undef.s

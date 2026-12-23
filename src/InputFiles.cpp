@@ -1,8 +1,8 @@
 // Input files, archives, linker scripts, and the digest: one pass over the metadata of each file.
 #define XXH_INLINE_ALL
-#include "InputFiles.h"
 #include "Arch.h"
 #include "Compress.h"
+#include "LinkerScript.h"
 #include "ScriptLexer.h"
 #include <algorithm>
 #include <cstdlib>
@@ -236,7 +236,9 @@ string yauld::demangle(Ctx &ctx, string_view name) { return ctx.arg.demangle ? l
 
 // Files
 
-constexpr string_view bitcodeMagic = "BC\xC0\xDE";
+static bool isBitcode(string_view s) {
+  return s.starts_with("BC\xC0\xDE") || s.starts_with("\xDE\xC0\x17\x0B" /* in a wrapper */);
+}
 
 void yauld::mapFile(Mapped &m) {
   int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -280,7 +282,7 @@ static void mapThin(Ctx &ctx, ObjFile &f) {
                    "': " + strerror(m.error));
   f.data = m.data;
   f.size = m.size;
-  if (string_view((const char *)f.data, f.size).starts_with(bitcodeMagic))
+  if (isBitcode({(const char *)f.data, f.size}))
     unsupported(ctx, f.name() + ": LLVM bitcode");
 }
 
@@ -887,7 +889,7 @@ template <class T> bool yauld::digestNow(Ctx &ctx, T &f) {
 template bool yauld::digestNow(Ctx &ctx, ObjFile &);
 template bool yauld::digestNow(Ctx &ctx, DsoFile &);
 
-static bool exists(const string &p) { return !access(p.c_str(), F_OK); }
+bool yauld::fileExists(const string &p) { return !access(p.c_str(), F_OK); }
 string yauld::joinPath(const string &dir, string_view name) {
   if (dir.empty())
     return str(name);
@@ -973,7 +975,7 @@ static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
       m.members.back()->thin = true;
       continue;
     }
-    if (data.starts_with(bitcodeMagic))
+    if (isBitcode(data))
       unsupported(ctx, m.path + "(" + str(name) + "): LLVM bitcode");
     const u8 *p = (const u8 *)data.data();
     bool isObj = isObject(data);
@@ -987,41 +989,39 @@ static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
 }
 
 string yauld::findScript(Ctx &ctx, const string &name) {
-  if (exists(name))
+  if (fileExists(name))
     return name;
   for (const string &dir : ctx.arg.searchPaths)
-    if (string path = joinPath(dir, name); exists(path))
+    if (string path = joinPath(dir, name); fileExists(path))
       return path;
   return "";
 }
 
+string yauld::findLibrary(Ctx &ctx, const Arg &a) {
+  for (const string &dir : ctx.arg.searchPaths) {
+    const string base = joinPath(dir, "");
+    if (a.name[0] == ':') {
+      if (fileExists(base + a.name.substr(1)))
+        return base + a.name.substr(1);
+    } else
+      for (const char *ext : {".so", ".a"})
+        if ((ext[1] == 'a' || !a.state.isStatic) && fileExists(base + "lib" + a.name + ext))
+          return base + "lib" + a.name + ext;
+  }
+  return "";
+}
+
 static void openArg(Ctx &ctx, Arg &a) {
-  if (!a.error.empty())
+  if (!a.error.empty() || a.kind == Arg::Defsym)
     return;
-  string path = a.name;
-  if (a.isLibrary) {
-    path.clear();
-    for (const string &dir : ctx.arg.searchPaths) {
-      string base = joinPath(dir, "");
-      if (a.name[0] == ':') {
-        if (exists(base + a.name.substr(1)))
-          path = base + a.name.substr(1);
-      } else {
-        for (const char *ext : {".so", ".a"})
-          if (path.empty() && (ext[1] == 'a' || !a.state.isStatic) && exists(base + "lib" + a.name + ext))
-            path = base + "lib" + a.name + ext;
-      }
-      if (!path.empty())
-        break;
-    }
-    if (path.empty()) {
-      a.error = "unable to find library -l" + a.name;
-      return;
-    }
+  string path = a.kind == Arg::File ? a.name : a.kind == Arg::Library ? findLibrary(ctx, a) : findScript(ctx, a.name);
+  if (path.empty()) {
+    a.error = (a.kind == Arg::Library ? "unable to find library -l" : "cannot find linker script ") + a.name;
+    return;
   }
   a.file.path = chrooted(ctx, path);
   mapFile(a.file);
-  if (!a.file.error && !a.state.isBinary && isArchive(a.file))
+  if (!a.file.error && !a.state.isBinary && a.kind <= Arg::Library && isArchive(a.file))
     readMembers(ctx, a.file, a.state.wholeArchive);
 }
 
@@ -1030,8 +1030,6 @@ static u32 addObj(Ctx &ctx, ObjFile *f) {
   ctx.objs.push_back(f);
   return f->id;
 }
-
-static void addFile(Ctx &ctx, Arg &a);
 
 // Makes an object that has the contents of a file as its .data. readFiles() sets the machine.
 static ObjFile *wrapBinary(const Mapped &m) {
@@ -1070,7 +1068,7 @@ static ObjFile *wrapBinary(const Mapped &m) {
   return f;
 }
 
-static bool isUnder(string path, const string &dir) {
+bool yauld::isUnder(string path, const string &dir) {
   struct stat want, st;
   if (dir.empty() || stat(dir.c_str(), &want))
     return false;
@@ -1084,113 +1082,33 @@ static bool isUnder(string path, const string &dir) {
   }
 }
 
-static void setOutputFormat(Ctx &ctx, string_view name) {
-  ctx.arg.bfdName = name;
-  if (name.ends_with("-freebsd")) {
-    name.remove_suffix(strlen("-freebsd"));
-    ctx.osabi = ELFOSABI_FREEBSD;
-  }
-  if (!(ctx.arch = findArchOfFormat(name)))
-    unsupported(ctx, "OUTPUT_FORMAT(" + ctx.arg.bfdName + ")");
+static bool checkInput(Ctx &ctx, const Mapped &m) {
+  if (m.error)
+    error(ctx, "cannot open " + m.path + ": " + strerror(m.error));
+  else if (ctx.seenDependencies.insert(m.path).second)
+    ctx.dependencies.push_back(m.path);
+  return !m.error;
 }
-
-static void readScript(Ctx &ctx, const Arg &a) {
-  string_view s((const char *)a.file.data, a.file.size);
-  InputState state = a.state;
-  u32 group = a.group;
-  bool underSysroot = isUnder(a.file.path, ctx.arg.sysroot);
-  auto next = [&]() -> string_view {
-    for (;;) {
-      size_t i = s.find_first_not_of(" \t\r\n;");
-      s.remove_prefix(std::min(i, s.size()));
-      if (!s.starts_with("/*"))
-        break;
-      i = s.find("*/");
-      if (i == string_view::npos)
-        fatal(ctx, a.file.path + ": unclosed comment");
-      s.remove_prefix(i + 2);
-    }
-    size_t n = s.empty()             ? 0
-               : strchr("(),", s[0]) ? 1
-               : s[0] == '"'         ? s.find('"', 1) + 1
-                                     : std::min(s.find_first_of("(),; \t\r\n"), s.size());
-    string_view tok = s.substr(0, n);
-    s.remove_prefix(n);
-    return tok;
-  };
-  auto expect = [&](string_view want) {
-    if (string_view t = next(); t != want)
-      fatal(ctx, a.file.path + ": " + str(want) + " expected, but got " + str(t));
-  };
-  auto add = [&](string_view tok) {
-    tok = unquote(tok);
-    Arg b{str(tok), false, state, a.inLib, group};
-    if (tok[0] == '=')
-      b.name = (ctx.arg.sysroot.empty() ? "" : ctx.arg.sysroot + "/") + str(tok.substr(1));
-    else if (tok[0] == '/' && underSysroot) {
-      b.name = ctx.arg.sysroot + b.name;
-      if (!exists(b.name))
-        fatal(ctx, a.file.path + ": cannot find " + str(tok) + " inside " + ctx.arg.sysroot);
-    } else if (tok.starts_with("-l")) {
-      b.name = tok.substr(2);
-      b.isLibrary = true;
-    } else if (tok[0] != '/') {
-      size_t slash = a.file.path.rfind('/');
-      string near = slash == string::npos ? b.name : a.file.path.substr(0, slash + 1) + b.name;
-      if (exists(near))
-        b.name = near;
-      else if (!exists(b.name)) {
-        b.isLibrary = true;
-        b.name = ":" + b.name;
-      }
-    }
-    openArg(ctx, b);
-    addFile(ctx, b);
-  };
-  for (string_view tok; !(tok = next()).empty();) {
-    if (tok == "OUTPUT_FORMAT") {
-      expect("(");
-      string_view formats[] = {next(), next()}; // the default; big endian and little endian may follow
-      if (formats[1] == ",") {
-        string_view big = next();
-        expect(",");
-        string_view little = next();
-        expect(")");
-        formats[0] = ctx.arg.bigEndian ? big : ctx.arg.littleEndian ? little : formats[0];
-      } else if (formats[1] != ")")
-        fatal(ctx, a.file.path + ": ) expected, but got " + str(formats[1]));
-      if (ctx.arg.bfdName.empty())
-        setOutputFormat(ctx, unquote(formats[0]));
-    } else if (tok == "GROUP" || tok == "INPUT") {
-      group = a.group || tok == "INPUT" ? a.group : ++ctx.arg.numGroups;
-      expect("(");
-      for (int depth = 1; depth;) {
-        tok = next();
-        if (tok.empty())
-          fatal(ctx, a.file.path + ": unexpected end of file");
-        if (tok == "AS_NEEDED" && depth == 1) {
-          expect("(");
-          state.asNeeded = true;
-          ++depth;
-        } else if (tok == ")") {
-          state = a.state;
-          --depth;
-        } else if (tok != ",")
-          add(tok);
-      }
-    } else
-      unsupported(ctx, a.file.path + ": linker script command " + str(tok));
-  }
+bool yauld::mapInput(Ctx &ctx, Mapped &m) {
+  m.path = chrooted(ctx, m.path);
+  mapFile(m);
+  return checkInput(ctx, m);
 }
 
 static void addFile(Ctx &ctx, Arg &a) {
-  Mapped &m = a.file;
-  if (m.error)
-    return error(ctx, "cannot open " + m.path + ": " + strerror(m.error));
+  if (a.kind == Arg::Defsym)
+    return readDefsym(ctx, save(a.name));
+  if (!a.error.empty() && a.kind != Arg::File) { // SEARCH_DIR may have added directories
+    a.error.clear();
+    openArg(ctx, a);
+  }
   if (!a.error.empty())
-    return a.isLibrary ? errorWithScript(ctx, a.error, "missing-lib", a.name) : error(ctx, a.error);
-  if (ctx.seenDependencies.insert(m.path).second)
-    ctx.dependencies.push_back(m.path);
+    return a.kind == Arg::Library ? errorWithScript(ctx, a.error, "missing-lib", a.name) : error(ctx, a.error);
+  Mapped &m = a.file;
+  if (!checkInput(ctx, m))
+    return;
+  if (a.kind > Arg::Library)
+    return readLinkerScript(ctx, a);
   string_view head((const char *)m.data, std::min<u64>(m.size, 20)), path = save(m.path);
   auto nextOrder = [&] {
     ctx.lastOrder += !a.group || a.group != ctx.lastGroup;
@@ -1241,7 +1159,7 @@ static void addFile(Ctx &ctx, Arg &a) {
       f->data = m.data;
       f->size = m.size;
       f->path = path;
-      f->soname = a.isLibrary ? path.substr(path.rfind('/') + 1) : path;
+      f->soname = a.kind == Arg::Library ? path.substr(path.rfind('/') + 1) : path;
       f->asNeeded = a.state.asNeeded;
       f->id = ctx.dsos.size();
       f->order = nextOrder();
@@ -1251,9 +1169,14 @@ static void addFile(Ctx &ctx, Arg &a) {
     }
     return errorOrWarn(ctx, m.path + ": unknown file type");
   }
-  if (head.starts_with(bitcodeMagic))
+  if (isBitcode(head))
     unsupported(ctx, m.path + ": LLVM bitcode");
-  readScript(ctx, a);
+  readLinkerScript(ctx, a);
+}
+
+void yauld::addInput(Ctx &ctx, Arg &a) {
+  openArg(ctx, a);
+  addFile(ctx, a);
 }
 
 // Sizes the arrays by symbol id for the input files. They keep their contents.
@@ -1286,7 +1209,7 @@ void yauld::findDependentLibraries(Ctx &ctx, const ObjFile &f) {
       continue;
     }
     for (; ctx.arg.dependentLibraries && p < end; p += strlen(p) + 1) {
-      Arg a{p, true, ctx.arg.lastState, ctx.arg.lastInLib};
+      Arg a{p, Arg::Library, ctx.arg.lastState, ctx.arg.lastInLib};
       if (*p != ':')
         openArg(ctx, a);
       if (*p == ':' || !a.error.empty()) {
@@ -1294,8 +1217,8 @@ void yauld::findDependentLibraries(Ctx &ctx, const ObjFile &f) {
         a.error.clear();
         openArg(ctx, a);
       }
-      if (!a.error.empty() && exists(p)) {
-        a = {p, false, ctx.arg.lastState, ctx.arg.lastInLib};
+      if (!a.error.empty() && fileExists(p)) {
+        a = {p, Arg::File, ctx.arg.lastState, ctx.arg.lastInLib};
         openArg(ctx, a);
       }
       if (a.error.empty())
@@ -1320,8 +1243,6 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
       ctx.classOf[s] = ctx.classNames.size();
     ctx.classNames.push_back(s);
   }
-  if (args.empty() && !ctx.e.count)
-    error(ctx, "no input files");
   ctx.pool.start(ctx, std::min(ctx.arg.threads, maxThreads));
 
   // An archive that is listed again shares its members.
@@ -1330,8 +1251,10 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   for (u32 i = 0; i < args.size(); ++i) {
     const Arg &a = args[i];
     string key = a.state.isBinary ? "-b " : "";
-    key += (!a.isLibrary ? "" : a.state.isStatic ? "-Bstatic -l" : "-l") + a.name;
-    same[i] = a.state.wholeArchive || !a.error.empty() ? i : firstUse.try_emplace(key, i).first->second;
+    key += (a.kind == Arg::File ? "" : a.state.isStatic ? "-Bstatic -l" : "-l") + a.name;
+    same[i] = a.state.wholeArchive || !a.error.empty() || a.kind > Arg::Library
+                  ? i
+                  : firstUse.try_emplace(key, i).first->second;
   }
   parallelFor(ctx, args.size(), [&](size_t i) {
     if (same[i] == i)
@@ -1346,8 +1269,21 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
     if (!m.error && isObject({(const char *)m.data, m.size}))
       mapFile(m);
   }
-  for (Arg &a : args)
-    addFile(ctx, a);
+  bool hasInput = false;
+  Arg *script = nullptr, *defaultScript = nullptr;
+  for (Arg &a : args) {
+    hasInput |= a.kind <= Arg::Library;
+    if (a.kind == Arg::DefaultScript && a.error.empty())
+      defaultScript = &a;
+    else
+      addFile(ctx, a);
+    if (a.kind == Arg::Script && a.error.empty())
+      script = &a;
+  }
+  if (defaultScript && !script)
+    addFile(ctx, *defaultScript);
+  if (ctx.items.empty() && !hasInput && !ctx.e.count)
+    error(ctx, "no input files");
   checkErrors(ctx);
   // lld: inferMachineType
   bool inferred = !ctx.arch;

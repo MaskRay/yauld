@@ -401,15 +401,12 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   if (!ctx.symDef[id].file) {
     if (defined) {
       const LinkerSym &l = ctx.linkerSyms[ctx.symDef[id].sym];
-      bool isTls = l.base == LinkerSym::TlsBase;
-      s.info |= isTls ? STT_TLS : STT_NOTYPE;
-      s.shndx = isTls || (l.base == LinkerSym::Bss && l.out < 0) ? u16(SHN_ABS)
-                : l.out == -2                                    ? u16(SHN_XINDEX)
-                : l.out < 0                                      ? 1
-                                                                 : shndxOf(ctx, l.out);
-      s.value = isTls ? 0 : addressOf(ctx.symVA[id]);
-    } else
-      s.info |= typeOf(ctx, id);
+      s.shndx = shndxOfBase(ctx, l.cls);
+      s.value = l.kind == LinkerSym::TlsBase ? 0
+                : typeOf(ctx, id) == STT_TLS ? addressOf(ctx.symVA[id]) - ctx.tlsBase
+                                             : addressOf(ctx.symVA[id]);
+    }
+    s.info |= typeOf(ctx, id);
     return s;
   }
   const ElfSym &def = elfSym(ctx, id);

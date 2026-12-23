@@ -1210,6 +1210,95 @@ call __bss_start
         "e1.ver": "v1 { a; ", "e2.ver": "v1 { a; } v0 x;", "e3.ver": "{ a; }; v1 { b; };", "e4.ver": "v1 { b; }; { a; };",
         "e5.ver": 'v1 { extern "D" { a; }; };', "e6.ver": "/* v1", "e7.ver": '\n v1 { "a; };', "e8.ver": "v1 { a[; };\n",
         "e9.ver": "{ a; local: b; };", "10.ver": "v1 {}; v2 { x; y*; };"}),
+    "defsym": ([START + """call f
+mov a1@gotpcrel(%rip), %rax
+mov r1@gotpcrel(%rip), %rax
+movzbl a1@gotpcrel(%rip), %eax
+lea r2(%rip), %rax
+.globl var, abs, t
+abs = 0x1234
+.type var,@object
+.size var,8
+.data
+.p2align 3
+var: .quad a1, r1, r2, high, t2, w
+.weak w
+.section .tdata,"awT",@progbits
+.long 7
+t: .long 1
+""", ".globl r2, dup\nr2: ret\ndup: nop\n", ".globl f, g\n.type f,@function\nf: ret\n.section .text.g,\"ax\"\ng: ret\n"], [
+        f"{pic} {o} --defsym a1=0x10 --defsym=r1=var+8 --defsym high=0xffffffff80000000 --defsym t2=t 1.o 2.o {files}"
+        for pic in ("-pie", "-no-pie", "-shared -Bsymbolic -z notext")
+        for o, files in (("", "3.o"), ("--threads=1 -Map=- --cref", "lib2.so"),
+                         ("--gc-sections --print-gc-sections", "3.o"),
+                         ("--defsym r2=a1 -y r2 -y f -z nopack-relative-relocs", "3.o"),
+                         ("--defsym r2=r1-a1 --defsym f=abs --version-script=v.ver", "3.o"),
+                         ("--defsym w=abs|1 --defsym dup=f --export-dynamic", "3.o"))] + [
+        f"--threads=1 --defsym a1=0 --defsym r1=0 --defsym high=0 --defsym t2=0 {o} 1.o 2.o 3.o"
+        for o in ("--defsym x=nosuch", "--defsym x", "--defsym x=", "--defsym =1", "--defsym x=1+", "--defsym 'x=(1'",
+                  "--defsym x=1/0", "--defsym x=1%0", "--defsym x=.", "--defsym x=r2+f", "--defsym x=1x", "--defsym '1x=1'",
+                  "--defsym x=r2-f --defsym y=x*2", "--defsym g=1 --gc-sections", "--defsym x=g --gc-sections",
+                  "--defsym x=x", "--defsym x=y --defsym y=1", "--defsym _start=f", "--defsym end=5 --defsym _end=end",
+                  "--defsym x=_end --defsym y=__ehdr_start+1 --defsym z=_etext-y", "--defsym x=lib_f",
+                  "--defsym dup=1 2.o", "--defsym x=1 2.o", "--defsym __wrap_f=g --wrap f", "--defsym f=r2 --wrap f",
+                  "--defsym __real_f=g --wrap f", "--defsym r2=1 --wrap r2", "--defsym x=nosuch -u nosuch",
+                  "--defsym x=1 --undefined-glob x", "--defsym x=1 --defsym x=x+1 -y x", "--defsym x=f --icf=none -shared",
+                  "--defsym __start_foo=1 --defsym _GLOBAL_OFFSET_TABLE_=2", "--defsym _DYNAMIC=1 -shared",
+                  "--defsym __ehdr_start=5 --defsym etext=6 --defsym __bss_start=7", "--defsym x=abs --strip-all -pie",
+                  "--defsym x=f --discard-all --version-script=v.ver -shared")],
+        {"v.ver": "{ global: var; r2; local: *; };"}),
+    "assignments": ([START + """.globl d
+.quad p1, p2, p5
+.data
+.p2align 4
+d: .quad 1
+.bss
+.globl b
+b: .zero 24
+""", ".globl big, p2\n.data\nbig: .quad late\np2: .quad 0\n", ".globl f\nf: ret\n"], [
+        f"{o} -T {t}.t 1.o {files}" for t in ("ops", "sections", "provide", "dot")
+        for o, files in (("-pie", "2.o"), ("-no-pie", "--start-lib 2.o --end-lib"),
+                         ("--threads=1 -Map=-", "2.o"), ("-shared --gc-sections --print-gc-sections -z notext", "2.o lib2.so"))] + [
+        f"--threads=1 {o} -T {t}.t 1.o 2.o" for o in ("", "--noinhibit-exec")
+        for t in ("bad-align", "bad-section", "bad-assert", "moving", "bad-constant", "bad-name", "bad-end")],
+        {"ops.t": """a = 7 + 3 * 2 - 1; b1 = (7 + 3) * 2 % 6; c = 1 << 3 | 1 ^ 7 & 12; d1 = 1 < 2 && 3 >= 4 || !5; e = ~0 >> 60;
+f = 1 ? 2 ? 3 : 4 : 5; g = -1; h = 0x1F + 1fH + 2K + 1M; i = MAX(3, 9) - MIN(4, 2); j = LOG2CEIL(9) + LOG2CEIL(1);
+k = ALIGN(0x1234, 0x1000); l = DEFINED(a) + DEFINED(late) * 2 + DEFINED(d) * 4 + DEFINED(nosuch) * 8; late = 1;
+m = CONSTANT(MAXPAGESIZE) + CONSTANT(COMMONPAGESIZE); n = SEGMENT_START("text", 0x77); o = 5; o += 2; o *= 3; o <<= 2;
+o -= 4; o /= 5; o |= 0x30; o &= 0x3c; o ^= 1; q = d; q += 8; r = d; r |= 1; s = d | 3; t = d & ~15; u = d - b; v = +d;
+"quoted" = "a" + 1; p1 = 1; p5 = 1; w = d ^ 5; x = ABSOLUTE(d) + 1; y = ALIGN(d, 64); z = a != 12; HIDDEN(hid = d + 1);
+/* a comment */ # another
+ASSERT(a == 12, "a"); chk = ASSERT(1, "unused");
+""", "sections.t": """p1 = ADDR(.data); p2 = LOADADDR(.data); p5 = SIZEOF(.data); a = SIZEOF(.nosuch); b1 = ALIGNOF(.data); c = SIZEOF(.bss);
+e = SIZEOF_HEADERS; f1 = ADDR(.bss) + SIZEOF(.bss); g = ADDR(.text) - ADDR(.data); late = _end - _edata; h = d + g; i = etext;
+j = __bss_start; k = __ehdr_start + 4; l = __executable_start; m = SIZEOF(.dynsym);
+""", "provide.t": """PROVIDE(p1 = q1 + 1); PROVIDE(q1 = d); PROVIDE(unused = nosuch); PROVIDE_HIDDEN(p2 = 9); PROVIDE(p5 = big);
+PROVIDE(d = 1); PROVIDE(late = b); PROVIDE(p1 = 5); HIDDEN(z = q1); PROVIDE(_end = 3); PROVIDE(b = 1);
+""", "dot.t": """p1 = .; . = ALIGN(4096); p5 = .; . += 16; late = . + 1; q = ABSOLUTE(.); . = . | 3; r = .; PROVIDE(p2 = .); s = ALIGN(8);
+ASSERT(. > 1, "dot"); t = ALIGN(., 32);
+""", "bad-align.t": "p1 = 1; p5 = 1; late = 1; a = ALIGN(3); b = ALIGN(5, 6);", "bad-section.t":
+        "p1 = ADDR(.nosuch); p5 = ALIGNOF(.nosuch2); late = LOADADDR(.nosuch); a = SIZEOF(.nosuch);", "bad-assert.t":
+        'p1 = 1; p5 = 1; late = 1; ASSERT(0, "first"); ASSERT(d < b, "not shown"); ASSERT(p1 == 2, "second");', "moving.t":
+        "p1 = p5 + 1; p5 = p1 + 1; late = p1;", "bad-constant.t": "p1 = CONSTANT(FOO);", "bad-name.t": "p1 = @;",
+        "bad-end.t": "p1 = 1; p5 = 1; late = 1; /* no end"}),
+    "script-commands": ([START + "call f\ncall g\n", ".globl f\nf: ret\n", ".globl g, main\ng: ret\nmain: ret\n"], [
+        "input.t", "comma.t", "-T input.t", "1.o group.t", "1.o 2.o entry.t 3.o", "1.o 2.o 3.o entry.t -e g", "1.o 2.o 3.o extern.t",
+        "--start-lib 2.o 3.o --end-lib 1.o -T extern.t", "1.o 2.o 3.o include.t", "1.o 2.o 3.o include-none.t",
+        "1.o 2.o 3.o include-self.t", "1.o search.t -la", "-nostdlib 1.o 2.o search.t -la", "1.o as-needed.t",
+        "1.o 2.o 3.o -T nosuch.t", "-L sub 1.o 2.o 3.o -T in-sub.t", "1.o 2.o 3.o --default-script entry.t",
+        "1.o 2.o 3.o -dT entry.t -T extern.t", "1.o 2.o 3.o -T entry.t -T extern.t", "-T extern.t", "", "1.o 2.o 3.o format.t",
+        "1.o 2.o 3.o format3.t", "1.o 2.o 3.o version.t -shared", "1.o 2.o 3.o unknown.t",
+        "1.o 2.o 3.o unclosed.t", "1.o 2.o 3.o unquoted.t", "-shared 1.o 2.o 3.o entry-none.t",
+        "1.o 2.o 3.o entry-none.t", "1.o missing.t", "-t input.t -M --threads=1", "1.o 2.o 3.o target.t"],
+        {"input.t": "INPUT(1.o 2.o 3.o)", "comma.t": "INPUT(1.o, 2.o)", "group.t": 'GROUP("2.o" AS_NEEDED(lib.so) ./3.o)', "entry.t": "ENTRY(main) ; a = main;",
+         "extern.t": "EXTERN(main nosuch) OUTPUT_ARCH(i386:x86-64)", "include.t": "x = 1; INCLUDE entry.t y = 2;",
+         "include-none.t": "INCLUDE none.t", "include-self.t": "INCLUDE include-self.t",
+         "search.t": "SEARCH_DIR(root/lib)", "as-needed.t": "INPUT(2.o 3.o AS_NEEDED(lib.so lib2.so))",
+         "sub/in-sub.t": "b = 1; INCLUDE sub2.t", "sub/sub2.t": "c = b;", "format.t": "OUTPUT_FORMAT(elf64-x86-64)",
+         "format3.t": 'OUTPUT_FORMAT("elf64-x86-64", "elf64-x86-64", "elf64-x86-64")',
+         "version.t": "VERSION { V1 { global: f; local: *; }; V2 { g; } V1; }", "unknown.t": "a = 1;\nFOO(a)\n",
+         "unclosed.t": "ENTRY(main", "unquoted.t": 'ENTRY("main)', "entry-none.t": "ENTRY(none)",
+         "missing.t": "INPUT(none.o -lnone)", "target.t": "TARGET(elf64-x86-64)"}),
     "sysroot": ([START + "call a\n", ".globl a\na: ret\n"], [
         "1.o --sysroot=root -L=/lib -la", "1.o --sysroot root/ -L =lib -la", "1.o --sysroot=root -L/lib -la",
         "1.o -L=root/lib -la", "1.o --sysroot=root root/lib/s1", "1.o --sysroot=root root/lib/s2", "1.o root/lib/s2",
@@ -1293,6 +1382,8 @@ def check(a, name, files, lines, scripts={}):
                 messages = r.stderr.replace(os.path.basename(ld) + ": ", "")
                 if "backward reference detected" in messages:  # ld.lld orders them by address
                     messages = sorted(messages.splitlines())
+                elif "-T" in cmd or "--defsym" in cmd:  # ld.lld repeats those of each pass
+                    messages = list(dict.fromkeys(messages.splitlines()))
                 results.append((r.returncode, r.stdout, messages, output))
             same = results[0] == results[1]
             allSame &= same

@@ -11,6 +11,14 @@ inline u8 *synAt(Ctx &ctx, Synthetic s) { return ctx.syn[s].out < 0 ? nullptr : 
 inline u32 shndxOf(Ctx &ctx, int out) {
   return !ctx.arg.sectionHeader && out >= 0 && !(ctx.outs[out].flags & SHF_ALLOC) ? u32(SHN_XINDEX) : out + 1;
 }
+inline u32 shndxOfBase(Ctx &ctx, int base) {
+  if (base == absoluteBase)
+    return SHN_ABS;
+  if (base == elfHeader || base == betweenSections)
+    return 1;
+  const u32 i = base < 0 ? 0 : ctx.shndxOfClass[base];
+  return i ? i : SHN_XINDEX; // as in lld if there is no section
+}
 // Slots after those of pltSyms are for ifuncs.
 inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
   if (unlikely(slot > ctx.pltSyms.n))
@@ -29,6 +37,7 @@ inline u64 gotEntryVA(Ctx &ctx, u32 slot) {
 enum SymtabPart { NotInSymtab, Localized, Global };
 u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // in the output section
 bool localInSymtab(const ObjFile &f, u32 i);
+u64 offsetInOutput(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // the same for sections of all kinds
 // The size of a pointer with a DW_EH_PE_* encoding, 0 if it is unknown.
 inline u32 ehPointerSize(u8 enc) {
   u8 e = enc & 15;
@@ -51,6 +60,7 @@ inline u64 placedSize(Ctx &ctx, const ObjFile &f, const Sec &s) {
   return s.flags & SPieces ? mergedOf(ctx, f, s).size : s.size;
 }
 inline u64 offsetOf(Ctx &ctx, const Sec &s) { return ctx.objs[s.file]->secOff[ctx.objs[s.file]->indexOf(&s)]; }
+u64 offsetOf(Ctx &ctx, const LinkerSym &s);
 inline u64 fileOffset(Ctx &ctx, const Merged &m) {
   return ctx.outs[ctx.outOfClass[m.leader->osec]].off + offsetOf(ctx, *m.leader);
 }

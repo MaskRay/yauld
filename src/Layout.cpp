@@ -1,6 +1,7 @@
 // Merge sections, output sections, synthetic sections and addresses.
 #include "Layout.h"
 #include "Compress.h"
+#include "LinkerScript.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -12,7 +13,7 @@ using namespace yauld;
 
 // Symbols that the linker defines
 
-static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u32 cls = 0) {
+static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Kind kind, int cls = elfHeader) {
   u32 id = findSymbol(ctx, name);
   if (!id || !(ctx.symState[id] & Inserted) || kindOf(ctx, id) == KDefined)
     return false;
@@ -22,7 +23,7 @@ static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u3
     ctx.symState[id] |= Exported;
   ctx.symDef[id] = {0, u32(ctx.linkerSyms.size())};
   ctx.symFlags[id].store(ctx.symFlags[id].load(relaxed) & ~Preempt, relaxed);
-  ctx.linkerSyms.push_back({id, base, cls, -1});
+  ctx.linkerSyms.push_back({id, kind, cls});
   traceSymbol(ctx, id, ctx.symState[id], 0, "definition of");
   return true;
 }
@@ -30,8 +31,7 @@ static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u3
 void yauld::addSymbolsOfLinker(Ctx &ctx) {
   if (u32 id = findSymbol(ctx, "_GLOBAL_OFFSET_TABLE_"); id && ctx.symState[id] & Inserted) {
     if (kindOf(ctx, id) == KDefined)
-      fatal(ctx,
-            ctx.objs[ctx.symDef[id].file]->name() + " cannot redefine linker defined symbol '_GLOBAL_OFFSET_TABLE_'");
+      fatal(ctx, fileOf(ctx, id) + " cannot redefine linker defined symbol '_GLOBAL_OFFSET_TABLE_'");
     bool used = ctx.symState[id] & UsedInObj;
     define(ctx, "_GLOBAL_OFFSET_TABLE_", STV_HIDDEN, LinkerSym::GotPlt);
     if (!used)
@@ -64,6 +64,7 @@ static void addSymbolsOfSections(Ctx &ctx) {
     u32 id = insertSymbol(ctx, "_DYNAMIC");
     if (define(ctx, "_DYNAMIC", STV_HIDDEN, LinkerSym::Dynamic))
       ctx.symState[id] |= Weak;
+    ctx.symState[id] = mergeVisibility(ctx.symState[id], STV_HIDDEN);
   }
   // Only for IRELATIVE relocations: a position-dependent static executable has no others.
   if (!ctx.arg.pic) {
@@ -71,7 +72,7 @@ static void addSymbolsOfSections(Ctx &ctx) {
     define(ctx, "__rela_iplt_end", STV_HIDDEN, LinkerSym::RelaDynEnd);
   }
   if (u32 id = findSymbol(ctx, "_TLS_MODULE_BASE_"); id && ctx.symState[id] & UsedInObj && kindOf(ctx, id) == KUndef)
-    if (define(ctx, "_TLS_MODULE_BASE_", STV_HIDDEN, LinkerSym::TlsBase))
+    if (define(ctx, "_TLS_MODULE_BASE_", STV_HIDDEN, LinkerSym::TlsBase, absoluteBase))
       ctx.symState[id] = withType(ctx.symState[id], STT_TLS);
 }
 
@@ -1289,8 +1290,10 @@ static u64 loadStart(Ctx &ctx, const OutPhdr *load, const OutPhdr *tls, u64 dot)
   return alignTo(dot, page) + (tls && tls->first == load->first ? alignTo(dot % page, tls->align) : dot % page);
 }
 
-static void assignAddresses(Ctx &ctx) {
+// Returns the output section and the symbol that have changed, or -1 and 0.
+static std::pair<int, u32> assignAddresses(Ctx &ctx) {
   u64 dot = ctx.imageBase + ctx.headerSize, tbss = 0;
+  int changed = -1;
   const OutPhdr *tls = nullptr;
   for (OutPhdr &p : ctx.phdrs)
     if (p.type == PT_TLS)
@@ -1308,6 +1311,8 @@ static void assignAddresses(Ctx &ctx) {
     else if (o.load >= 0 && ctx.phdrs[o.load].first == i)
       dot = loadStart(ctx, &ctx.phdrs[o.load], tls, dot);
     dot = alignTo(dot, o.align);
+    if (o.addr != dot && changed < 0)
+      changed = i;
     o.addr = dot;
     if (i == ctx.syn[SynRelroPadding].out) {
       dot += ctx.synFile->secOff[firstSec + SynRelroPadding]; // The padding itself would make a hole in the file.
@@ -1320,6 +1325,7 @@ static void assignAddresses(Ctx &ctx) {
   for (int s = 0; s < numSynthetics; ++s)
     if (SynPlace &p = ctx.syn[s]; p.out >= 0)
       p.va = ctx.outs[p.out].addr + ctx.synFile->secOff[firstSec + s];
+  return {changed, assignSymbols(ctx, dot)};
 }
 
 // lld: Writer::resolveShfLinkOrder. Sections with SHF_LINK_ORDER get the order of the sections they are linked to and
@@ -1632,6 +1638,82 @@ static bool encodeRelr(Ctx &ctx) {
   return ctx.relr.n != old;
 }
 
+// lld: setReservedSymbolSections. As in lld, segments that turn out to be empty count.
+static void placeLinkerSyms(Ctx &ctx) {
+  int load = elfHeader, readOnly = elfHeader, data = elfHeader, lastOut = -1;
+  for (const OutPhdr &p : ctx.phdrs)
+    if (p.type == PT_LOAD) {
+      load = p.last < 0 ? programHeaders : ctx.outs[p.last].cls;
+      lastOut = p.last < 0 ? int(ctx.outs.size()) : p.last;
+    }
+  for (int i = 0; i < int(ctx.outs.size()); ++i) {
+    const OutSec &o = ctx.outs[i];
+    if (o.flags & shfLarge)
+      continue;
+    if (o.load >= 0 && !(ctx.phdrs[o.load].flags & PF_W))
+      readOnly = o.cls;
+    if (i <= lastOut && o.type != SHT_NOBITS)
+      data = o.cls;
+  }
+  for (LinkerSym &s : ctx.linkerSyms) {
+    auto synthetic = [&](Synthetic syn) {
+      if (ctx.syn[syn].out >= 0) {
+        s.cls = synSec(ctx, syn).osec;
+        s.syn = syn;
+      }
+    };
+    switch (s.kind) {
+    case LinkerSym::Header:
+    case LinkerSym::TlsBase:
+    case LinkerSym::Assigned:
+      break;
+    case LinkerSym::GotPlt:
+      synthetic(SynGotPlt);
+      break;
+    case LinkerSym::Dynamic:
+      synthetic(SynDynamic);
+      break;
+    case LinkerSym::Bss:
+      s.cls = ctx.outOfClass[OBss] < 0 ? int(absoluteBase) : OBss;
+      break;
+    case LinkerSym::End:
+    case LinkerSym::Etext:
+    case LinkerSym::Edata:
+      s.cls = s.kind == LinkerSym::End ? load : s.kind == LinkerSym::Etext ? readOnly : data;
+      s.end = true;
+      break;
+    case LinkerSym::RelaDynEnd:
+    case LinkerSym::RelaDyn:
+      synthetic(SynRelaDyn);
+      s.end = s.syn >= 0 && s.kind == LinkerSym::RelaDynEnd;
+      break;
+    case LinkerSym::ClassEnd:
+    case LinkerSym::ClassStart:
+      if (ctx.outOfClass[s.cls] < 0)
+        s.cls = elfHeader;
+      s.end = s.cls >= 0 && s.kind == LinkerSym::ClassEnd;
+      break;
+    }
+  }
+}
+
+u64 yauld::offsetOf(Ctx &ctx, const LinkerSym &s) {
+  if (s.syn >= 0)
+    return ctx.synFile->secOff[firstSec + s.syn] + (s.end ? synSec(ctx, Synthetic(s.syn)).size : 0);
+  return !s.end                    ? s.offset
+         : s.cls == programHeaders ? ctx.headerSize
+         : s.cls == elfHeader      ? sizeof(Ehdr)
+                                   : ctx.outs[ctx.outOfClass[s.cls]].size;
+}
+
+u64 yauld::offsetInOutput(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off) {
+  if (s.flags & SPieces)
+    return mergedOffset(ctx, f, s, off);
+  if (s.flags & SEh)
+    return ctx.synFile->secOff[firstSec + SynEhFrame] + ehOffset(f, s, off);
+  return offsetOf(ctx, s) + off;
+}
+
 // lld: Writer::finalizeAddressDependentContent
 static void finalizeAddresses(Ctx &ctx) {
   assignAddresses(ctx);
@@ -1640,16 +1722,31 @@ static void finalizeAddresses(Ctx &ctx) {
     assignAddresses(ctx);
   }
   orderRelative(ctx);
-  if (synOut(ctx, SynRelrDyn))
-    while (encodeRelr(ctx)) {
+  int passes = 0;
+  do {
+    const bool resized = synOut(ctx, SynRelrDyn) && encodeRelr(ctx);
+    if (resized)
       resize(ctx, SynRelrDyn, 8 * ctx.relr.n);
-      assignAddresses(ctx);
+    auto [section, symbol] = assignAddresses(ctx);
+    if (resized)
+      continue;
+    if (section < 0 && !symbol)
+      break;
+    if (++passes == 5) {
+      if (section >= 0)
+        errorOrWarn(ctx, "address (" + hex(ctx.outs[section].addr) + ") of section '" + str(ctx.outs[section].name) +
+                             "' does not converge");
+      if (symbol)
+        errorOrWarn(ctx, "assignment to symbol " + demangleId(ctx, symbol) + " does not converge");
+      break;
     }
+  } while (!ctx.e.count);
   for (OutSec &o : ctx.outs)
     if (o.flags & SHF_ALLOC && o.addr < ctx.imageBase)
       errorOrWarn(ctx, "section '" + str(o.name) + "' address (" + hex(o.addr) + ") is smaller than image base (" +
                            hex(ctx.imageBase) + "); specify --image-base");
   checkErrorsBeforeMap(ctx);
+  checkScriptConditions(ctx);
 }
 
 // .dynamic
@@ -1731,38 +1828,13 @@ static void computeDynamic(Ctx &ctx) {
 
 // Values of symbols
 
-namespace {
-// The output sections that _end, _etext and _edata are at the end of.
-struct LastSections {
-  int load = -1, readOnly = -1, data = -1; // as LinkerSym::out
-};
-} // namespace
-
-// As in lld, segments that turn out to be empty count.
-static LastSections findLastSections(Ctx &ctx) {
-  LastSections r;
-  for (OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_LOAD)
-      r.load = p.last < 0 ? -2 : p.last;
-  for (int i = 0; i < int(ctx.outs.size()); ++i) {
-    const OutSec &o = ctx.outs[i];
-    if (o.flags & shfLarge)
-      continue;
-    if (o.load >= 0 && !(ctx.phdrs[o.load].flags & PF_W))
-      r.readOnly = i;
-    if ((r.load == -2 || i <= r.load) && o.type != SHT_NOBITS)
-      r.data = i;
-  }
-  return r;
-}
-
 [[gnu::noinline]] static u64 absolute(Ctx &ctx, const ObjFile &f, const ElfSym &sym) {
   if (addressOf(sym.value) != sym.value)
     unsupported(ctx, f.name() + ": the value " + hex(sym.value) + " of absolute symbol " + (f.strtab + sym.name));
   return (sym.value & vaMask) | pcOnlyVA;
 }
 
-static void assignValues(Ctx &ctx, const LastSections &last) {
+static void assignValues(Ctx &ctx) {
   std::vector<u64> classAddr(ctx.outOfClass.size());
   for (u32 c = 0; c < classAddr.size(); ++c)
     classAddr[c] = ctx.outOfClass[c] < 0 ? 0 : ctx.outs[ctx.outOfClass[c]].addr;
@@ -1832,62 +1904,18 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       ctx.threadPointer = ctx.arch->threadPointer(a.addr, size, p.align);
       break;
     }
-  for (LinkerSym &s : ctx.linkerSyms) {
-    bool end = false;
-    int syn = -1; // the symbol is at the start or end of a synthetic section
-    switch (s.base) {
-    case LinkerSym::TlsBase:
-      ctx.symVA[s.id] = ctx.arg.shared ? ctx.tlsBase : ctx.threadPointer;
-      continue;
-    case LinkerSym::Header:
-      s.out = -1;
-      break;
-    case LinkerSym::GotPlt:
-      syn = SynGotPlt;
-      break;
-    case LinkerSym::Dynamic:
-      syn = SynDynamic;
-      break;
-    case LinkerSym::Bss:
-      s.out = ctx.outOfClass[OBss];
-      break;
-    case LinkerSym::End:
-      s.out = last.load;
-      end = true;
-      break;
-    case LinkerSym::Etext:
-      s.out = last.readOnly;
-      end = true;
-      break;
-    case LinkerSym::Edata:
-      s.out = last.data;
-      end = true;
-      break;
-    case LinkerSym::RelaDynEnd:
-      end = true;
-      [[fallthrough]];
-    case LinkerSym::RelaDyn:
-      syn = SynRelaDyn;
-      break;
-    case LinkerSym::ClassEnd:
-      end = true;
-      [[fallthrough]];
-    case LinkerSym::ClassStart:
-      s.out = ctx.outOfClass[s.cls];
-      break;
-    }
-    u64 noSection = 0; // offset from the ELF header without the section
-    if (s.out == -2)
-      noSection = ctx.headerSize;
-    else if (s.base == LinkerSym::End || s.base == LinkerSym::Etext || s.base == LinkerSym::Edata)
-      noSection = sizeof(Ehdr);
-    if (syn >= 0)
-      s.out = ctx.syn[syn].out;
-    u64 flag = ctx.symFlags[s.id].load(relaxed) & Preempt ? slowVA : 0;
-    ctx.symVA[s.id] = flag | (s.out < 0 && s.base == LinkerSym::Bss ? 0
-                              : s.out < 0                           ? ctx.imageBase + noSection
-                              : syn >= 0 ? ctx.syn[syn].va + (end ? synSec(ctx, Synthetic(syn)).size : 0)
-                                         : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
+  for (const LinkerSym &s : ctx.linkerSyms) {
+    u64 va = offsetOf(ctx, s);
+    if (s.kind == LinkerSym::TlsBase)
+      va = ctx.arg.shared ? ctx.tlsBase : ctx.threadPointer;
+    else if (s.cls >= 0)
+      va += classAddr[s.cls];
+    else if (s.cls == elfHeader || s.cls == programHeaders)
+      va += ctx.imageBase;
+    if (addressOf(va) != va)
+      unsupported(ctx, "the value " + hex(va) + " of symbol " + demangleId(ctx, s.id));
+    ctx.symVA[s.id] = (va & vaMask) | (va > vaMask || typeOf(ctx, s.id) == STT_TLS ? pcOnlyVA : 0) |
+                      (ctx.symFlags[s.id].load(relaxed) & Preempt ? slowVA : 0);
   }
 }
 
@@ -1945,6 +1973,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   phase(ctx, "runs");
   addSymbolsOfSections(ctx);
   demoteSymbols(ctx);
+  defineSymbols(ctx);
   phase(ctx, "demote");
   scanExact(ctx);
   phase(ctx, "exact scan");
@@ -1964,7 +1993,7 @@ void yauld::layoutOutput(Ctx &ctx) {
 
   bool usesGotSym = ctx.needsGotBase;
   for (LinkerSym &s : ctx.linkerSyms)
-    usesGotSym |= s.base == LinkerSym::GotPlt;
+    usesGotSym |= s.kind == LinkerSym::GotPlt;
   bool anyEh = std::any_of(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return f->ehs.n; });
   u64 numGotRels = 0; // not relative
   for (GotEntry &g : ctx.gotEntries) {
@@ -2092,11 +2121,11 @@ void yauld::layoutOutput(Ctx &ctx) {
     resize(ctx, SynDynstr, ctx.dynstr.data.size());
     resize(ctx, SynDynamic, 16 * ctx.dynamicEntries.n);
   }
+  placeLinkerSyms(ctx);
   finalizeAddresses(ctx);
-  LastSections last = findLastSections(ctx);
   removeEmptyLoads(ctx);
   phase(ctx, "addresses");
-  assignValues(ctx, last);
+  assignValues(ctx);
   if (!ctx.e.count)
     compressSections(ctx);
   assignFileOffsets(ctx);

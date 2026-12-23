@@ -1,117 +1,12 @@
-// Version scripts, dynamic lists and the version of each symbol.
+// The version of each symbol
 #include "Glob.h"
 #include "InputFiles.h"
-#include "ScriptLexer.h"
 #include <algorithm>
 
 using namespace yauld;
 
-namespace {
-struct VersionParser : ScriptLexer {
-  using ScriptLexer::ScriptLexer;
-  void readDynamicList();
-  void readVersionScript();
-
-private:
-  VersionDef readSymbols();
-  void readExtern(std::vector<SymbolPattern> &to);
-};
-} // namespace
-
 SymbolPattern::SymbolPattern(string_view s, bool isCpp, bool mayBeGlob)
     : name(s), isCpp(isCpp), isGlob(mayBeGlob && s.find_first_of("?*[") != string_view::npos) {}
-
-// extern "C++" { ns::*; "f(int, double)"; }
-void VersionParser::readExtern(std::vector<SymbolPattern> &to) {
-  string_view tok = next();
-  bool isCpp = tok == "\"C++\"";
-  if (!isCpp && tok != "\"C\"")
-    setError("Unknown language");
-  expect("{");
-  while (until("}", tok)) {
-    to.emplace_back(unquote(tok), isCpp, tok[0] != '"');
-    if (consume("}")) // the last semicolon is optional
-      return;
-    expect(";");
-  }
-}
-
-// { global: foo; bar; local: *; }, after the first brace
-VersionDef VersionParser::readSymbols() {
-  VersionDef def;
-  std::vector<SymbolPattern> *to = &def.globals;
-  for (string_view tok; until("}", tok); expect(";")) {
-    while ((tok == "local" || tok == "global") && consume(":")) {
-      to = tok == "local" ? &def.locals : &def.globals;
-      if (!until("}", tok))
-        return def;
-    }
-    if (tok == "extern")
-      readExtern(*to);
-    else
-      to->emplace_back(unquote(tok), false, true);
-  }
-  return def;
-}
-
-void VersionParser::readDynamicList() {
-  expect("{");
-  VersionDef def = readSymbols();
-  expect(";");
-  if (string_view tok = peek(); !tok.empty())
-    return setError("EOF expected, but got " + str(tok));
-  if (!def.locals.empty())
-    return setError("\"local:\" scope not supported in --dynamic-list");
-  ctx.arg.dynamicList.insert(ctx.arg.dynamicList.end(), def.globals.begin(), def.globals.end());
-}
-
-void VersionParser::readVersionScript() {
-  std::vector<VersionDef> &defs = ctx.arg.versions;
-  if (consume("{")) {
-    VersionDef def = readSymbols();
-    auto append = [](std::vector<SymbolPattern> &to, auto &from) { to.insert(to.end(), from.begin(), from.end()); };
-    append(defs[VER_NDX_LOCAL].locals, def.locals);
-    append(defs[VER_NDX_GLOBAL].globals, def.globals);
-    expect(";");
-  } else {
-    if (atEnd())
-      setError("unexpected EOF");
-    while (peek() != "}" && !atEnd()) {
-      string_view name = next();
-      if (name == "{") {
-        setError("anonymous version definition is used in combination with other version definitions");
-        return;
-      }
-      expect("{");
-      defs.push_back(readSymbols());
-      defs.back().name = name;
-      if (next() != ";") // The name of a parent has no effect.
-        expect(";");
-    }
-  }
-  if (string_view tok = peek(); !tok.empty())
-    setError("EOF expected, but got " + str(tok));
-}
-
-void yauld::readVersionScripts(Ctx &ctx) {
-  auto read = [&](const string &path, void (VersionParser::*parse)()) {
-    ctx.dependencies.push_back(path);
-    Mapped m{path};
-    mapFile(m);
-    if (m.error)
-      return error(ctx, "cannot open " + path + ": " + strerror(m.error));
-    (VersionParser(ctx, save(path), {(const char *)m.data, m.size}).*parse)();
-  };
-  for (const string &path : ctx.arg.dynamicLists)
-    read(path, &VersionParser::readDynamicList);
-  for (const string &path : ctx.arg.versionScripts)
-    if (string found = findScript(ctx, path); !found.empty())
-      read(found, &VersionParser::readVersionScript);
-    else
-      error(ctx, "cannot find version script " + path);
-}
-
-// Versions of symbols
 
 namespace {
 struct Matcher {
