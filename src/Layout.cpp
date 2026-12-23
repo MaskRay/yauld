@@ -10,7 +10,8 @@ static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u3
   u32 id = findSymbol(ctx, name);
   if (!id || !(ctx.symState[id] & Inserted) || kindOf(ctx, id) == KDefined)
     return false;
-  ctx.symState[id] = (mergeVisibility(ctx.symState[id], vis) & ~(KindMask | BindingMask)) | KDefined | UsedInObj;
+  ctx.symState[id] =
+      (mergeVisibility(ctx.symState[id], vis) & ~(KindMask | BindingMask | TypeMask)) | KDefined | UsedInObj;
   ctx.symDef[id] = {0, u32(ctx.linkerSyms.size())};
   ctx.symFlags[id].store(ctx.symFlags[id].load(relaxed) & ~Preempt, relaxed);
   ctx.linkerSyms.push_back({id, base, cls, -1});
@@ -373,13 +374,18 @@ static void demoteSymbols(Ctx &ctx) {
         ctx.symSec[id] = nullptr;
         ctx.symFlags[id].store(ctx.symFlags[id].load(relaxed) & ~Plain, relaxed);
       }
-    } else if (kind == KLazy)
+    } else if (kind == KLazy) {
       st = (st & ~KindMask) | KUndef;
-    else if (kind == KShared && !dsoOf(ctx, id).needed.load(relaxed))
-      st = (st & ~(KindMask | BindingMask)) | KUndef | Weak;
+      ctx.symDef[id] = {};
+    } else if (kind == KShared && !dsoOf(ctx, id).needed.load(relaxed)) {
+      // The dynamic linker resolves an ifunc of a shared library; here it is a function.
+      u32 type = typeOf(ctx, id);
+      st = withType((st & ~(KindMask | BindingMask)) | KUndef | Weak, type == STT_GNU_IFUNC ? STT_FUNC : type);
+      ctx.symDef[id] = {};
+    }
     ctx.symState[id] = st;
     if ((st & KindMask) == KUndef && kind != KUndef)
-      traceSymbol(ctx, id, st, kind == KDefined ? ctx.symDef[id].file : 0, "reference to");
+      traceSymbol(ctx, id, st, ctx.symDef[id].file, "reference to");
     // lld: isPreemptible, also for undefined symbols that are not weak
     if ((st & KindMask) != KDefined && !(st & VisMask) && ((st & KindMask) == KShared || ctx.dynamicUndefined) &&
         !(ctx.symFlags[id].load(relaxed) & Preempt))

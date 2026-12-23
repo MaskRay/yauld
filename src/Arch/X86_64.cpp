@@ -92,7 +92,7 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
   u64 sa = targetVA(ctx, f, r, sva);
   auto range = [&](i64 v, i64 min, u64 max) {
     if (v < min || (v > 0 && u64(v) > max))
-      rangeError(ctx, f, s, r, v, min, max);
+      rangeError(ctx, f, s, r, p, v, min, max);
   };
   auto put32 = [&](u8 *at, u64 v) {
     range(v, INT32_MIN, INT32_MAX);
@@ -223,7 +223,7 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, c
     if ((r->type == R_X86_64_PC32 || r->type == R_X86_64_PLT32) && likely(!(sva & slowVA) && r->offset + 4 <= s.size)) {
       i64 v = (sva & vaMask) + r->addend - p;
       if (unlikely(v != i32(v)))
-        rangeError(ctx, f, s, *r, v, INT32_MIN, INT32_MAX);
+        rangeError(ctx, f, s, *r, p, v, INT32_MIN, INT32_MAX);
       write<u32>(loc, u32(v));
     } else if (r->type == R_X86_64_64 && likely(!(sva >> 62) && r->offset + 8 <= s.size)) {
       write<u64>(loc, sva + r->addend);

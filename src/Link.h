@@ -168,6 +168,8 @@ enum : u32 {
   ComdatKept = 1 << 11, // signature of a kept COMDAT group
   Traced = 1 << 12,     // --trace-symbol
   DsoDefined = 1 << 13, // in some shared library
+  TypeShift = 14,       // STT_* of the last weak reference to a KLazy symbol, or of an undefined one without a file
+  TypeMask = 15 << TypeShift,
 };
 struct SymKey {
   u64 name; // pointer; hash bits 48-63 on top
@@ -523,6 +525,10 @@ inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file &
 
 // The file, symbol table entry and type of a symbol that an object or a shared library defines or references.
 const ElfSym &elfSym(Ctx &ctx, u32 id);
+inline u32 withType(u32 st, u32 type) { return (st & ~TypeMask) | type << TypeShift; }
+inline u32 typeOf(Ctx &ctx, u32 id) {
+  return ctx.symDef[id].file ? elfSym(ctx, id).type() : (ctx.symState[id] & TypeMask) >> TypeShift;
+}
 
 u32 numClasses(Ctx &ctx);
 string_view className(Ctx &ctx, u32 c);

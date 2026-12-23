@@ -500,7 +500,7 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   Kind kind = kindOf(ctx, t.id);
   t.preempt = ctx.symFlags[t.id].load(relaxed) & Preempt;
   t.undef = kind != KDefined && kind != KShared;
-  t.tls = ctx.symDef[t.id].file && elfSym(ctx, t.id).type() == STT_TLS;
+  t.tls = typeOf(ctx, t.id) == STT_TLS;
   // Symbols that the linker defines all have a section.
   t.absolute = t.undef || (kind == KDefined && ctx.symDef[t.id].file && !ctx.symSec[t.id]);
   return t;

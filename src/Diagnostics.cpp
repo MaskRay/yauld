@@ -8,12 +8,7 @@ string fileName(Ctx &ctx, u32 file) {
   return !file ? "<internal>" : file & dsoBit ? ctx.dsos[file & ~dsoBit]->name() : ctx.objs[file]->name();
 }
 
-string fileOf(Ctx &ctx, u32 id) {
-  u32 file = ctx.symDef[id].file;
-  // A definition that became undefined: the shared library is not needed.
-  bool demoted = file & dsoBit && kindOf(ctx, id) == KUndef && elfSym(ctx, id).shndx != SHN_UNDEF;
-  return fileName(ctx, demoted ? 0 : file);
-}
+string fileOf(Ctx &ctx, u32 id) { return fileName(ctx, ctx.symDef[id].file); }
 
 void printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
   puts((fileName(ctx, file) + ": " + what + " " + str(symName(ctx, id))).c_str());
@@ -47,8 +42,7 @@ string locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
          ")";
 }
 
-// The source file, or an empty string.
-static string sourceOf(const ObjFile &f) {
+string sourceOf(const ObjFile &f) {
   string name;
   for (u32 i = 0; i < f.firstGlobal; ++i)
     if (f.syms[i].type() == STT_FILE)

@@ -3,10 +3,10 @@
 #include "InputFiles.h"
 #include <algorithm>
 
-const ElfSym &elfSym(Ctx &ctx, u32 id) {
-  SymDef d = ctx.symDef[id];
+static const ElfSym &symOf(Ctx &ctx, SymDef d) {
   return d.file & dsoBit ? ctx.dsos[d.file & ~dsoBit]->syms[d.sym] : ctx.objs[d.file]->syms[d.sym];
 }
+const ElfSym &elfSym(Ctx &ctx, u32 id) { return symOf(ctx, ctx.symDef[id]); }
 
 static u32 insertId(Ctx &ctx, u32 id) {
   if (!(ctx.symState[id] & Inserted)) {
@@ -72,7 +72,7 @@ static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
     ctx.symDef[id] = ref;
   } else if (kind == KLazy) {
     if (binding == Weak)
-      st = (st & ~BindingMask) | Weak;
+      st = withType((st & ~BindingMask) | Weak, symOf(ctx, ref).type());
     else
       extract = ctx.objs[ctx.symDef[id].file];
   } else if (fromObj && kind != KDefined) {
@@ -103,7 +103,7 @@ static void run(Ctx &ctx) {
         if (kind == KUndef && !(st & Weak))
           extract = &f;
         else if (kind == KNone || kind == KUndef) {
-          ctx.symState[id] = (st & ~KindMask) | KLazy;
+          ctx.symState[id] = withType((st & ~KindMask) | KLazy, kind == KUndef ? typeOf(ctx, id) : 0);
           ctx.symDef[id] = {f.id, f.firstGlobal + i};
           traceSymbol(ctx, id, st, f.id, "lazy definition of");
         }

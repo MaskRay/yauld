@@ -57,16 +57,23 @@ u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym) {
   return ctx.gotEntries.n - (ctx.localNeeds.end() - it) + 1;
 }
 
-void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, i64 v, i64 min, u64 max) {
-  string msg = locationOf(ctx, f, &s, r.offset) + ": relocation " + ctx.arch->relocName(r.type) +
-               " out of range: " + std::to_string(v) + " is not in [" + std::to_string(min) + ", " +
-               std::to_string(max) + "]; references ";
-  if (const ElfSym &sym = f.syms[r.sym]; sym.type() == STT_SECTION)
+void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u64 p, i64 v, i64 min, u64 max) {
+  // lld: getErrorPlace, for which .eh_frame is one section
+  bool eh = s.flags & SEh;
+  string msg =
+      (eh ? "<internal>:(.eh_frame+" + hex(p - synAddr(ctx, SynEhFrame)) + ")" : locationOf(ctx, f, &s, r.offset)) +
+      ": relocation " + ctx.arch->relocName(r.type) + " out of range: " + std::to_string(v) + " is not in [" +
+      std::to_string(min) + ", " + std::to_string(max) + "]; references ";
+  const ElfSym &sym = f.syms[r.sym];
+  if (sym.type() == STT_SECTION)
     msg += "section '" + f.secName(&f.secs[f.secOf(sym)]) + "'";
   else
-    msg += "'" + symbolName(ctx, f, r.sym) + "'\n>>> defined in " +
-           (r.sym < f.firstGlobal ? f.name() : fileOf(ctx, f.symId[r.sym - f.firstGlobal]));
-  diag(ctx, {ctx.outs[ctx.outOfClass[s.osec]].addr + f.secOff[f.indexOf(&s)] + r.offset}, msg);
+    msg += "'" + symbolName(ctx, f, r.sym) + "'";
+  if (string source = sourceOf(f); !eh && !source.empty())
+    msg += "\n>>> referenced by " + source;
+  if (sym.type() != STT_SECTION)
+    msg += "\n>>> defined in " + (r.sym < f.firstGlobal ? f.name() : fileOf(ctx, f.symId[r.sym - f.firstGlobal]));
+  diag(ctx, {p}, msg);
 }
 
 // Input sections
@@ -258,7 +265,8 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
     if (defined) {
       s.shndx = ctx.linkerSyms[ctx.symDef[id].sym].out < 0 ? 1 : ctx.linkerSyms[ctx.symDef[id].sym].out + 1;
       s.value = ctx.symVA[id] & vaMask;
-    }
+    } else
+      s.info |= typeOf(ctx, id);
     return s;
   }
   const ElfSym &def = elfSym(ctx, id);

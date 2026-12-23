@@ -58,4 +58,5 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
 }
 // The index of the GOT entry of a local symbol.
 u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym);
-[[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, i64 v, i64 min, u64 max);
+// p: the address of the relocation
+[[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u64 p, i64 v, i64 min, u64 max);

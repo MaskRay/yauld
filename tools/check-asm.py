@@ -54,6 +54,21 @@ OPTIONS = {  # the files, and the command lines that link them
     "trace": ([START + "call a\n" + WEAK.format("a"), WEAK.format("a") + ".data\n.quad a\n", ".globl a\na: ret\n"], [
         "-y a 1.o 2.o", "-y a 1.o 2.o 3.o", "-y a lib2.so 1.o 2.o", "-y a --start-lib 3.o --end-lib 1.o",
         "-y _start --gc-sections -e a -y a 1.o 2.o", "-y a --start-lib 3.o", "-y a --as-needed lib2.so 3.o"]),
+    # Weak references to symbols of an archive or an unneeded shared library.
+    "demoted": ([".globl _start\n_start: ret\n.weak a\n.type a,@object\n.data\n.quad a\n",
+                 ".weak a\n.long a\nlocal: nop\n",
+                 ".weak b,t\n.hidden b\n.type t,@tls_object\n.quad b\nlocal: nop\n",
+                 "".join(f".globl {s}\n.type {s},@function\n{s}: nop\n" for s in "abt")], [
+        *(f"{pic} {files}" for pic in ("-no-pie", "-pie") for files in (
+            "1.o --start-lib 4.o --end-lib lib.so", "--start-lib 4.o --end-lib 1.o 3.o lib.so",
+            "1.o 3.o --start-lib 4.o --end-lib lib.so", "1.o 3.o lib.so --as-needed lib2.so",
+            "lib.so --as-needed lib2.so 1.o 3.o", "1.o 2.o --start-lib 4.o --end-lib lib.so",
+            "2.o 1.o lib.so --as-needed lib2.so"))]),
+    "range": ([START + ".data\n.long big\n",
+               '.section .eh_frame,"a",@unwind\nc: .long 20\n.long 0\n.byte 1\n.asciz "zPR"\n'
+               ".byte 1,120,16,6,3\n.long big\n.byte 27,0\n"
+               ".long 16\n.long .-c\n.long .text-.\n.long 1\n.long 0\n.text\nnop\n.section .rodata,\"a\"\n.long big\n",
+               ".globl big\nbig = 0x100000000\n"], ["--threads=1 1.o 2.o 2.o 3.o"]),
     "sysroot": ([START + "call a\n", ".globl a\na: ret\n"], [
         "1.o --sysroot=root -L=/lib -la", "1.o --sysroot root/ -L =lib -la", "1.o --sysroot=root -L/lib -la",
         "1.o -L=root/lib -la", "1.o --sysroot=root root/lib/s1", "1.o --sysroot=root root/lib/s2", "1.o root/lib/s2",
