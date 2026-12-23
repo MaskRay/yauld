@@ -83,7 +83,7 @@ struct EhSec {
 };
 
 // ObjFile::symInfo
-enum : u8 { IVis = 3, IWeak = 4, IUnique = 8, IDefined = 16, IAbs = 32, ITls = 64, ICommon = 128 };
+enum : u8 { IVis = 3, IWeak = 4, IUnique = 8, IDefined = 16, ITls = 32, ICommon = 64 };
 
 namespace dwarf {
 class DWARFCache;
@@ -112,8 +112,9 @@ struct ObjFile {
   const Shdr *shdrs;
   const char *shstrtab;
   u32 numShdrs, numSecs;
-  u32 *secIdx; // section header index -> index into secs
-  Sec *secs;   // in section header order, from firstSec on
+  const u32 *shndxTable; // of the SHT_SYMTAB_SHNDX section: section header indices of the symbols with SHN_XINDEX
+  u32 *secIdx;           // section header index -> index into secs
+  Sec *secs;             // in section header order, from firstSec on
   atomic<u8> *state;
   u64 *secOff; // offset in the output section
 
@@ -145,7 +146,11 @@ struct ObjFile {
   const Rela *rels(const Sec *s) const { return (const Rela *)(data + s->relOff); }
   u32 indexOf(const Sec *s) const { return u32(s - secs); }
   u8 stateOf(const Sec *s) const { return state[indexOf(s)].load(relaxed); }
-  u32 secOf(const ElfSym &s) const { return s.shndx < SHN_LORESERVE ? secIdx[s.shndx] : noSec; }
+  // The section header index of an element of syms, or 0.
+  u32 headerOf(const ElfSym &s) const {
+    return likely(s.shndx < SHN_LORESERVE) ? s.shndx : s.shndx == SHN_XINDEX ? shndxTable[&s - syms] : 0;
+  }
+  u32 secOf(const ElfSym &s) const { return secIdx[headerOf(s)]; }
   u32 headerOf(const Sec *s) const; // section header index
   string secName(const Sec *s) const;
 };
@@ -578,8 +583,8 @@ struct Ctx {
   std::vector<OutSec> outs;
   std::vector<OutPhdr> phdrs;
   std::vector<Vec<RunRef>> classRuns; // by class, in address order
-  // By class: the sections if they are not in the order of the input, but by priority or by SHF_LINK_ORDER. Those are
-  // in no RunRef.
+  // By class: the sections if they are not in the order of the input, but by priority or by SHF_LINK_ORDER. Each is a
+  // RunRef.
   std::vector<std::vector<OrderedSec>> ordered;
   std::vector<int> outOfClass; // class -> index into outs
   int outOfSyn[numSynthetics];

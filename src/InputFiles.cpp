@@ -35,6 +35,8 @@ static u32 internClass(Ctx &ctx, string_view name) {
     auto [it, inserted] = ctx.classOf.try_emplace(name, ctx.classNames.size());
     if (inserted)
       ctx.classNames.push_back(name);
+    if (ctx.classNames.size() >= SHN_LORESERVE - 64) // The linker adds less than 64 output sections.
+      unsupported(ctx, "an output file with about 65280 or more sections");
     cached->second = it->second;
     ctx.classMutex.unlock();
   }
@@ -316,6 +318,7 @@ static void fail(ObjFile &f, const string &what) {
 // Fills f.secs. Returns what is invalid, or null.
 static const char *digestSections(Ctx &ctx, ObjFile &f) {
   u32 n = f.numShdrs, numGroups = 0, numMerges = 0;
+  bool hasLinkOrder = false;
   const char *names = f.shstrtab;
   f.secIdx = alloc<u32>(n);
   f.secs = alloc<Sec>(n + firstSec);
@@ -345,8 +348,20 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
       f.strtabSize = f.shdrs[sh.link].size;
       continue;
     }
-    if (type == SHT_REL || type == shtCrel || type == SHT_SYMTAB_SHNDX) {
-      fail(f, type == SHT_SYMTAB_SHNDX ? "SHT_SYMTAB_SHNDX" : type == SHT_REL ? "SHT_REL" : "SHT_CREL");
+    if (type == SHT_REL || type == shtCrel) {
+      fail(f, type == SHT_REL ? "SHT_REL" : "SHT_CREL");
+      continue;
+    }
+    if (type == SHT_SYMTAB_SHNDX) {
+      if (!inFile(sh.offset, sh.size, f.size))
+        return "a section extends past the end of the file";
+      if (sh.link >= n || f.shdrs[sh.link].type != SHT_SYMTAB)
+        fail(f, "a SHT_SYMTAB_SHNDX section that is not linked with SHT_SYMTAB");
+      else if (u64 have = sh.size / 4, want = f.shdrs[sh.link].size / sizeof(ElfSym); have != want)
+        error(ctx, f.name() + ": SHT_SYMTAB_SHNDX has " + std::to_string(have) +
+                       " entries, but the symbol table associated has " + std::to_string(want));
+      else
+        f.shndxTable = (const u32 *)(f.data + sh.offset);
       continue;
     }
     if (type == shtLlvmDependentLibraries) {
@@ -403,6 +418,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
                 (shf & SHF_TLS ? STls : 0) | (shf & SHF_MERGE ? SMerge : 0) | (shf & SHF_STRINGS ? SStrings : 0) |
                 (type == SHT_NOBITS ? SNobits : 0) | (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0) |
                 (shf & shfLarge ? SLarge : 0) | (shf & SHF_LINK_ORDER ? SLinkOrder : 0);
+    hasLinkOrder |= shf & SHF_LINK_ORDER;
     if (s.osec == OEhFrame) {
       flags |= SEh;
     } else if (flags & SMerge && sh.size && sh.entsize && !(flags & SLinkOrder)) {
@@ -434,7 +450,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
   f.groups.reserve(numGroups);
   for (u32 i = 1; i < n; ++i) {
     const Shdr &sh = f.shdrs[i];
-    if (likely(sh.type == SHT_PROGBITS && !(sh.flags & SHF_LINK_ORDER)))
+    if (likely(sh.type == SHT_PROGBITS))
       continue;
     if (sh.type == SHT_RELA) {
       if (sh.flags & SHF_EXCLUDE)
@@ -485,16 +501,20 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         f.secs[prev].group = head;
       // The signature becomes a symbol id once the symbols have theirs.
       f.groups.push({flag ? u32(sh.info) : 0, true, u32(sh.offset + 4), num});
-    } else if (sh.flags & SHF_LINK_ORDER && sh.link && f.secIdx[i] >= firstSec) {
-      u32 on = sh.link < n ? f.secIdx[sh.link] : noSec;
-      if (on == noSec)
-        return save("invalid sh_link index: " + std::to_string(sh.link)).data();
-      f.secs[on].flags |= SHasDependents;
-      f.dependents.push({on, f.secIdx[i]});
-      setFlag(ctx.hasLinkOrder);
     }
   }
 
+  for (u32 i = 1; hasLinkOrder && i < n; ++i) {
+    const Shdr &sh = f.shdrs[i];
+    if (!(sh.flags & SHF_LINK_ORDER) || !sh.link || f.secIdx[i] < firstSec)
+      continue;
+    u32 on = sh.link < n ? f.secIdx[sh.link] : noSec;
+    if (on == noSec)
+      return save("invalid sh_link index: " + std::to_string(sh.link)).data();
+    f.secs[on].flags |= SHasDependents;
+    f.dependents.push({on, f.secIdx[i]});
+    setFlag(ctx.hasLinkOrder);
+  }
   std::sort(f.dependents.begin(), f.dependents.end(), [](Dependent a, Dependent b) { return a.on < b.on; });
 
   f.merges.reserve(numMerges);
@@ -516,8 +536,30 @@ template <class T> [[noreturn]] static void invalid(Ctx &ctx, const T &f, const 
   fatal(ctx, withoutRecovery(ctx, f.name() + ": invalid " + what));
 }
 
+// The section header index of symbol i, or 0, for a st_shndx that is reserved or invalid. After this, SHN_XINDEX is
+// only used by symbols that have a section, and others have SHN_ABS as in lld.
+[[gnu::noinline]] static u32 resolveIndex(Ctx &ctx, const ObjFile &f, u32 i) {
+  const ElfSym &sym = f.syms[i];
+  u32 shndx = sym.shndx < SHN_LORESERVE ? sym.shndx : 0;
+  if (sym.shndx == SHN_XINDEX) {
+    if (f.shndxTable)
+      shndx = f.shndxTable[i];
+    else
+      error(ctx, f.name() + ": found an extended symbol index (" + std::to_string(i) +
+                     "), but unable to locate the extended symbol index table");
+  }
+  if (shndx >= f.numShdrs) {
+    fatalOrWarn(ctx, f.name() + ": invalid section index: " + std::to_string(shndx));
+    shndx = 0;
+  }
+  if (!shndx && sym.shndx != SHN_ABS)
+    overwrite(&sym.shndx, u16(SHN_ABS));
+  return shndx;
+}
+
 static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
   u32 first = f.firstGlobal, numGlobals = f.numSyms - first;
+  const u32 plainEnd = std::min<u32>(f.numShdrs, SHN_LORESERVE); // resolveIndex() is for others
 
   f.localLen = alloc<u16>(first);
   f.localVA = alloc<u64>(first);
@@ -528,24 +570,23 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
       fatalOrWarn(ctx, f.name() + ": invalid symbol name offset");
       overwrite(&sym.name, 0u);
     }
+    const bool undef = sym.shndx == SHN_UNDEF;
     u32 shndx = sym.shndx;
-    if (shndx < SHN_LORESERVE ? shndx >= f.numShdrs : shndx != SHN_ABS && shndx != SHN_XINDEX) {
-      fatalOrWarn(ctx, f.name() + ": invalid section index: " + std::to_string(shndx < SHN_LORESERVE ? shndx : 0));
-      overwrite(&sym.shndx, u16(SHN_ABS));
-    }
+    if (unlikely(shndx >= plainEnd))
+      shndx = resolveIndex(ctx, f, i);
     if (unlikely(sym.info >= STT_GNU_IFUNC)) {
       if (sym.binding() != STB_LOCAL)
         fatal(ctx, f.name() + ": non-local symbol (" + std::to_string(i) + ") found at index < .symtab's sh_info (" +
                        std::to_string(first) + ")");
-      if (sym.type() == STT_GNU_IFUNC && (shndx == SHN_UNDEF || shndx >= SHN_LORESERVE))
+      if (sym.type() == STT_GNU_IFUNC && !shndx)
         fail(f, "an STT_GNU_IFUNC symbol without a section");
     }
     f.localLen[i] = noName;
-    if (sym.type() == STT_SECTION || shndx == SHN_UNDEF)
+    if (sym.type() == STT_SECTION || undef)
       continue;
     f.hasFile |= sym.type() == STT_FILE;
     const char *name = f.strtab + sym.name;
-    if (name[0] == '.' && name[1] == 'L' && shndx < SHN_LORESERVE && f.secs[f.secIdx[shndx]].flags & SMerge)
+    if (name[0] == '.' && name[1] == 'L' && f.secs[f.secIdx[shndx]].flags & SMerge)
       continue;
     u32 len = scanName(name, at);
     if (len >= noName)
@@ -574,16 +615,15 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
     if (type == STT_SECTION)
       fail(f, "a global section symbol");
     f.checkGlobals |= shndx == SHN_UNDEF && type != STT_NOTYPE && type != STT_TLS;
-    if (shndx >= SHN_LORESERVE) {
-      if (shndx != SHN_COMMON && shndx != SHN_ABS && shndx != SHN_XINDEX)
-        invalid(ctx, f, "section index: 0");
-      f.symInfo[i] |= shndx == SHN_COMMON ? ICommon : IAbs;
-    } else if (shndx >= f.numShdrs)
-      invalid(ctx, f, "section index: " + std::to_string(shndx));
+    u32 header = shndx;
+    if (unlikely(shndx >= plainEnd)) {
+      header = shndx == SHN_COMMON ? 0 : resolveIndex(ctx, f, first + i);
+      f.symInfo[i] |= shndx == SHN_COMMON ? ICommon : 0;
+    }
     if (unlikely(type >= STT_TLS)) {
       f.definesTls |= shndx != SHN_UNDEF && type == STT_TLS;
       f.definesIfunc |= type == STT_GNU_IFUNC;
-      if (type == STT_GNU_IFUNC && (shndx == SHN_UNDEF || shndx >= SHN_LORESERVE))
+      if (type == STT_GNU_IFUNC && !header)
         fail(f, "an STT_GNU_IFUNC symbol without a section");
       if (type == STT_TLS && shndx == SHN_COMMON)
         fail(f, "a common STT_TLS symbol");
@@ -635,6 +675,8 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
   const Ehdr &eh = *(const Ehdr *)f.data;
   if (!inFile(eh.shoff, u64(eh.shnum) * sizeof(Shdr), f.size))
     return "invalid section headers";
+  if (eh.shoff && !eh.shnum)
+    return "65280 or more section headers in a shared library are not supported yet";
   u64 strtabSize = 0;
   const Shdr *shdrs = (const Shdr *)(f.data + eh.shoff), *verdef = nullptr, *verneed = nullptr, *dynamic = nullptr;
   for (u32 i = 0; i < eh.shnum; ++i) {
@@ -1161,8 +1203,12 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
       openArg(ctx, args[i]);
   });
   for (u32 i = 0; i < args.size(); ++i)
-    if (same[i] != i)
-      args[i].file = args[same[i]].file, args[i].error = args[same[i]].error;
+    if (const Arg &first = args[same[i]]; same[i] == i)
+      continue;
+    else if (!first.file.error && first.error.empty() && isArchive(first.file))
+      args[i].file = first.file;
+    else // has contents of its own, which overwrite() may change
+      openArg(ctx, args[i]);
   for (Arg &a : args)
     addFile(ctx, a);
   checkErrors(ctx);

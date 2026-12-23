@@ -122,18 +122,19 @@ string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym) {
 // If the symbol is defined in a discarded section, the message about that.
 static string discardedMessage(Ctx &ctx, const ObjFile &f, u32 sym) {
   const ElfSym &e = f.syms[sym];
-  if (e.shndx == SHN_UNDEF || e.shndx >= SHN_LORESERVE)
+  const u32 shndx = f.headerOf(e);
+  if (!shndx)
     return "";
   string msg = e.type() == STT_SECTION
-                   ? string("relocation refers to a discarded section: ") + (f.shstrtab + f.shdrs[e.shndx].name)
+                   ? string("relocation refers to a discarded section: ") + (f.shstrtab + f.shdrs[shndx].name)
                    : "relocation refers to a symbol in a discarded section: " + symbolName(ctx, f, sym);
   msg += "\n>>> defined in " + f.name();
-  if (f.shdrs[e.shndx - 1].type != SHT_GROUP)
+  if (f.shdrs[shndx - 1].type != SHT_GROUP)
     return msg;
   for (const Group &g : f.groups) {
     bool isMember = false;
     for (u32 i = 0; i < g.n; ++i)
-      isMember |= read<u32>(f.data + g.off + 4 * i) == e.shndx;
+      isMember |= read<u32>(f.data + g.off + 4 * i) == shndx;
     if (!g.sig || !isMember)
       continue;
     for (ObjFile *o : ctx.liveObjs)

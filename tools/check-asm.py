@@ -2,7 +2,7 @@
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
 usage: check-asm.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION]"""
-import argparse, concurrent.futures, os, resource, shlex, subprocess, tempfile
+import argparse, concurrent.futures, os, re, resource, shlex, struct, subprocess, tempfile
 
 
 def functions(*names):
@@ -681,7 +681,25 @@ string: .asciz "string"
                                                        "--section-start=.data.rel.ro=0x600000", "-z norelro", "--no-rosegment",
                                                        "--gc-sections", "-n --gc-sections")),
         *(f"--threads=1 {o} 6.o" for o in ("", "--image-base=5", "-z max-page-size=3", "--noinhibit-exec", "-z execstack", "-z nognustack"))]),
-    "range": ([START + ".long _start-0x7fffffff\n", ""], ["1.o"]),
+    "range-negative": ([START + ".long _start-0x7fffffff\n", ""], ["1.o"]),
+    # Symbols of sections whose index is 65280 or more, one of them the value of SHN_ABS
+    "many-sections": ([START + "call f; call hot; lea s(%rip), %rax; mov tls@gottpoff(%rip), %rax\n.data\n.quad .L.s+2, .rodata.str+2, local, ifunc, g\n"
+                       ".altmacro\n.rept 65600\n.section .text.\\+,\"ax\",@progbits\nl\\+: ret\n.endr\n"
+                       '.section .rodata.str,"aMS",@progbits,1\n.asciz "a"\ns: .L.s: .asciz "bc"\n'
+                       '.section .text.f,"axG",@progbits,f,comdat\n.globl f\nf: inF: .cfi_startproc\nret\n.cfi_endproc\n'
+                       '.section .text.g,"axG",@progbits,g,comdat\n.weak g\ng: local: ret\n.type ifunc,@gnu_indirect_function\nifunc: ret\n'
+                       '.section .text.hot,"ax",@progbits\n.globl hot\nhot: ret\n.section .tdata,"awT",@progbits\n.globl tls\ntls: .long 1\n'
+                       '.section .dead,"aw",@progbits\n.quad undefined, inF, abs, gabs\nabs = 5\n.globl gabs\ngabs = 6\n'
+                       '.section .debug_x,"",@progbits\n.quad l65300, l65514, l65515, l65516, l65517, l65518, l65519, l65520, l65521, tls@dtpoff\n',
+                       '.section .text.f,"axG",@progbits,f,comdat\n.globl f\nf: ret\nx: ret\n.data\n.quad f\n', ""], [
+        f"--unresolved-symbols=ignore-all {o}" for o in (
+            "1.o", "2.o 1.o", "--gc-sections 1.o", "--gc-sections --print-gc-sections 2.o 1.o", "-pie -z notext 1.o", "1.o 1.o")] + ["2.o 1.o"]),
+    # "# PATCH" changes st_shndx and adds a SHT_SYMTAB_SHNDX section, see patch().
+    "reserved-index": ([*(START + "l: ret\n.globl g\ng: ret\n.data\n.quad l, g\n# PATCH " + t for t in (
+        "l=0xff05", "g=0xff05", "l=0xfff2", "l=0xffff", "g=0xffff", "l=0xffff g=0xffff", "l=0xffff:2 g=0xffff:2", "l=0xffff:0 g=0xffff:0",
+        "l=0xffff:4294967295", "g=0xffff:999", "l=0xffff:2 entries=2", "l=0xffff:2 entries=99", "g=0xfff1", "l=1 g=1", "l=99", "g=99")), ""],
+        [*(f"{o} {i}.o" for i in range(1, 17) for o in ("", "-pie")), *(f"--noinhibit-exec {i}.o" for i in (1, 2, 3, 6, 7, 8, 9, 10, 11, 15, 16)),
+         "2.o 2.o", "2.o 13.o"]),
     # SHF_LINK_ORDER, .ctors, and what __start_ symbols keep
     "link-order": ([LINK_ORDER.replace("PIC", ""), LINK_ORDER.replace("PIC", "#"), """.section .text.b2,"ax",@progbits
 b2: ret
@@ -831,6 +849,37 @@ SCRIPTS = {"root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", 
            "crash": "#!/bin/sh\nkill -9 $$\n"}
 
 
+def patch(path, edits):
+    """Sets st_shndx of symbols: SYMBOL=ST_SHNDX[:ENTRY], where ENTRY is for a new SHT_SYMTAB_SHNDX section. entries=N sets
+    the number of its entries."""
+    with open(path, "rb") as f:
+        b = bytearray(f.read())
+    shoff, n = struct.unpack_from("<Q", b, 0x28)[0], struct.unpack_from("<H", b, 0x3c)[0]
+    headers = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + 64 * i) for i in range(n)]
+    symtab = next(i for i in range(n) if headers[i][1] == 2)
+    syms, size, strtab = headers[symtab][4], headers[symtab][5], headers[headers[symtab][6]][4]
+    index = {}
+    for i in range(size // 24):
+        name = strtab + struct.unpack_from("<I", b, syms + 24 * i)[0]
+        index[b[name:b.index(0, name)].decode()] = i
+    table = [0] * (size // 24)
+    for name, value, entry in re.findall(r"(\w+)=(\w+)(?::(\d+))?", edits):
+        if name == "entries":
+            table = (table + [0] * int(value))[:int(value)]
+            continue
+        struct.pack_into("<H", b, syms + 24 * index[name] + 6, int(value, 0))
+        table[index[name]] = int(entry or 0)
+    if ":" in edits:
+        headers.append((0, 18, 0, 0, len(b), 4 * len(table), symtab, 0, 4, 4))
+        b += struct.pack(f"<{len(table)}I", *table)
+        struct.pack_into("<Q", b, 0x28, len(b))
+        struct.pack_into("<H", b, 0x3c, n + 1)
+        for h in headers:
+            b += struct.pack("<IIQQQQIIQQ", *h)
+    with open(path, "wb") as f:
+        f.write(b)
+
+
 def check(a, name, files, lines, scripts={}):
     """Links the files as each line says with both linkers. Returns whether all results are the same, and a report.
 
@@ -840,6 +889,8 @@ def check(a, name, files, lines, scripts={}):
         for i, text in enumerate(["", *files]):
             subprocess.run([a.cc, "-m32" if text.startswith(M32) else "-m64", "-c", "-x", "assembler", "-", "-o",
                             f"{d}/{i}.o"], input=text, text=True, check=True)
+            if "# PATCH " in text:
+                patch(f"{d}/{i}.o", text.split("# PATCH ")[1])
         for script, text in {**SCRIPTS, **scripts}.items():
             os.makedirs(os.path.dirname(f"{d}/{script}"), exist_ok=True)
             with open(f"{d}/{script}", "w") as f:
@@ -880,6 +931,9 @@ def main():
     p.add_argument("--extra", action="append", default=[], help="an option for LINKER only")
     p.add_argument("-j", type=int, default=8)
     a = p.parse_args()
+    with open(__file__) as f:
+        names = re.findall(r'^    "([\w-]+)": [\[(]', f.read(), re.M)
+    assert len(names) == len({*names}) == len(CASES) + len(OPTIONS), "two cases have the same name"
     # No case needs large files: an address far away can make one.
     resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
     cases = [(name, files, [f"{o} {' '.join(f'{i + 1}.o' for i in range(len(files)))} lib.so" for o in PIC])

@@ -86,7 +86,7 @@ bool DWARFObject::find(const DWARFSection &sec, u64 pos, RelocAddrEntry &out) co
   if (r == end || r->offset != pos || r->sym >= file.numSyms)
     return false;
   const ElfSym &sym = file.syms[r->sym];
-  out.SectionIndex = sym.shndx < SHN_LORESERVE ? sym.shndx : 0;
+  out.SectionIndex = file.headerOf(sym);
   // The definition of a global symbol may be in another file.
   u64 value = sym.value;
   if (r->sym >= file.firstGlobal) {

@@ -175,7 +175,7 @@ void Binder::bindFile(u32 pos) {
     }
     if ((info & (IDefined | ICommon)) != IDefined)
       continue;
-    u32 id = f.symId[i], s = info & IAbs ? noSec : f.secIdx[f.syms[first + i].shndx];
+    u32 id = f.symId[i], s = f.secOf(f.syms[first + i]);
     SymDef d = ctx.symDef[id];
     bool wins = d.file == f.id; // also for a second name of the symbol, foo@@v
     if (!wins && d.file && (d.file & dsoBit || ctx.objs[d.file]->definesTls))
@@ -371,7 +371,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
       }
     } else {
       const ElfSym &sym = f.syms[r->sym];
-      u32 t = sym.shndx < SHN_LORESERVE ? f.secIdx[sym.shndx] : noSec;
+      u32 t = f.secOf(sym);
       if (t >= firstSec) {
         u8 st = f.state[t].load(relaxed);
         bool inPiece = true;

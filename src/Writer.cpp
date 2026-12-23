@@ -184,42 +184,31 @@ static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 v
 static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
   u8 *base = ctx.out.buf + o.off;
   int filler = o.flags & SHF_EXECINSTR ? ctx.arch->trap : 0;
+  Vec<RunRef> &runs = ctx.classRuns[o.cls];
+  // Sections of the run before may be empty and start where it ends.
+  RunRef *run = std::partition_point(runs.begin(), runs.end(), [&](const RunRef &r) { return r.end < begin; });
   bool started = false;
   u64 pos = 0;
-  // Returns false after the range.
-  auto visit = [&](const ObjFile &f, u32 i) {
-    const Sec &s = f.secs[i];
-    if (s.osec != o.cls || !hasPlace(ctx, f, i))
-      return true;
-    u64 off = f.secOff[i];
-    if (off < begin)
-      return true;
-    if (started)
-      ctx.out.fillGap(o.off + pos, o.off + off, filler);
-    if (off >= end)
-      return false;
-    started = true;
-    if (!(s.flags & SPieces)) {
-      ctx.out.prepare(o.off + off, s.size);
-      writeSection(ctx, f, s, base + off, o.addr + off);
-    }
-    pos = off + placedSize(ctx, f, s);
-    return true;
-  };
-  if (auto &secs = ctx.ordered[o.cls]; !secs.empty()) {
-    auto it =
-        std::partition_point(secs.begin(), secs.end(), [&](OrderedSec s) { return offsetOf(ctx, *s.sec) < begin; });
-    for (; it != secs.end(); ++it)
-      if (const ObjFile &f = *ctx.objs[it->sec->file]; !visit(f, f.indexOf(it->sec)))
+  for (; run != runs.end(); ++run) {
+    const ObjFile &f = *run->file;
+    for (u32 i = run->first; i <= run->last; ++i) {
+      const Sec &s = f.secs[i];
+      if (s.osec != o.cls || !hasPlace(ctx, f, i))
+        continue;
+      u64 off = f.secOff[i];
+      if (off < begin)
+        continue;
+      if (started)
+        ctx.out.fillGap(o.off + pos, o.off + off, filler);
+      if (off >= end)
         return;
-  } else {
-    Vec<RunRef> &runs = ctx.classRuns[o.cls];
-    // Sections of the run before may be empty and start where it ends.
-    RunRef *run = std::partition_point(runs.begin(), runs.end(), [&](const RunRef &r) { return r.end < begin; });
-    for (; run != runs.end(); ++run)
-      for (u32 i = run->first; i <= run->last; ++i)
-        if (!visit(*run->file, i))
-          return;
+      started = true;
+      if (!(s.flags & SPieces)) {
+        ctx.out.prepare(o.off + off, s.size);
+        writeSection(ctx, f, s, base + off, o.addr + off);
+      }
+      pos = off + placedSize(ctx, f, s);
+    }
   }
   if (started)
     ctx.out.fillGap(o.off + pos, o.off + o.size, filler);
@@ -361,13 +350,13 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
       name += len + 1;
     } else
       s.name = 0;
-    if (s.shndx < SHN_LORESERVE) {
-      u32 sec = f.secIdx[s.shndx];
+    if (u32 sec = f.secOf(f.syms[i])) {
       s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f, f.secs[sec]);
       s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
       if (isCanonical(ctx, f, i))
         setCanonical(ctx, s);
-    }
+    } else
+      s.shndx = SHN_ABS;
     *out++ = s;
   }
 }

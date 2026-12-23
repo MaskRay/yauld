@@ -274,11 +274,14 @@ static i64 ctorsPriority(const ObjFile &f, string_view name) {
 // Returns the size of the output section.
 static u64 placeOrdered(Ctx &ctx, u32 cls) {
   u64 at = 0;
+  ctx.classRuns[cls].n = 0;
   for (OrderedSec o : ctx.ordered[cls]) {
     ObjFile &f = *ctx.objs[o.sec->file];
+    const u32 i = f.indexOf(o.sec);
     at = alignTo(at, 1ull << placedAlign(ctx, f, *o.sec));
-    f.secOff[f.indexOf(o.sec)] = at;
+    f.secOff[i] = at;
     at += placedSize(ctx, f, *o.sec);
+    ctx.classRuns[cls].push({&f, at, i, i});
   }
   return at;
 }

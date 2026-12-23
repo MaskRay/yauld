@@ -70,7 +70,7 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
       u32 slot = ctx.arch->usesPlt(r.type) ? slotsOf(ctx, f, r.sym).plt : 0;
       return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
     }
-    const Sec &s = f.secs[f.secIdx[f.syms[r.sym].shndx]];
+    const Sec &s = f.secs[f.secOf(f.syms[r.sym])];
     u64 off = f.syms[r.sym].value + r.addend;
     if (off < s.size)
       return ctx.outs[ctx.outOfClass[s.osec]].addr + mergedOffset(ctx, f, s, off);
