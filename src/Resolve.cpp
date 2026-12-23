@@ -89,6 +89,8 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
     puts(f.name().c_str());
   if (f.problem)
     failFile(ctx, f, f.problem);
+  if (f.needsExecStack)
+    errorOrWarn(ctx, f.name() + ": requires an executable stack, but -z execstack is not specified");
   if (f.hasDependentLibraries)
     findDependentLibraries(ctx, f);
   for (Group &g : f.groups)

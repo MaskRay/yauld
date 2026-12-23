@@ -67,6 +67,76 @@ CASES = {  # the files to link
                   "local2: nop\n" + HIDDEN.format("c")],
     "duplicate": [".globl _start\n_start: ret\nfoo: nop\n.globl foo\n", ".globl foo\n.data\n.quad 1\nfoo: .quad 2\n"],
 }
+# Options for the layout
+LAYOUT = """
+--no-rosegment
+--image-base=0x400000
+--image-base 0x1001
+--image-base=0
+--image-base=zz
+--image-base=0x7fff0000
+--image-base=0x100000000
+--image-base=0xfffffffffffff000
+-z max-page-size=0x200000
+-z max-page-size=65536 -z common-page-size=65536
+-z max-page-size=3
+-z max-page-size
+-z max-page-size=0
+-z common-page-size=0x2000
+-z common-page-size=0x10
+-z common-page-size=9
+-z max-page-size=x -z common-page-size=y -z stack-size=
+-z stack-size=0x1234
+-z stack-size=1 -z stack-size=010
+-n
+-N
+-n -z max-page-size=0x1000
+-N -z max-page-size=0x2000 -z common-page-size=1
+-z norelro
+-z separate-code
+-z separate-code --no-rosegment
+-z separate-loadable-segments
+-z separate-loadable-segments --no-rosegment
+-z separate-code -z max-page-size=0x10000
+-N -z separate-code
+-z separate-code -Ttext=0x300001
+-z execstack
+-z nognustack
+-z keep-text-section-prefix
+-z keep-data-section-prefix
+-z keep-data-section-prefix -z keep-text-section-prefix -z separate-code
+-z nolrodata-after-bss
+-z nolrodata-after-bss -z separate-code
+-z nolrodata-after-bss --no-rosegment
+-Ttext=0x300000
+-Ttext 300000 -Tdata=400000 -Tbss=0x500000
+-Ttext=0x0
+-Ttext=0x201000 -Tdata=0x201000
+-Ttext=0x201000 -Tdata=0x201000 --no-check-sections
+-Tbss=0x201000
+--section-start=.tbss=0x700000
+--section-start=.tdata=0x700000
+--section-start=.tbss=0x700000 --section-start=.tdata=0x600000
+--section-start=.comment=0x700000
+--section-start=.data=0x700000 -Tdata=0x800000
+--section-start=.data=0x700000 --section-start=.data=0x900000
+--section-start=.got=0x700000
+--section-start=.dynamic=0x700000
+--section-start=.relro_padding=0x700000
+--section-start=.data.rel.ro=0x700000
+--section-start=.eh_frame=0x70000000
+--section-start=.note.a=0x300300
+--section-start=.symtab=0x300300
+--section-start=none=0x300300
+--section-start=.text=
+--section-start==0x5
+--section-start=.lbss=0x100000000
+--section-start=custom=0x201200
+-Ttext-segment=0x100
+-Ttext-segment 0x100
+-n --image-base=0x10
+-N -Ttext=0x200200
+-n -N --no-nmagic --no-omagic --no-rosegment --rosegment --xosegment -z norelro -z relro -z execstack -z noexecstack -z separate-code -z noseparate-code""".split("\n")
 PIC = "-pie", "-pie --gc-sections", "-no-pie", "-no-pie --gc-sections", "-shared", "-shared --gc-sections"
 # All ways to access a thread-local variable
 GD = ".byte 0x66\nleaq {0}@tlsgd(%rip), %rdi\n.value 0x6666\nrex64\ncall __tls_get_addr@plt\n"
@@ -511,6 +581,31 @@ string: .asciz "string"
                ".size o, 9\n.data\no: .zero 9\n" + TLS], [
         f"--threads=1 {o} {i}.o 9.o lib2.so" for i in range(1, 9)
         for o in ("-pie", "-no-pie", "-shared", "-shared -Bsymbolic -z notext", "-pie --apply-dynamic-relocs --no-relax")]),
+    # Section ranks, segments and addresses; what the linker's own symbols are if a kind of segment is missing
+    "layout": ([".hidden _end, _etext, _edata, __bss_start\n" + START + "mov foo@gotpcrel(%rip), %rax\nmov tls@gottpoff(%rip), %rax\n" +
+                "".join(f"lea {s}(%rip), %rax\n" for s in ("_end", "_etext", "_edata", "__bss_start", "__ehdr_start")) +
+                ".cfi_startproc\nnop\n.cfi_endproc\n" + "".join(f'.section {n},"{f}",@{t}\n{c}\n' for n, f, t, c in (
+                    *((n, "ax", "progbits", "ret") for n in (".text.hot.", ".text.unlikely.x", ".text.split.x", ".text.exitx")),
+                    (".rodata.hot.a", "a", "progbits", ".byte 1"), (".rodata.str1.1.hot.", "aMS", "progbits,1", '.asciz "a"'),
+                    (".rodata.cst8.unlikely.", "aM", "progbits,8", ".quad 1"), (".rodata", "a", "progbits", ".byte 5"),
+                    (".data", "aw", "progbits", ".p2align 4\n.quad 5"), ("custom", "aw", "progbits", ".quad __start_custom"),
+                    *((n, "aw", "progbits", ".quad 5") for n in (
+                        ".data.hot.x", ".data.unlikely", ".data.rel.ro.hot.x", ".data.rel.ro.unlikely.x", ".data.rel.ro.x")),
+                    (".bss.hot.y", "aw", "nobits", ".zero 9"), (".bss", "aw", "nobits", ".zero 5000"),
+                    (".tdata", "awT", "progbits", "tls: .long 1"), (".tbss", "awT", "nobits", ".p2align 5\n.zero 4"),
+                    (".lrodata.x", "al", "progbits", ".quad 7"), (".ltext.hot.", "axl", "progbits", "ret"),
+                    (".ltext", "axl", "progbits", "ret"), (".ldata", "awl", "progbits", ".quad 1"),
+                    (".lbss.q", "awl", "nobits", ".zero 100"), (".wx", "awx", "progbits", "ret"), (".lwx", "awxl", "progbits", "ret"),
+                    (".note.a", "a", "note", '.long 4,0,1\n.asciz "abc"'), (".init_array", "aw", "init_array", ".quad 0"))),
+                START + '.section .data.rel.ro,"aw",@progbits\n.quad _end, _etext, _edata\n',
+                ".globl _start\n.data\n_start: .quad _end, _etext, _edata, __bss_start\n",
+                '.section .debug_x,"",@progbits\n.quad _end, _etext, _edata, __bss_start, __ehdr_start\n',
+                START + '.section .tbss,"awT",@nobits\n.zero 4\n.section .interp,"a",@progbits\n.asciz "abc"\n',
+                START + '.section .note.GNU-stack,"x",@progbits\n', ".globl foo\n.data\nfoo: .long 1\n"], [
+        *(f"--threads=1 {m} {o} 1.o lib2.so" for m in ("-pie", "-no-pie") for o in LAYOUT),
+        *(f"--threads=1 {o} {i}.o" for i in (2, 3, 4, 5) for o in ("", "-n", "-N", "-pie", "-shared -N", "-pie -n -z separate-code",
+                                                       "--section-start=.data.rel.ro=0x600000", "-z norelro", "--no-rosegment")),
+        *(f"--threads=1 {o} 6.o" for o in ("", "--image-base=5", "-z max-page-size=3", "--noinhibit-exec", "-z execstack", "-z nognustack"))]),
     # What sections that are kept without a reference keep: by SHF_ALLOC, SHF_GNU_RETAIN, type and group
     "roots": ([START + "".join(f'.section {n},"{f}",@{t}\n.quad .text.{i}\n.section .text.{i},"ax",@progbits\nret\n'
                                for i, (n, f, t) in enumerate((

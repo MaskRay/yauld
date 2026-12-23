@@ -23,6 +23,7 @@ struct X86_64 final : Arch {
     irelativeRel = R_X86_64_IRELATIVE;
     abs32Rel = R_X86_64_32;
     maxPageSize = commonPageSize = 4096;
+    imageBase = 0x200000;
     pltHeaderSize = pltEntrySize = 16;
     featureAnd = GNU_PROPERTY_X86_FEATURE_1_AND;
     pltSecFeature = GNU_PROPERTY_X86_FEATURE_1_IBT;

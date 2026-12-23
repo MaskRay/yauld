@@ -2,6 +2,7 @@
 #pragma once
 #include "Base.h"
 #include "OutputFile.h"
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -18,6 +19,7 @@ enum : u16 {
   SEh = 1 << 8,      // .eh_frame
   SRoot = 1 << 9,    // kept by --gc-sections
   SRetain = 1 << 10, // SHF_GNU_RETAIN
+  SLarge = 1 << 11,  // SHF_X86_64_LARGE
 };
 
 struct Sec {
@@ -30,6 +32,7 @@ struct Sec {
 };
 static_assert(sizeof(Sec) == 32);
 
+constexpr u64 shfLarge = 0x10000000; // SHF_X86_64_LARGE, unused on the other targets
 // SHT_GNU_SFRAME does not fit in a byte.
 constexpr u32 shtSframe = 0x6ffffff4;
 constexpr u8 sframeType = 0xf0;
@@ -121,7 +124,7 @@ struct ObjFile {
   Vec<EhSec> ehs;
   u32 ehSize, numFdes; // of the live FDEs
   bool hasFile;        // has an STT_FILE symbol
-  bool hasDependentLibraries;
+  bool hasDependentLibraries, needsExecStack;
 
   u32 numLocals, localStart, localName; // .symtab: number of locals, their first index, their first offset in .strtab
   u64 localNameSize;
@@ -300,10 +303,12 @@ struct OutSec {
   int syn = SynNone;
   u32 type = 0, align = 1, rank = 0, link = 0, info = 0, shName = 0;
   u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
-  int load = -1; // index into phdrs
+  int load = -1;                // index into phdrs
+  const u64 *startVA = nullptr; // from --section-start
 };
 struct OutPhdr {
-  u32 type, flags, align;
+  u32 type, flags;
+  u64 align;
   int first, last; // indices into outs; first -1: starts at the ELF header, -2: only the program headers, -3: empty
 };
 
@@ -438,7 +443,16 @@ struct Config {
        relax = true, zText = true, zCombreloc = true, zCopyreloc = true;
   // The definitions of a shared library that its own references bind to.
   enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
-  bool symbolicList = false;  // --dynamic-list: as All for symbols that are not in the list
+  bool symbolicList = false; // --dynamic-list: as All for symbols that are not in the list
+  // The layout
+  std::vector<std::pair<string, u64>> sectionStarts; // --section-start
+  std::optional<string> imageBase;                   // null: the default of the target, also of the page sizes
+  std::optional<u64> maxPageSize, commonPageSize;
+  u64 stackSize = 0;
+  bool nmagic = false, omagic = false, roSegment = true, checkSections = true, zRelro = true, zLrodataAfterBss = true,
+       zKeepTextPrefix = false, zKeepDataPrefix = false;
+  enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;
+  enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
@@ -553,6 +567,7 @@ struct Ctx {
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
   u64 tlsBase = 0, threadPointer = 0, headerSize = 0, shdrOff = 0, fileSize = 0, imageBase = 0, entryVA = 0;
+  u64 maxPageSize = 0, commonPageSize = 0;
 
   // Contents of synthetic sections
   Slots *slots = nullptr;

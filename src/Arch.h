@@ -37,8 +37,9 @@ struct Arch {
   // Relocation types for the dynamic loader
   u32 symbolicRel, relativeRel, gotRel, pltRel, tlsGotRel, tlsModuleRel, tlsOffsetRel, tlsDescRel, copyRel,
       irelativeRel;
-  u32 abs32Rel; // stores an unsigned 32-bit address
-  u32 maxPageSize, commonPageSize;
+  u32 abs32Rel;                    // stores an unsigned 32-bit address
+  u32 maxPageSize, commonPageSize; // the defaults, as imageBase
+  u64 imageBase;
   u32 pltHeaderSize, pltEntrySize;
   u32 featureAnd;    // the type of the GNU property that is the AND of all files
   u32 pltSecFeature; // its bit that asks for .plt.sec

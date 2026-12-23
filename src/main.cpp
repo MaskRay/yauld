@@ -28,6 +28,7 @@ int main(int argc, char **argv) {
   if (!ctx.arg.dependencyFile.empty())
     writeDependencyFile(ctx);
   bindSymbols(ctx);
+  setPageSizes(ctx);
   phase(ctx, "bind");
   markLive(ctx);
   phase(ctx, "mark");

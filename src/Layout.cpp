@@ -4,6 +4,7 @@
 #include <charconv>
 #include <span>
 #include <unordered_map>
+#include <utility>
 
 // Symbols that the linker defines
 
@@ -321,7 +322,7 @@ static void layoutInputs(Ctx &ctx) {
     o.flags = (i.flags & SAlloc ? SHF_ALLOC : 0) | (i.flags & SWrite ? SHF_WRITE : 0) |
               (i.flags & SExec ? SHF_EXECINSTR : 0) | (i.flags & STls ? SHF_TLS : 0) |
               (i.flags & SMerge ? SHF_MERGE : 0) | (i.flags & SStrings ? SHF_STRINGS : 0) |
-              (i.flags & SRetain ? SHF_GNU_RETAIN : 0);
+              (i.flags & SRetain ? SHF_GNU_RETAIN : 0) | (i.flags & SLarge ? shfLarge : 0);
   }
 
   ctx.classRuns.resize(nc);
@@ -899,18 +900,31 @@ static u64 ehOffset(const ObjFile &f, const Sec &s, u64 off) {
 // Section order, segments, addresses
 
 enum : u32 {
+  RankNoStart = 1 << 27,
   RankNotAlloc = 1 << 26,
+  RankLargeExecWrite = 1 << 16,
+  RankLargeAlt = 1 << 15,
   RankWrite = 1 << 14,
   RankExecWrite = 1 << 13,
   RankExec = 1 << 12,
   RankRodata = 1 << 11,
+  RankLargeExec = 1 << 10,
+  RankLarge = 1 << 9,
   RankNotRelro = 1 << 8,
   RankNotTls = 1 << 7,
   RankBss = 1 << 6
 };
 
+static const u64 *startOf(Ctx &ctx, string_view name) {
+  const u64 *start = nullptr; // the last one wins
+  for (auto &[section, va] : ctx.arg.sectionStarts)
+    if (section == name)
+      start = &va;
+  return start;
+}
+
 static bool isRelro(Ctx &ctx, const OutSec &o) {
-  if ((o.flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)) != (SHF_ALLOC | SHF_WRITE))
+  if (!ctx.arg.zRelro || (o.flags & (SHF_ALLOC | SHF_WRITE)) != (SHF_ALLOC | SHF_WRITE))
     return false;
   if (o.flags & SHF_TLS || o.type == SHT_INIT_ARRAY || o.type == SHT_FINI_ARRAY || o.type == SHT_PREINIT_ARRAY)
     return true;
@@ -920,22 +934,29 @@ static bool isRelro(Ctx &ctx, const OutSec &o) {
        {".data.rel.ro", ".bss.rel.ro", ".jcr", ".eh_frame", ".fini_array", ".init_array", ".preinit_array", ".toc"})
     if (o.name == s)
       return true;
-  return false;
+  return ctx.arg.zKeepDataPrefix && (o.name == ".data.rel.ro.hot" || o.name == ".data.rel.ro.unlikely");
 }
 
+// Large sections are away from the small ones, after .bss by default.
 static u32 rankOf(Ctx &ctx, OutSec &o) {
+  if (o.startVA)
+    return 0;
   if (!(o.flags & SHF_ALLOC))
-    return RankNotAlloc;
-  bool exec = o.flags & SHF_EXECINSTR, write = o.flags & SHF_WRITE;
-  u32 rank = 0;
-  if (!write && !exec)
-    rank = o.syn == SynInterp ? 1 : o.type == SHT_NOTE ? 2 : o.type != SHT_PROGBITS ? 3 : RankRodata;
-  else if (exec)
-    rank = write ? RankExecWrite : RankExec;
-  else {
-    rank = RankWrite | (o.flags & SHF_TLS ? 0 : RankNotTls);
-    if (!isRelro(ctx, o))
-      rank |= RankNotRelro;
+    return RankNoStart | RankNotAlloc;
+  bool exec = o.flags & SHF_EXECINSTR, write = o.flags & SHF_WRITE, large = o.flags & shfLarge,
+       afterBss = ctx.arg.zLrodataAfterBss;
+  u32 rank = RankNoStart;
+  if (!write && !exec) {
+    rank |= o.name == ".interp" ? 1 : o.type == SHT_NOTE ? 2 : o.type != SHT_PROGBITS ? 3 : RankRodata;
+    if (large == afterBss)
+      rank |= large ? RankLargeAlt : RankLarge;
+  } else if (exec) {
+    rank |= !large ? (write ? RankExecWrite : RankExec)
+                   : (write ? RankLargeExecWrite : RankLargeExec) | (afterBss ? RankLargeAlt : 0);
+  } else {
+    rank |= RankWrite | (o.flags & SHF_TLS ? 0 : RankNotTls) | (isRelro(ctx, o) ? 0 : RankNotRelro);
+    if (large)
+      rank |= afterBss ? RankLargeAlt : RankLarge;
   }
   return rank | (o.type == SHT_NOBITS ? RankBss : 0);
 }
@@ -945,69 +966,81 @@ static u32 phdrFlags(const OutSec &o) {
 }
 
 static void createPhdrs(Ctx &ctx) {
-  auto add = [&](u32 type, u32 flags, int first) -> OutPhdr & {
-    ctx.phdrs.push_back({type, flags, type == PT_LOAD ? ctx.arch->maxPageSize : 1, first, first});
-    return ctx.phdrs.back();
-  };
+  const Config &c = ctx.arg;
+  const int n = ctx.outs.size();
   auto extend = [&](OutPhdr &p, int i) {
     if (p.first == -3)
       p.first = i;
     p.last = i;
-    p.align = std::max(p.align, ctx.outs[i].align);
-    if (p.type == PT_LOAD)
-      ctx.outs[i].load = &p - ctx.phdrs.data();
+    if (p.type != PT_GNU_RELRO)
+      p.align = std::max<u64>(p.align, ctx.outs[i].align);
   };
-  auto single = [&](u32 type, Synthetic s) {
-    if (OutSec *o = synOut(ctx, s))
-      extend(add(type, phdrFlags(*o), -3), ctx.outOfSyn[s]);
+  auto add = [&](u32 type, u32 flags, int first = -3) -> OutPhdr & {
+    return ctx.phdrs.emplace_back(OutPhdr{type, flags, type == PT_LOAD ? ctx.maxPageSize : 1, first, first});
   };
-  add(PT_PHDR, PF_R, -2).align = 8;
-  single(PT_INTERP, SynInterp);
+  auto single = [&](u32 type, int i) {
+    if (i >= 0)
+      extend(add(type, phdrFlags(ctx.outs[i])), i);
+  };
   auto needsLoad = [](const OutSec &o) { return o.flags & SHF_ALLOC && !(o.flags & SHF_TLS && o.type == SHT_NOBITS); };
-  int n = ctx.outs.size(), relroFirst = -1, relroLast = -1, relroEnd = -1;
+
+  u32 flags = c.omagic ? PF_R | PF_W | PF_X : PF_R;
+  int load = -1;
+  if (!c.nmagic && !c.omagic) {
+    add(PT_PHDR, PF_R, -2).align = 8;
+    int interp = n - 1; // may be of input sections, as in libc.so.6
+    while (interp >= 0 && ctx.outs[interp].name != ".interp")
+      --interp;
+    single(PT_INTERP, interp);
+    load = ctx.phdrs.size();
+    add(PT_LOAD, flags, -1);
+  }
+
+  std::vector<OutPhdr> relros; // one for each run of RELRO sections
+  std::vector<bool> followsRelro(n);
+  bool inRelro = false;
   for (int i = 0; i < n; ++i) {
     if (!needsLoad(ctx.outs[i]))
       continue;
     if (isRelro(ctx, ctx.outs[i])) {
-      if (relroEnd >= 0)
-        unsupported(ctx, "more than one RELRO segment");
-      relroFirst = relroFirst < 0 ? i : relroFirst;
-      relroLast = i;
-    } else if (relroFirst >= 0 && relroEnd < 0)
-      relroEnd = i;
+      if (!inRelro)
+        relros.push_back({PT_GNU_RELRO, PF_R, 1, -3, -3});
+      extend(relros.back(), i);
+      inRelro = true;
+    } else
+      followsRelro[i] = std::exchange(inRelro, false);
   }
-  u32 flags = PF_R;
-  size_t load = ctx.phdrs.size();
-  add(PT_LOAD, flags, -1);
-  bool lastNobits = false;
+
   for (int i = 0; i < n; ++i) {
-    if (!needsLoad(ctx.outs[i]))
+    OutSec &o = ctx.outs[i];
+    if (!needsLoad(o))
       continue;
-    u32 f = phdrFlags(ctx.outs[i]);
-    if (f != flags || i == relroEnd || (lastNobits && ctx.outs[i].type != SHT_NOBITS)) {
+    u32 f = c.omagic ? PF_R | PF_W | PF_X : phdrFlags(o), incompatible = f ^ flags;
+    if (!c.roSegment && !(f & PF_W))
+      incompatible &= ~PF_X;
+    int last = load < 0 ? -1 : ctx.phdrs[load].last;
+    if (load < 0 || incompatible || followsRelro[i] ||
+        (last >= 0 && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS)) {
       load = ctx.phdrs.size();
-      add(PT_LOAD, f, -3);
-      flags = f;
+      add(PT_LOAD, flags = f);
     }
+    ctx.phdrs[load].flags |= f;
     extend(ctx.phdrs[load], i);
-    lastNobits = ctx.outs[i].type == SHT_NOBITS;
+    o.load = load;
   }
-  int tls = -1;
+
+  OutPhdr tls{PT_TLS, PF_R, 1, -3, -3};
   for (int i = 0; i < n; ++i)
-    if (ctx.outs[i].flags & SHF_TLS) {
-      if (tls < 0) {
-        tls = ctx.phdrs.size();
-        add(PT_TLS, PF_R, -3);
-      }
-      extend(ctx.phdrs[tls], i);
-    }
-  single(PT_DYNAMIC, SynDynamic);
-  if (relroFirst >= 0) {
-    add(PT_GNU_RELRO, PF_R, relroFirst).last = relroLast;
-  }
-  single(PT_GNU_EH_FRAME, SynEhFrameHdr);
-  add(PT_GNU_STACK, PF_R | PF_W, -3).align = 0;
-  single(PT_GNU_PROPERTY, SynGnuProperty);
+    if (ctx.outs[i].flags & SHF_TLS)
+      extend(tls, i);
+  if (tls.first != -3)
+    ctx.phdrs.push_back(tls);
+  single(PT_DYNAMIC, ctx.outOfSyn[SynDynamic]);
+  ctx.phdrs.insert(ctx.phdrs.end(), relros.begin(), relros.end());
+  single(PT_GNU_EH_FRAME, ctx.outOfSyn[SynEhFrameHdr]);
+  if (c.gnuStack != Config::NoGnuStack)
+    add(PT_GNU_STACK, PF_R | PF_W | (c.gnuStack == Config::ExecStack ? PF_X : 0)).align = 0;
+  single(PT_GNU_PROPERTY, ctx.outOfSyn[SynGnuProperty]);
   int note = -1;
   for (int i = 0; i < n; ++i) {
     if (ctx.outs[i].type != SHT_NOTE || !(ctx.outs[i].flags & SHF_ALLOC)) {
@@ -1016,14 +1049,25 @@ static void createPhdrs(Ctx &ctx) {
     }
     if (note < 0 || ctx.outs[ctx.phdrs[note].last].align != ctx.outs[i].align) {
       note = ctx.phdrs.size();
-      add(PT_NOTE, PF_R, -3);
+      add(PT_NOTE, PF_R);
     }
     extend(ctx.phdrs[note], i);
   }
 }
 
+// lld: Writer::fixSectionAlignments. The address of the first section of a segment. Where the segments may share a
+// page of the file, the address skips a page instead of the file having a hole.
+static u64 loadStart(Ctx &ctx, const OutPhdr *load, const OutPhdr *tls, u64 dot) {
+  const u64 page = ctx.maxPageSize;
+  const Config &c = ctx.arg;
+  bool isFirst = load == ctx.phdrs.data() || load[-1].type != PT_LOAD;
+  if (c.separate == Config::SeparateLoadable ||
+      (c.separate == Config::SeparateCode && !isFirst && (load[-1].flags ^ load->flags) & PF_X))
+    return alignTo(dot, page);
+  return alignTo(dot, page) + (tls && tls->first == load->first ? alignTo(dot % page, tls->align) : dot % page);
+}
+
 static void assignAddresses(Ctx &ctx) {
-  const u64 page = ctx.arch->maxPageSize;
   u64 dot = ctx.imageBase + ctx.headerSize, tbss = 0;
   const OutPhdr *tls = nullptr;
   for (OutPhdr &p : ctx.phdrs)
@@ -1033,22 +1077,72 @@ static void assignAddresses(Ctx &ctx) {
     OutSec &o = ctx.outs[i];
     if (!(o.flags & SHF_ALLOC))
       continue;
-    if (o.flags & SHF_TLS && o.type == SHT_NOBITS) {
-      if (!tbss)
-        tbss = dot;
-      o.addr = alignTo(tbss, o.align);
-      tbss = o.addr + o.size;
-      continue;
-    }
-    if (o.load >= 0 && ctx.phdrs[o.load].first == i)
-      dot = alignTo(dot, page) + (tls && tls->first == i ? alignTo(dot % page, tls->align) : dot % page);
+    bool isTbss = o.flags & SHF_TLS && o.type == SHT_NOBITS;
+    u64 saved = dot;
+    if (o.startVA)
+      dot = *o.startVA;
+    else if (isTbss)
+      dot = tbss ? tbss : dot;
+    else if (o.load >= 0 && ctx.phdrs[o.load].first == i)
+      dot = loadStart(ctx, &ctx.phdrs[o.load], tls, dot);
     dot = alignTo(dot, o.align);
     o.addr = dot;
     if (o.syn == SynRelroPadding) // dot stays, so that the next segment does not start with a hole in the file
-      o.size = alignTo(dot, ctx.arch->commonPageSize) - dot;
+      o.size = alignTo(dot, ctx.commonPageSize) - dot;
     else
       dot += o.size;
+    if (isTbss)
+      tbss = std::exchange(dot, saved);
   }
+}
+
+// lld: Writer::finalizeAddressDependentContent
+static void checkAddresses(Ctx &ctx) {
+  for (OutSec &o : ctx.outs)
+    if (o.flags & SHF_ALLOC && o.addr < ctx.imageBase)
+      errorOrWarn(ctx, "section '" + str(o.name) + "' address (" + hex(o.addr) + ") is smaller than image base (" +
+                           hex(ctx.imageBase) + "); specify --image-base");
+  checkErrors(ctx);
+  u64 end = 0;
+  for (OutSec &o : ctx.outs)
+    if (o.flags & SHF_ALLOC) {
+      if (o.addr + o.size < o.addr)
+        errorOrWarn(ctx, "section " + str(o.name) + " at " + hex(o.addr) + " of size " + hex(o.size) +
+                             " exceeds available address space");
+      end = std::max(end, o.addr + o.size);
+    }
+  checkErrors(ctx);
+  if (end > vaMask)
+    unsupported(ctx, "an address of 2^62 or more");
+  if (ctx.gotRelaxed && end > INT32_MAX && !(ctx.arg.pic && end - ctx.imageBase <= INT32_MAX))
+    unsupported(ctx, "relaxed GOT relocations at addresses of 2 GiB or more");
+}
+
+// lld: Writer::checkSections. The load addresses are the virtual ones.
+static void checkOverlaps(Ctx &ctx) {
+  auto range = [](u64 start, u64 size) {
+    char buf[60];
+    snprintf(buf, sizeof buf, "[0x%lX, 0x%lX]", start, start + size - 1);
+    return string(buf);
+  };
+  auto check = [&](const char *what, u64 OutSec::*start, bool isFile, bool nobits) {
+    std::vector<const OutSec *> v;
+    for (const OutSec &o : ctx.outs)
+      if (o.size && (nobits || o.type != SHT_NOBITS) && (isFile || (o.flags & SHF_ALLOC && !(o.flags & SHF_TLS))))
+        v.push_back(&o);
+    std::sort(v.begin(), v.end(), [&](auto *a, auto *b) { return a->*start < b->*start; });
+    for (size_t i = 1; i < v.size(); ++i) {
+      const OutSec &a = *v[i - 1], &b = *v[i];
+      if (b.*start < a.*start + a.size)
+        errorOrWarn(ctx, "section " + str(a.name) + " " + what + " range overlaps with " + str(b.name) + "\n>>> " +
+                             str(a.name) + " range is " + range(a.*start, a.size) + "\n>>> " + str(b.name) +
+                             " range is " + range(b.*start, b.size));
+    }
+  };
+  check("file", &OutSec::off, true, false);
+  check("virtual address", &OutSec::addr, false, true);
+  check("load address", &OutSec::addr, false, false);
+  checkErrors(ctx);
 }
 
 // The addresses and the size of PT_PHDR keep the space for the program headers.
@@ -1069,10 +1163,12 @@ static void removeEmptyLoads(Ctx &ctx) {
 
 static void assignFileOffsets(Ctx &ctx) {
   u64 off = ctx.headerSize;
-  int tls = -1, nobitsLoad = -1;
+  int tls = -1, nobitsLoad = -1, lastExec = -1; // lastExec: the last section of the last executable segment
   for (OutPhdr &p : ctx.phdrs)
     if (p.type == PT_TLS)
       tls = p.first;
+    else if (p.type == PT_LOAD && p.flags & PF_X)
+      lastExec = p.last;
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     OutSec &o = ctx.outs[i];
     if (!(o.flags & SHF_ALLOC))
@@ -1095,6 +1191,9 @@ static void assignFileOffsets(Ctx &ctx) {
       off += o.size;
     else if (l)
       nobitsLoad = o.load;
+    // What follows is not to be mapped with the code.
+    if (ctx.arg.separate != Config::NoSeparate && i == lastExec)
+      off = alignTo(off, ctx.maxPageSize);
   }
   for (OutSec &o : ctx.outs)
     if (!(o.flags & SHF_ALLOC)) {
@@ -1357,6 +1456,8 @@ static LastSections findLastSections(Ctx &ctx) {
       r.load = p.last;
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     const OutSec &o = ctx.outs[i];
+    if (o.flags & shfLarge)
+      continue;
     if (o.load >= 0 && !(ctx.phdrs[o.load].flags & PF_W))
       r.readOnly = i;
     if ((r.load < 0 || i <= r.load) && o.type != SHT_NOBITS)
@@ -1484,9 +1585,14 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       s.out = ctx.outOfClass[s.cls];
       break;
     }
+    u64 noSection = 0; // offset from the ELF header without the section
+    if (s.base == LinkerSym::End && ctx.phdrs[0].type == PT_PHDR)
+      noSection = ctx.headerSize;
+    else if (s.base == LinkerSym::End || s.base == LinkerSym::Etext || s.base == LinkerSym::Edata)
+      noSection = sizeof(Ehdr);
     u64 flag = ctx.symFlags[s.id].load(relaxed) & Preempt ? slowVA : 0;
     ctx.symVA[s.id] = flag | (s.out < 0 && s.base == LinkerSym::Bss ? 0
-                              : s.out < 0 ? ctx.imageBase + (s.base == LinkerSym::End ? ctx.headerSize : 0)
+                              : s.out < 0 ? ctx.imageBase + noSection
                                           : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
   }
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
@@ -1498,7 +1604,6 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
 }
 
 void layoutOutput(Ctx &ctx) {
-  ctx.imageBase = ctx.arg.pic ? 0 : 0x200000;
   ctx.features = ctx.liveObjs.n ? ~0u : 0;
   for (ObjFile *f : ctx.liveObjs)
     ctx.features &= f->features;
@@ -1547,6 +1652,9 @@ void layoutOutput(Ctx &ctx) {
   auto add = [&](Synthetic s, string_view name, u32 type, u64 flags, u32 align, u32 entsize, u64 size, bool needed) {
     if (!needed)
       return;
+    for (OutSec &o : ctx.outs)
+      if (o.name == name)
+        unsupported(ctx, "an input section named " + str(name) + " next to the one of the linker");
     OutSec &o = ctx.outs.emplace_back();
     o.name = name;
     o.syn = s;
@@ -1584,13 +1692,20 @@ void layoutOutput(Ctx &ctx) {
   add(SynSymtab, ".symtab", SHT_SYMTAB, 0, 8, 24, 24 * u64(ctx.numSymtab), true);
   add(SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 1, 0, 0, true);
   add(SynStrtab, ".strtab", SHT_STRTAB, 0, 1, 0, ctx.strtabSize, true);
-  auto needsRelro = [&](const OutSec &o) { return isRelro(ctx, o) && !(o.type == SHT_NOBITS && o.flags & SHF_TLS); };
+  // As in lld, --section-start takes a section out of what the padding is for.
+  auto needsRelro = [&](const OutSec &o) {
+    return isRelro(ctx, o) && !(o.type == SHT_NOBITS && o.flags & SHF_TLS) && !startOf(ctx, o.name);
+  };
   add(SynRelroPadding, ".relro_padding", SHT_NOBITS, AW, 1, 0, 0,
-      std::any_of(ctx.outs.begin(), ctx.outs.end(), needsRelro));
+      std::any_of(ctx.outs.begin(), ctx.outs.end(), needsRelro) && !startOf(ctx, ".relro_padding"));
 
-  for (OutSec &o : ctx.outs)
+  for (OutSec &o : ctx.outs) {
+    o.startVA = startOf(ctx, o.name);
     o.rank = rankOf(ctx, o);
-  std::stable_sort(ctx.outs.begin(), ctx.outs.end(), [](const OutSec &a, const OutSec &b) { return a.rank < b.rank; });
+  }
+  std::stable_sort(ctx.outs.begin(), ctx.outs.end(), [](const OutSec &a, const OutSec &b) {
+    return a.rank != b.rank ? a.rank < b.rank : a.startVA && *a.startVA < *b.startVA;
+  });
   std::fill(std::begin(ctx.outOfSyn), std::end(ctx.outOfSyn), -1);
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     OutSec &o = ctx.outs[i];
@@ -1639,12 +1754,12 @@ void layoutOutput(Ctx &ctx) {
       o->size = 8 * ctx.relr.n;
       assignAddresses(ctx);
     }
+  checkAddresses(ctx);
   LastSections last = findLastSections(ctx);
   removeEmptyLoads(ctx);
   assignFileOffsets(ctx);
-  for (OutSec &o : ctx.outs)
-    if (o.flags & SHF_ALLOC && o.addr + o.size - ctx.imageBase > INT32_MAX)
-      unsupported(ctx, "an output of 2 GiB or more");
+  if (ctx.arg.checkSections)
+    checkOverlaps(ctx);
   phase(ctx, "addresses");
   assignValues(ctx, last);
   if (ctx.hasDynsym)

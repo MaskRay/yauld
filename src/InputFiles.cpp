@@ -29,10 +29,6 @@ static bool isSectionPrefix(string_view prefix, string_view name) {
 }
 
 static u32 internClass(Ctx &ctx, string_view name) {
-  for (string_view p :
-       {".ltext", ".ldata", ".lrodata", ".lbss", ".sbss", ".sdata", ".srodata", ".gnu.build.attributes"})
-    if (isSectionPrefix(p, name))
-      name = p;
   auto [cached, isNew] = (*ctx.classCache).try_emplace(name);
   if (isNew) {
     ctx.classMutex.lock();
@@ -52,7 +48,29 @@ template <size_t N> static bool isPrefix(const char *s, const char (&p)[N]) {
 }
 template <size_t N> static bool isName(const char *s, const char (&p)[N]) { return !memcmp(s, p, N); }
 
+// lld: LinkerScript::getOutputSectionName with -z keep-text-section-prefix and -z keep-data-section-prefix
+static string_view keptPrefix(Ctx &ctx, string_view s) {
+  for (string_view p : {".text", ".ltext"})
+    if (ctx.arg.zKeepTextPrefix && isSectionPrefix(p, s))
+      for (string_view v : {".hot", ".unknown", ".unlikely", ".startup", ".exit", ".split"})
+        if (isSectionPrefix(v, s.substr(p.size())))
+          return s.substr(0, p.size() + v.size());
+  for (string_view p : {".data.rel.ro", ".data", ".rodata", ".bss.rel.ro", ".bss"})
+    if (ctx.arg.zKeepDataPrefix && s.starts_with(p)) {
+      for (string_view v : {".hot.", ".unlikely."}) {
+        if (s.substr(p.size()).starts_with(v))
+          return s.substr(0, p.size() + v.size() - 1);
+        if (p == ".rodata" && s.ends_with(v))
+          return v == ".hot." ? ".rodata.hot" : ".rodata.unlikely";
+      }
+    }
+  return {};
+}
+
 static u32 classify(Ctx &ctx, const char *s) {
+  if (unlikely(ctx.arg.zKeepTextPrefix || ctx.arg.zKeepDataPrefix))
+    if (string_view name = keptPrefix(ctx, s); !name.empty())
+      return internClass(ctx, name);
   if (s[0] == '.')
     switch (s[1]) {
     case 't':
@@ -96,6 +114,10 @@ static u32 classify(Ctx &ctx, const char *s) {
         return OComment;
       break;
     }
+  for (string_view p :
+       {".ltext", ".ldata", ".lrodata", ".lbss", ".sbss", ".sdata", ".srodata", ".gnu.build.attributes"})
+    if (isSectionPrefix(p, s))
+      return internClass(ctx, p);
   return internClass(ctx, s);
 }
 
@@ -349,8 +371,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
            split = !strcmp(name, ".note.GNU-split-stack");
       if (stack || property || split || !strcmp(name, ".note.GNU-no-split-stack") ||
           !strcmp(name, ".note.gnu.build-id")) {
-        if (stack && shf & SHF_EXECINSTR)
-          fail(f, "an executable stack");
+        f.needsExecStack |= stack && shf & SHF_EXECINSTR && ctx.arg.gnuStack != Config::ExecStack;
         if (split)
           fail(f, "-fsplit-stack");
         if (property)
@@ -376,11 +397,12 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         sh.addralign > UINT32_MAX)
       fail(f, "the size or alignment of a section");
     if (shf & ~u64(SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP |
-                   SHF_TLS | SHF_GNU_RETAIN))
+                   SHF_TLS | SHF_GNU_RETAIN | shfLarge))
       fail(f, shf & SHF_COMPRESSED ? "SHF_COMPRESSED" : shf & SHF_LINK_ORDER ? "SHF_LINK_ORDER" : "a section flag");
     u16 flags = (shf & SHF_ALLOC ? SAlloc : 0) | (shf & SHF_WRITE ? SWrite : 0) | (shf & SHF_EXECINSTR ? SExec : 0) |
                 (shf & SHF_TLS ? STls : 0) | (shf & SHF_MERGE ? SMerge : 0) | (shf & SHF_STRINGS ? SStrings : 0) |
-                (type == SHT_NOBITS ? SNobits : 0) | (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0);
+                (type == SHT_NOBITS ? SNobits : 0) | (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0) |
+                (shf & shfLarge ? SLarge : 0);
     if (s.osec == OEhFrame) {
       flags |= SEh;
     } else if (flags & SMerge && sh.size && sh.entsize) {

@@ -2,6 +2,8 @@
 #include "Arch.h"
 #include "InputFiles.h"
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <cstdlib>
 #include <thread>
 #include <unistd.h>
@@ -215,29 +217,16 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_gdb_index, OPT_no_gdb_index},
     {OPT_icf_all, OPT_icf_none},
     {OPT_icf_safe, OPT_icf_none},
-    {OPT_nmagic, OPT_no_nmagic},
-    {OPT_no_check_sections, OPT_check_sections},
-    {OPT_no_rosegment, OPT_rosegment},
     {OPT_no_warn_symbol_ordering, OPT_warn_symbol_ordering},
-    {OPT_omagic, OPT_no_omagic},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_print_icf_sections, OPT_no_print_icf_sections},
     {OPT_relax_gp, OPT_no_relax_gp},
     {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
     {OPT_warn_backrefs, OPT_no_warn_backrefs},
-    {OPT_xosegment, OPT_no_xosegment},
 };
 // The same for the keywords of -z.
 static constexpr const char *unsupportedZOr[][2] = {
-    {"norelro", "relro"},
-    {"execstack", "noexecstack"},
-    {"nognustack", "noexecstack"},
-    {"keep-data-section-prefix", "nokeep-data-section-prefix"},
-    {"keep-text-section-prefix", "nokeep-text-section-prefix"},
-    {"nolrodata-after-bss", "lrodata-after-bss"},
     {"mark-plt", "nomark-plt"},
-    {"separate-code", "noseparate-code"},
-    {"separate-loadable-segments", "noseparate-code"},
     {"nostart-stop-gc", "start-stop-gc"},
     {"nosectionheader", "sectionheader"},
     {"rel", "rela"},
@@ -245,7 +234,7 @@ static constexpr const char *unsupportedZOr[][2] = {
 };
 static constexpr string_view unsupportedZ =
     " force-bti force-ibt hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi retpolineplt rodynamic shstk wxneeded "
-    "max-page-size common-page-size stack-size start-stop-visibility dead-reloc-in-nonalloc "
+    "start-stop-visibility dead-reloc-in-nonalloc "
     "zicfilp zicfiss gcs memtag-mode bti-report cet-report execute-only-report gcs-report gcs-report-dynamic "
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
@@ -268,6 +257,8 @@ static constexpr OptId noEffect[] = {
     OPT_no_mmap_output_file,
     OPT_warn_ifunc_textrel,
     OPT_no_warn_ifunc_textrel,
+    OPT_xosegment, // all sections are readable
+    OPT_no_xosegment,
 };
 // Values that are the default.
 static constexpr std::pair<OptId, const char *> defaultValues[] = {
@@ -275,6 +266,16 @@ static constexpr std::pair<OptId, const char *> defaultValues[] = {
     {OPT_pack_dyn_relocs, "none"}, {OPT_orphan_handling, "place"},
     {OPT_rsp_quoting, "posix"},    {OPT_O, "1"},
 };
+
+static u64 sectionAddress(Ctx &ctx, const OptArg &a, string_view s) {
+  if (s.starts_with("0x"))
+    s.remove_prefix(2);
+  u64 va = 0;
+  if (auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), va, 16);
+      ec != std::errc() || end != s.data() + s.size())
+    error(ctx, "invalid argument: " + a.spelling + "=" + a.value);
+  return va;
+}
 
 std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   std::vector<string> av, active, errors;
@@ -316,6 +317,21 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   auto zFlag = [&](const char *on, const char *off, bool value) {
     const OptArg *a = lastZ({on, off});
     return a ? a->value == on : value;
+  };
+  // The value of the last -z key=value
+  auto zValue = [&](const string &key) {
+    std::optional<u64> r;
+    for (OptArg *a : named)
+      if (a->id == OPT_z && a->value.starts_with(key) &&
+          (a->value.size() == key.size() || a->value[key.size()] == '=')) {
+        a->handled = true;
+        string s = a->value.substr(std::min(key.size() + 1, a->value.size()));
+        if (u64 v; toInteger(s, v))
+          r = v;
+        else
+          error(ctx, "invalid " + key + ": " + s);
+      }
+    return r;
   };
 
   if (OptArg *a = last({OPT_color_diagnostics})) {
@@ -475,6 +491,40 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.gnuHash = a->value != "sysv";
     c.sysvHash = a->value != "gnu";
   }
+  c.nmagic = flag(OPT_nmagic, OPT_no_nmagic, false);
+  c.omagic = flag(OPT_omagic, OPT_no_omagic, false);
+  c.roSegment = flag(OPT_rosegment, OPT_no_rosegment, true);
+  c.checkSections = flag(OPT_check_sections, OPT_no_check_sections, true);
+  c.zRelro = zFlag("relro", "norelro", true) && !c.nmagic && !c.omagic;
+  c.zLrodataAfterBss = zFlag("lrodata-after-bss", "nolrodata-after-bss", true);
+  c.zKeepTextPrefix = zFlag("keep-text-section-prefix", "nokeep-text-section-prefix", false);
+  c.zKeepDataPrefix = zFlag("keep-data-section-prefix", "nokeep-data-section-prefix", false);
+  if (OptArg *a = lastZ({"noseparate-code", "separate-code", "separate-loadable-segments"}))
+    c.separate = a->value[0] == 'n'            ? Config::NoSeparate
+                 : a->value == "separate-code" ? Config::SeparateCode
+                                               : Config::SeparateLoadable;
+  if (OptArg *a = lastZ({"execstack", "noexecstack", "nognustack"}))
+    c.gnuStack = a->value[0] == 'e'         ? Config::ExecStack
+                 : a->value == "nognustack" ? Config::NoGnuStack
+                                            : Config::NoExecStack;
+  c.stackSize = zValue("stack-size").value_or(0);
+  c.maxPageSize = zValue("max-page-size");
+  c.commonPageSize = zValue("common-page-size");
+  if (OptArg *a = last({OPT_image_base}))
+    c.imageBase = a->value;
+  if (last({OPT_Ttext_segment}))
+    error(ctx, "-Ttext-segment is not supported. Use --image-base if you intend to set the base address");
+  for (OptArg *a : named) {
+    if (a->id != OPT_section_start)
+      continue;
+    a->handled = true;
+    size_t eq = a->value.find('=');
+    c.sectionStarts.push_back(
+        {a->value.substr(0, eq), sectionAddress(ctx, *a, eq == string::npos ? "" : a->value.substr(eq + 1))});
+  }
+  for (auto [id, name] : {std::pair{OPT_Ttext, ".text"}, {OPT_Tdata, ".data"}, {OPT_Tbss, ".bss"}})
+    if (OptArg *a = last({id}))
+      c.sectionStarts.push_back({name, sectionAddress(ctx, *a, a->value)});
   c.relrPack = zFlag("pack-relative-relocs", "nopack-relative-relocs", false);
 
   for (auto [option, byDefault] : unsupportedOr)
@@ -526,7 +576,9 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       break;
     case OPT_Bstatic:
     case OPT_Bdynamic:
-      state.isStatic = a.id == OPT_Bstatic;
+    case OPT_nmagic:
+    case OPT_omagic:
+      state.isStatic = a.id != OPT_Bdynamic;
       break;
     case OPT_push_state:
       states.push_back(state);
@@ -560,6 +612,31 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.lastState = state;
   c.lastInLib = inLib;
   return args;
+}
+
+// Options that depend on the target
+void setPageSizes(Ctx &ctx) {
+  const Config &c = ctx.arg;
+  auto pageSize = [&](const char *name, std::optional<u64> value, u64 byDefault) {
+    u64 v = value.value_or(byDefault);
+    if (!std::has_single_bit(v)) {
+      error(ctx, string(name) + ": value isn't a power of 2");
+      return byDefault;
+    }
+    if (!c.nmagic && !c.omagic)
+      return v;
+    if (v != byDefault)
+      warn(ctx, string("-z ") + name + " set, but paging disabled by omagic or nmagic");
+    return u64(1);
+  };
+  ctx.maxPageSize = pageSize("max-page-size", c.maxPageSize, ctx.arch->maxPageSize);
+  ctx.commonPageSize =
+      std::min(pageSize("common-page-size", c.commonPageSize, ctx.arch->commonPageSize), ctx.maxPageSize);
+  ctx.imageBase = c.pic ? 0 : ctx.arch->imageBase;
+  if (c.imageBase && !toInteger(*c.imageBase, ctx.imageBase))
+    error(ctx, "--image-base: number expected, but got " + *c.imageBase);
+  else if (c.imageBase && ctx.imageBase % ctx.maxPageSize)
+    warn(ctx, "--image-base: address isn't multiple of page size: " + *c.imageBase);
 }
 
 void checkOptions(Ctx &ctx) {

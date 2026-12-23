@@ -75,8 +75,9 @@ void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u
   bool eh = s.flags & SEh;
   string msg =
       (eh ? "<internal>:(.eh_frame+" + hex(loc - synAt(ctx, SynEhFrame)) + ")" : locationOf(ctx, f, &s, r.offset)) +
-      ": relocation " + ctx.arch->relocName(r.type) + " out of range: " + std::to_string(v) + " is not in [" +
-      std::to_string(min) + ", " + std::to_string(max) + "]";
+      ": relocation " + ctx.arch->relocName(r.type) +
+      " out of range: " + (min ? std::to_string(v) : std::to_string(u64(v))) + " is not in [" + std::to_string(min) +
+      ", " + std::to_string(max) + "]";
   const ElfSym &sym = f.syms[r.sym];
   bool isSection = sym.type() == STT_SECTION, alloc = s.flags & SAlloc;
   if (alloc)
@@ -271,7 +272,10 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
       }
       const Rela &r = rels[d.rel];
       u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym];
-      *entry++ = {i32(addressOf(sva) + r.addend - hdr), i32(va + d.out - hdr)};
+      i64 pc = addressOf(sva) + r.addend - hdr, fde = va + d.out - hdr;
+      if (unlikely(pc != i32(pc) || fde != i32(fde)))
+        unsupported(ctx, ".eh_frame_hdr with addresses 2 GiB away");
+      *entry++ = {i32(pc), i32(fde)};
     }
   }
 }
@@ -447,6 +451,7 @@ static void writeHeaders(Ctx &ctx) {
   h.shstrndx = ctx.outOfSyn[SynShstrtab] + 1;
   write<Ehdr>(ctx.out.buf, h);
   Phdr *p = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
+  Phdr *lastLoad = nullptr;
   for (const OutPhdr &q : ctx.phdrs) {
     Phdr d{q.type, q.flags, 0, 0, 0, 0, 0, q.align};
     if (q.first == -2) {
@@ -467,8 +472,17 @@ static void writeHeaders(Ctx &ctx) {
         d.memsz = l.addr + l.size - d.vaddr;
       }
     }
+    if (q.type == PT_GNU_STACK)
+      d.memsz = ctx.arg.stackSize;
     d.paddr = d.vaddr;
+    if (q.type == PT_LOAD)
+      lastLoad = p;
     *p++ = d;
+  }
+  // So that strip and others keep the trap instructions
+  if (ctx.arg.separate != Config::NoSeparate && lastLoad && lastLoad->flags & PF_X) {
+    lastLoad->filesz = alignTo(lastLoad->filesz, ctx.maxPageSize);
+    lastLoad->memsz = std::max(lastLoad->memsz, lastLoad->filesz);
   }
   ctx.out.fillGap((u8 *)p - ctx.out.buf, ctx.headerSize);
   Shdr *s = (Shdr *)(ctx.out.buf + ctx.shdrOff) + 1;
@@ -547,21 +561,52 @@ static void writeIfuncs(Ctx &ctx, Rela *rela) {
   }
 }
 
+// lld: Writer::writeTrapInstr. The ranges between the sections of an executable segment and after it, up to the next
+// page.
+static std::vector<std::pair<u64, u64>> trapRanges(Ctx &ctx) {
+  std::vector<std::pair<u64, u64>> r;
+  if (ctx.arg.separate == Config::NoSeparate)
+    return r;
+  // Whole instructions of 4 bytes
+  auto add = [&](u64 begin, u64 end) { r.push_back({begin & ~3ull, end - (end & 3)}); };
+  const OutSec *prev = nullptr;
+  for (const OutSec &o : ctx.outs) {
+    if (o.load < 0 || !(ctx.phdrs[o.load].flags & PF_X))
+      continue;
+    if (prev && prev->load == o.load)
+      add(prev->off + prev->size, o.off);
+    prev = &o;
+  }
+  for (const OutPhdr &p : ctx.phdrs)
+    if (p.type == PT_LOAD && p.flags & PF_X && p.last >= 0) {
+      const OutSec &l = ctx.outs[p.last];
+      u64 end = l.off + (l.type == SHT_NOBITS ? 0 : l.size);
+      add(end, alignTo(end, ctx.maxPageSize));
+    }
+  return r;
+}
+
 static void writeSmall(Ctx &ctx) {
+  auto traps = trapRanges(ctx);
+  auto fillGap = [&](u64 off, u64 end) {
+    ctx.out.fillGap(off, end);
+    for (auto [b, e] : traps)
+      ctx.out.fillGap(std::max(b, off), std::min(e, end), ctx.arch->trap);
+  };
   ctx.out.prepare(0, ctx.headerSize);
   ctx.out.prepare(ctx.shdrOff, ctx.fileSize - ctx.shdrOff);
   u64 end = ctx.headerSize;
   for (const OutSec &o : ctx.outs) {
     if (o.type == SHT_NOBITS)
       continue;
-    ctx.out.fillGap(end, o.off);
+    fillGap(end, o.off);
     end = o.off + o.size;
     if (isSmall(o)) {
       ctx.out.prepare(o.off, o.size);
       ctx.out.fillGap(o.off, end);
     }
   }
-  ctx.out.fillGap(end, ctx.shdrOff + sizeof(Shdr));
+  fillGap(end, ctx.shdrOff + sizeof(Shdr));
   ctx.out.fillGap(synOut(ctx, SynSymtab)->off, synOut(ctx, SynSymtab)->off + sizeof(ElfSym));
   ctx.out.fillGap(synOut(ctx, SynStrtab)->off, synOut(ctx, SynStrtab)->off + 1);
   if (OutSec *o = synOut(ctx, SynEhFrame))
