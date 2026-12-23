@@ -66,14 +66,14 @@ static void addSymbolsOfSections(Ctx &ctx) {
 // Merge sections
 
 static void mergeSections(Ctx &ctx) {
-  std::vector<u64> keys;
+  std::unordered_map<u64, u32> parents; // Merge::key -> index into mergedSecs
   for (ObjFile *f : ctx.liveObjs)
     for (Merge &m : f->merges) {
       if (!(f->stateOf(m.sec) & Live))
         continue;
-      m.parent = std::find(keys.begin(), keys.end(), m.key) - keys.begin();
-      if (m.parent == keys.size()) {
-        keys.push_back(m.key);
+      auto [it, inserted] = parents.try_emplace(m.key, ctx.mergedSecs.n);
+      m.parent = it->second;
+      if (inserted) {
         ctx.mergedSecs.push(new (alloc<Merged>()) Merged{});
         ctx.mergedSecs.back()->leader = m.sec;
       }
@@ -250,8 +250,7 @@ static void layoutInputs(Ctx &ctx) {
     auto &[info, initFiniSecs] = *infos;
     info.resize(nc);
     Vec<u32> &of = *runOf;
-    of.reserve(nc);
-    memset(of.p, 0, nc * 4);
+    of.reserve(nc); // zeros
     bool anyInitFini = false;
     for (u32 i = firstSec; i < f.numSecs; ++i) {
       if (!hasPlace(ctx, f, i))
@@ -264,10 +263,11 @@ static void layoutInputs(Ctx &ctx) {
         continue;
       }
       if (!of[s.osec]) {
-        runs.push({s.osec, 0, {}, 0});
+        runs.push({s.osec, 0, i, i, {}, 0});
         of[s.osec] = runs.n;
       }
       Run &r = runs[of[s.osec] - 1];
+      r.last = i;
       u64 size = placedSize(ctx, f, s);
       if (!r.numSegs || p2 > r.segs[r.numSegs - 1].p2) {
         if (r.numSegs == std::size(r.segs))
@@ -276,6 +276,8 @@ static void layoutInputs(Ctx &ctx) {
       } else
         r.segs[r.numSegs - 1].size = alignTo(r.segs[r.numSegs - 1].size, 1ull << p2) + size;
     }
+    for (Run &r : runs)
+      of[r.cls] = 0;
     for (u32 h = 1; anyInitFini && h < f.numShdrs; ++h)
       if (u32 i = f.secIdx[h]; i >= firstSec && hasPlace(ctx, f, i) && isInitFini(f.secs[i]))
         initFiniSecs.push({f.secs[i].osec, priority(f.shstrtab + f.shdrs[h].name), pos, i});
@@ -306,7 +308,8 @@ static void layoutInputs(Ctx &ctx) {
     o.entsize = i.entsize;
     o.flags = (i.flags & SAlloc ? SHF_ALLOC : 0) | (i.flags & SWrite ? SHF_WRITE : 0) |
               (i.flags & SExec ? SHF_EXECINSTR : 0) | (i.flags & STls ? SHF_TLS : 0) |
-              (i.flags & SMerge ? SHF_MERGE : 0) | (i.flags & SStrings ? SHF_STRINGS : 0);
+              (i.flags & SMerge ? SHF_MERGE : 0) | (i.flags & SStrings ? SHF_STRINGS : 0) |
+              (i.flags & SRetain ? SHF_GNU_RETAIN : 0);
   }
 
   ctx.classRuns.resize(nc);
@@ -315,7 +318,7 @@ static void layoutInputs(Ctx &ctx) {
     for (Run &r : fileRuns[pos]) {
       r.start = at[r.cls];
       at[r.cls] = place(r, r.start);
-      ctx.classRuns[r.cls].push({ctx.liveObjs[pos], at[r.cls]});
+      ctx.classRuns[r.cls].push({ctx.liveObjs[pos], at[r.cls], r.first, r.last});
     }
 
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
@@ -370,7 +373,8 @@ static void demoteSymbols(Ctx &ctx) {
       st = (st & ~(KindMask | BindingMask)) | KUndef | Weak;
     ctx.symState[id] = st;
     // lld: isPreemptible, also for undefined symbols that are not weak
-    if ((st & KindMask) != KDefined && !(st & VisMask) && !(ctx.symFlags[id].load(relaxed) & Preempt))
+    if ((st & KindMask) != KDefined && !(st & VisMask) && ((st & KindMask) == KShared || ctx.dynamicUndefined) &&
+        !(ctx.symFlags[id].load(relaxed) & Preempt))
       ctx.symFlags[id].fetch_or(Preempt, relaxed);
   });
 }
@@ -483,8 +487,6 @@ static void countSymbols(Ctx &ctx) {
   for (SymChunk &s : ctx.symChunks)
     localized += s.localized;
   ctx.hasFileSym = localized && anyFile;
-  if (localized && !anyFile)
-    unsupported(ctx, "hidden symbols without any STT_FILE symbol");
   index += ctx.hasFileSym;
   u32 global = index + localized;
   ctx.numLocalSyms = global;
@@ -619,40 +621,56 @@ static void hashDynamicSymbols(Ctx &ctx) {
 
 constexpr u8 ehAbs = 0, ehPcRel = 0x10; // DW_EH_PE_*
 
-u8 fdeEncoding(Ctx &ctx, const u8 *p, const u8 *end) {
-  auto corrupt = [&] { fatal(ctx, "corrupted .eh_frame: invalid CIE"); };
+u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie) {
+  const u8 *data = f.data + s.off, *p = data + cie.off, *end = p + cie.size;
+  auto corrupt = [&](const string &why) {
+    fatal(ctx, "corrupted .eh_frame: " + why + "\n>>> defined in " + locationOf(f, &s, p - data));
+  };
+  auto byte = [&]() -> u8 {
+    if (p >= end)
+      corrupt("unexpected end of CIE");
+    return *p++;
+  };
   auto leb = [&] {
-    while (p < end && *p++ & 0x80)
+    while (byte() & 0x80)
       ;
   };
   p += 8;
-  if (p + 2 > end || (*p != 1 && *p != 3))
-    corrupt();
-  u8 version = *p++;
+  if (u8 version = byte(); version != 1 && version != 3) {
+    --p;
+    corrupt("FDE version 1 or 3 expected, but got " + std::to_string(version));
+  }
+  u8 version = p[-1];
   const char *aug = (const char *)p;
-  p += strnlen(aug, end - p) + 1;
+  size_t len = strnlen(aug, end - p);
+  if (p + len == end)
+    corrupt("corrupted CIE (failed to read string)");
+  p += len + 1;
   leb();
   leb();
   if (version == 1)
-    ++p;
+    byte();
   else
     leb();
   for (; *aug; ++aug) {
-    if (p >= end)
-      corrupt();
     if (*aug == 'R')
-      return *p;
+      return byte();
     if (*aug == 'z')
       leb();
     else if (*aug == 'L')
-      ++p;
+      byte();
     else if (*aug == 'P') {
-      u8 enc = *p++;
-      p += (enc & 3) == 0 ? 8 : (enc & 7) == 2 ? 2 : (enc & 7) == 3 ? 4 : 0;
+      u8 enc = byte();
       if ((enc & 0xf0) == 0x50)
-        corrupt();
+        corrupt("DW_EH_PE_aligned encoding is not supported");
+      u32 size = ehPointerSize(enc);
+      if (!size)
+        corrupt("unknown FDE encoding");
+      if (size >= end - p)
+        corrupt("corrupted CIE");
+      p += size;
     } else if (*aug != 'B' && *aug != 'S' && *aug != 'G')
-      corrupt();
+      corrupt("unknown .eh_frame augmentation string: " + string(aug));
   }
   return ehAbs;
 }
@@ -692,54 +710,20 @@ static u64 layoutEhFrame(Ctx &ctx) {
           if (inserted) {
             c.out = off;
             off += c.size;
-            if (u8 enc = fdeEncoding(ctx, (const u8 *)bytes.data(), (const u8 *)bytes.data() + c.size) & 0x70;
-                enc && enc != ehPcRel)
-              unsupported(ctx, f->name() + ": encoding of the addresses in .eh_frame");
+            if (u8 enc = fdeEncoding(ctx, *f, *eh.sec, c) & 0x70; enc && enc != ehPcRel)
+              fatal(ctx, "unknown FDE size encoding");
           }
         }
       }
   };
-  std::vector<std::pair<u64, u32>> ranges(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n + 2, [&](size_t i) {
-    if (i < 2) {
-      i ? layoutCies() : sortRelative(ctx);
-      return;
-    }
-    ObjFile &f = *ctx.liveObjs[i -= 2];
-    u32 size = 0, num = 0;
-    for (EhSec &eh : f.ehs) {
-      const Rela *rels = f.rels(eh.sec);
-      if (!(f.stateOf(eh.sec) & Live))
-        continue;
-      for (EhPiece &d : eh.fdes) {
-        if (d.rel == noRel)
-          continue;
-        u32 sym = rels[d.rel].sym;
-        const Sec *s;
-        const ObjFile *sf = &f;
-        if (sym >= f.firstGlobal) {
-          if (!(s = ctx.symSec[f.symId[sym - f.firstGlobal]]))
-            continue;
-          sf = ctx.objs[s->file];
-        } else
-          s = &f.secs[f.secOf(f.syms[sym])];
-        if (!(sf->stateOf(s) & Live))
-          continue;
-        d.out = size;
-        size += d.size;
-        ++num;
-      }
-    }
-    ranges[i] = {size, num};
-  });
+  parallelFor(ctx, 2, [&](size_t i) { i ? layoutCies() : sortRelative(ctx); });
   u64 at = off;
-  for (auto &[size, num] : ranges) {
-    u64 s = size;
-    u32 n = num;
-    size = at;
+  std::vector<u64> starts;
+  for (ObjFile *f : ctx.liveObjs) {
+    starts.push_back(at);
     ctx.firstFde.push(ctx.numFdes);
-    at += s;
-    ctx.numFdes += n;
+    at += f->ehSize;
+    ctx.numFdes += f->numFdes;
   }
   if (at > INT32_MAX)
     unsupported(ctx, ".eh_frame of 2 GiB or more");
@@ -747,7 +731,7 @@ static u64 layoutEhFrame(Ctx &ctx) {
     for (EhSec &eh : ctx.liveObjs[i]->ehs)
       for (EhPiece &d : eh.fdes)
         if (d.out != dead)
-          d.out += ranges[i].first;
+          d.out += starts[i];
   });
   return at + 4;
 }
@@ -925,6 +909,22 @@ static void assignAddresses(Ctx &ctx) {
     else
       dot += o.size;
   }
+}
+
+// The addresses and the size of PT_PHDR keep the space for the program headers.
+static void removeEmptyLoads(Ctx &ctx) {
+  std::vector<int> index;
+  int kept = 0;
+  for (OutPhdr &p : ctx.phdrs) {
+    const OutSec &last = ctx.outs[std::max(p.last, 0)];
+    bool empty = p.type == PT_LOAD && p.first >= 0 && last.addr + last.size == ctx.outs[p.first].addr;
+    index.push_back(empty ? -1 : kept);
+    if (!empty)
+      ctx.phdrs[kept++] = p;
+  }
+  ctx.phdrs.resize(kept);
+  for (OutSec &o : ctx.outs)
+    o.load = o.load < 0 ? -1 : index[o.load];
 }
 
 static void assignFileOffsets(Ctx &ctx) {
@@ -1150,7 +1150,7 @@ static void assignValues(Ctx &ctx) {
       if (unlikely(sec.flags & (SPieces | SEh | STls))) {
         if (sec.flags & SPieces) {
           if (sym.type() == STT_SECTION)
-            return mergeSectionVA;
+            return slowVA;
           return classAddr[sec.osec] + mergedOffset(ctx, f, sec, sym.value);
         }
         if (sec.flags & SEh)
@@ -1170,7 +1170,9 @@ static void assignValues(Ctx &ctx) {
   });
   parallelForSymbols(ctx, [&](u32 id) {
     if (kindOf(ctx, id) != KDefined)
-      ctx.symVA[id] = (ctx.symFlags[id].load(relaxed) & NeedPlt ? pltEntryVA(ctx, ctx.slots[id].plt) : 0) | pcOnlyVA;
+      ctx.symVA[id] = pcOnlyVA | (ctx.symFlags[id].load(relaxed) & NeedPlt
+                                      ? pltEntryVA(ctx, ctx.slots[id].plt) | (kindOf(ctx, id) == KShared ? 0 : slowVA)
+                                      : 0);
   });
 
   int lastLoad = -1, lastRo = -1, edata = -1;
@@ -1228,7 +1230,7 @@ static void assignValues(Ctx &ctx) {
       ctx.tlsBase = a.addr;
       ctx.tlsOffset = a.addr + size + ((-a.addr - size) & (p.align - 1));
     }
-  if (u32 id = findSymbol(ctx, ctx.arg.entry); id && kindOf(ctx, id) == KDefined)
+  if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
     ctx.entryVA = ctx.symVA[id] & vaMask;
   else {
     warn(ctx, "cannot find entry symbol " + ctx.arg.entry + "; not setting start address");
@@ -1355,6 +1357,7 @@ void layoutOutput(Ctx &ctx) {
       o->size = 8 * ctx.relr.n;
       assignAddresses(ctx);
     }
+  removeEmptyLoads(ctx);
   assignFileOffsets(ctx);
   for (OutSec &o : ctx.outs)
     if (o.flags & SHF_ALLOC && o.addr + o.size - ctx.imageBase > INT32_MAX)

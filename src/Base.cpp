@@ -19,6 +19,35 @@ static char *arenaBase;
 static atomic<size_t> arenaUsed;
 thread_local ArenaChunk arenaChunk;
 
+// The number of free 2 MB blocks on the NUMA node of this thread. Without enough of them the kernel would compact
+// memory.
+u64 freeHugeBlocks() {
+  unsigned cpu, node = 0;
+  syscall(SYS_getcpu, &cpu, &node, nullptr);
+  u64 sum = 0;
+  if (FILE *f = fopen("/proc/buddyinfo", "r")) {
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+      unsigned n;
+      int at = 0;
+      if (sscanf(line, "Node %u, zone %*s %n", &n, &at) != 1 || n != node)
+        continue;
+      char *p = line + at;
+      for (int order = 0;; ++order) {
+        char *e;
+        u64 v = strtoull(p, &e, 10);
+        if (e == p)
+          break;
+        p = e;
+        if (order >= 9)
+          sum += v << (order - 9);
+      }
+    }
+    fclose(f);
+  }
+  return sum;
+}
+
 [[noreturn]] static void outOfMemory() {
   fputs("bold: error: out of memory\n", stderr);
   _exit(1);
@@ -30,6 +59,8 @@ void arenaInit() {
   if (arenaBase == MAP_FAILED)
     outOfMemory();
   arenaUsed = -(uintptr_t)arenaBase % chunkSize;
+  if (freeHugeBlocks() >= 256)
+    madvise(arenaBase, arenaSize, MADV_HUGEPAGE);
 }
 
 static char *carve(size_t size) {

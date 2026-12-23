@@ -89,6 +89,7 @@ static_assert(sizeof(Ehdr) == 64 && sizeof(Shdr) == 64 && sizeof(Phdr) == 56 && 
 
 // Memory is never freed and starts out as zeros. Like malloc() this is state of the process, not of a link.
 void arenaInit();
+u64 freeHugeBlocks();
 void *arenaSlow(size_t size);
 struct ArenaChunk {
   char *p, *end;

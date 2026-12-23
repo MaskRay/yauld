@@ -58,7 +58,9 @@ static u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym) {
 }
 
 static u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
-  if (sva & mergeSectionVA) {
+  if (sva & slowVA) {
+    if (r.sym >= f.firstGlobal)
+      return (r.type == R_X86_64_PLT32 ? sva & vaMask : 0) + r.addend;
     const Sec &s = f.secs[f.secIdx[f.syms[r.sym].shndx]];
     u64 off = f.syms[r.sym].value + r.addend;
     if (off < s.size)
@@ -96,6 +98,8 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     write<u32>(at, u32(v));
   };
   u64 tp = t.undef ? r.addend : sa - ctx.tlsOffset;
+  if (t.tls && !t.undef)
+    sa -= ctx.tlsBase; // for relocation types that are not for TLS
   switch (r.type) {
   case R_X86_64_PC8:
     range(sa - p, INT8_MIN, INT8_MAX);
@@ -189,7 +193,7 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
   }
   case R_X86_64_TLSGD:
     if (r.offset < 4 || r.offset + 12 > s.size)
-      fatal(ctx, locationOf(f, &s, r.offset) + ": invalid R_X86_64_TLSGD sequence");
+      unsupported(ctx, locationOf(f, &s, r.offset) + ": this R_X86_64_TLSGD sequence");
     if (t.preempt) { // -> mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
       put32(loc + 8, gotEntryVA(ctx, ctx.slots[t.id].tlsIe) + r.addend - p - 8);
@@ -215,8 +219,7 @@ static void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, co
     u8 *loc = at + r->offset;
     u64 p = va + r->offset;
     u64 sva = r->sym >= f.firstGlobal ? ctx.symVA[f.symId[r->sym - f.firstGlobal]] : f.localVA[r->sym];
-    if ((r->type == R_X86_64_PC32 || r->type == R_X86_64_PLT32) &&
-        likely(!(sva & mergeSectionVA) && r->offset + 4 <= s.size)) {
+    if ((r->type == R_X86_64_PC32 || r->type == R_X86_64_PLT32) && likely(!(sva & slowVA) && r->offset + 4 <= s.size)) {
       i64 v = (sva & vaMask) + r->addend - p;
       if (unlikely(v != i32(v)))
         rangeError(ctx, f, s, *r, v, INT32_MIN, INT32_MAX);
@@ -256,7 +259,7 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
   u64 pos = 0;
   for (; run != runs.end(); ++run) {
     const ObjFile &f = *run->file;
-    for (u32 i = firstSec; i < f.numSecs; ++i) {
+    for (u32 i = run->first; i <= run->last; ++i) {
       const Sec &s = f.secs[i];
       if (s.osec != o.cls || !hasPlace(ctx, f, i))
         continue;
@@ -327,8 +330,7 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
       if (d.cie != lastCie) {
         lastCie = d.cie;
         const EhPiece &c = eh.cies[d.cie];
-        u8 enc = fdeEncoding(ctx, data + c.off, data + c.off + c.size) & 7;
-        width = enc == 2 ? 2 : enc == 3 ? 4 : enc == 4 || enc == 0 ? 8 : 0;
+        width = ehPointerSize(fdeEncoding(ctx, f, s, c));
       }
       const u8 *range = data + d.off + 8 + width;
       if (width && d.size >= 8 + 2 * width && std::all_of(range, range + width, [](u8 c) { return !c; })) {
@@ -382,6 +384,12 @@ static u32 shndxOf(Ctx &ctx, const ObjFile &f, const Sec &s) {
   return s.flags & SEh ? ctx.outOfSyn[SynEhFrame] + 1 : ctx.outOfClass[s.osec] + 1;
 }
 
+static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
+  if (!ctx.tlsBase)
+    diag(ctx, f.pos, f.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
+  return ctx.tlsBase;
+}
+
 static void writeLocals(Ctx &ctx, const ObjFile &f) {
   ElfSym *out = (ElfSym *)(ctx.out.buf + synOut(ctx, SynSymtab)->off) + f.localStart;
   char *names = (char *)ctx.out.buf + synOut(ctx, SynStrtab)->off;
@@ -402,7 +410,7 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
     if (s.shndx < SHN_LORESERVE) {
       u32 sec = f.secIdx[s.shndx];
       s.shndx = sec < firstSec ? u16(SHN_ABS) : shndxOf(ctx, f, f.secs[sec]);
-      s.value = (f.localVA[i] & vaMask) - (s.type() == STT_TLS ? ctx.tlsBase : 0);
+      s.value = (f.localVA[i] & vaMask) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
     }
     *out++ = s;
   }
@@ -430,7 +438,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   if (defined) {
     const Sec *sec = ctx.symSec[id];
     s.shndx = sec ? shndxOf(ctx, *ctx.objs[sec->file], *sec) : u16(SHN_ABS);
-    s.value = (ctx.symVA[id] & vaMask) - (def.type() == STT_TLS && sec ? ctx.tlsBase : 0);
+    s.value = (ctx.symVA[id] & vaMask) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
     s.size = def.size;
   }
   return s;
@@ -468,6 +476,7 @@ static void writeHeaders(Ctx &ctx) {
   const u8 ident[16] = {0, 0, 0, 0, ELFCLASS64, ELFDATA2LSB, EV_CURRENT};
   Ehdr h{};
   memcpy(h.ident, ident, 16);
+  h.ident[EI_OSABI] = ctx.osabi;
   h.type = ctx.arg.pie ? ET_DYN : ET_EXEC;
   h.machine = EM_X86_64;
   h.version = EV_CURRENT;
@@ -487,7 +496,7 @@ static void writeHeaders(Ctx &ctx) {
     if (q.first == -2) {
       d.offset = sizeof(Ehdr);
       d.vaddr = ctx.imageBase + sizeof(Ehdr);
-      d.filesz = d.memsz = ctx.phdrs.size() * sizeof(Phdr);
+      d.filesz = d.memsz = ctx.headerSize - sizeof(Ehdr);
     } else if (q.first != -3) {
       if (q.first >= 0) {
         d.offset = ctx.outs[q.first].off;
@@ -501,6 +510,7 @@ static void writeHeaders(Ctx &ctx) {
     d.paddr = d.vaddr;
     *p++ = d;
   }
+  ctx.out.fillGap((u8 *)p - ctx.out.buf, ctx.headerSize);
   Shdr *s = (Shdr *)(ctx.out.buf + ctx.shdrOff) + 1;
   for (const OutSec &o : ctx.outs)
     *s++ = {o.shName, o.type, o.flags, o.addr, o.off, o.size, o.link, o.info, o.align, o.entsize};

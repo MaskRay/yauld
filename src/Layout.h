@@ -12,7 +12,12 @@ enum SymtabPart { NotInSymtab, Localized, Global };
 SymtabPart symtabPart(Ctx &ctx, u32 id);
 u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // in the output section
 bool localInSymtab(const ObjFile &f, u32 i);
-u8 fdeEncoding(Ctx &ctx, const u8 *p, const u8 *end);
+u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie);
+// The size of a pointer with a DW_EH_PE_* encoding, 0 if it is unknown.
+inline u32 ehPointerSize(u8 enc) {
+  u8 e = enc & 15;
+  return e == 0 || e == 8 || e == 4 || e == 12 ? 8 : e == 3 || e == 11 ? 4 : e == 2 || e == 10 ? 2 : 0;
+}
 
 // Whether the section has a place of its own in its output section, and what it is.
 inline const Merged &mergedOf(Ctx &ctx, const ObjFile &f, const Sec &s) {

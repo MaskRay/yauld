@@ -15,7 +15,7 @@ inline int counter() {
   static int n;
   return ++n;
 }
-int other(int);
+int cleanup(int &);
 int *other_got();
 asm(".local first, second; .comm first,4,4; .comm second,4,4");
 #define GOT(sym)                                                                                                       \
@@ -53,10 +53,11 @@ int main(int argc, char **argv) {
   } catch (const std::exception &e) {
     std::cout << e.what() << "\n";
   }
+  int cleanups = 0;
   try {
-    other(5);
+    cleanup(cleanups);
   } catch (int x) {
-    printf("int %d\n", x);
+    printf("int %d, cleanups %d\n", x, cleanups);
   }
   std::thread t([&] {
     local_tls++;

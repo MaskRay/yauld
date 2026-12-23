@@ -31,12 +31,16 @@ static u32 internClass(Ctx &ctx, string_view name) {
        {".ltext", ".ldata", ".lrodata", ".lbss", ".sbss", ".sdata", ".srodata", ".gnu.build.attributes"})
     if (isSectionPrefix(p, name))
       name = p;
-  ctx.classMutex.lock();
-  u32 c = std::find(ctx.classNames.begin(), ctx.classNames.end(), name) - ctx.classNames.begin();
-  if (c == ctx.classNames.size())
-    ctx.classNames.emplace_back(name);
-  ctx.classMutex.unlock();
-  return c;
+  auto [cached, isNew] = (*ctx.classCache).try_emplace(name);
+  if (isNew) {
+    ctx.classMutex.lock();
+    auto [it, inserted] = ctx.classOf.try_emplace(name, ctx.classNames.size());
+    if (inserted)
+      ctx.classNames.push_back(name);
+    cached->second = it->second;
+    ctx.classMutex.unlock();
+  }
+  return cached->second;
 }
 
 // The names of sections are followed by at least 16 readable bytes.
@@ -201,6 +205,59 @@ string demangle(string_view name) {
   return s;
 }
 
+// Files
+
+constexpr string_view bitcodeMagic = "BC\xC0\xDE";
+
+struct Mapped {
+  string path;
+  const u8 *data = nullptr;
+  u64 size = 0;
+  int error = 0;
+  std::vector<ObjFile *> members; // of an archive
+};
+
+static void mapFile(Mapped &m) {
+  int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st)) {
+    m.error = errno;
+    return;
+  }
+  m.size = st.st_size;
+  if (S_ISDIR(st.st_mode))
+    m.error = EISDIR;
+  else if (m.size <= 32768 || !S_ISREG(st.st_mode)) {
+    // mmap contends on a lock of the process.
+    u8 *p = alloc<u8>(m.size + 16);
+    u64 n = 0;
+    for (ssize_t r; n < m.size && (r = read(fd, p + n, m.size - n)) > 0;)
+      n += r;
+    m.data = p;
+    m.size = n;
+  } else {
+    void *p = mmap(nullptr, m.size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED)
+      m.error = errno;
+    m.data = (const u8 *)p;
+  }
+  close(fd);
+}
+
+static void mapThin(Ctx &ctx, ObjFile &f) {
+  if (!f.thin || f.data)
+    return;
+  Mapped m{(f.member[0] == '/' ? "" : str(f.path.substr(0, f.path.rfind('/') + 1))) + str(f.member)};
+  mapFile(m);
+  if (m.error)
+    fatal(ctx, str(f.path) + ": could not get the buffer for a child of the archive: '" + m.path +
+                   "': " + strerror(m.error));
+  f.data = m.data;
+  f.size = m.size;
+  if (string_view((const char *)f.data, f.size).starts_with(bitcodeMagic))
+    unsupported(ctx, f.name() + ": LLVM bitcode");
+}
+
 // Digest
 
 string ObjFile::secName(const Sec *s) const {
@@ -321,15 +378,12 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (sh.size > UINT32_MAX || sh.entsize > UINT16_MAX || (sh.addralign & (sh.addralign - 1)) ||
         sh.addralign > UINT32_MAX)
       fail(f, "the size or alignment of a section");
-    if (shf &
-        ~u64(SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS))
-      fail(f, shf & SHF_COMPRESSED   ? "SHF_COMPRESSED"
-              : shf & SHF_LINK_ORDER ? "SHF_LINK_ORDER"
-              : shf & SHF_GNU_RETAIN ? "SHF_GNU_RETAIN"
-                                     : "a section flag");
+    if (shf & ~u64(SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP |
+                   SHF_TLS | SHF_GNU_RETAIN))
+      fail(f, shf & SHF_COMPRESSED ? "SHF_COMPRESSED" : shf & SHF_LINK_ORDER ? "SHF_LINK_ORDER" : "a section flag");
     u16 flags = (shf & SHF_ALLOC ? SAlloc : 0) | (shf & SHF_WRITE ? SWrite : 0) | (shf & SHF_EXECINSTR ? SExec : 0) |
                 (shf & SHF_TLS ? STls : 0) | (shf & SHF_MERGE ? SMerge : 0) | (shf & SHF_STRINGS ? SStrings : 0) |
-                (type == SHT_NOBITS ? SNobits : 0);
+                (type == SHT_NOBITS ? SNobits : 0) | (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0);
     if (s.osec == OEhFrame) {
       flags |= SEh;
     } else if (flags & SMerge && sh.size && sh.entsize) {
@@ -362,14 +416,22 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (likely(sh.type == SHT_PROGBITS))
       continue;
     if (sh.type == SHT_RELA) {
-      if (sh.flags & SHF_EXCLUDE || sh.info >= n || f.secIdx[sh.info] < firstSec || !sh.size)
+      if (sh.flags & SHF_EXCLUDE)
+        continue;
+      if (sh.info >= n || !f.secIdx[sh.info])
+        return save("relocation section (index " + std::to_string(i) + ") has invalid sh_info (" +
+                    std::to_string(sh.info) + ")")
+            .data();
+      if (f.secIdx[sh.info] == discardedSec)
         continue;
       Sec &s = f.secs[f.secIdx[sh.info]];
       if (!inFile(sh.offset, sh.size, f.size))
         return "a section extends past the end of the file";
-      if (s.numRel)
-        fail(f, "a section with more than one relocation section");
-      if (!(s.flags & SAlloc))
+      if (s.relOff)
+        return save(string("(") + (names + f.shdrs[sh.info].name) +
+                    "): multiple relocation sections to one section are not supported")
+            .data();
+      if (!(s.flags & SAlloc) && sh.size)
         fail(f, "a relocation in a section without SHF_ALLOC");
       if (s.flags & SPieces) {
         s.flags &= ~SPieces;
@@ -427,7 +489,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
     if (sym.name >= f.strtabSize)
       return "invalid symbol name";
     u32 shndx = sym.shndx;
-    if (shndx < SHN_LORESERVE ? shndx >= f.numShdrs : shndx != SHN_ABS)
+    if (shndx < SHN_LORESERVE ? shndx >= f.numShdrs : shndx != SHN_ABS && shndx != SHN_XINDEX)
       return "invalid section index";
     f.hasFile |= sym.type() == STT_FILE;
     if (sym.type() == STT_GNU_IFUNC)
@@ -462,10 +524,14 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
                    (shndx != SHN_UNDEF ? IDefined : 0) | (type == STT_TLS ? ITls : 0);
     if (sym.other & ~3)
       fail(f, "a value of st_other");
+    if (type == STT_SECTION)
+      fail(f, "a global section symbol");
+    f.typedUndef |= shndx == SHN_UNDEF && type != STT_NOTYPE && type != STT_TLS;
+    f.definesTls |= shndx != SHN_UNDEF && type == STT_TLS;
     if (shndx >= SHN_LORESERVE) {
       if (shndx == SHN_COMMON)
         fail(f, "a common symbol");
-      else if (shndx != SHN_ABS)
+      else if (shndx != SHN_ABS && shndx != SHN_XINDEX)
         return "invalid section index";
       f.symInfo[i] |= IAbs;
     } else if (shndx >= f.numShdrs)
@@ -491,6 +557,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
 }
 
 static const char *digest(Ctx &ctx, ObjFile &f) {
+  mapThin(ctx, f);
   const Ehdr &eh = *(const Ehdr *)f.data;
   if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.ident[EI_DATA] != ELFDATA2LSB ||
       eh.machine != EM_X86_64)
@@ -521,9 +588,11 @@ static const char *digest(Ctx &ctx, ObjFile &f) {
 
 static const char *digest(Ctx &ctx, DsoFile &f) {
   const Ehdr &eh = *(const Ehdr *)f.data;
-  if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.machine != EM_X86_64 ||
-      !inFile(eh.shoff, u64(eh.shnum) * sizeof(Shdr), f.size))
-    return "invalid shared library";
+  if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.machine != EM_X86_64)
+    return "a shared library for another machine than elf_x86_64 is not supported yet";
+  if (!inFile(eh.shoff, u64(eh.shnum) * sizeof(Shdr), f.size))
+    return "invalid section headers";
+  u64 strtabSize = 0;
   const Shdr *shdrs = (const Shdr *)(f.data + eh.shoff), *verdef = nullptr, *verneed = nullptr, *dynamic = nullptr;
   for (u32 i = 0; i < eh.shnum; ++i) {
     const Shdr &sh = shdrs[i];
@@ -533,6 +602,9 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
       f.syms = (const ElfSym *)(f.data + sh.offset);
       f.numSyms = sh.size / sizeof(ElfSym);
       f.firstGlobal = sh.info;
+      strtabSize = sh.link < eh.shnum ? u64(shdrs[sh.link].size) : 0;
+      if (!f.firstGlobal || f.firstGlobal > f.numSyms)
+        return "invalid sh_info in symbol table";
       if (sh.link >= eh.shnum || !(f.strtab = stringTable(f.data, f.size, shdrs[sh.link])))
         return "invalid shared library";
     } else if (sh.type == SHT_GNU_versym)
@@ -544,10 +616,20 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
     else if (sh.type == SHT_DYNAMIC)
       dynamic = &sh;
   }
-  if (!f.syms || !dynamic)
-    return "a shared library without .dynsym or .dynamic";
-  for (u64 i = 0; i < dynamic->size / 16; ++i) {
+  if (f.versym && !f.numSyms)
+    fatal(ctx, "SHT_GNU_versym should be associated with symbol table");
+  auto section = [&](const Shdr *sh) { return "section [index " + std::to_string(sh - shdrs) + "] has "; };
+  if (dynamic && dynamic->entsize != 16)
+    return save(section(dynamic) + "invalid sh_entsize: expected 16, but got " + std::to_string(dynamic->entsize))
+        .data();
+  if (dynamic && dynamic->size % 16)
+    return save(section(dynamic) + "an invalid sh_size (" + std::to_string(dynamic->size) +
+                ") which is not a multiple of its sh_entsize (16)")
+        .data();
+  for (u64 i = 0; dynamic && i < dynamic->size / 16; ++i) {
     const u8 *d = f.data + dynamic->offset + 16 * i;
+    if (u64 tag = read<u64>(d); (tag == DT_NEEDED || tag == DT_SONAME) && read<u64>(d + 8) >= strtabSize)
+      return tag == DT_NEEDED ? "invalid DT_NEEDED entry" : "invalid DT_SONAME entry";
     if (read<u64>(d) == DT_NEEDED)
       f.dtNeeded.push(f.strtab + read<u64>(d + 8));
     else if (read<u64>(d) == DT_SONAME)
@@ -567,12 +649,18 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
     }
   }
   if (verneed) {
-    const u8 *p = f.data + verneed->offset;
+    const u8 *p = f.data + verneed->offset, *end = p + verneed->size;
     for (u32 i = 0; i < verneed->info; ++i) {
+      if (p + sizeof(Elf64_Verneed) > end)
+        fatal(ctx, f.name() + " has an invalid Verneed");
       const Elf64_Verneed d = read<Elf64_Verneed>(p);
       const u8 *a = p + d.vn_aux;
       for (u32 j = 0; j < d.vn_cnt; ++j) {
+        if (a + sizeof(Elf64_Vernaux) > end)
+          fatal(ctx, f.name() + " has an invalid Vernaux");
         const Elf64_Vernaux x = read<Elf64_Vernaux>(a);
+        if (x.vna_name >= strtabSize)
+          fatal(ctx, f.name() + " has a Vernaux with an invalid vna_name");
         set(f.verneeds, x.vna_other & 0x7fff, f.strtab + x.vna_name);
         a += x.vna_next;
       }
@@ -586,11 +674,15 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
   bool at;
   for (u32 i = f.firstGlobal; i < f.numSyms; ++i) {
     const ElfSym &sym = f.syms[i];
+    if (sym.binding() == STB_LOCAL)
+      return save(string("invalid local symbol '") + (f.strtab + sym.name) + "' in global part of symbol table").data();
     u16 ver = f.versionOf(i);
     // foo@VERSION: objects cannot refer to it, they have no versioned symbols.
     if (sym.shndx == SHN_UNDEF ? ver > VER_NDX_GLOBAL : ver & 0x8000)
       continue;
     const char *name = f.strtab + sym.name;
+    if (sym.name >= strtabSize)
+      return "invalid symbol name";
     batch[k++] = {name, scanName(name, at), 0, &f.symId[i - f.firstGlobal]};
     if (k == nameBatch) {
       internBatch(ctx, batch, k);
@@ -623,43 +715,6 @@ template <class T> bool digestNow(Ctx &ctx, T &f) {
 template bool digestNow(Ctx &ctx, ObjFile &);
 template bool digestNow(Ctx &ctx, DsoFile &);
 
-// Files
-
-struct Mapped {
-  string path;
-  const u8 *data = nullptr;
-  u64 size = 0;
-  int error = 0;
-  std::vector<ObjFile *> members; // of an archive
-};
-
-static void mapFile(Mapped &m) {
-  int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
-  struct stat st;
-  if (fd < 0 || fstat(fd, &st)) {
-    m.error = errno;
-    return;
-  }
-  m.size = st.st_size;
-  if (S_ISDIR(st.st_mode))
-    m.error = EISDIR;
-  else if (m.size <= 32768 || !S_ISREG(st.st_mode)) {
-    // mmap contends on a lock of the process.
-    u8 *p = alloc<u8>(m.size + 16);
-    u64 n = 0;
-    for (ssize_t r; n < m.size && (r = read(fd, p + n, m.size - n)) > 0;)
-      n += r;
-    m.data = p;
-    m.size = n;
-  } else {
-    void *p = mmap(nullptr, m.size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (p == MAP_FAILED)
-      m.error = errno;
-    m.data = (const u8 *)p;
-  }
-  close(fd);
-}
-
 struct Arg {
   string name; // a path, or the name of a library
   bool isLibrary, asNeeded, wholeArchive;
@@ -680,25 +735,36 @@ static ObjFile *newObj(const u8 *data, u64 size, string_view path, string_view m
   return f;
 }
 
-static bool isArchive(const Mapped &m) { return m.size >= 8 && !memcmp(m.data, "!<arch>\n", 8); }
+static bool isThin(const Mapped &m) { return m.size >= 8 && !memcmp(m.data, "!<thin>\n", 8); }
+static bool isArchive(const Mapped &m) { return isThin(m) || (m.size >= 8 && !memcmp(m.data, "!<arch>\n", 8)); }
 
-static void readMembers(Ctx &ctx, Mapped &m) {
+static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
   string_view path = save(m.path);
   const char *base = (const char *)m.data;
   string_view longNames;
-  for (u64 pos = 8; pos + 60 <= m.size;) {
+  auto malformed = [&](const string &why) {
+    fatal(ctx, m.path + ": failed to parse archive: truncated or malformed archive (" + why + ")");
+  };
+  for (u64 pos = 8; pos < m.size;) {
+    if (pos + 60 > m.size)
+      malformed("remaining size of archive too small for next archive member header at offset " + std::to_string(pos));
     const char *h = base + pos;
     u64 size = strtoull(string(h + 48, 10).c_str(), nullptr, 10);
     pos += 60;
-    if (size > m.size - pos)
-      fatal(ctx, m.path + ": truncated archive");
-    string_view name(h, 16), data(base + pos, size);
-    pos += size + (size & 1);
+    string_view name(h, 16), data;
+    bool special = name.starts_with("// ") || name.starts_with("/ ") || name.starts_with("/SYM64/");
+    if (special || !isThin(m)) {
+      if (size > m.size - pos)
+        malformed("offset to next archive member past the end of the archive after member " +
+                  str(name.substr(0, name.find('/'))));
+      data = string_view(base + pos, size);
+      pos += size + (size & 1);
+    }
     if (name.starts_with("// ")) {
       longNames = data;
       continue;
     }
-    if (name.starts_with("/ ") || name.starts_with("/SYM64/"))
+    if (special)
       continue;
     if (name[0] == '/') {
       u64 off = strtoull(string(name.substr(1)).c_str(), nullptr, 10);
@@ -710,8 +776,18 @@ static void readMembers(Ctx &ctx, Mapped &m) {
     if (size_t e = name.find_last_of('/');
         e != string_view::npos && name.find_first_not_of(' ', e + 1) == string_view::npos)
       name = name.substr(0, e);
+    if (isThin(m)) {
+      m.members.push_back(newObj(nullptr, size, path, name));
+      m.members.back()->thin = true;
+      continue;
+    }
+    if (data.starts_with(bitcodeMagic))
+      unsupported(ctx, m.path + "(" + str(name) + "): LLVM bitcode");
     // The size of a member that is no object file is 0.
     bool isObj = size >= 20 && data.starts_with(ELFMAG) && data[16] == ET_REL;
+    if (!isObj && wholeArchive)
+      fatal(ctx,
+            m.path + "(" + str(name) + "): " + (data.starts_with(ELFMAG) ? "unknown file type" : "not an ELF file"));
     m.members.push_back(newObj((const u8 *)data.data(), isObj ? size : 0, path, name));
   }
 }
@@ -739,7 +815,7 @@ static void openArg(Ctx &ctx, Arg &a) {
   a.file.path = chrooted(ctx, path);
   mapFile(a.file);
   if (!a.file.error && isArchive(a.file))
-    readMembers(ctx, a.file);
+    readMembers(ctx, a.file, a.wholeArchive);
 }
 
 static u32 addObj(Ctx &ctx, ObjFile *f) {
@@ -827,11 +903,9 @@ static void addFile(Ctx &ctx, Arg &a) {
   Mapped &m = a.file;
   if (m.error)
     fatal(ctx, "cannot open " + m.path + ": " + strerror(m.error));
-  if (std::find(ctx.dependencies.begin(), ctx.dependencies.end(), m.path) == ctx.dependencies.end())
+  if (ctx.seenDependencies.insert(m.path).second)
     ctx.dependencies.push_back(m.path);
   string_view head((const char *)m.data, std::min<u64>(m.size, 20)), path = save(m.path);
-  if (head.starts_with("!<thin>\n"))
-    unsupported(ctx, m.path + ": thin archive");
   if (isArchive(m)) {
     std::vector<u32> &shared = ctx.archives[m.path];
     std::vector<u32> members;
@@ -871,7 +945,7 @@ static void addFile(Ctx &ctx, Arg &a) {
     }
     fatal(ctx, m.path + ": unknown file type");
   }
-  if (head.starts_with("BC\xC0\xDE"))
+  if (head.starts_with(bitcodeMagic))
     unsupported(ctx, m.path + ": LLVM bitcode");
   readScript(ctx, a);
 }
@@ -911,7 +985,8 @@ static std::vector<string> tokenize(const string &s) {
   return v;
 }
 
-static void expand(Ctx &ctx, const string &a, std::vector<string> &out) {
+// active: the response files that are being expanded
+static void expand(Ctx &ctx, const string &a, std::vector<string> &out, std::vector<string> &active) {
   if (a[0] != '@') {
     out.push_back(a);
     return;
@@ -920,19 +995,28 @@ static void expand(Ctx &ctx, const string &a, std::vector<string> &out) {
   mapFile(m);
   if (m.error)
     fatal(ctx, "cannot open " + m.path + ": " + strerror(m.error));
+  char *real = realpath(m.path.c_str(), nullptr);
+  active.push_back(real ? real : m.path);
+  free(real);
+  if (std::count(active.begin(), active.end(), active.back()) > 1)
+    fatal(ctx, "recursive expansion of: '" + m.path + "'");
   for (const string &t : tokenize(string((const char *)m.data, m.size)))
-    expand(ctx, t, out);
+    expand(ctx, t, out, active);
+  active.pop_back();
 }
 
 void readFiles(Ctx &ctx, int argc, char **argv) {
-  ctx.classNames.assign(std::begin(knownClasses), std::end(knownClasses));
-  std::vector<string> av;
+  for (string_view s : knownClasses) {
+    ctx.classOf[s] = ctx.classNames.size();
+    ctx.classNames.push_back(s);
+  }
+  std::vector<string> av, active;
   for (int i = 1; i < argc; ++i)
     if (argv[i][0])
-      expand(ctx, argv[i], av);
+      expand(ctx, argv[i], av, active);
 
   std::vector<Arg> args;
-  bool asNeeded = false, wholeArchive = false, gnuHash = false, ehFrameHdr = false;
+  bool asNeeded = false, wholeArchive = false, gnuHash = false, ehFrameHdr = false, emulation = false, inGroup = false;
   int threads = 0;
   std::vector<std::pair<bool, bool>> states;
   size_t i = 0;
@@ -969,7 +1053,7 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
       if (v.empty() && ++i < av.size())
         v = av[i];
       if (a[1] == 'L')
-        ctx.arg.searchPaths.push_back(v);
+        ctx.arg.searchPaths.push_back(v.starts_with('=') ? v.substr(1) : v); // =: relative to --sysroot
       else
         args.push_back({v, true, asNeeded, wholeArchive, {}});
     } else if (flag("pie") || flag("pic-executable"))
@@ -993,9 +1077,12 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
     else if (flag("pop-state") && !states.empty()) {
       std::tie(asNeeded, wholeArchive) = states.back();
       states.pop_back();
-    } else if (flag("start-group") || flag("end-group") || a == "-(" || a == "-)")
-      continue;
-    else if (flag("eh-frame-hdr"))
+    } else if (flag("start-group") || flag("end-group") || a == "-(" || a == "-)") {
+      bool start = a == "-(" || a.ends_with("start-group");
+      if (inGroup == start)
+        fatal(ctx, start ? "nested --start-group" : "stray --end-group");
+      inGroup = start;
+    } else if (flag("eh-frame-hdr"))
       ehFrameHdr = true;
     else if (flag("trace") || a == "-t")
       ctx.arg.trace = true;
@@ -1019,9 +1106,10 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
     } else if (valued("hash-style")) {
       need({"gnu"}, "--hash-style");
       gnuHash = true;
-    } else if (valued("m"))
+    } else if (valued("m")) {
       need({"elf_x86_64"}, "-m");
-    else if (valued("dynamic-linker"))
+      emulation = true;
+    } else if (valued("dynamic-linker"))
       ctx.arg.interp = value;
     else if (valued("dependency-file"))
       ctx.arg.dependencyFile = value;
@@ -1064,6 +1152,16 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
       args[i].file = args[same[i]].file;
   for (Arg &a : args)
     addFile(ctx, a);
+  // lld: inferMachineType
+  for (size_t i = 0; !emulation && !ctx.osabi && i < ctx.items.size(); ++i) {
+    InputItem it = ctx.items[i];
+    if (it.kind != InputItem::Dso)
+      mapThin(ctx, *ctx.objs[it.id]);
+    ctx.osabi = (it.kind == InputItem::Dso ? ctx.dsos[it.id]->data : ctx.objs[it.id]->data)[EI_OSABI];
+  }
+
+  if (ctx.osabi == ELFOSABI_OPENBSD)
+    unsupported(ctx, "ELFOSABI_OPENBSD");
 
   ctx.symBound = ctx.inputBytes / 12 + 65536 + idBatch * ctx.pool.numThreads;
   ctx.symKeys = allocBound<SymKey>(ctx.symBound);

@@ -126,12 +126,11 @@ static void run(Ctx &ctx) {
 static void addShared(Ctx &ctx, DsoFile &f) {
   if (ctx.arg.trace)
     puts(str(f.path).c_str());
-  for (DsoFile *g : ctx.liveDsos)
-    if (g->soname == f.soname) {
-      if (!f.asNeeded)
-        g->needed.store(true, relaxed);
-      return;
-    }
+  if (auto [it, inserted] = ctx.sonames.try_emplace(f.soname, &f); !inserted) {
+    if (!f.asNeeded)
+      it->second->needed.store(true, relaxed);
+    return;
+  }
   f.needed.store(!f.asNeeded, relaxed);
   ctx.liveDsos.push(&f);
   u32 file = f.id | dsoBit;
@@ -166,7 +165,7 @@ static void addShared(Ctx &ctx, DsoFile &f) {
 // lld's version string is the last input of .comment.
 static void addVersionString(Ctx &ctx) {
   const char *env = getenv("LLD_VERSION");
-  string_view s = save(string("Linker: ") + (env ? env : "LLD 24.0.0"));
+  string_view s = save(env && *env ? env : "Linker: LLD 24.0.0");
   ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
   f->data = (const u8 *)s.data();
   f->path = "<internal>";

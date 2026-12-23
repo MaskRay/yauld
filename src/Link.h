@@ -3,6 +3,7 @@
 #include "Base.h"
 #include "OutputFile.h"
 #include <unordered_map>
+#include <unordered_set>
 
 // Section flags. Everything later phases ask about an input section.
 enum : u16 {
@@ -16,6 +17,7 @@ enum : u16 {
   SPieces = 1 << 7,  // merged piece by piece
   SEh = 1 << 8,      // .eh_frame
   SRoot = 1 << 9,    // kept by --gc-sections
+  SRetain = 1 << 10, // SHF_GNU_RETAIN
 };
 
 struct Sec {
@@ -83,6 +85,9 @@ struct ObjFile {
   string_view path, member; // member: name in the archive `path`
   u32 id;
   bool extracted;
+  bool thin;              // a member of a thin archive; digest() maps it
+  bool typedUndef;        // has an undefined symbol with a type other than STT_NOTYPE and STT_TLS
+  bool definesTls;        // a global STT_TLS symbol
   atomic<u8> digestState; // 0: free, 1: claimed, 2: done
   const char *problem;    // what makes the file unsupported
   u32 features;           // GNU_PROPERTY_X86_FEATURE_1_AND
@@ -108,12 +113,15 @@ struct ObjFile {
   Vec<Group> groups;
   Vec<Merge> merges;
   Vec<EhSec> ehs;
-  bool hasFile; // has an STT_FILE symbol
+  u32 ehSize, numFdes; // of the live FDEs
+  bool hasFile;        // has an STT_FILE symbol
 
   u32 numLocals, localStart, localName; // .symtab: number of locals, their first index, their first offset in .strtab
   u64 localNameSize;
 
-  string name() const { return member.empty() ? str(path) : str(path) + "(" + str(member) + ")"; }
+  string name() const {
+    return member.empty() ? str(path) : str(path) + "(" + str(member.substr(member.rfind('/') + 1)) + ")";
+  }
   const Rela *rels(const Sec *s) const { return (const Rela *)(data + s->relOff); }
   u32 indexOf(const Sec *s) const { return u32(s - secs); }
   u8 stateOf(const Sec *s) const { return state[indexOf(s)].load(relaxed); }
@@ -181,8 +189,10 @@ enum : u16 {
 };
 
 // Flag bits of symVA and localVA.
-constexpr u64 mergeSectionVA = 1ull << 63; // section symbol of a merge section: the addend selects the piece
-constexpr u64 pcOnlyVA = 1ull << 62;       // good for PC-relative use only
+// Section symbol of a merge section: the addend selects the piece. Global symbol: address of the PLT entry of an
+// undefined symbol, which only R_X86_64_PLT32 uses.
+constexpr u64 slowVA = 1ull << 63;
+constexpr u64 pcOnlyVA = 1ull << 62; // good for PC-relative use only
 constexpr u64 vaMask = pcOnlyVA - 1;
 
 // Output section classes: input sections of one class make one output section.
@@ -262,7 +272,7 @@ struct OutPhdr {
 // The sections of one file in one output section. Its size depends on where it starts only until the largest alignment
 // so far is reached, hence the segments.
 struct Run {
-  u32 cls, numSegs;
+  u32 cls, numSegs, first, last;
   struct {
     u64 size;
     u32 p2;
@@ -272,6 +282,7 @@ struct Run {
 struct RunRef {
   ObjFile *file;
   u64 end;
+  u32 first, last; // indices of its first and last section in ObjFile::secs
 };
 
 struct Shard {
@@ -366,21 +377,27 @@ struct Ctx {
   std::vector<InputItem> items;
   std::vector<ObjFile *> objs{nullptr};
   std::vector<DsoFile *> dsos;
-  std::vector<string> dependencies;
   std::unordered_map<string, std::vector<u32>> archives; // lazy members by path
+  std::vector<string> dependencies;
+  std::unordered_set<string> seenDependencies;
   u64 inputBytes = 0;
-  atomic<u32> nextDigest{0};
-  Mutex classMutex;
-  std::vector<string> classNames;
+  u8 osabi = ELFOSABI_NONE;
 
-  // Symbols: the hash table of names, and arrays by id
-  atomic<u32> *symBuckets = nullptr;
-  u32 symBucketMask = 0, symBound = 0;
+  // Written by several threads
+  alignas(64) atomic<u32> nextDigest{0};
   atomic<u32> nextSymId{1};
+  Mutex classMutex;
+  std::vector<string_view> classNames;
+  std::unordered_map<string_view, u32> classOf;
+  PerThread<std::unordered_map<string_view, u32>> classCache; // of classOf
   struct IdRange {
     u32 next, end;
   };
   PerThread<IdRange> freeSymIds;
+
+  // Symbols: the hash table of names, and arrays by id. One cache line that no thread writes after readFiles().
+  alignas(64) atomic<u32> *symBuckets = nullptr;
+  u32 symBucketMask = 0, symBound = 0;
   SymKey *symKeys = nullptr;
   u32 *symState = nullptr;
   SymDef *symDef = nullptr;
@@ -388,11 +405,12 @@ struct Ctx {
   Sec **symSec = nullptr;
   u64 *symVA = nullptr;
 
-  // Resolution
-  Vec<ResolveFrame> resolveStack;
+  // Resolution, on the main thread while others digest files
+  alignas(64) Vec<ResolveFrame> resolveStack;
   Vec<u32> symVector;
   Vec<ObjFile *> liveObjs; // lld's objectFiles: in the order of extraction
   Vec<DsoFile *> liveDsos;
+  std::unordered_map<string_view, DsoFile *> sonames;
 
   // Scan
   PerThread<Vec<Sec *>> tagged;      // left to the exact scan
@@ -402,6 +420,7 @@ struct Ctx {
   std::vector<LocalNeed> localNeeds; // sorted
   atomic<bool> gotRelaxed{false};    // some GOTPCRELX does not use its GOT slot
   bool hasDynsym = false;
+  bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 
   // Layout
   std::vector<OutSec> outs;

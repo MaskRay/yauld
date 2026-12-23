@@ -11,35 +11,6 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
-// The number of free 2 MB blocks on the NUMA node of this thread. Without enough of them the kernel would compact
-// memory.
-[[maybe_unused]] static u64 freeHugeBlocks() {
-  unsigned cpu, node = 0;
-  syscall(SYS_getcpu, &cpu, &node, nullptr);
-  u64 sum = 0;
-  if (FILE *f = fopen("/proc/buddyinfo", "r")) {
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
-      unsigned n;
-      int at = 0;
-      if (sscanf(line, "Node %u, zone %*s %n", &n, &at) != 1 || n != node)
-        continue;
-      char *p = line + at;
-      for (int order = 0;; ++order) {
-        char *e;
-        u64 v = strtoull(p, &e, 10);
-        if (e == p)
-          break;
-        p = e;
-        if (order >= 9)
-          sum += v << (order - 9);
-      }
-    }
-    fclose(f);
-  }
-  return sum;
-}
-
 void OutputFile::prepareBlock(u64 b) {
   u8 s = 0;
   if (!blockState[b].compare_exchange_strong(s, 1, acquire)) {

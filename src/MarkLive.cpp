@@ -41,7 +41,7 @@ static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
   memcpy((void *)m.hash, hash.p, off.n * 4);
   m.out = alloc<u32>(off.n);
   m.p2align = s.p2align;
-  m.key = u64(s.osec) << 32 | u32(s.entsize) << 16 | (s.flags & (SAlloc | SExec | STls | SStrings)) << 8 |
+  m.key = u64(s.osec) << 48 | u64(s.entsize) << 32 | (s.flags & (SAlloc | SExec | STls | SStrings | SRetain)) << 8 |
           (s.flags & SStrings ? s.p2align : 0);
 }
 
@@ -120,17 +120,27 @@ void Binder::bindFile(u32 pos) {
   ObjFile &f = *ctx.liveObjs[pos];
   splitFile(f);
   u32 first = f.firstGlobal, n = f.numSyms - first;
+  auto checkTls = [&](u32 i) {
+    u32 id = f.symId[i];
+    if (f.syms[first + i].type() == STT_NOTYPE || kindOf(ctx, id) < KShared || !ctx.symDef[id].file ||
+        (elfSym(ctx, id).type() == STT_TLS) == bool(f.symInfo[i] & ITls))
+      return;
+    SymDef d = ctx.symDef[id];
+    diag(ctx, u64(pos) << 32 | i,
+         "TLS attribute mismatch: " + demangle(symName(ctx, id)) + "\n>>> in " +
+             (d.file & dsoBit ? dsoOf(ctx, id).name() : ctx.objs[d.file]->name()) + "\n>>> in " + f.name());
+  };
   for (u32 i = 0; i < n; ++i) {
     u8 info = f.symInfo[i];
-    if (info & ITls && kindOf(ctx, f.symId[i]) >= KShared && ctx.symDef[f.symId[i]].file &&
-        elfSym(ctx, f.symId[i]).type() != STT_TLS)
-      diag(ctx, u64(pos) << 32 | i,
-           "TLS attribute mismatch: " + demangle(symName(ctx, f.symId[i])) + "\n>>> in " + f.name());
+    if (unlikely(info & ITls || f.typedUndef))
+      checkTls(i);
     if (!(info & IDefined))
       continue;
     u32 id = f.symId[i], s = info & IAbs ? noSec : f.secIdx[f.syms[first + i].shndx];
     SymDef d = ctx.symDef[id];
     bool wins = d.file == f.id && d.sym == first + i;
+    if (!wins && d.file && (d.file & dsoBit || ctx.objs[d.file]->definesTls))
+      checkTls(i);
     if (f.state[s].load(relaxed) & Discarded) {
       if (wins)
         (*nonPrevailing).push(id);
@@ -236,7 +246,7 @@ template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stac
     Class cls = r->type < 256 ? classes<Pic>.c[r->type] : COther;
     if (cls == CNone)
       continue;
-    auto pcRelax = [&] { return r->offset >= 3 && r->offset < s->size && relaxable<Pic>(data + r->offset, *r); };
+    auto pcRelax = [&] { return r->offset < s->size && relaxable<Pic>(data + r->offset, *r); };
     auto abs64Fits = [&] { return s->flags & SWrite && s->p2align && !(r->offset & 1); };
     if (r->sym >= first) {
       if (unlikely(r->sym >= f.numSyms))
@@ -434,6 +444,7 @@ template <class T> static void gather(PerThread<Vec<T>> &from, Vec<T> &to) {
 
 void markLive(Ctx &ctx) {
   ctx.hasDynsym = ctx.liveDsos.n || ctx.arg.pie;
+  ctx.dynamicUndefined = ctx.liveDsos.n;
   PerThread<Vec<Sec *>> exportedSecs;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 st = ctx.symState[id], kind = st & KindMask;
@@ -442,7 +453,7 @@ void markLive(Ctx &ctx) {
     if (kind == KDefined) {
       if (st & Exported && ctx.arg.gcSections && ctx.symSec[id])
         (*exportedSecs).push(ctx.symSec[id]);
-    } else if (!(st & VisMask) && (kind == KShared || (ctx.hasDynsym && st & Weak)))
+    } else if (!(st & VisMask) && (kind == KShared || (ctx.dynamicUndefined && st & Weak)))
       ctx.symFlags[id].store(Preempt, relaxed);
   });
   if (ctx.arg.gcSections) {
@@ -474,9 +485,9 @@ void markLive(Ctx &ctx) {
 
 void printGcSections(Ctx &ctx) {
   for (ObjFile *f : ctx.liveObjs)
-    for (u32 s = firstSec; s < f->numSecs; ++s)
-      if (!f->state[s].load(relaxed))
-        printf("removing unused section %s:(%s)\n", f->name().c_str(), f->secName(&f->secs[s]).c_str());
+    for (u32 h = 1; h < f->numShdrs; ++h)
+      if (u32 s = f->secIdx[h]; s >= firstSec && !f->state[s].load(relaxed))
+        printf("removing unused section %s:(%s)\n", f->name().c_str(), f->shstrtab + f->shdrs[h].name);
   fflush(stdout);
 }
 
@@ -556,7 +567,7 @@ string locationOf(const ObjFile &f, const Sec *s, u64 off) {
 
 struct UndefRef {
   u64 key;
-  u32 id;
+  u32 id, sym; // id: 0 for a local symbol
   ObjFile *file;
   Sec *sec;
   u64 off;
@@ -568,18 +579,19 @@ struct ExactScanner {
   PerThread<Vec<UndefRef>> undefRefs;
   PerThread<Vec<DynReloc>> dynRelocs;
   PerThread<Vec<LocalNeed>> localNeeds;
-  void scanSection(Sec *s);
+  void scanRange(Sec *s, u32 first, u32 last); // of its relocations
+  void scanEhFrames(ObjFile &f);
   void reportUndefined();
 };
 } // namespace
 
 // lld: RelocScan. All decisions that the loop in scan() leaves open.
-void ExactScanner::scanSection(Sec *s) {
+void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
   ObjFile &f = *ctx.objs[s->file];
   const bool pic = ctx.arg.pie;
   bool hasRelative = false;
   const Rela *rels = f.rels(s);
-  for (u32 i = 0; i < s->numRel; ++i) {
+  for (u32 i = first; i < last; ++i) {
     const Rela &r = rels[i];
     if (r.type == R_X86_64_NONE)
       continue;
@@ -598,8 +610,8 @@ void ExactScanner::scanSection(Sec *s) {
       error("relocation refers to a discarded section");
       continue;
     }
-    if (t.id && t.undef && !(ctx.symState[t.id] & Weak)) {
-      (*undefRefs).push({u64(f.pos) << 32 | u32(s->off + r.offset), t.id, &f, s, r.offset});
+    if (t.undef && r.sym && !(t.id && ctx.symState[t.id] & Weak)) {
+      (*undefRefs).push({u64(f.pos) << 32 | u32(s->off + r.offset), t.id, r.sym, &f, s, r.offset});
       continue;
     }
     // Requires a copy relocation or a canonical PLT entry.
@@ -624,6 +636,8 @@ void ExactScanner::scanSection(Sec *s) {
     case R_X86_64_PC32:
     case R_X86_64_PC64:
     case R_X86_64_PLT32:
+      if (t.tls && !pic)
+        unsupported(ctx, relocName(r.type) + " against TLS " + name() + where());
       if (t.preempt) {
         if (r.type == R_X86_64_PLT32)
           ctx.symFlags[t.id].fetch_or(NeedPlt, relaxed);
@@ -643,6 +657,8 @@ void ExactScanner::scanSection(Sec *s) {
         needPic();
       break;
     case R_X86_64_64:
+      if (s->flags & SEh && s->flags & SWrite && (t.preempt || (pic && t.inImage())))
+        unsupported(ctx, "a dynamic relocation in .eh_frame" + where());
       if (t.preempt) {
         if (s->flags & SWrite && (pic || !t.undef))
           (*dynRelocs).push({t.id, s, r.offset, r.addend});
@@ -692,20 +708,63 @@ void ExactScanner::scanSection(Sec *s) {
     (*ctx.relative).push(s);
 }
 
+static bool isFdeLive(Ctx &ctx, const ObjFile &f, const Rela *rels, const EhPiece &fde) {
+  if (fde.rel == noRel)
+    return false;
+  u32 sym = rels[fde.rel].sym;
+  if (sym < f.firstGlobal)
+    return f.state[f.secOf(f.syms[sym])].load(relaxed) & Live;
+  const Sec *s = ctx.symSec[f.symId[sym - f.firstGlobal]];
+  return s && ctx.objs[s->file]->stateOf(s) & Live;
+}
+
+// Also assigns the offsets of the live FDEs, relative to the first one of the file.
+void ExactScanner::scanEhFrames(ObjFile &f) {
+  for (EhSec &eh : f.ehs) {
+    if (!(f.stateOf(eh.sec) & Live))
+      continue;
+    const Rela *rels = f.rels(eh.sec);
+    // Most relocations: PC-relative to a local symbol of a live section, for which scanRange() has nothing to do.
+    auto isTrivial = [&](const Rela &r) {
+      if (r.type != R_X86_64_PC32 || r.sym >= f.firstGlobal || f.syms[r.sym].type() == STT_TLS)
+        return false;
+      u32 s = f.secOf(f.syms[r.sym]);
+      return s >= firstSec && f.state[s].load(relaxed) == Live;
+    };
+    auto scan = [&](const EhPiece &p) {
+      for (u32 i = p.rel; i < eh.sec->numRel && rels[i].offset < p.off + p.size; ++i)
+        if (!isTrivial(rels[i]))
+          scanRange(eh.sec, i, i + 1);
+    };
+    for (EhPiece &c : eh.cies)
+      if (c.rel != noRel)
+        scan(c);
+    for (EhPiece &d : eh.fdes)
+      if (isFdeLive(ctx, f, rels, d)) {
+        scan(d);
+        d.out = f.ehSize;
+        f.ehSize += d.size;
+        ++f.numFdes;
+      }
+  }
+}
+
 void ExactScanner::reportUndefined() {
   Vec<UndefRef> refs;
   gather(undefRefs, refs);
   std::sort(refs.begin(), refs.end(), [](const UndefRef &a, const UndefRef &b) { return a.key < b.key; });
-  std::vector<std::pair<u32, u32>> order; // symbol, number of references
+  std::vector<std::pair<u64, u32>> order; // symbol, number of references
   std::vector<string> msgs;
   for (const UndefRef &r : refs) {
-    u32 k = std::find_if(order.begin(), order.end(), [&](auto &o) { return o.first == r.id; }) - order.begin();
+    u64 symbol = r.id ? r.id : u64(r.file->id) << 32 | r.sym;
+    u32 k = std::find_if(order.begin(), order.end(), [&](auto &o) { return o.first == symbol; }) - order.begin();
     if (k == order.size()) {
       if (k == 20)
         continue;
       const char *vis[] = {"", "internal ", "hidden ", "protected "};
-      order.push_back({r.id, 0});
-      msgs.push_back(string("undefined ") + vis[visOf(ctx, r.id)] + "symbol: " + demangle(symName(ctx, r.id)));
+      order.push_back({symbol, 0});
+      msgs.push_back(string("undefined ") + vis[r.id ? visOf(ctx, r.id) : 0] +
+                     "symbol: " + demangle(r.id ? symName(ctx, r.id) : r.file->strtab + r.file->syms[r.sym].name));
     }
     if (++order[k].second <= 3)
       msgs[k] += "\n>>> referenced by " + locationOf(*r.file, r.sec, r.off);
@@ -729,7 +788,8 @@ void scanExact(Ctx &ctx) {
   Vec<Sec *> secs;
   gather(ctx.tagged, secs);
   ExactScanner x{ctx, {}, {}, {}};
-  parallelFor(ctx, secs.n, [&](size_t i) { x.scanSection(secs[i]); }, 16);
+  parallelFor(ctx, secs.n, [&](size_t i) { x.scanRange(secs[i], 0, secs[i]->numRel); }, 16);
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { x.scanEhFrames(*ctx.liveObjs[i]); }, 16);
   gather(ctx.relative, ctx.relativeSections);
   gather(x.dynRelocs, ctx.dynRelocs);
   x.localNeeds.each([&](Vec<LocalNeed> &v) { ctx.localNeeds.insert(ctx.localNeeds.end(), v.begin(), v.end()); });

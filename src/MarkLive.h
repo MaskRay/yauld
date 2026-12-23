@@ -13,15 +13,15 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym);
 
 // Whether the instruction at a GOTPCRELX relocation can do without the GOT slot of a symbol that is not preemptible.
 template <bool Pic> bool relaxable(const u8 *loc, const Rela &r) {
-  u8 op = loc[-2], modRm = loc[-1];
-  if (r.addend != -4)
+  if (r.addend != -4 || r.offset < (r.type == R_X86_64_GOTPCRELX ? 2 : 3))
     return false;
+  u8 op = loc[-2], modRm = loc[-1];
   if (op == 0x8b || (op == 0xff && (modRm == 0x15 || modRm == 0x25)))
     return true;
   return !Pic && r.type == R_X86_64_REX_GOTPCRELX;
 }
 inline bool relaxesGot(Ctx &ctx, const Target &t, const u8 *loc, const Rela &r) {
-  return t.inImage() && r.offset >= 3 && (ctx.arg.pie ? relaxable<true>(loc, r) : relaxable<false>(loc, r));
+  return t.inImage() && (ctx.arg.pie ? relaxable<true>(loc, r) : relaxable<false>(loc, r));
 }
 
 inline void setGotRelaxed(Ctx &ctx) {

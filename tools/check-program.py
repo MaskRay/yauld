@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Links tests/program (exceptions, TLS, a shared library) with ld.lld and LINKER, compares the files and runs them.
 
-usage: check-program.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG++]"""
-import argparse, concurrent.futures, filecmp, os, subprocess, tempfile
+LINKER must accept MUST_LINK. It may say "not supported yet" for the MATRIX of compilers and options.
+
+usage: check-program.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG++] [--gcc G++]"""
+import argparse, concurrent.futures, filecmp, itertools, os, subprocess, tempfile
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/program")
-VARIANTS = {  # compiler options, linker options
+MUST_LINK = {  # compiler options, linker options
     "pie-O0": ("-O0 -fPIE", "-pie"),
     "pie-gc": ("-O2 -fPIE -ffunction-sections -fdata-sections", "-pie -Wl,--gc-sections"),
     "ibt": ("-O2 -fPIE -fcf-protection", "-pie -Wl,--gc-sections"),
@@ -14,7 +16,13 @@ VARIANTS = {  # compiler options, linker options
     "local-dynamic": ("-O2 -fPIC -ftls-model=local-dynamic", "-pie"),
     "no-pie": ("-O2 -fPIC", "-no-pie"),
     "no-pie-gc": ("-O1 -fPIC -fno-plt -ftls-model=global-dynamic", "-no-pie -Wl,--gc-sections"),
+    "thin-archive": ("-O2 -fPIE", "-pie"),
 }
+MATRIX = {
+    f"{cc}{pic}{pie}{g}": (f"-O1 {pic} {g}", pie)
+    for cc, pic, pie, g in itertools.product(("clang", "gcc"), ("-fno-pic", "-fPIE", "-fPIC"), ("-pie", "-no-pie"), ("", "-g"))
+}
+MATRIX["cleanup-fno-pic"] = ("-O1 -fPIC", "-no-pie")  # only cleanup.cpp with -fno-pic
 
 
 def run(*cmd, **kw):
@@ -22,14 +30,19 @@ def run(*cmd, **kw):
 
 
 def check(a, d, name):
-    cflags, ldflags = (s.split() for s in VARIANTS[name])
+    cflags, ldflags = (s.split() for s in (MUST_LINK | MATRIX)[name])
     d = os.path.join(d, name)
     os.mkdir(d)
-    objs = [f"{d}/{s}.o" for s in ("main", "other")]
+    objs = [f"{d}/{s}.o" for s in ("main", "other", "cleanup")]
     for o in objs:
-        r = run(a.cc, *cflags, "-c", f"{SRC}/{os.path.basename(o)[:-2]}.cpp", "-o", o)
+        src = os.path.basename(o)[:-2]
+        extra = ["-fno-pic"] if name == "cleanup-fno-pic" and src == "cleanup" else []
+        r = run(a.gcc if name.startswith("gcc") else a.cc, *cflags, *extra, "-c", f"{SRC}/{src}.cpp", "-o", o)
         if r.returncode:
             return r.stderr
+    if name == "thin-archive":
+        subprocess.run(["ar", "rcT", d + "/other.a", objs[1]], check=True)
+        objs[1] = d + "/other.a"
     outputs = []
     linker, extra = os.path.abspath(a.linker), ["-Wl," + a.extra] if a.extra else []
     for ld, extra, old in (a.reference, [], 0), (linker, extra, 0), (linker, extra, 1 << 20):
@@ -40,7 +53,11 @@ def check(a, d, name):
         r = run(a.cc, f"--ld-path={ld}", *ldflags, "-Wl,-z,pack-relative-relocs", *objs, d + "/../lib.so",
                 f"-Wl,-rpath,{d}/..", *extra, "-o", d + "/out")
         if r.returncode:
-            return r.stderr
+            if name in MATRIX and ld == linker and "not supported yet" in r.stderr:
+                return "refused"
+            if ld == a.reference and run(*r.args[:1], f"--ld-path={linker}", *r.args[2:]).returncode:
+                return "rejected by both"
+            return f"{ld} failed: {r.stderr}"
         out = f"{d}/{len(outputs)}"
         os.rename(d + "/out", out)
         r = run(out)
@@ -57,16 +74,17 @@ def main():
     p.add_argument("--linker", default="build/bold")
     p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang++")
+    p.add_argument("--gcc", default="g++")
     p.add_argument("--extra", default="", help="options for LINKER only")
     a = p.parse_args()
     with tempfile.TemporaryDirectory() as d:
         subprocess.run([a.cc, "-O1", "-fPIC", "-shared", SRC + "/lib.cpp", "-fuse-ld=lld", "-o", d + "/lib.so"],
                        check=True)
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            results = list(pool.map(lambda n: check(a, d, n), VARIANTS))
-    for name, error in zip(VARIANTS, results):
-        print(f"{name:15} {error or 'identical'}")
-    raise SystemExit(any(results))
+            results = list(pool.map(lambda n: check(a, d, n), MUST_LINK | MATRIX))
+    for name, error in zip(MUST_LINK | MATRIX, results):
+        print(f"{name:20} {error or 'identical'}")
+    raise SystemExit(any(r not in (None, "refused", "rejected by both") for r in results))
 
 
 main()
