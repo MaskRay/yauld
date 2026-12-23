@@ -712,4 +712,4 @@ void printGcSections(Ctx &ctx);
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
-void phase(Ctx &ctx, const char *name); // with BOLD_TIME: reports the time since the last call
+void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call

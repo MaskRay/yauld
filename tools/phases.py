@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as d:
                 os.unlink(out)
             start = time.monotonic()
             r = subprocess.run([l, "@" + rsp, f"--threads={a.threads}", "-o", out],
-                               cwd="/data/tmp/bench/clang-release", env={**os.environ, "BOLD_TIME": "1"},
+                               cwd="/data/tmp/bench/clang-release", env={**os.environ, "YAULD_TIME": "1"},
                                stderr=subprocess.PIPE, text=True, check=True, timeout=60)
             wall = (time.monotonic() - start) * 1000
             if run:

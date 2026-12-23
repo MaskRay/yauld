@@ -3,7 +3,7 @@
 
 LINKER must accept MUST_LINK. It may say "not supported yet" for the MATRIX of compilers and options.
 
-usage: check-program.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG++] [--gcc G++]"""
+usage: check-program.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG++] [--gcc G++]"""
 import argparse, concurrent.futures, filecmp, itertools, os, subprocess, tempfile
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/program")
@@ -72,7 +72,7 @@ def check(a, d, name):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--linker", default="build/bold")
+    p.add_argument("--linker", default="build/yauld")
     p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang++")
     p.add_argument("--gcc", default="g++")

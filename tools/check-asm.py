@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
-usage: check-asm.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION]"""
+usage: check-asm.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION]"""
 import argparse, concurrent.futures, os, resource, shlex, subprocess, tempfile
 
 
@@ -874,7 +874,7 @@ def check(a, name, files, lines, scripts={}):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--linker", default="build/bold")
+    p.add_argument("--linker", default="build/yauld")
     p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang")
     p.add_argument("--extra", action="append", default=[], help="an option for LINKER only")

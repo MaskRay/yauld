@@ -1,13 +1,13 @@
-"""Runs lld's own tests with bold as ld.lld:
+"""Runs lld's own tests with yauld as ld.lld:
 
   LIT=/data/tmp/auld-llvm-1f4bb2f/src/llvm/utils/lit/lit.py
   python3 $LIT -sj14 tests/lld/ELF                 # all tests
   python3 $LIT -v tests/lld/ELF/basic.s            # one test
-  python3 $LIT -sj14 -Dlinker=build-address/bold -Dobj=build-address/lld-test tests/lld/ELF
+  python3 $LIT -sj14 -Dlinker=build-address/yauld -Dobj=build-address/lld-test tests/lld/ELF
 
 No test may be lost. pass.txt lists those that pass:
 
-  AULD_LLVM_SRC=/data/tmp/auld-llvm-1f4bb2f/src /data/code/auld/tools/lit/run.py --linker build/bold -j14 \\
+  AULD_LLVM_SRC=/data/tmp/auld-llvm-1f4bb2f/src /data/code/auld/tools/lit/run.py --linker build/yauld -j14 \\
     --baseline tests/lld/pass.txt ELF
 
 llvm_src must be the revision that ld.lld is built from. llvm_tools has FileCheck, llvm-mc and so on."""
@@ -16,7 +16,7 @@ import lit.llvm
 
 root = os.path.realpath(os.path.dirname(__file__) + "/../..")
 param = lit_config.params.get
-linker = os.path.abspath(param("linker", root + "/build/bold"))
+linker = os.path.abspath(param("linker", root + "/build/yauld"))
 src = param("llvm_src", "/data/tmp/auld-llvm-1f4bb2f/src")
 tools = param("llvm_tools", "/data/code/auld/build-llvm-tools/bin")
 lld_tools = param("lld_tools", "/tmp/out/custom1/bin")  # lld-link, ld64.lld, wasm-ld and lld, which some ELF tests run

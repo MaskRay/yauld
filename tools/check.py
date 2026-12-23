@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Compare LINKER with ld.lld on the clang links: status, stdout, stderr, files, bytes and mode.
 
-  tools/check.py [--linker build/bold] [--links pie,nopie] [--threads 1,8,16] [--modes new,replace] [--stop N]
+  tools/check.py [--linker build/yauld] [--links pie,nopie] [--threads 1,8,16] [--modes new,replace] [--stop N]
 """
 import argparse, filecmp, os, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ORACLE = os.environ.get("BOLD_ORACLE", "/tmp/out/custom1/bin/ld.lld")
-WORKLOAD = os.environ.get("BOLD_WORKLOAD", "/data/tmp/bench/clang-release")
+ORACLE = os.environ.get("YAULD_ORACLE", "/tmp/out/custom1/bin/ld.lld")
+WORKLOAD = os.environ.get("YAULD_WORKLOAD", "/data/tmp/bench/clang-release")
 OTHER = {"pie": "nopie", "nopie": "pie"}
 
 
@@ -42,12 +42,12 @@ def clean(d):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--linker", default=ROOT + "/build/bold")
+    a.add_argument("--linker", default=ROOT + "/build/yauld")
     a.add_argument("--links", default="pie,nopie")
     a.add_argument("--threads", default="1,8,16")
     a.add_argument("--modes", default="new,replace")
     a.add_argument("--extra", default="", help="options for LINKER only")
-    a.add_argument("--cache", default=tempfile.gettempdir() + "/bold-check")
+    a.add_argument("--cache", default=tempfile.gettempdir() + "/yauld-check")
     a = a.parse_args()
     d = a.cache + "/work"
     refs = {n: reference(n, a.cache, d) for n in OTHER}

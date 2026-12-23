@@ -4,7 +4,7 @@
 Each link runs as it is and, unless it makes no executable, with -pie and with -no-pie. A link that LINKER refuses
 with "not supported yet" is no failure. Needs the lit driver of auld, which runs this script in place of ld.lld.
 
-usage: check-lld-tests.py [--linker build/bold] [--reference LD.LLD] [--driver AULD/tools/lit/run.py] [--filter REGEX]
+usage: check-lld-tests.py [--linker build/yauld] [--reference LD.LLD] [--driver AULD/tools/lit/run.py] [--filter REGEX]
                           [--list KIND] [-j N]"""
 import argparse, collections, json, os, re, shutil, subprocess, sys, tempfile
 
@@ -90,14 +90,14 @@ def wrapper():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--linker", default="build/bold")
+    p.add_argument("--linker", default="build/yauld")
     p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
     p.add_argument("--driver", default="/data/code/auld/tools/lit/run.py")
     p.add_argument("--filter", help="only run tests whose path matches REGEX")
     p.add_argument("--list", action="append", default=[], help="also list the links of KIND")
     p.add_argument("-j", default="16")
     a = p.parse_args()
-    name = "bold-replay-%d" % os.getpid()
+    name = "yauld-replay-%d" % os.getpid()
     work = "/tmp/t/auld-lit-" + name
     os.makedirs(work + "/records")
     try:

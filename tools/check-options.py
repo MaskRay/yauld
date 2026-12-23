@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares the messages and exit codes of bold and lld for command lines with errors, warnings, and aliases."""
+"""Compares the messages and exit codes of yauld and lld for command lines with errors, warnings, and aliases."""
 import argparse
 import concurrent.futures
 import difflib
@@ -68,7 +68,7 @@ t.a -o x
 """
 
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument("--linker", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../build/bold"))
+p.add_argument("--linker", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../build/yauld"))
 p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
 p.add_argument("--clang", default="/home/ray/Stable/bin/clang")
 a = p.parse_args()
@@ -80,7 +80,7 @@ def run(case):
         shutil.copytree(".", d, dirs_exist_ok=True)
         for l in linkers:
             r = subprocess.run([l, *shlex.split(case)], capture_output=True, text=True, cwd=d)
-            text = (r.stdout + r.stderr).replace(l, "LINKER").replace("ld.lld: ", "").replace("bold: ", "")
+            text = (r.stdout + r.stderr).replace(l, "LINKER").replace("ld.lld: ", "").replace("yauld: ", "")
             out.append([*text.splitlines(), f"exit {r.returncode}"])
     return out
 
@@ -100,6 +100,6 @@ with tempfile.TemporaryDirectory() as d:
     for case, out in zip(cases, results):
         if out[0] != out[1]:
             failed += 1
-            print("$", case, *list(difflib.unified_diff(*out, "lld", "bold", n=0, lineterm=""))[2:], sep="\n  ")
+            print("$", case, *list(difflib.unified_diff(*out, "lld", "yauld", n=0, lineterm=""))[2:], sep="\n  ")
 print(f"{len(cases) - failed} of {len(cases)} command lines give the same messages")
 sys.exit(failed > 0)

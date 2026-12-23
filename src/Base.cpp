@@ -9,7 +9,7 @@
 
 // Arena
 
-#if defined(BOLD_ASAN) || defined(BOLD_TSAN)
+#if defined(YAULD_ASAN) || defined(YAULD_TSAN)
 static constexpr size_t arenaSize = size_t(64) << 30;
 #else
 static constexpr size_t arenaSize = size_t(1) << 40;
@@ -49,7 +49,7 @@ u64 freeHugeBlocks() {
 }
 
 [[noreturn]] static void outOfMemory() {
-  fputs("bold: error: out of memory\n", stderr);
+  fputs("yauld: error: out of memory\n", stderr);
   _exit(1);
 }
 
@@ -67,7 +67,7 @@ static char *carve(size_t size) {
   size_t off = arenaUsed.fetch_add(size, relaxed);
   if (off + size > arenaSize)
     outOfMemory();
-#ifdef BOLD_ASAN
+#ifdef YAULD_ASAN
   __asan_poison_memory_region(arenaBase + off, size);
 #endif
   return arenaBase + off;
@@ -76,7 +76,7 @@ static char *carve(size_t size) {
 void *arenaSlow(size_t size) {
   if (size > chunkSize / 4) {
     char *p = carve(alignTo(size + 64, chunkSize));
-#ifdef BOLD_ASAN
+#ifdef YAULD_ASAN
     __asan_unpoison_memory_region(p, size);
 #endif
     return p;

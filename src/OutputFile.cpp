@@ -70,7 +70,7 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
   check(p != MAP_FAILED, "cannot map");
   buf = (u8 *)mmap((void *)alignTo((u64)p, blockSize), size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
   check(buf != MAP_FAILED, "cannot map");
-#if !defined(BOLD_ASAN) && !defined(BOLD_TSAN)
+#if !defined(YAULD_ASAN) && !defined(YAULD_TSAN)
   struct statfs fs;
   if (fstatfs(fd, &fs) || fs.f_type != 0x01021994 /*TMPFS_MAGIC*/)
     return;
@@ -112,7 +112,7 @@ void OutputFile::close(Ctx &ctx) {
 // Exits without waiting until the kernel has freed the memory: a helper process shares it and frees it later.
 void exitFast() {
   fflush(stdout);
-#if !defined(BOLD_ASAN) && !defined(BOLD_TSAN)
+#if !defined(YAULD_ASAN) && !defined(YAULD_TSAN)
   int *pipeFds = alloc<int>(2);
   constexpr size_t stackSize = 16384;
   char *stack = alloc<char>(stackSize);

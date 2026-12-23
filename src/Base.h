@@ -15,11 +15,11 @@
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
-#define BOLD_ASAN 1
+#define YAULD_ASAN 1
 #include <sanitizer/asan_interface.h>
 #endif
 #if __has_feature(thread_sanitizer)
-#define BOLD_TSAN 1
+#define YAULD_TSAN 1
 #endif
 #endif
 
@@ -100,7 +100,7 @@ extern thread_local ArenaChunk arenaChunk;
 
 inline void *arenaAlloc(size_t size) {
   size = alignTo(size, 8);
-#ifdef BOLD_ASAN
+#ifdef YAULD_ASAN
   constexpr size_t gap = 16;
 #else
   constexpr size_t gap = 0;
@@ -110,7 +110,7 @@ inline void *arenaAlloc(size_t size) {
     return arenaSlow(size);
   void *p = c.p;
   c.p += size + gap;
-#ifdef BOLD_ASAN
+#ifdef YAULD_ASAN
   __asan_unpoison_memory_region(p, size);
 #endif
   return p;
@@ -213,7 +213,7 @@ struct ErrorHandler {
   bool noinhibitExec = false; // errorOrWarn() and diag() warn
   bool separate = false;      // the last message had several lines: a blank line follows it
   u64 count = 0, limit = 20;  // of errors; limit 0: none
-  string program = "bold";    // the name in messages
+  string program = "yauld";   // the name in messages
   string tempFile;            // removed if the link fails
   Mutex mutex;
   struct Diag {

@@ -15,7 +15,7 @@ void phase(Ctx &ctx, const char *name) {
 int main(int argc, char **argv) {
   arenaInit();
   Ctx &ctx = *new Ctx;
-  ctx.arg.time = getenv("BOLD_TIME");
+  ctx.arg.time = getenv("YAULD_TIME");
   phase(ctx, "");
   std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
   readVersionScripts(ctx);

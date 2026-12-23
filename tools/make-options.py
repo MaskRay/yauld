@@ -14,7 +14,7 @@ records = json.loads(
     subprocess.check_output([tblgen, "-dump-json", "-I", f"{llvm}/llvm/include", f"{llvm}/lld/ELF/Options.td"])
 )
 options = [records[n] for n in records["!instanceof"]["Option"] if records[n]["Prefixes"]]
-# An option of bold, for its tests.
+# An option of yauld, for its tests.
 options.append(dict(records["trace"], Name="tag-all-sections", Prefixes=["--"], HelpText=None,
                     **{"!name": "tag_all_sections"}))
 
