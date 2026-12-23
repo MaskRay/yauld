@@ -187,6 +187,10 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
 }
 
 [[gnu::noinline]] static void writeUnusual(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
+  if (s.flags & SNobits) {
+    memset(at, 0, s.size);
+    return;
+  }
   if (!(s.flags & SCompressed))
     memcpy(at, f.data + s.off, s.size);
   else if (const char *e = decompress(f, f.headerOf(&s), at)) {
@@ -203,7 +207,7 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
 }
 
 static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
-  if (unlikely((s.flags & (SAlloc | SCompressed | SRedirected)) != SAlloc))
+  if (unlikely((s.flags & (SAlloc | SNobits | SCompressed | SRedirected)) != SAlloc))
     return writeUnusual(ctx, f, s, at, va);
   memcpy(at, f.data + s.off, s.size);
   const Rela *r = f.rels(&s);

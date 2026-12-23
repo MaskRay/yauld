@@ -1052,6 +1052,12 @@ nl: .quad nl
         [*(f"{o} {i}.o" for i in range(1, 17) for o in ("", "-pie")), *(f"--noinhibit-exec {i}.o" for i in (1, 2, 3, 6, 7, 8, 9, 10, 11, 15, 16)),
          "2.o 2.o", "2.o 13.o"]),
     # SHF_LINK_ORDER, .ctors, and what __start_ symbols keep
+    # A section without contents between others in .data and .text
+    "nobits-in-progbits": ([START + "".join(
+        f'.section .{name},"{flags}",@{type}\n.fill 99, 1, {value}\n'
+        for name, flags in (("data", "aw"), ("text", "ax"))
+        for name, type, value in ((name, "progbits", 1), (name + ".x", "nobits", 0), (name + ".y", "progbits", 2)))],
+                           ["1.o"]),
     # .text has SHF_LINK_ORDER sections, and .text.N no priority like .ctors.N.
     "link-order-text": ([START + "".join(
         f'.section .text.{i},"ax{"o" * bool(to)}",@progbits{to}\n.byte {i}\n'
