@@ -1,0 +1,6 @@
+ELF/linkerscript/huge-temporary-file.s
+ELF/linkerscript/plugin.test
+ELF/start-group.s
+ELF/undef-broken-debug.test
+ELF/undef-not-suggest.test
+ELF/x86-64-reloc-error-reporting.s
