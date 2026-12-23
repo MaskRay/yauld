@@ -149,17 +149,14 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
       if (t.undef)
         unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": the size of a symbol that is not in the output");
       v = r.addend + sizeOf(ctx, f, r.sym);
-    } else if (cls == CPc) {
-      v -= offsetOf(ctx, s) + r.offset;
+    } else if (cls == CPc || cls == CGotBasePc) {
       diag(ctx, key,
            locationOf(ctx, f, &s, r.offset) + ": has non-ABS relocation " + arch.relocName(r.type) +
                " against symbol '" + symbolName(ctx, f, r.sym) + "'",
-           true);
-    } else if (cls == CGotBasePc) {
-      diag(ctx, key,
-           locationOf(ctx, f, &s, r.offset) + ": has non-ABS relocation " + arch.relocName(r.type) +
-               " against symbol '" + symbolName(ctx, f, r.sym) + "'");
-      continue;
+           cls == CPc);
+      if (cls == CGotBasePc)
+        continue;
+      v -= offsetOf(ctx, s) + r.offset;
     } else if (!isAbs && cls != CGotBaseRel) {
       diag(ctx, key,
            locationOf(ctx, f, &s, r.offset) + ": unknown relocation (" + std::to_string(r.type) + ") against symbol " +
@@ -382,17 +379,18 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   if (defined && isOfDso(ctx, id)) {
     // The dynamic linker takes an undefined function with a value for the address of the function.
     s.value = addressOf(ctx.symVA[id]);
-    for (const CopiedSym &c : ctx.copiedSyms)
-      if (c.id == id) {
-        s.shndx = ctx.outOfClass[c.cls] + 1;
-        s.size = def.size;
-      }
+    if (!ctx.slots[id].plt) { // a copy
+      int relro = ctx.outOfClass[OBssRelRo];
+      bool inRelro = relro >= 0 && s.value - ctx.outs[relro].addr < ctx.outs[relro].size;
+      s.shndx = (inRelro ? relro : ctx.outOfClass[OBss]) + 1;
+      s.size = def.size;
+    }
   } else if (defined) {
     const Sec *sec = ctx.symSec[id];
     s.shndx = sec ? shndxOf(ctx, *ctx.objs[sec->file], *sec) : u16(SHN_ABS);
     s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
     s.size = def.size;
-    if (ctx.symFlags[id].load(relaxed) & NeedAddress)
+    if (def.type() == STT_GNU_IFUNC && ctx.symFlags[id].load(relaxed) & NeedAddress)
       setCanonical(ctx, s);
   }
   return s;
@@ -484,7 +482,7 @@ static bool isSmall(const OutSec &o) {
 
 // The addend of its dynamic relocation or, if it has none, its contents.
 static u64 gotValue(Ctx &ctx, const GotEntry &g) {
-  if (g.use == GotTlsLd || (g.use == GotTlsGd && !g.second) || (g.id && ctx.symFlags[g.id].load(relaxed) & Preempt))
+  if (g.use == GotTlsLd || (g.use == GotTlsGd && !g.second) || ctx.symFlags[g.id].load(relaxed) & Preempt)
     return 0;
   u64 va;
   bool undef;
@@ -498,7 +496,7 @@ static u64 gotValue(Ctx &ctx, const GotEntry &g) {
   }
   if (g.use == GotAddress || undef)
     return va;
-  return va - (g.use == GotTlsIe && !ctx.arg.shared ? ctx.threadPointer : ctx.tlsBase);
+  return va - ctx.tlsBase;
 }
 
 // The R_*_RELATIVE relocations in .rela.dyn for the words of one section.
@@ -506,13 +504,13 @@ static void writeRelative(Ctx &ctx, const RelativeWords &w) {
   Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + w.firstRela;
   ctx.out.prepare((u8 *)out - ctx.out.buf, w.rela.n * sizeof(Rela));
   u32 type = ctx.arch->relativeRel;
-  if (w.cls < 0) {
+  if (!w.sec) {
     for (u32 i : w.rela)
       *out++ = {gotEntryVA(ctx, i + 1), type, 0, i64(gotValue(ctx, ctx.gotEntries[i]))};
     return;
   }
   const ObjFile &f = *ctx.objs[w.sec->file];
-  u64 start = ctx.outs[ctx.outOfClass[w.cls]].addr + w.start;
+  u64 start = ctx.outs[ctx.outOfClass[w.sec->osec]].addr + offsetOf(ctx, *w.sec);
   for (u32 i : w.rela) {
     const Rela &r = f.rels(w.sec)[i];
     u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym];
@@ -617,7 +615,7 @@ static void writeSmall(Ctx &ctx) {
     u64 v = gotValue(ctx, g);
     bool relative = type == ctx.arch->relativeRel, preempt = ctx.symFlags[g.id].load(relaxed) & Preempt;
     if (type && !relative)
-      rela.push({gotEntryVA(ctx, i + 1), type, g.id && preempt ? ctx.slots[g.id].dynsym : 0, i64(v)});
+      rela.push({gotEntryVA(ctx, i + 1), type, preempt ? ctx.slots[g.id].dynsym : 0, i64(v)});
     // The second entry of a TLS descriptor stores the addend.
     if (g.use == GotTlsDesc ? g.second && ctx.arg.applyDynamicRelocs
                             : !type || ctx.arg.applyDynamicRelocs || (relative && ctx.arg.relrPack))
@@ -699,7 +697,7 @@ static Vec<Task> makeTasks(Ctx &ctx) {
     v[k].off = synOut(ctx, SynSymtab)->off + v[k].off * sizeof(ElfSym);
   for (u32 c = 0; c < ctx.symChunks.n; ++c)
     v.push({synOut(ctx, SynSymtab)->off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
-  for (u32 i = 0; i < ctx.relativeWords.size();) {
+  for (u32 i = 0; i < ctx.relativeWords.size() && ctx.numRelative;) {
     u32 n = 0, first = i;
     while (i < ctx.relativeWords.size() && n < small / sizeof(Rela))
       n += ctx.relativeWords[i++].rela.n;

@@ -11,8 +11,7 @@ struct VersionParser : ScriptLexer {
   void readVersionScript();
 
 private:
-  std::vector<SymbolPattern> globals, locals;
-  void readSymbols();
+  VersionDef readSymbols();
   void readExtern(std::vector<SymbolPattern> &to);
 };
 } // namespace
@@ -36,45 +35,41 @@ void VersionParser::readExtern(std::vector<SymbolPattern> &to) {
 }
 
 // { global: foo; bar; local: *; }, after the first brace
-void VersionParser::readSymbols() {
-  globals.clear();
-  locals.clear();
-  std::vector<SymbolPattern> *to = &globals;
+VersionDef VersionParser::readSymbols() {
+  VersionDef def;
+  std::vector<SymbolPattern> *to = &def.globals;
   for (string_view tok; until("}", tok); expect(";")) {
-    if (tok == "extern") {
-      readExtern(*to);
-      continue;
-    }
     while ((tok == "local" || tok == "global") && consume(":")) {
-      to = tok == "local" ? &locals : &globals;
+      to = tok == "local" ? &def.locals : &def.globals;
       if (!until("}", tok))
-        return;
+        return def;
     }
     if (tok == "extern")
       readExtern(*to);
     else
       to->emplace_back(unquote(tok), false, true);
   }
+  return def;
 }
 
 void VersionParser::readDynamicList() {
   expect("{");
-  readSymbols();
+  VersionDef def = readSymbols();
   expect(";");
   if (string_view tok = peek(); !tok.empty())
     return setError("EOF expected, but got " + str(tok));
-  if (!locals.empty())
+  if (!def.locals.empty())
     return setError("\"local:\" scope not supported in --dynamic-list");
-  ctx.arg.dynamicList.insert(ctx.arg.dynamicList.end(), globals.begin(), globals.end());
+  ctx.arg.dynamicList.insert(ctx.arg.dynamicList.end(), def.globals.begin(), def.globals.end());
 }
 
 void VersionParser::readVersionScript() {
   std::vector<VersionDef> &defs = ctx.arg.versions;
   if (consume("{")) {
-    readSymbols();
+    VersionDef def = readSymbols();
     auto append = [](std::vector<SymbolPattern> &to, auto &from) { to.insert(to.end(), from.begin(), from.end()); };
-    append(defs[VER_NDX_LOCAL].locals, locals);
-    append(defs[VER_NDX_GLOBAL].globals, globals);
+    append(defs[VER_NDX_LOCAL].locals, def.locals);
+    append(defs[VER_NDX_GLOBAL].globals, def.globals);
     expect(";");
   } else {
     if (atEnd())
@@ -86,8 +81,8 @@ void VersionParser::readVersionScript() {
         return;
       }
       expect("{");
-      readSymbols();
-      defs.push_back({name, globals, locals});
+      defs.push_back(readSymbols());
+      defs.back().name = name;
       if (next() != ";") // The name of a parent has no effect.
         expect(";");
     }
@@ -218,14 +213,11 @@ template <class F> void Versioner::forEachMatch(const std::vector<Matcher> &matc
 // lld: SymbolTable::scanVersionScript
 void Versioner::scanVersions() {
   const std::vector<VersionDef> &defs = ctx.arg.versions;
-  for (u16 v = 0; v < defs.size(); ++v) {
-    for (const SymbolPattern &p : defs[v].globals)
-      if (!p.isGlob)
-        assignExact(p, defs[v], v);
-    for (const SymbolPattern &p : defs[v].locals)
-      if (!p.isGlob)
-        assignExact(p, defs[v], VER_NDX_LOCAL);
-  }
+  for (u16 v = 0; v < defs.size(); ++v)
+    for (bool isLocal : {false, true})
+      for (const SymbolPattern &p : isLocal ? defs[v].locals : defs[v].globals)
+        if (!p.isGlob)
+          assignExact(p, defs[v], isLocal ? u16(VER_NDX_LOCAL) : v);
 
   // The last definition takes precedence, and "*" comes after all others.
   std::vector<Matcher> matchers, asterisks;
@@ -329,11 +321,10 @@ static void localizeLibs(Ctx &ctx) {
 
 void assignVersions(Ctx &ctx) {
   ctx.symVersion = allocBound<u16>(ctx.symBound);
-  localizeLibs(ctx);
   Versioner v{ctx, {}, {}};
   v.scanVersions();
   v.scanDynamicList();
+  localizeLibs(ctx);
   if (!ctx.versionedNames.empty())
     v.parseNames();
-  localizeLibs(ctx); // overrides the version script
 }

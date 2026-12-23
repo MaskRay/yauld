@@ -66,9 +66,10 @@ static void addSymbolsOfSections(Ctx &ctx) {
       ctx.symState[id] |= Weak;
   }
   // Only for IRELATIVE relocations: a position-dependent static executable has no others.
-  for (const char *s : {"__rela_iplt_start", "__rela_iplt_end"})
-    if (!ctx.arg.pic)
-      define(ctx, s, STV_HIDDEN, s[12] == 's' ? LinkerSym::RelaDyn : LinkerSym::RelaDynEnd);
+  if (!ctx.arg.pic) {
+    define(ctx, "__rela_iplt_start", STV_HIDDEN, LinkerSym::RelaDyn);
+    define(ctx, "__rela_iplt_end", STV_HIDDEN, LinkerSym::RelaDynEnd);
+  }
   if (u32 id = findSymbol(ctx, "_TLS_MODULE_BASE_"); id && ctx.symState[id] & UsedInObj && kindOf(ctx, id) == KUndef)
     if (define(ctx, "_TLS_MODULE_BASE_", STV_HIDDEN, LinkerSym::TlsBase))
       ctx.symState[id] = withType(ctx.symState[id], STT_TLS);
@@ -943,8 +944,7 @@ static u32 rankOf(Ctx &ctx, OutSec &o) {
     rank = write ? RankExecWrite : RankExec;
   else {
     rank = RankWrite | (o.flags & SHF_TLS ? 0 : RankNotTls);
-    o.relro = isRelro(ctx, o);
-    if (!o.relro)
+    if (!isRelro(ctx, o))
       rank |= RankNotRelro;
   }
   return rank | (o.type == SHT_NOBITS ? RankBss : 0);
@@ -1124,8 +1124,13 @@ static void sortRelative(Ctx &ctx) {
     order.push_back({s->osec, offsetOf(ctx, *s), s});
   std::sort(order.begin(), order.end());
   ctx.relativeWords.reserve(order.size() + 1);
-  for (auto [cls, start, s] : order)
-    ctx.relativeWords.push_back({cls, start, s, {}, {}, 0});
+  for (auto [cls, start, s] : order) {
+    u32 i = ctx.relativeWords.size();
+    ctx.relativeWords.push_back({s, {}, {}, 0});
+    if (ctx.relativeParts.empty() || ctx.relativeParts.back().cls != cls)
+      ctx.relativeParts.push_back({cls, 0, i, i, 0});
+    ctx.relativeParts.back().last = i + 1;
+  }
 }
 
 static bool isRelative(Ctx &ctx, const ObjFile &f, const Rela &r) {
@@ -1138,7 +1143,7 @@ static bool isRelative(Ctx &ctx, const ObjFile &f, const Rela &r) {
 
 u32 gotRelType(Ctx &ctx, const GotEntry &g) {
   const Arch &arch = *ctx.arch;
-  const bool shared = ctx.arg.shared, preempt = g.id && ctx.symFlags[g.id].load(relaxed) & Preempt;
+  const bool preempt = ctx.symFlags[g.id].load(relaxed) & Preempt;
   if (g.second)
     return g.use == GotTlsGd && preempt ? arch.tlsOffsetRel : 0;
   switch (g.use) {
@@ -1152,10 +1157,10 @@ u32 gotRelType(Ctx &ctx, const GotEntry &g) {
   case GotTlsDesc:
     return arch.tlsDescRel;
   case GotTlsIe:
-    return preempt || shared ? arch.tlsGotRel : 0;
+    return arch.tlsGotRel;
   case GotTlsGd:
   case GotTlsLd:
-    return shared ? arch.tlsModuleRel : 0;
+    return arch.tlsModuleRel;
   default:
     return 0;
   }
@@ -1163,27 +1168,35 @@ u32 gotRelType(Ctx &ctx, const GotEntry &g) {
 
 static void collectRelative(Ctx &ctx) {
   std::vector<RelativeWords> &all = ctx.relativeWords;
+  auto count = [&](const RelativeWords &w) {
+    if (w.relr.n)
+      setFlag(ctx.hasRelr);
+    if (w.rela.n)
+      ctx.numRelative.fetch_add(w.rela.n, relaxed);
+  };
   parallelFor(
       ctx, all.size(),
       [&](size_t i) {
         RelativeWords &w = all[i];
         const ObjFile &f = *ctx.objs[w.sec->file];
         const Rela *rels = f.rels(w.sec);
+        u64 start = offsetOf(ctx, *w.sec);
         if (ctx.arg.relrPack)
           w.relr.reserve(w.sec->numRel);
         for (u32 k = 0; k < w.sec->numRel; ++k)
           if (isRelative(ctx, f, rels[k])) {
             if (usesRelr(ctx, *w.sec, rels[k].offset))
-              w.relr.push(w.start + rels[k].offset);
+              w.relr.push(start + rels[k].offset);
             else
               w.rela.push(k);
           }
         if (!std::is_sorted(w.relr.begin(), w.relr.end()))
           std::sort(w.relr.begin(), w.relr.end());
         std::sort(w.rela.begin(), w.rela.end(), [&](u32 a, u32 b) { return rels[a].offset < rels[b].offset; });
+        count(w);
       },
       16);
-  RelativeWords got{-1, 0, nullptr, {}, {}, 0};
+  RelativeWords got{};
   for (u32 i = 0; i < ctx.gotEntries.n; ++i)
     if (gotRelType(ctx, ctx.gotEntries[i]) == ctx.arch->relativeRel) {
       if (ctx.arg.relrPack)
@@ -1191,14 +1204,11 @@ static void collectRelative(Ctx &ctx) {
       else
         got.rela.push(i);
     }
-  if (got.relr.n || got.rela.n)
-    all.push_back(std::move(got));
-  for (u32 i = 0; i < all.size(); ++i) {
-    if (!i || all[i].cls != all[i - 1].cls)
-      ctx.relativeParts.push_back({all[i].cls, 0, i, i, 0});
-    ctx.relativeParts.back().last = i + 1;
-    ctx.numRelr += all[i].relr.n;
-    ctx.numRelative += all[i].rela.n;
+  if (got.relr.n || got.rela.n) {
+    count(got);
+    all.push_back(got);
+    u32 n = all.size();
+    ctx.relativeParts.push_back({-1, 0, n - 1, n, 0});
   }
 }
 
@@ -1210,7 +1220,7 @@ static void orderRelative(Ctx &ctx) {
             [](const RelativePart &a, const RelativePart &b) { return a.out < b.out; });
   u32 n = 0;
   for (RelativePart &p : ctx.relativeParts)
-    for (u32 k = p.first; k < p.last; ++k) {
+    for (u32 k = p.first; k < p.last && ctx.numRelative; ++k) {
       ctx.relativeWords[k].firstRela = n;
       n += ctx.relativeWords[k].rela.n;
     }
@@ -1300,7 +1310,7 @@ static void computeDynamic(Ctx &ctx) {
     if (ctx.arg.zCombreloc && ctx.numRelative)
       add(DT_RELACOUNT, ctx.numRelative);
   }
-  if (ctx.numRelr) {
+  if (ctx.hasRelr) {
     add(36 /*DT_RELR*/, synAddr(ctx, SynRelrDyn));
     add(35 /*DT_RELRSZ*/, synOut(ctx, SynRelrDyn)->size);
     add(37 /*DT_RELRENT*/, 8);
@@ -1415,13 +1425,14 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
   for (u32 i = 0; i < ctx.commonSyms.n; ++i)
     if (kindOf(ctx, ctx.commonSyms[i]) == KDefined)
       ctx.symVA[ctx.commonSyms[i]] = classAddr[OBss] + ctx.liveObjs[0]->secOff[firstSec + i];
+  const bool mayPreempt = ctx.arg.shared || ctx.needsCopy;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 kind = kindOf(ctx, id);
     if (kind == KShared) // only calls use the address
-      ctx.symVA[id] = pcOnlyVA | (ctx.slots[id].plt ? pltEntryVA(ctx, ctx.slots[id].plt) : 0);
+      ctx.symVA[id] = pcOnlyVA | (ctx.symFlags[id].load(relaxed) & NeedPlt ? pltEntryVA(ctx, ctx.slots[id].plt) : 0);
     else if (kind != KDefined)
       ctx.symVA[id] = pcOnlyVA | slowVA;
-    else if (ctx.symFlags[id].load(relaxed) & Preempt)
+    else if (mayPreempt && ctx.symFlags[id].load(relaxed) & Preempt)
       ctx.symVA[id] = slowVA | (isOfDso(ctx, id) ? pltEntryVA(ctx, ctx.slots[id].plt) : ctx.symVA[id]);
   });
 
@@ -1432,11 +1443,21 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
     i.resolver = addressOf(va);
     va = slowVA | (i.isCanonical ? pltEntryVA(ctx, i.plt) : i.resolver);
   }
+  for (OutPhdr &p : ctx.phdrs)
+    if (p.type == PT_TLS) {
+      const OutSec &a = ctx.outs[p.first], &b = ctx.outs[p.last];
+      u64 size = b.addr + b.size - a.addr;
+      ctx.tlsBase = a.addr;
+      ctx.threadPointer = ctx.arch->threadPointer(a.addr, size, p.align);
+      break;
+    }
   for (LinkerSym &s : ctx.linkerSyms) {
     bool end = false;
     switch (s.base) {
-    case LinkerSym::Header:
     case LinkerSym::TlsBase:
+      ctx.symVA[s.id] = ctx.arg.shared ? ctx.tlsBase : ctx.threadPointer;
+      continue;
+    case LinkerSym::Header:
       s.out = -1;
       break;
     case LinkerSym::GotPlt:
@@ -1478,17 +1499,6 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
                               : s.out < 0 ? ctx.imageBase + (s.base == LinkerSym::End ? ctx.headerSize : 0)
                                           : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
   }
-  for (OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_TLS) {
-      const OutSec &a = ctx.outs[p.first], &b = ctx.outs[p.last];
-      u64 size = b.addr + b.size - a.addr;
-      ctx.tlsBase = a.addr;
-      ctx.threadPointer = ctx.arch->threadPointer(a.addr, size, p.align);
-      break;
-    }
-  for (LinkerSym &s : ctx.linkerSyms)
-    if (s.base == LinkerSym::TlsBase)
-      ctx.symVA[s.id] = ctx.arg.shared ? ctx.tlsBase : ctx.threadPointer;
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
     ctx.entryVA = kindOf(ctx, id) == KDefined ? addressOf(ctx.symVA[id]) : 0;
   else if (u64 v; toInteger(ctx.arg.entry, v))
@@ -1571,7 +1581,7 @@ void layoutOutput(Ctx &ctx) {
   add(SynRelaDyn, ".rela.dyn", SHT_RELA, A, 8, 24, 24 * numRela,
       numRela || (ctx.arg.pic && !ctx.arg.relrPack && ctx.gotRelaxed));
   add(SynRelrDyn, ".relr.dyn", 19 /*SHT_RELR*/, A, 8, 8, 0,
-      ctx.arg.pic && ctx.arg.relrPack && (ctx.numRelr || ctx.gotRelaxed));
+      ctx.arg.pic && ctx.arg.relrPack && (ctx.hasRelr || ctx.gotRelaxed));
   add(SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 4, 0, 12 + 8 * u64(ctx.numFdes), ctx.arg.ehFrameHdr && anyEh);
   add(SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 1u << ctx.ehP2align, 0, ehSize, anyEh);
   add(SynGot, ".got", SHT_PROGBITS, AW, 8, 0, 8 * ctx.gotEntries.n, ctx.gotEntries.n || ctx.gotRelaxed);

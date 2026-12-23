@@ -321,7 +321,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
     auto relaxesGot = [&] {
       return ctx.arg.relax && r->offset < s->size && Scan::relaxesGot(Pic, data + r->offset, *r);
     };
-    auto wordFits = [&] { return s->flags & SWrite && s->p2align && !(r->offset & 1); };
+    const bool wordFits = !Pic || s->flags & SWrite;
     if (r->sym >= first) {
       if (unlikely(r->sym >= f.numSyms))
         fatal(ctx, f.name() + ": invalid symbol index");
@@ -333,13 +333,13 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
         if (cls <= lastTrivial)
           continue;
         if (cls == CWord) {
-          if (wordFits()) {
-            hasRelative = true;
+          if (wordFits) {
+            hasRelative = Pic;
             continue;
           }
         } else if (cls == CGotRelaxed || cls == CGot) {
           if (cls == CGotRelaxed && relaxesGot())
-            setGotRelaxed(ctx);
+            setFlag(ctx.gotRelaxed);
           else
             need(ctx, id, fl, NeedGot);
           continue;
@@ -363,12 +363,12 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
           if (cls <= lastTrivial)
             continue;
           if (cls == CWord) {
-            if (wordFits()) {
-              hasRelative = true;
+            if (wordFits) {
+              hasRelative = Pic;
               continue;
             }
           } else if (cls == CGotRelaxed && relaxesGot()) {
-            setGotRelaxed(ctx);
+            setFlag(ctx.gotRelaxed);
             continue;
           }
         }
@@ -592,13 +592,16 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
     return t;
   }
   t.id = f.symId[sym - f.firstGlobal];
-  Kind kind = kindOf(ctx, t.id);
-  t.preempt = ctx.symFlags[t.id].load(relaxed) & Preempt;
+  u16 fl = ctx.symFlags[t.id].load(relaxed);
+  if (fl & Plain)
+    return t;
+  u32 kind = kindOf(ctx, t.id), type = typeOf(ctx, t.id);
+  t.preempt = fl & Preempt;
   t.undef = kind != KDefined && kind != KShared;
-  t.tls = typeOf(ctx, t.id) == STT_TLS;
+  t.tls = type == STT_TLS;
   // Symbols that the linker defines all have a section.
   t.absolute = t.undef || (kind == KDefined && ctx.symDef[t.id].file && !ctx.symSec[t.id] && !isOfDso(ctx, t.id));
-  t.ifunc = typeOf(ctx, t.id) == STT_GNU_IFUNC && !t.preempt && !t.absolute;
+  t.ifunc = type == STT_GNU_IFUNC && !t.preempt && !t.absolute;
   return t;
 }
 
@@ -667,7 +670,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     if (r.offset >= s->size)
       unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relocation past the end of the section");
     if (cls >= CGotBasePc) {
-      ctx.needsGotBase.store(true, relaxed);
+      setFlag(ctx.needsGotBase);
       if (cls == CGotBasePc)
         continue;
       cls = cls == CGotBaseRel ? CPc : cls == CGotBaseGot ? CGot : CPlt;
@@ -689,7 +692,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
              "unresolvable relocation " + ctx.arch->relocName(r.type) + " against symbol '" +
                  symbolName(ctx, f, r.sym) + "'; recompile with -fPIC or remove '-z nocopyreloc'" + where());
       ctx.symFlags[t.id].fetch_or(type == STT_OBJECT ? NeedCopy : NeedCopy | NeedPlt, relaxed);
-      ctx.needsCopy.store(true, relaxed);
+      setFlag(ctx.needsCopy);
     };
     auto needGot = [&](GotUse use) {
       if (use == GotAddress ? t.tls : !t.tls && !t.undef)
@@ -738,7 +741,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       break;
     case CGotRelaxed:
       if (t.inImage() && !t.ifunc && ctx.arg.relax && ctx.arch->relaxesGot(pic, f.data + s->off + r.offset, r)) {
-        setGotRelaxed(ctx);
+        setFlag(ctx.gotRelaxed);
         break;
       }
       [[fallthrough]];
@@ -764,8 +767,6 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       if (t.preempt || shared)
         needGot(GotTlsIe);
       break;
-    case CTlsDescCall:
-      break;
     case CTlsDesc:
     case CTlsGd:
       if (shared)
@@ -775,8 +776,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       i += cls == CTlsGd && !shared; // the call to __tls_get_addr
       break;
     case CTlsLd:
-      if (shared && !ctx.needsTlsLd.load(relaxed))
-        ctx.needsTlsLd.store(true, relaxed);
+      if (shared)
+        setFlag(ctx.needsTlsLd);
       i += !shared;
       break;
     case CSize:

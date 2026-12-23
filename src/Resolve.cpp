@@ -28,8 +28,9 @@ u32 insertSymbol(Ctx &ctx, string_view name) {
 }
 // Names with '@' have no ids yet.
 static u32 insertGlobal(Ctx &ctx, ObjFile &f, u32 i) {
-  u32 &id = f.symId[i];
-  return id = likely(id) ? insertId(ctx, id) : insertSymbol(ctx, f.strtab + f.syms[f.firstGlobal + i].name);
+  if (u32 id = f.symId[i]; likely(id))
+    return insertId(ctx, id);
+  return f.symId[i] = insertSymbol(ctx, f.strtab + f.syms[f.firstGlobal + i].name);
 }
 
 // Returns whether the file is for the target.

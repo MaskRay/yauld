@@ -11,9 +11,9 @@ struct Target {
 };
 Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym);
 
-inline void setGotRelaxed(Ctx &ctx) {
-  if (!ctx.gotRelaxed.load(relaxed))
-    ctx.gotRelaxed.store(true, relaxed);
+inline void setFlag(atomic<bool> &flag) { // of all threads
+  if (!flag.load(relaxed))
+    flag.store(true, relaxed);
 }
 
 u32 pieceAt(const Merge &m, u64 off);

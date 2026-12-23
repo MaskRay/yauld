@@ -100,19 +100,16 @@ string X86_64::relocName(u32 type) const {
   return type < std::size(names) && *names[type] ? names[type] : "Unknown (" + std::to_string(type) + ")";
 }
 
-static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
-  u32 size;
-  switch (r.type) {
+static u32 fieldSize(u32 type) {
+  switch (type) {
   case R_X86_64_NONE:
   case R_X86_64_8:
   case R_X86_64_PC8:
-    size = 1;
-    break;
+    return 1;
   case R_X86_64_16:
   case R_X86_64_PC16:
   case R_X86_64_TLSDESC_CALL:
-    size = 2;
-    break;
+    return 2;
   case R_X86_64_64:
   case R_X86_64_PC64:
   case R_X86_64_TPOFF64:
@@ -122,17 +119,22 @@ static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
   case R_X86_64_GOTOFF64:
   case R_X86_64_GOTPC64:
   case R_X86_64_PLTOFF64:
-    size = 8;
-    break;
+    return 8;
   default:
-    size = 4;
+    return 4;
   }
-  if (r.offset + size > s.size)
+}
+
+
+static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
+  if (r.offset + fieldSize(r.type) > s.size)
     unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": a relocation past the end of the section");
 }
 
 // Stores v in the field of a relocation that changes nothing else.
 static void storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) {
+  if (fieldSize(r.type) == 8)
+    return write<u64>(loc, v);
   auto put = [&]<class T>(T, i64 min, u64 max) {
     if (i64(v) < min || (i64(v) > 0 && v > max))
       rangeError(ctx, f, s, r, loc, v, min, max);
@@ -149,23 +151,8 @@ static void storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, 
     return put(u16(), INT16_MIN, UINT16_MAX);
   case R_X86_64_32:
     return put(u32(), 0, UINT32_MAX);
-  case R_X86_64_PC32:
-  case R_X86_64_PLT32:
-  case R_X86_64_32S:
-  case R_X86_64_DTPOFF32:
-  case R_X86_64_SIZE32:
-  case R_X86_64_GOT32:
-  case R_X86_64_GOTPC32:
+  default:
     return put(u32(), INT32_MIN, INT32_MAX);
-  case R_X86_64_64:
-  case R_X86_64_PC64:
-  case R_X86_64_DTPOFF64:
-  case R_X86_64_SIZE64:
-  case R_X86_64_GOT64:
-  case R_X86_64_GOTOFF64:
-  case R_X86_64_GOTPC64:
-  case R_X86_64_PLTOFF64:
-    write<u64>(loc, v);
   }
 }
 
@@ -291,12 +278,10 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
     put32(loc, gotVA(ctx, f, r.sym, t, GotAddress) + r.addend - p);
     break;
   case R_X86_64_TPOFF32:
-  case R_X86_64_DTPOFF32:
-    put32(loc, shared ? sa : tp);
-    break;
   case R_X86_64_TPOFF64:
+  case R_X86_64_DTPOFF32:
   case R_X86_64_DTPOFF64:
-    write<u64>(loc, shared ? sa : tp);
+    storeValue(ctx, f, s, r, loc, shared ? sa : tp);
     break;
   case R_X86_64_GOTTPOFF:
   case R_X86_64_CODE_4_GOTTPOFF:

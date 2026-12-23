@@ -416,27 +416,23 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.unresolved = inObjects ? report : Unresolved::Ignore;
   c.unresolvedInShlib = inShlib ? report : Unresolved::Ignore;
   c.tagAll = last({OPT_tag_all_sections});
-  for (OptArg *a : named)
+  const std::pair<OptId, std::vector<string> *> lists[] = {{OPT_undefined, &c.undefined},
+                                                           {OPT_undefined_glob, &c.undefinedGlobs},
+                                                           {OPT_trace_symbol, &c.tracedSymbols},
+                                                           {OPT_wrap, &c.wrap},
+                                                           {OPT_filter, &c.filters},
+                                                           {OPT_auxiliary, &c.auxiliaries},
+                                                           {OPT_version_script, &c.versionScripts},
+                                                           {OPT_dynamic_list, &c.dynamicLists},
+                                                           {OPT_export_dynamic_symbol_list, &c.dynamicLists}};
+  for (OptArg *a : named) {
+    for (auto [id, list] : lists)
+      if (a->id == id)
+        list->push_back(a->value);
     if (a->id == OPT_rpath)
       c.rpath += (c.rpath.empty() ? "" : ":") + a->value;
     else if (a->id == OPT_library_path)
       c.searchPaths.push_back(a->value.starts_with('=') ? joinPath(c.sysroot, a->value.substr(1)) : a->value);
-    else if (a->id == OPT_undefined)
-      c.undefined.push_back(a->value);
-    else if (a->id == OPT_undefined_glob)
-      c.undefinedGlobs.push_back(a->value);
-    else if (a->id == OPT_trace_symbol)
-      c.tracedSymbols.push_back(a->value);
-    else if (a->id == OPT_wrap)
-      c.wrap.push_back(a->value);
-    else if (a->id == OPT_filter)
-      c.filters.push_back(a->value);
-    else if (a->id == OPT_auxiliary)
-      c.auxiliaries.push_back(a->value);
-    else if (a->id == OPT_version_script)
-      c.versionScripts.push_back(a->value);
-    else if (a->id == OPT_dynamic_list || a->id == OPT_export_dynamic_symbol_list)
-      c.dynamicLists.push_back(a->value);
     else if (a->id == OPT_export_dynamic_symbol)
       c.dynamicList.emplace_back(save(a->value), false, true);
     else if (a->id == OPT_exclude_libs)
@@ -444,6 +440,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
         e = a->value.find_first_of(",:", i);
         c.excludeLibs.push_back(a->value.substr(i, e - i));
       }
+  }
   last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol, OPT_wrap, OPT_filter,
         OPT_auxiliary, OPT_version_script, OPT_export_dynamic_symbol_list, OPT_export_dynamic_symbol,
         OPT_exclude_libs});

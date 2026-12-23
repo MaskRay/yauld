@@ -293,7 +293,6 @@ struct OutSec {
   int syn = SynNone;
   u32 type = 0, align = 1, rank = 0, link = 0, info = 0, shName = 0;
   u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
-  bool relro = false;
   int load = -1; // index into phdrs
 };
 struct OutPhdr {
@@ -387,16 +386,14 @@ struct LinkerSym {
 
 // The words of one section that the dynamic loader adds the load base to.
 struct RelativeWords {
-  int cls;   // -1: .got
-  u64 start; // offset of the section in the output section
-  const Sec *sec;
-  Vec<u64> relr; // offsets in the output section, for .relr.dyn
-  Vec<u32> rela; // indices of relocations or GOT entries, for .rela.dyn
-  u32 firstRela; // index in .rela.dyn
+  const Sec *sec; // null: .got
+  Vec<u64> relr;  // offsets in the output section, for .relr.dyn
+  Vec<u32> rela;  // indices of relocations or GOT entries, for .rela.dyn
+  u32 firstRela;  // index in .rela.dyn
 };
 // Those of one output section, as consecutive elements of Ctx::relativeWords.
 struct RelativePart {
-  int cls, out;
+  int cls, out; // cls -1: .got
   u32 first, last;
   u64 addr;
 };
@@ -571,7 +568,8 @@ struct Ctx {
   // .relr.dyn, and R_*_RELATIVE relocations in .rela.dyn
   std::vector<RelativeWords> relativeWords; // by class and start
   std::vector<RelativePart> relativeParts;
-  u64 numRelr = 0, numRelative = 0;
+  atomic<bool> hasRelr{false};
+  atomic<u32> numRelative{0}; // in .rela.dyn
   Vec<u64> relr;
   // .eh_frame
   u8 ehP2align = 0;
