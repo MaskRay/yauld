@@ -62,7 +62,7 @@ static void addSymbolsOfSections(Ctx &ctx) {
     if (define(ctx, "_DYNAMIC", STV_HIDDEN, LinkerSym::Dynamic))
       ctx.symState[id] |= Weak;
   }
-  // Without R_X86_64_IRELATIVE the range is empty.
+  // Without IRELATIVE relocations the range is empty.
   for (const char *s : {"__rela_iplt_start", "__rela_iplt_end"})
     if (!ctx.arg.pie)
       define(ctx, s, STV_HIDDEN, LinkerSym::Header);
@@ -829,7 +829,7 @@ static u32 phdrFlags(const OutSec &o) {
 
 static void createPhdrs(Ctx &ctx) {
   auto add = [&](u32 type, u32 flags, int first) -> OutPhdr & {
-    ctx.phdrs.push_back({type, flags, type == PT_LOAD ? 4096u : 1, first, first});
+    ctx.phdrs.push_back({type, flags, type == PT_LOAD ? ctx.arch->maxPageSize : 1, first, first});
     return ctx.phdrs.back();
   };
   auto extend = [&](OutPhdr &p, int i) {
@@ -906,6 +906,7 @@ static void createPhdrs(Ctx &ctx) {
 }
 
 static void assignAddresses(Ctx &ctx) {
+  const u64 page = ctx.arch->maxPageSize;
   u64 dot = ctx.imageBase + ctx.headerSize, tbss = 0;
   const OutPhdr *tls = nullptr;
   for (OutPhdr &p : ctx.phdrs)
@@ -923,11 +924,11 @@ static void assignAddresses(Ctx &ctx) {
       continue;
     }
     if (o.load >= 0 && ctx.phdrs[o.load].first == i)
-      dot = alignTo(dot, 4096) + (tls && tls->first == i ? alignTo(dot % 4096, tls->align) : dot % 4096);
+      dot = alignTo(dot, page) + (tls && tls->first == i ? alignTo(dot % page, tls->align) : dot % page);
     dot = alignTo(dot, o.align);
     o.addr = dot;
     if (o.syn == SynRelroPadding) // dot stays, so that the next segment does not start with a hole in the file
-      o.size = alignTo(dot, 4096) - dot;
+      o.size = alignTo(dot, ctx.arch->commonPageSize) - dot;
     else
       dot += o.size;
   }
@@ -997,7 +998,7 @@ static void sortRelative(Ctx &ctx) {
 }
 
 static bool isRelative(Ctx &ctx, const ObjFile &f, const Rela &r) {
-  if (r.type != R_X86_64_64 || !ctx.arg.pie)
+  if (r.type != ctx.arch->symbolicRel || !ctx.arg.pie)
     return false;
   if (r.sym >= f.firstGlobal && ctx.symFlags[f.symId[r.sym - f.firstGlobal]].load(relaxed) & Plain)
     return true;
@@ -1265,7 +1266,7 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       const OutSec &a = ctx.outs[p.first], &b = ctx.outs[p.last];
       u64 size = b.addr + b.size - a.addr;
       ctx.tlsBase = a.addr;
-      ctx.tlsOffset = a.addr + size + ((-a.addr - size) & (p.align - 1));
+      ctx.threadPointer = ctx.arch->threadPointer(a.addr, size, p.align);
     }
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
     ctx.entryVA = kindOf(ctx, id) == KDefined ? ctx.symVA[id] & vaMask : 0;
@@ -1309,10 +1310,11 @@ void layoutOutput(Ctx &ctx) {
     numGlobDat += g.id && ctx.symFlags[g.id].load(relaxed) & Preempt;
   u64 numRela = ctx.dynRelocs.n + numGlobDat;
   u32 numPlt = ctx.pltSyms.n;
+  const Arch &arch = *ctx.arch;
   if (ctx.arg.pie) {
     collectRelr(ctx);
     if (!ctx.relrParts.empty() && !ctx.arg.relrPack)
-      unsupported(ctx, "R_X86_64_RELATIVE without -z pack-relative-relocs");
+      unsupported(ctx, "a relative relocation without -z pack-relative-relocs");
   }
   auto add = [&](Synthetic s, string_view name, u32 type, u64 flags, u32 align, u32 entsize, u64 size, bool needed) {
     if (!needed)
@@ -1344,8 +1346,8 @@ void layoutOutput(Ctx &ctx) {
   add(SynGot, ".got", SHT_PROGBITS, AW, 8, 0, 8 * ctx.gotEntries.n, ctx.gotEntries.n || ctx.gotRelaxed);
   add(SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 8, 0, 8 * (3 + numPlt), numPlt || usesGotSym);
   add(SynRelaPlt, ".rela.plt", SHT_RELA, A, 8, 24, 24 * numPlt, numPlt);
-  add(SynPlt, ".plt", SHT_PROGBITS, AX, 16, 0, 16 * (numPlt + 1), numPlt);
-  add(SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 16, 0, 16 * numPlt, numPlt && ibt(ctx));
+  add(SynPlt, ".plt", SHT_PROGBITS, AX, 16, 0, arch.pltHeaderSize + arch.pltEntrySize * numPlt, numPlt);
+  add(SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 16, 0, arch.pltEntrySize * numPlt, numPlt && usesPltSec(ctx));
   add(SynGnuProperty, ".note.gnu.property", SHT_NOTE, A, 8, 0, 32, ctx.features);
   add(SynSymtab, ".symtab", SHT_SYMTAB, 0, 8, 24, 24 * u64(ctx.numSymtab), true);
   add(SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 1, 0, 0, true);

@@ -1,0 +1,273 @@
+// The x86-64 target.
+#include "../Layout.h"
+#include "Scan.h"
+
+namespace {
+struct X86_64 final : Arch {
+  X86_64() {
+    machine = EM_X86_64;
+    emulations = {"elf_x86_64", "elf_amd64"};
+    outputFormat = "elf64-x86-64";
+    classes = X86_64Scan::classes.data();
+    numClasses = X86_64Scan::classes.size();
+    symbolicRel = R_X86_64_64;
+    gotRel = R_X86_64_GLOB_DAT;
+    pltRel = R_X86_64_JUMP_SLOT;
+    tlsGotRel = R_X86_64_TPOFF64;
+    maxPageSize = commonPageSize = 4096;
+    pltHeaderSize = pltEntrySize = 16;
+    featureAnd = GNU_PROPERTY_X86_FEATURE_1_AND;
+    pltSecFeature = GNU_PROPERTY_X86_FEATURE_1_IBT;
+    trap = 0xcc; // int3
+  }
+  string relocName(u32 type) const override;
+  bool relaxesGot(bool pic, const u8 *loc, const Rela &r) const override;
+  // The TLS segment ends at the thread pointer.
+  u64 threadPointer(u64 addr, u64 size, u64 align) const override {
+    return addr + size + ((-addr - size) & (align - 1));
+  }
+  void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at,
+                u64 va) const override;
+  void writePlt(Ctx &ctx) const override;
+};
+} // namespace
+
+const Arch *getX86_64() {
+  static const X86_64 arch;
+  return &arch;
+}
+
+string X86_64::relocName(u32 type) const {
+  static const char *const names[] = {"R_X86_64_NONE",
+                                      "R_X86_64_64",
+                                      "R_X86_64_PC32",
+                                      "R_X86_64_GOT32",
+                                      "R_X86_64_PLT32",
+                                      "R_X86_64_COPY",
+                                      "R_X86_64_GLOB_DAT",
+                                      "R_X86_64_JUMP_SLOT",
+                                      "R_X86_64_RELATIVE",
+                                      "R_X86_64_GOTPCREL",
+                                      "R_X86_64_32",
+                                      "R_X86_64_32S",
+                                      "R_X86_64_16",
+                                      "R_X86_64_PC16",
+                                      "R_X86_64_8",
+                                      "R_X86_64_PC8",
+                                      "R_X86_64_DTPMOD64",
+                                      "R_X86_64_DTPOFF64",
+                                      "R_X86_64_TPOFF64",
+                                      "R_X86_64_TLSGD",
+                                      "R_X86_64_TLSLD",
+                                      "R_X86_64_DTPOFF32",
+                                      "R_X86_64_GOTTPOFF",
+                                      "R_X86_64_TPOFF32",
+                                      "R_X86_64_PC64",
+                                      "R_X86_64_GOTOFF64",
+                                      "R_X86_64_GOTPC32",
+                                      "R_X86_64_GOT64",
+                                      "R_X86_64_GOTPCREL64",
+                                      "R_X86_64_GOTPC64",
+                                      "R_X86_64_GOTPLT64",
+                                      "R_X86_64_PLTOFF64",
+                                      "R_X86_64_SIZE32",
+                                      "R_X86_64_SIZE64",
+                                      "R_X86_64_GOTPC32_TLSDESC",
+                                      "R_X86_64_TLSDESC_CALL",
+                                      "R_X86_64_TLSDESC",
+                                      "R_X86_64_IRELATIVE",
+                                      "R_X86_64_RELATIVE64",
+                                      "",
+                                      "",
+                                      "R_X86_64_GOTPCRELX",
+                                      "R_X86_64_REX_GOTPCRELX"};
+  return type < std::size(names) && *names[type] ? names[type] : "Unknown (" + std::to_string(type) + ")";
+}
+
+bool X86_64::relaxesGot(bool pic, const u8 *loc, const Rela &r) const { return X86_64Scan::relaxesGot(pic, loc, r); }
+
+// Everything that relocate() leaves open. Returns whether it has handled the next relocation, too.
+static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 p, u64 sva) {
+  if (r.type == R_X86_64_NONE)
+    return false;
+  Target t = targetOf(ctx, f, r.sym);
+  u64 sa = targetVA(ctx, f, r, sva);
+  auto range = [&](i64 v, i64 min, u64 max) {
+    if (v < min || (v > 0 && u64(v) > max))
+      rangeError(ctx, f, s, r, v, min, max);
+  };
+  auto put32 = [&](u8 *at, u64 v) {
+    range(v, INT32_MIN, INT32_MAX);
+    write<u32>(at, u32(v));
+  };
+  u64 tp = t.undef ? r.addend : sa - ctx.threadPointer;
+  if (t.tls && !t.undef)
+    sa -= ctx.tlsBase; // for relocation types that are not for TLS
+  switch (r.type) {
+  case R_X86_64_PC8:
+    range(sa - p, INT8_MIN, INT8_MAX);
+    *loc = u8(sa - p);
+    break;
+  case R_X86_64_PC16:
+    range(sa - p, INT16_MIN, INT16_MAX);
+    write<u16>(loc, u16(sa - p));
+    break;
+  case R_X86_64_PC32:
+  case R_X86_64_PLT32:
+    put32(loc, sa - p);
+    break;
+  case R_X86_64_PC64:
+    write<u64>(loc, sa - p);
+    break;
+  case R_X86_64_8:
+    range(sa, INT8_MIN, UINT8_MAX);
+    *loc = u8(sa);
+    break;
+  case R_X86_64_16:
+    range(sa, INT16_MIN, UINT16_MAX);
+    write<u16>(loc, u16(sa));
+    break;
+  case R_X86_64_32:
+    range(sa, 0, UINT32_MAX);
+    write<u32>(loc, u32(sa));
+    break;
+  case R_X86_64_32S:
+    put32(loc, sa);
+    break;
+  case R_X86_64_64:
+    if (!t.preempt || (t.undef && !ctx.arg.pie))
+      write<u64>(loc, sa);
+    break;
+  case R_X86_64_GOTPCRELX:
+  case R_X86_64_REX_GOTPCRELX:
+    if (t.inImage() && X86_64Scan::relaxesGot(ctx.arg.pie, loc, r)) {
+      u8 op = loc[-2], modRm = loc[-1];
+      if (op == 0x8b) { // mov foo@GOTPCREL(%rip), %reg -> lea foo(%rip), %reg
+        loc[-2] = 0x8d;
+        put32(loc, sa - p);
+      } else if (op == 0xff && modRm == 0x15) { // call *foo@GOTPCREL(%rip) -> addr32 call foo
+        write<u16>(loc - 2, 0xe867);
+        put32(loc, sa - p);
+      } else if (op == 0xff && modRm == 0x25) { // jmp *foo@GOTPCREL(%rip) -> jmp foo; nop
+        loc[-2] = 0xe9;
+        loc[3] = 0x90;
+        put32(loc - 1, sa - p + 1);
+      } else { // test or a binary operation -> with an immediate operand
+        u8 reg = (modRm & 0x38) >> 3;
+        loc[-1] = 0xc0 | reg | (op == 0x85 ? 0 : op & 0x3c);
+        loc[-2] = op == 0x85 ? 0xf7 : 0x81;
+        loc[-3] = (loc[-3] & ~4) | (loc[-3] & 4) >> 2;
+        put32(loc, sa + 4);
+      }
+      break;
+    }
+    [[fallthrough]];
+  case R_X86_64_GOTPCREL:
+    put32(loc, gotEntryVA(ctx, t.id ? ctx.slots[t.id].got : localGot(ctx, f, r.sym)) + r.addend - p);
+    break;
+  case R_X86_64_TPOFF32:
+  case R_X86_64_DTPOFF32:
+    put32(loc, tp);
+    break;
+  case R_X86_64_TPOFF64:
+  case R_X86_64_DTPOFF64:
+    write<u64>(loc, tp);
+    break;
+  case R_X86_64_GOTTPOFF: {
+    if (t.preempt) {
+      put32(loc, gotEntryVA(ctx, ctx.slots[t.id].tlsIe) + r.addend - p);
+      break;
+    }
+    u16 op = r.offset >= 3 ? read<u16>(loc - 3) : 0;
+    u8 reg = loc[-1] >> 3;
+    bool rsp = loc[-1] == 0x25, r8 = op & 4;
+    if ((op & 0xfffb) == 0x0348 && rsp) // add foo@GOTTPOFF(%rip), %rsp or %r12 -> add $foo, %reg
+      memcpy(loc - 3, r8 ? "\x49\x81\xc4" : "\x48\x81\xc4", 3);
+    else if ((op & 0xfffb) == 0x0348) { // add foo@GOTTPOFF(%rip), %reg -> lea foo(%reg), %reg
+      memcpy(loc - 3, r8 ? "\x4d\x8d" : "\x48\x8d", 2);
+      loc[-1] = 0x80 | reg << 3 | reg;
+    } else if ((op & 0xfffb) == 0x8b48) { // mov foo@GOTTPOFF(%rip), %reg -> mov $foo, %reg
+      memcpy(loc - 3, r8 ? "\x49\xc7" : "\x48\xc7", 2);
+      loc[-1] = 0xc0 | reg;
+    } else
+      fatal(ctx,
+            locationOf(ctx, f, &s, r.offset) + ": R_X86_64_GOTTPOFF must be used in MOVQ or ADDQ instructions only");
+    put32(loc, tp + 4);
+    break;
+  }
+  case R_X86_64_TLSGD:
+    if (r.offset < 4 || r.offset + 12 > s.size)
+      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSGD sequence");
+    if (t.preempt) { // -> mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
+      memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
+      put32(loc + 8, gotEntryVA(ctx, ctx.slots[t.id].tlsIe) + r.addend - p - 8);
+    } else { // -> mov %fs:0, %rax; lea foo@TPOFF(%rax), %rax
+      memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x8d\x80", 12);
+      put32(loc + 8, tp + 4);
+    }
+    return true;
+  case R_X86_64_TLSLD: // -> mov %fs:0, %rax with padding
+    if (r.offset < 3 || r.offset + 10 > s.size || (loc[4] != 0xe8 && loc[4] != 0xff))
+      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSLD sequence");
+    if (loc[4] == 0xff)
+      *(loc++ - 3) = 0x66;
+    memcpy(loc - 3, "\x66\x66\x66\x64\x48\x8b\x04\x25\0\0\0", 12);
+    return true;
+  }
+  return false;
+}
+
+void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at, u64 va) const {
+  for (; r != end; ++r) {
+    u8 *loc = at + r->offset;
+    u64 p = va + r->offset;
+    u64 sva = r->sym >= f.firstGlobal ? ctx.symVA[f.symId[r->sym - f.firstGlobal]] : f.localVA[r->sym];
+    if ((r->type == R_X86_64_PC32 || r->type == R_X86_64_PLT32) && likely(!(sva & slowVA) && r->offset + 4 <= s.size)) {
+      i64 v = (sva & vaMask) + r->addend - p;
+      if (unlikely(v != i32(v)))
+        rangeError(ctx, f, s, *r, v, INT32_MIN, INT32_MAX);
+      write<u32>(loc, u32(v));
+    } else if (r->type == R_X86_64_64 && likely(!(sva >> 62) && r->offset + 8 <= s.size)) {
+      write<u64>(loc, sva + r->addend);
+    } else {
+      u32 size = r->type == R_X86_64_NONE || r->type == R_X86_64_PC8 || r->type == R_X86_64_8 ? 1
+                 : r->type == R_X86_64_PC16 || r->type == R_X86_64_16                         ? 2
+                 : r->type == R_X86_64_64 || r->type == R_X86_64_PC64 || r->type == R_X86_64_TPOFF64 ||
+                         r->type == R_X86_64_DTPOFF64
+                     ? 8
+                     : 4;
+      if (r->offset + size > s.size)
+        fatal(ctx, locationOf(ctx, f, &s, r->offset) + ": relocation is past the end of the section");
+      r += relocateSlow(ctx, f, s, *r, loc, p, sva);
+    }
+  }
+}
+
+void X86_64::writePlt(Ctx &ctx) const {
+  write<u64>(synAt(ctx, SynGotPlt), synAddr(ctx, SynDynamic));
+  if (!ctx.pltSyms.n)
+    return;
+  u64 lazy = synAddr(ctx, SynPlt), gp = synAddr(ctx, SynGotPlt);
+  u8 *header = synAt(ctx, SynPlt);
+  memcpy(header, "\xff\x35\0\0\0\0\xff\x25\0\0\0\0\x0f\x1f\x40", 16);
+  write<u32>(header + 2, u32(gp - lazy + 2));
+  write<u32>(header + 8, u32(gp - lazy + 4));
+  for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
+    u64 slot = gotPltEntryVA(ctx, i + 1), entry = pltEntryVA(ctx, i + 1), lazyEntry = lazy + 16 + 16 * u64(i);
+    u8 *p = header + 16 + 16 * u64(i);
+    if (usesPltSec(ctx)) {
+      memcpy(p, "\xf3\x0f\x1e\xfa\x68\0\0\0\0\xe9\0\0\0\0\x66\x90", 16);
+      write<u32>(p + 5, i);
+      write<u32>(p + 10, u32(lazy - lazyEntry - 14));
+      u8 *q = synAt(ctx, SynPltSec) + 16 * u64(i);
+      memcpy(q, "\xf3\x0f\x1e\xfa\xff\x25\0\0\0\0\x66\x0f\x1f\x44\0", 16);
+      write<u32>(q + 6, u32(slot - entry - 10));
+    } else {
+      memcpy(p, "\xff\x25\0\0\0\0\x68\0\0\0\0\xe9\0\0\0", 16);
+      write<u32>(p + 2, u32(slot - entry - 6));
+      write<u32>(p + 7, i);
+      write<u32>(p + 12, u32(lazy - lazyEntry - 16));
+    }
+    write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), usesPltSec(ctx) ? lazyEntry : entry + 6);
+  }
+}

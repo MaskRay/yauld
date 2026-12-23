@@ -1,0 +1,51 @@
+#pragma once
+#include "Link.h"
+
+// What a relocation asks of the linker. The scans decide by this class only.
+enum RelClass : u8 {
+  CNone,
+  CPc,  // S + A - P
+  CPlt, // the same, may go through a PLT entry
+  // Classes up to here need nothing if the symbol is in the output.
+  CAbs,        // S + A in less than a word, or part of it
+  CWord,       // S + A in a word: may be dynamic
+  CGotRelaxed, // a GOT load that Arch::relaxesGot() may do without
+  CGot,
+  CTlsLe, // offset from the thread pointer
+  CTlsIe, // the GOT entry with that offset
+  CTlsGd,
+  CTlsLd,       // the relocation of the call to __tls_get_addr follows
+  CUnsupported, // not implemented
+  CUnknown,     // not for relocatable files
+};
+
+// A target. The virtual functions are called for a pass or a section, not for each relocation.
+struct Arch {
+  u16 machine;
+  std::vector<string_view> emulations; // values of -m; the first is for messages
+  string_view outputFormat;
+  const RelClass *classes; // by relocation type
+  u32 numClasses;
+  // Relocation types for the dynamic loader
+  u32 symbolicRel, gotRel, pltRel, tlsGotRel;
+  u32 maxPageSize, commonPageSize;
+  u32 pltHeaderSize, pltEntrySize;
+  u32 featureAnd;    // the type of the GNU property that is the AND of all files
+  u32 pltSecFeature; // its bit that asks for .plt.sec
+  u8 trap;           // fills gaps in code
+
+  RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
+  virtual string relocName(u32 type) const = 0;
+  // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
+  virtual bool relaxesGot(bool pic, const u8 *loc, const Rela &r) const = 0;
+  virtual u64 threadPointer(u64 tlsAddr, u64 tlsSize, u64 tlsAlign) const = 0;
+  // Applies relocations of s to the contents at `at`, whose address is va.
+  virtual void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at,
+                        u64 va) const = 0;
+  virtual void writePlt(Ctx &ctx) const = 0; // and .plt.sec, .got.plt
+};
+
+const Arch *getX86_64();
+const Arch *findArch(u16 machine); // null if it is not supported
+const Arch *findArch(string_view emulation);
+const Arch *findArchOfFormat(string_view outputFormat);

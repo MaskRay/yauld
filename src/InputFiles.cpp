@@ -1,6 +1,7 @@
 // Input files, archives, linker scripts, and the digest: one pass over the metadata of each file.
 #define XXH_INLINE_ALL
 #include "InputFiles.h"
+#include "Arch.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cxxabi.h>
@@ -271,7 +272,7 @@ static const char *stringTable(const u8 *data, u64 size, const Shdr &sh) {
   return copy;
 }
 
-static u32 readGnuProperty(const u8 *p, const u8 *end) {
+static u32 readGnuProperty(u32 featureAnd, const u8 *p, const u8 *end) {
   u32 features = 0;
   while (end - p >= 16) {
     u32 nameSize = read<u32>(p), descSize = read<u32>(p + 4), type = read<u32>(p + 8);
@@ -280,7 +281,7 @@ static u32 readGnuProperty(const u8 *p, const u8 *end) {
       break;
     if (type == NT_GNU_PROPERTY_TYPE_0 && nameSize == 4 && !memcmp(p + 12, "GNU", 4))
       for (const u8 *e = d + descSize; e - d >= 8; d += 8 + alignTo(read<u32>(d + 4), 8))
-        if (read<u32>(d) == GNU_PROPERTY_X86_FEATURE_1_AND && read<u32>(d + 4) >= 4 && e - d >= 12)
+        if (read<u32>(d) == featureAnd && read<u32>(d + 4) >= 4 && e - d >= 12)
           features |= read<u32>(d + 8);
     p = next;
   }
@@ -352,7 +353,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         if (split)
           fail(f, "-fsplit-stack");
         if (property)
-          f.features |= readGnuProperty(f.data + sh.offset, f.data + sh.offset + sh.size);
+          f.features |= readGnuProperty(ctx.arch->featureAnd, f.data + sh.offset, f.data + sh.offset + sh.size);
         f.secIdx[i] = discardedSec;
         continue;
       }
@@ -555,12 +556,16 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
   return nullptr;
 }
 
+static const char *otherMachine(Ctx &ctx) {
+  return save("a file for another machine than " + str(ctx.arch->emulations[0]) + " is not supported yet").data();
+}
+
 static const char *digest(Ctx &ctx, ObjFile &f) {
   mapThin(ctx, f);
   const Ehdr &eh = *(const Ehdr *)f.data;
   if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.ident[EI_DATA] != ELFDATA2LSB ||
-      eh.machine != EM_X86_64)
-    return "a file for another machine than elf_x86_64 is not supported yet";
+      eh.machine != ctx.arch->machine)
+    return otherMachine(ctx);
   if (f.size > UINT32_MAX)
     return "a file of 4 GiB or more is not supported yet";
   if (!eh.shoff)
@@ -587,8 +592,8 @@ static const char *digest(Ctx &ctx, ObjFile &f) {
 
 static const char *digest(Ctx &ctx, DsoFile &f) {
   const Ehdr &eh = *(const Ehdr *)f.data;
-  if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.machine != EM_X86_64)
-    return "a shared library for another machine than elf_x86_64 is not supported yet";
+  if (f.size < sizeof(Ehdr) || eh.ident[EI_CLASS] != ELFCLASS64 || eh.machine != ctx.arch->machine)
+    return otherMachine(ctx);
   if (!inFile(eh.shoff, u64(eh.shnum) * sizeof(Shdr), f.size))
     return "invalid section headers";
   u64 strtabSize = 0;
@@ -919,7 +924,7 @@ static void readScript(Ctx &ctx, const Arg &a) {
   for (string_view tok; !(tok = next()).empty();) {
     if (tok == "OUTPUT_FORMAT") {
       expect("(");
-      if (string_view t = next(); t != "elf64-x86-64")
+      if (string_view t = next(); !findArchOfFormat(t))
         unsupported(ctx, a.file.path + ": OUTPUT_FORMAT(" + str(t) + ")");
       expect(")");
     } else if (tok == "GROUP" || tok == "INPUT") {
@@ -1026,13 +1031,17 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
     addFile(ctx, a);
   checkErrors(ctx);
   // lld: inferMachineType
-  if (!ctx.arg.emulation && ctx.items.empty())
+  bool inferred = !ctx.arch;
+  if (!ctx.arch && ctx.items.empty())
     fatal(ctx, "target emulation unknown: -m or at least one .o file required");
-  for (size_t i = 0; !ctx.arg.emulation && !ctx.osabi && i < ctx.items.size(); ++i) {
+  for (size_t i = 0; (!ctx.arch || (inferred && !ctx.osabi)) && i < ctx.items.size(); ++i) {
     InputItem it = ctx.items[i];
     if (it.kind != InputItem::Dso)
       mapThin(ctx, *ctx.objs[it.id]);
-    ctx.osabi = (it.kind == InputItem::Dso ? ctx.dsos[it.id]->data : ctx.objs[it.id]->data)[EI_OSABI];
+    const u8 *p = it.kind == InputItem::Dso ? ctx.dsos[it.id]->data : ctx.objs[it.id]->data;
+    ctx.osabi = p[EI_OSABI];
+    if (!ctx.arch && !(ctx.arch = findArch(((const Ehdr *)p)->machine)))
+      unsupported(ctx, "the machine type " + std::to_string(((const Ehdr *)p)->machine));
   }
 
   if (ctx.osabi == ELFOSABI_OPENBSD)

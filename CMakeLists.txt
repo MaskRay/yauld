@@ -12,7 +12,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_FLAGS_RELEASE "-O3")
 set(SANITIZE "" CACHE STRING "Sanitizers, for example address,undefined or thread")
 
-file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp)
+file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/Arch/*.cpp)
 add_executable(bold ${SOURCES})
 target_compile_options(bold PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 if(SANITIZE)

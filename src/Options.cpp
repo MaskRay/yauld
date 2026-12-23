@@ -1,4 +1,5 @@
 // The command line: the options of lld, from the table that tools/make-options.py generates.
+#include "Arch.h"
 #include "InputFiles.h"
 #include <algorithm>
 #include <cstdlib>
@@ -433,8 +434,8 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   } else
     c.threads = std::min(16u, std::thread::hardware_concurrency());
   if (OptArg *a = last({OPT_m})) {
-    c.emulation = true;
-    a->handled = a->value == "elf_x86_64" || a->value == "elf_amd64";
+    ctx.arch = findArch(a->value);
+    a->handled = ctx.arch;
   }
   if (OptArg *a = last({OPT_hash_style})) {
     if (a->value != "sysv" && a->value != "gnu" && a->value != "both")

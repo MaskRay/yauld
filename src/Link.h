@@ -90,7 +90,7 @@ struct ObjFile {
   bool definesTls;        // a global STT_TLS symbol
   atomic<u8> digestState; // 0: free, 1: claimed, 2: done
   const char *problem;    // what makes the file unsupported
-  u32 features;           // GNU_PROPERTY_X86_FEATURE_1_AND
+  u32 features;           // Arch::featureAnd
   u32 pos;                // in liveObjs
 
   const Shdr *shdrs;
@@ -192,7 +192,7 @@ enum : u16 {
 
 // Flag bits of symVA and localVA.
 // Section symbol of a merge section: the addend selects the piece. Global symbol: address of the PLT entry of an
-// undefined symbol, which only R_X86_64_PLT32 uses.
+// undefined symbol, which only calls use.
 constexpr u64 slowVA = 1ull << 63;
 constexpr u64 pcOnlyVA = 1ull << 62; // good for PC-relative use only
 constexpr u64 vaMask = pcOnlyVA - 1;
@@ -218,7 +218,7 @@ enum OutClass : u16 {
   numKnownClasses
 };
 
-// R_X86_64_64 against a preemptible symbol.
+// Arch::symbolicRel against a preemptible symbol.
 struct DynReloc {
   u32 sym;
   const Sec *sec;
@@ -344,8 +344,7 @@ struct Config {
   std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols;
   bool pie = false, gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
        relrPack = false, tagAll = false, time = false, printGcSections = false, demangle = true,
-       allowMultipleDefinition = false, entryIsNumber = false,
-       emulation = false; // -m is given
+       allowMultipleDefinition = false, entryIsNumber = false;
   int threads = 0;
 };
 
@@ -374,10 +373,13 @@ struct ResolveFrame {
 };
 
 // Everything that belongs to a link. Phases fill it in order.
+struct Arch;
+
 struct Ctx {
   ErrorHandler e;
   ThreadPool pool;
   Config arg;
+  const Arch *arch = nullptr; // from -m or the first file
   double lastPhase = 0;
 
   // Input files
@@ -422,10 +424,10 @@ struct Ctx {
   // Scan
   PerThread<Vec<Sec *>> tagged;      // left to the exact scan
   PerThread<Vec<Sec *>> relative;    // gathered in relativeSections
-  Vec<Sec *> relativeSections;       // sections with relocations that become R_X86_64_RELATIVE, unordered
+  Vec<Sec *> relativeSections;       // sections with relocations that become relative, unordered
   Vec<DynReloc> dynRelocs;           // unordered
   std::vector<LocalNeed> localNeeds; // sorted
-  atomic<bool> gotRelaxed{false};    // some GOTPCRELX does not use its GOT slot
+  atomic<bool> gotRelaxed{false};    // some CGotRelaxed relocation does not use its GOT slot
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 
@@ -438,7 +440,7 @@ struct Ctx {
   int outOfSyn[numSynthetics];
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
-  u64 tlsBase = 0, tlsOffset = 0, headerSize = 0, shdrOff = 0, fileSize = 0, imageBase = 0, entryVA = 0;
+  u64 tlsBase = 0, threadPointer = 0, headerSize = 0, shdrOff = 0, fileSize = 0, imageBase = 0, entryVA = 0;
 
   // Contents of synthetic sections
   Slots *slots = nullptr;

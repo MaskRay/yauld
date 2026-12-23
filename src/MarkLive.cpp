@@ -1,6 +1,7 @@
 // Binds definitions to sections, then marks live sections and scans relocations in one walk.
 #define XXH_INLINE_ALL
 #include "MarkLive.h"
+#include "Arch/Scan.h"
 #include <algorithm>
 #include <xxhash.h>
 
@@ -186,25 +187,6 @@ void bindSymbols(Ctx &ctx) {
 
 // Marking
 
-enum Class : u8 { CNone, CPc, CPlt, CAbs64, CRelax, CGot, CTlsCall, COther };
-struct ClassTable {
-  Class c[256];
-  constexpr ClassTable(bool pic) : c{} {
-    for (Class &x : c)
-      x = COther;
-    c[R_X86_64_NONE] = CNone;
-    c[R_X86_64_PC8] = c[R_X86_64_PC16] = c[R_X86_64_PC32] = c[R_X86_64_PC64] = CPc;
-    c[R_X86_64_PLT32] = CPlt;
-    c[R_X86_64_64] = CAbs64;
-    c[R_X86_64_GOTPCRELX] = c[R_X86_64_REX_GOTPCRELX] = CRelax;
-    c[R_X86_64_GOTPCREL] = CGot;
-    c[R_X86_64_TLSGD] = c[R_X86_64_TLSLD] = CTlsCall;
-    if (!pic)
-      c[R_X86_64_32] = c[R_X86_64_32S] = CPc;
-  }
-};
-template <bool Pic> constexpr ClassTable classes{Pic};
-
 static inline void markSection(ObjFile &f, u32 s, Vec<Sec *> &stack) {
   atomic<u8> &st = f.state[s];
   if (st.load(relaxed) || st.exchange(Live, relaxed))
@@ -243,21 +225,22 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
     ctx.symFlags[id].fetch_or(flag, relaxed);
 }
 
-template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stack) {
+template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stack) {
   ObjFile &f = *ctx.objs[s->file];
   if (Gc && s->group)
     markSection(f, s->group, stack);
   const Rela *r = f.rels(s), *end = r + s->numRel;
   const u8 *data = f.data + s->off;
   const u32 first = f.firstGlobal;
+  constexpr RelClass lastTrivial = Pic ? CPlt : CWord;
   bool tag = ctx.arg.tagAll;
-  u32 abs64 = 0;
+  bool hasRelative = false;
   for (; r != end; ++r) {
-    Class cls = r->type < 256 ? classes<Pic>.c[r->type] : COther;
+    RelClass cls = r->type < Scan::classes.size() ? Scan::classes[r->type] : CUnknown;
     if (cls == CNone)
       continue;
-    auto pcRelax = [&] { return r->offset < s->size && relaxable<Pic>(data + r->offset, *r); };
-    auto abs64Fits = [&] { return s->flags & SWrite && s->p2align && !(r->offset & 1); };
+    auto relaxesGot = [&] { return r->offset < s->size && Scan::relaxesGot(Pic, data + r->offset, *r); };
+    auto wordFits = [&] { return s->flags & SWrite && s->p2align && !(r->offset & 1); };
     if (r->sym >= first) {
       if (unlikely(r->sym >= f.numSyms))
         fatal(ctx, f.name() + ": invalid symbol index");
@@ -266,24 +249,22 @@ template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stac
       if (Gc && !(fl & Marked))
         firstReference(ctx, id, stack);
       if (likely(fl & Plain)) {
-        if (cls <= CPlt)
+        if (cls <= lastTrivial)
           continue;
-        if (cls == CAbs64) {
-          if (!Pic)
-            continue;
-          if (abs64Fits()) {
-            ++abs64;
+        if (cls == CWord) {
+          if (wordFits()) {
+            hasRelative = true;
             continue;
           }
-        } else if (cls == CRelax || cls == CGot) {
-          if (cls == CRelax && pcRelax())
+        } else if (cls == CGotRelaxed || cls == CGot) {
+          if (cls == CGotRelaxed && relaxesGot())
             setGotRelaxed(ctx);
           else
             need(ctx, id, fl, NeedGot);
           continue;
         }
       } else if (fl & Preempt) {
-        if (cls == CPlt || cls == CRelax || cls == CGot) {
+        if (cls == CPlt || cls == CGotRelaxed || cls == CGot) {
           need(ctx, id, fl, cls == CPlt ? NeedPlt : NeedGot);
           continue;
         }
@@ -298,16 +279,14 @@ template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stac
           inPiece = markTarget(f, t, sym.value + (sym.type() == STT_SECTION ? r->addend : 0), sym.type() == STT_SECTION,
                                stack);
         if (inPiece && !(st & Discarded) && sym.type() != STT_TLS) {
-          if (cls <= CPlt)
+          if (cls <= lastTrivial)
             continue;
-          if (cls == CAbs64) {
-            if (!Pic)
-              continue;
-            if (abs64Fits()) {
-              ++abs64;
+          if (cls == CWord) {
+            if (wordFits()) {
+              hasRelative = true;
               continue;
             }
-          } else if (cls == CRelax && pcRelax()) {
+          } else if (cls == CGotRelaxed && relaxesGot()) {
             setGotRelaxed(ctx);
             continue;
           }
@@ -316,7 +295,7 @@ template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stac
     }
     tag = true;
     // The call to __tls_get_addr disappears, but it is a reference.
-    if (cls == CTlsCall && r + 1 != end) {
+    if ((cls == CTlsGd || cls == CTlsLd) && r + 1 != end) {
       ++r;
       if (Gc && r->sym >= first && r->sym < f.numSyms)
         firstReference(ctx, f.symId[r->sym - first], stack);
@@ -324,7 +303,7 @@ template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stac
   }
   if (tag)
     (*ctx.tagged).push(s);
-  else if (Pic && abs64)
+  else if (hasRelative)
     (*ctx.relative).push(s);
 }
 
@@ -379,17 +358,17 @@ struct Marker {
   Mutex shareMutex;
   Vec<Sec *> shared;
   atomic<u32> numShared{0}, numActive{0}, numWaiting{0};
-  template <bool Pic> void run();
+  template <class Scan, bool Pic> void run();
 };
 } // namespace
 
-template <bool Pic> void Marker::run() {
+template <class Scan, bool Pic> void Marker::run() {
   atomic<u32> next{0};
   parallelRun(ctx, [&] {
     Vec<Sec *> stack = threadId ? Vec<Sec *>{} : roots;
     auto drain = [&] {
       while (stack.n) {
-        scan<true, Pic>(ctx, stack.pop(), stack);
+        scan<Scan, true, Pic>(ctx, stack.pop(), stack);
         if (stack.n > 32 && numWaiting.load(relaxed) && !numShared.load(relaxed)) {
           u32 half = stack.n / 2;
           shareMutex.lock();
@@ -431,7 +410,7 @@ template <bool Pic> void Marker::run() {
   });
 }
 
-template <bool Pic> static void markAll(Ctx &ctx) {
+template <class Scan, bool Pic> static void markAll(Ctx &ctx) {
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
     ObjFile &f = *ctx.liveObjs[i];
     Vec<Sec *> stack; // stays empty
@@ -441,7 +420,7 @@ template <bool Pic> static void markAll(Ctx &ctx) {
       f.state[s].store(Live, relaxed);
       Sec &sec = f.secs[s];
       if (sec.numRel && !(sec.flags & SEh))
-        scan<false, Pic>(ctx, &sec, stack);
+        scan<Scan, false, Pic>(ctx, &sec, stack);
     }
   });
 }
@@ -487,12 +466,12 @@ void markLive(Ctx &ctx) {
       root(findSymbol(ctx, *s));
     for (const string &s : ctx.arg.undefined)
       root(findSymbol(ctx, s));
-    ctx.arg.pie ? m.run<true>() : m.run<false>();
+    withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pie ? m.run<Scan, true>() : m.run<Scan, false>(); });
   } else {
     for (u32 id : ctx.symVector)
       if (kindOf(ctx, id) == KShared && ctx.symState[id] & UsedInObj && !(ctx.symState[id] & Weak))
         dsoOf(ctx, id).needed.store(true, relaxed);
-    ctx.arg.pie ? markAll<true>(ctx) : markAll<false>(ctx);
+    withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pie ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
   }
   gather(ctx.relative, ctx.relativeSections);
 }
@@ -540,14 +519,6 @@ struct ExactScanner {
 };
 } // namespace
 
-// Whether relocatable files may have the relocation: others are for the dynamic loader, or not in the psABI.
-static bool isKnown(u32 type) {
-  constexpr u64 dynamicOnly = 1 << R_X86_64_COPY | 1 << R_X86_64_GLOB_DAT | 1 << R_X86_64_JUMP_SLOT |
-                              1 << R_X86_64_RELATIVE | 1 << R_X86_64_DTPMOD64 | u64(0x1f) << R_X86_64_TLSDESC |
-                              u64(0xf) << 46;
-  return type <= 50 && !(dynamicOnly >> type & 1);
-}
-
 // lld: RelocScan. All decisions that the loop in scan() leaves open.
 void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
   ObjFile &f = *ctx.objs[s->file];
@@ -556,12 +527,13 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
   const Rela *rels = f.rels(s);
   for (u32 i = first; i < last; ++i) {
     const Rela &r = rels[i];
-    if (r.type == R_X86_64_NONE)
+    RelClass cls = ctx.arch->classOf(r.type);
+    if (cls == CNone)
       continue;
     if (r.sym >= f.numSyms)
       fatal(ctx, f.name() + ": invalid symbol index");
     DiagKey key = scanKey(f, s, i);
-    if (!isKnown(r.type)) {
+    if (cls == CUnknown) {
       diag(ctx, key, "unknown relocation (" + std::to_string(r.type) + ") against symbol " + symbolName(ctx, f, r.sym));
       continue;
     }
@@ -575,8 +547,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     };
     auto needPic = [&] {
       diag(ctx, key,
-           "relocation " + relocName(r.type) + " cannot be used against " + name() + "; recompile with -fPIC" +
-               where());
+           "relocation " + ctx.arch->relocName(r.type) + " cannot be used against " + name() +
+               "; recompile with -fPIC" + where());
     };
     if (t.undef && r.sym && !(t.id && ctx.symState[t.id] & Weak)) {
       (*undefRefs).push({key, r.sym, &f, s, r.offset});
@@ -589,46 +561,40 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       if (t.undef)
         needPic();
       else
-        unsupported(ctx, relocName(r.type) + " against " + name() + ", which " + str(dsoOf(ctx, t.id).path) +
+        unsupported(ctx, ctx.arch->relocName(r.type) + " against " + name() + ", which " + str(dsoOf(ctx, t.id).path) +
                              " defines," + where());
     };
     auto needGot = [&] {
       if (t.tls)
-        unsupported(ctx, relocName(r.type) + " against TLS " + name());
+        unsupported(ctx, ctx.arch->relocName(r.type) + " against TLS " + name());
       if (t.id)
         ctx.symFlags[t.id].fetch_or(NeedGot, relaxed);
       else
         (*localNeeds).push({f.pos, r.sym});
     };
-    switch (r.type) {
-    case R_X86_64_PC8:
-    case R_X86_64_PC16:
-    case R_X86_64_PC32:
-    case R_X86_64_PC64:
-    case R_X86_64_PLT32:
+    switch (cls) {
+    case CPc:
+    case CPlt:
       if (t.tls && !pic)
-        unsupported(ctx, relocName(r.type) + " against TLS " + name() + where());
+        unsupported(ctx, ctx.arch->relocName(r.type) + " against TLS " + name() + where());
       if (t.preempt) {
-        if (r.type == R_X86_64_PLT32)
+        if (cls == CPlt)
           ctx.symFlags[t.id].fetch_or(NeedPlt, relaxed);
         else if (pic || !t.undef)
           fromExecutable();
       } else if (pic && (t.absolute || t.tls) && !t.undef)
         diag(ctx, key,
-             "relocation " + relocName(r.type) + " cannot refer to absolute symbol: " + symbolName(ctx, f, r.sym) +
-                 where());
+             "relocation " + ctx.arch->relocName(r.type) +
+                 " cannot refer to absolute symbol: " + symbolName(ctx, f, r.sym) + where());
       break;
-    case R_X86_64_8:
-    case R_X86_64_16:
-    case R_X86_64_32:
-    case R_X86_64_32S:
+    case CAbs:
       if (t.preempt) {
         if (pic || !t.undef)
           fromExecutable();
       } else if (pic && !t.absolute && !t.tls)
         needPic();
       break;
-    case R_X86_64_64:
+    case CWord:
       if (s->flags & SEh && s->flags & SWrite && (t.preempt || (pic && t.inImage())))
         unsupported(ctx, "a dynamic relocation in .eh_frame" + where());
       if (t.preempt) {
@@ -640,40 +606,35 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         if (!(s->flags & SWrite))
           needPic();
         else if (!s->p2align || r.offset & 1)
-          unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": R_X86_64_RELATIVE at an odd address");
+          unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relative relocation at an odd address");
         hasRelative = true;
       }
       break;
-    case R_X86_64_GOTPCRELX:
-    case R_X86_64_REX_GOTPCRELX: {
-      if (relaxesGot(ctx, t, f.data + s->off + r.offset, r)) {
+    case CGotRelaxed:
+      if (t.inImage() && ctx.arch->relaxesGot(pic, f.data + s->off + r.offset, r)) {
         setGotRelaxed(ctx);
         break;
       }
       [[fallthrough]];
-    }
-    case R_X86_64_GOTPCREL:
+    case CGot:
       needGot();
       break;
-    case R_X86_64_TPOFF32:
-    case R_X86_64_TPOFF64:
-    case R_X86_64_DTPOFF32:
-    case R_X86_64_DTPOFF64:
+    case CTlsLe:
       if (t.preempt)
-        unsupported(ctx, relocName(r.type) + " against preemptible " + name());
+        unsupported(ctx, ctx.arch->relocName(r.type) + " against preemptible " + name());
       break;
-    case R_X86_64_GOTTPOFF:
+    case CTlsIe:
       if (t.preempt)
         ctx.symFlags[t.id].fetch_or(NeedTlsIe, relaxed);
       break;
-    case R_X86_64_TLSGD:
-    case R_X86_64_TLSLD:
-      if (r.type == R_X86_64_TLSGD && t.preempt)
+    case CTlsGd:
+    case CTlsLd:
+      if (cls == CTlsGd && t.preempt)
         ctx.symFlags[t.id].fetch_or(NeedTlsIe, relaxed);
       ++i; // the call to __tls_get_addr
       break;
     default:
-      unsupported(ctx, "relocation " + relocName(r.type) + " against " + name() + where());
+      unsupported(ctx, "relocation " + ctx.arch->relocName(r.type) + " against " + name() + where());
     }
   }
   if (hasRelative)
@@ -698,7 +659,7 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
     const Rela *rels = f.rels(eh.sec);
     // Most relocations: PC-relative to a local symbol of a live section, for which scanRange() has nothing to do.
     auto isTrivial = [&](const Rela &r) {
-      if (r.type != R_X86_64_PC32 || r.sym >= f.firstGlobal || f.syms[r.sym].type() == STT_TLS)
+      if (ctx.arch->classOf(r.type) != CPc || r.sym >= f.firstGlobal || f.syms[r.sym].type() == STT_TLS)
         return false;
       u32 s = f.secOf(f.syms[r.sym]);
       return s >= firstSec && f.state[s].load(relaxed) == Live;
