@@ -40,6 +40,8 @@ def link(ld, args, out):
         with open(out, "rb") as f:
             data = f.read()
         os.unlink(out)
+        if "--build-id=uuid" in args:  # random bytes
+            data = re.sub(rb"(\x04\0{3}\x10\0{3}\x03\0{3}GNU\0).{16}", rb"\1", data, count=1, flags=re.S)
     return status, msg.replace(os.path.basename(ld).encode() + b": ", b"").decode(errors="replace"), data
 
 

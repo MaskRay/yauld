@@ -1769,6 +1769,8 @@ void layoutOutput(Ctx &ctx) {
   constexpr u64 A = SHF_ALLOC, AW = SHF_ALLOC | SHF_WRITE, AX = SHF_ALLOC | SHF_EXECINSTR;
   add(SynInterp, ".interp", SHT_PROGBITS, A, 1, 0, ctx.arg.interp.size() + 1,
       !ctx.arg.shared && !ctx.arg.interp.empty());
+  add(SynBuildId, ".note.gnu.build-id", SHT_NOTE, A, 4, 0,
+      ctx.arg.buildId ? buildIdOffset + ctx.arg.buildId->size() : 0, ctx.arg.buildId.has_value());
   add(SynDynsym, ".dynsym", SHT_DYNSYM, A, 8, 24, 24 * (ctx.dynSyms.n + 1), ctx.hasDynsym);
   add(SynVersym, ".gnu.version", SHT_GNU_versym, A, 2, 2, 2 * (ctx.dynSyms.n + 1), ctx.verdef.n || ctx.verneed.n);
   add(SynVerdef, ".gnu.version_d", SHT_GNU_verdef, A, 4, 0, ctx.verdef.n, ctx.verdef.n);

@@ -3,6 +3,7 @@
 
 inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? nullptr : &ctx.outs[ctx.outOfSyn[s]]; }
 inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? 0 : ctx.outs[ctx.outOfSyn[s]].addr; }
+constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
 inline u8 *synAt(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? nullptr : ctx.out.buf + synOut(ctx, s)->off; }
 inline bool usesPltSec(Ctx &ctx) { return ctx.features & ctx.arch->pltSecFeature; }
 // Slots after those of pltSyms are for ifuncs.

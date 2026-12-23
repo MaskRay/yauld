@@ -682,6 +682,12 @@ string: .asciz "string"
                                                        "--gc-sections", "-n --gc-sections")),
         *(f"--threads=1 {o} 6.o" for o in ("", "--image-base=5", "-z max-page-size=3", "--noinhibit-exec", "-z execstack", "-z nognustack"))]),
     "range-negative": ([START + ".long _start-0x7fffffff\n", ""], ["1.o"]),
+    # The hash is of chunks of 1 MiB.
+    "build-id": ([START + ".data\n.fill 300000, 8, 0x1234567\n", START], [
+        f"{o} {f}" for o in ("--build-id", "--build-id=fast", "--build-id=md5", "--build-id=tree -shared", "--build-id --build-id=none",
+                             "--build-id=0x1234567 -s", "--build-id=0x -pie", "--build-id=0xABg1h2", "--build-id=1234",
+                             "--build-id --section-start=.note.gnu.build-id=0x1000000")
+        for f in ("1.o", "2.o")]),
     # --strip-*, --discard-* and -z nosectionheader with references to and symbols of what is removed
     "strip": ([""".globl _start, gd, gt
 .text

@@ -6,6 +6,8 @@
 #include <span>
 #include <unordered_map>
 
+using namespace yauld;
+
 void writeDependencyFile(Ctx &ctx) {
   FILE *f = fopen(ctx.arg.dependencyFile.c_str(), "w");
   if (!f)
@@ -632,6 +634,12 @@ static void writeSmall(Ctx &ctx) {
       memcpy(at(s), p, n);
   };
   copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);
+  if (u8 *p = at(SynBuildId)) {
+    const u32 note[] = {4, u32(ctx.arg.buildId->size()), NT_GNU_BUILD_ID, 0x554e47};
+    static_assert(sizeof note == buildIdOffset);
+    memcpy(p, note, sizeof note);
+    memcpy(p + sizeof note, ctx.arg.buildId->data(), ctx.arg.buildId->size());
+  }
   copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
   copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
   copy(SynVerdef, ctx.verdef.p, ctx.verdef.n);
@@ -848,6 +856,10 @@ void writeOutput(Ctx &ctx) {
   if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers))
     groupLocals(ctx);
   phase(ctx, "write");
+  if (ctx.arg.buildIdHash) {
+    writeBuildId(ctx);
+    phase(ctx, "build ID");
+  }
 
   ctx.out.close(ctx);
   phase(ctx, "close");

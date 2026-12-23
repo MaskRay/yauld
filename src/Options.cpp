@@ -260,9 +260,11 @@ static constexpr OptId noEffect[] = {
 };
 // Values that are the default.
 static constexpr std::pair<OptId, const char *> defaultValues[] = {
-    {OPT_build_id, "none"},        {OPT_compress_debug_sections, "none"},
-    {OPT_pack_dyn_relocs, "none"}, {OPT_orphan_handling, "place"},
-    {OPT_rsp_quoting, "posix"},    {OPT_O, "1"},
+    {OPT_compress_debug_sections, "none"},
+    {OPT_pack_dyn_relocs, "none"},
+    {OPT_orphan_handling, "place"},
+    {OPT_rsp_quoting, "posix"},
+    {OPT_O, "1"},
 };
 
 static u64 sectionAddress(Ctx &ctx, const OptArg &a, string_view s) {
@@ -273,6 +275,34 @@ static u64 sectionAddress(Ctx &ctx, const OptArg &a, string_view s) {
       ec != std::errc() || end != s.data() + s.size())
     error(ctx, "invalid argument: " + a.spelling + "=" + a.value);
   return va;
+}
+
+static void parseBuildId(Ctx &ctx, string_view v) {
+  Config &c = ctx.arg;
+  if (v == "fast") {
+    c.buildIdHash = Config::XXH3;
+    c.buildId.emplace(8, 0);
+  } else if (v == "md5" || v == "sha1" || v == "tree") {
+    c.buildIdHash = Config::BLAKE3;
+    c.buildId.emplace(v == "md5" ? 16 : 20, 0);
+  } else if (v == "uuid") {
+    c.buildId.emplace(16, 0);
+    if (getentropy(c.buildId->data(), 16))
+      error(ctx, string("entropy source failure: ") + strerror(errno));
+  } else if (v.starts_with("0x")) {
+    c.buildId.emplace();
+    for (v.remove_prefix(2); !v.empty(); v.remove_prefix(std::min<size_t>(2, v.size()))) {
+      string_view s = v.substr(0, 2);
+      u8 byte;
+      if (auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), byte, 16);
+          ec != std::errc() || end != s.data() + s.size()) {
+        error(ctx, "not a hexadecimal value: " + string(s));
+        break;
+      }
+      *c.buildId += char(byte);
+    }
+  } else if (v != "none")
+    error(ctx, "unknown --build-id style: " + string(v));
 }
 
 std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
@@ -499,6 +529,8 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.discard = a->id == OPT_discard_all      ? Config::DiscardAll
                 : a->id == OPT_discard_locals ? Config::DiscardLocals
                                               : Config::DiscardNone;
+  if (OptArg *a = last({OPT_build_id}))
+    parseBuildId(ctx, a->value);
   c.sectionHeader = zFlag("sectionheader", "nosectionheader", true);
   OptArg *strip = last({OPT_strip_all, OPT_strip_debug});
   c.stripAll = !c.sectionHeader || (strip && strip->id == OPT_strip_all);

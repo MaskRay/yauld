@@ -20,6 +20,7 @@ ELF/bss-start-common.s
 ELF/bss.s
 ELF/bsymbolic-undef.s
 ELF/bsymbolic.s
+ELF/build-id.s
 ELF/canonical-plt-pcrel.s
 ELF/canonical-plt-symbolic.s
 ELF/chroot.s
@@ -150,6 +151,7 @@ ELF/gc-sections-startstop-hint.s
 ELF/gc-sections-startstop.s
 ELF/gc-sections-string.s
 ELF/gc-sections-strip-debug.s
+ELF/gc-sections-synthetic.s
 ELF/gc-sections-tls.s
 ELF/gc-sections-undefined.s
 ELF/gc-sections-weak.s
@@ -256,6 +258,7 @@ ELF/no-undefined.s
 ELF/non-alloc-link-order-gc.s
 ELF/noplt-pie.s
 ELF/note-alignment.s
+ELF/note-first-page.s
 ELF/note-noalloc.s
 ELF/note-noalloc2.s
 ELF/note.s

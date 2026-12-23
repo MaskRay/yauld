@@ -285,6 +285,7 @@ struct LocalNeed {
 
 enum Synthetic {
   SynInterp,
+  SynBuildId,
   SynDynsym,
   SynVersym,
   SynVerdef,
@@ -475,6 +476,8 @@ struct Config {
   enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;
   enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
   enum : u8 { DiscardDefault, DiscardNone, DiscardLocals, DiscardAll } discard = DiscardDefault;
+  enum : u8 { NoHash, XXH3, BLAKE3 } buildIdHash = NoHash;
+  std::optional<string> buildId; // to be overwritten if there is a hash
   bool stripDebug = false, stripAll = false /* implies stripDebug */, sectionHeader = true;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
@@ -720,4 +723,7 @@ void printGcSections(Ctx &ctx);
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
+namespace yauld {
+void writeBuildId(Ctx &ctx);
+}
 void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call
