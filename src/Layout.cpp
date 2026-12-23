@@ -559,8 +559,10 @@ static void countSymbols(Ctx &ctx) {
     }
   };
   for (auto &v : needs)
-    for (u32 id : v)
-      allocate(id, {}, targetOf(ctx, id).ifunc, ctx.symFlags[id].load(relaxed), ctx.slots[id]);
+    for (u32 id : v) {
+      u16 fl = ctx.symFlags[id].load(relaxed);
+      allocate(id, {}, !(fl & Preempt) && targetOf(ctx, id).ifunc, fl, ctx.slots[id]); // spares typeOf() a cache miss
+    }
   for (LocalNeed &n : ctx.localNeeds)
     allocate(0, n.local, ctx.liveObjs[n.local.file]->syms[n.local.sym].type() == STT_GNU_IFUNC, n.flags, n.slots);
   for (u32 i = 0; i < ctx.ifuncs.n; ++i) {
