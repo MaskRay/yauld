@@ -17,13 +17,54 @@ static u32 insertId(Ctx &ctx, u32 id) {
 }
 u32 insertSymbol(Ctx &ctx, string_view name) { return insertId(ctx, intern(ctx, name)); }
 
-template <class T> static void waitDigest(Ctx &ctx, T &f) {
-  while (f.digestState.load(acquire) != 2)
+// Returns whether the file is for the target.
+template <class T> static bool waitDigest(Ctx &ctx, T &f) {
+  while (f.digestState.load(acquire) < 2)
     if (!digestNow(ctx, f) && !digestNext(ctx))
-      spinUntil([&] { return f.digestState.load(acquire) == 2; });
+      spinUntil([&] { return f.digestState.load(acquire) >= 2; });
+  if (likely(f.digestState.load(relaxed) == 2))
+    return true;
+  // lld: isCompatible
+  const string &target = ctx.arg.bfdName.empty() ? ctx.arg.emulation : ctx.arg.bfdName;
+  string other = !target.empty()  ? target
+                 : ctx.liveObjs.n ? ctx.liveObjs[0]->name()
+                 : ctx.liveDsos.n ? ctx.liveDsos[0]->name()
+                                  : "";
+  errorOrWarn(ctx, f.name() + " is incompatible" + (other.empty() ? "" : " with " + other));
+  return false;
 }
 
 static u32 bindingOf(u8 info) { return info & IWeak ? Weak : info & IUnique ? Unique : 0; }
+
+// lld: Symbol::resolve(CommonSymbol)
+static void resolveCommon(Ctx &ctx, const ObjFile &f, u32 i) {
+  const ElfSym &sym = f.syms[f.firstGlobal + i];
+  u8 info = f.symInfo[i];
+  u32 id = f.symId[i], st = mergeVisibility(ctx.symState[id], info & IVis) | UsedInObj, kind = st & KindMask;
+  if (!sym.value || sym.value >= UINT32_MAX)
+    errorOrWarn(ctx, f.name() + ": common symbol '" + str(symName(ctx, id)) +
+                         "' has invalid alignment: " + std::to_string(sym.value));
+  if (st & IsCommon) {
+    if (ctx.arg.warnCommon)
+      warn(ctx, "multiple common of " + str(symName(ctx, id)));
+    Common &c = ctx.commons[id];
+    c.align = std::max(c.align, sym.value);
+    if (c.size < sym.size) {
+      c.size = sym.size;
+      ctx.symDef[id] = {f.id, f.firstGlobal + i};
+    }
+  } else if (kind == KDefined && !(st & Weak)) {
+    if (ctx.arg.warnCommon)
+      warn(ctx, "common " + str(symName(ctx, id)) + " is overridden");
+  } else {
+    u64 sharedSize = kind == KShared ? u64(elfSym(ctx, id).size) : 0;
+    ctx.commons[id] = {sym.value, std::max(u64(sym.size), sharedSize), sym.type()};
+    st = (st & ~(KindMask | BindingMask)) | KDefined | IsCommon | bindingOf(info);
+    ctx.symDef[id] = {f.id, f.firstGlobal + i};
+    traceSymbol(ctx, id, st, f.id, "common definition of");
+  }
+  ctx.symState[id] = st;
+}
 
 // lld: ObjFile::parse up to the undefined symbols, which run() handles because they may extract other files.
 static void beginObject(Ctx &ctx, ObjFile &f) {
@@ -32,6 +73,8 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
     puts(f.name().c_str());
   if (f.problem)
     failFile(ctx, f, f.problem);
+  if (f.hasDependentLibraries)
+    findDependentLibraries(ctx, f);
   for (Group &g : f.groups)
     if (g.sig) {
       g.kept = !(ctx.symState[g.sig] & ComdatKept);
@@ -51,8 +94,15 @@ static void beginObject(Ctx &ctx, ObjFile &f) {
     if (!(info & IDefined))
       continue;
     u32 id = f.symId[i], st = mergeVisibility(ctx.symState[id], info & IVis) | UsedInObj;
-    if ((st & KindMask) != KDefined || (st & BindingMask && !(info & (IWeak | IUnique)))) {
-      st = (st & ~(KindMask | BindingMask)) | KDefined | bindingOf(info);
+    if (unlikely(info & ICommon)) {
+      resolveCommon(ctx, f, i);
+      continue;
+    }
+    if (unlikely(st & IsCommon && ctx.arg.warnCommon))
+      warn(ctx, "common " + str(symName(ctx, id)) + " is overridden");
+    if ((st & KindMask) != KDefined ||
+        (st & (BindingMask | IsCommon) && !(info & (st & IsCommon ? IWeak : IWeak | IUnique)))) {
+      st = (st & ~(KindMask | BindingMask | IsCommon)) | KDefined | bindingOf(info);
       ctx.symDef[id] = {f.id, f.firstGlobal + i};
       traceSymbol(ctx, id, st, f.id, "definition of");
     }
@@ -72,7 +122,7 @@ static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
     ctx.symDef[id] = ref;
   } else if (kind == KLazy) {
     if (binding == Weak)
-      st = withType((st & ~BindingMask) | Weak, symOf(ctx, ref).type());
+      st = withType((st & ~BindingMask) | Weak, ref.file ? symOf(ctx, ref).type() : 0);
     else
       extract = ctx.objs[ctx.symDef[id].file];
   } else if (fromObj && kind != KDefined) {
@@ -154,6 +204,12 @@ static void addShared(Ctx &ctx, DsoFile &f) {
       continue;
     }
     u32 st = ctx.symState[id] | Exported | DsoDefined, kind = st & KindMask;
+    if (unlikely(st & IsCommon)) {
+      Common &c = ctx.commons[id];
+      c.size = std::max(c.size, u64(sym.size));
+      ctx.symState[id] = st;
+      continue;
+    }
     traceSymbol(ctx, id, st, file, "shared definition of");
     if (kind == KNone || (!(st & VisMask) && (kind == KUndef || kind == KLazy))) {
       if (kind == KNone)
@@ -191,6 +247,56 @@ static void addVersionString(Ctx &ctx) {
   ctx.liveObjs.push(f);
 }
 
+// lld: replaceCommonSymbols. Gives the common symbols sections of a file that precedes all others.
+void addCommonSections(Ctx &ctx) {
+  for (ObjFile *f : ctx.liveObjs) {
+    u32 n = f->numSyms - f->firstGlobal;
+    if (std::any_of(f->symInfo, f->symInfo + n, [](u8 info) { return info & ICommon; }))
+      for (u32 i = 0; i < n; ++i)
+        if (u32 id = f->symId[i]; ctx.symState[id] & IsCommon) {
+          ctx.symState[id] &= ~IsCommon;
+          ctx.commonSyms.push(id);
+        }
+  }
+  ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
+  f->path = "<internal>";
+  f->id = ctx.objs.size();
+  f->features = ~0u;
+  f->numSecs = firstSec + ctx.commonSyms.n;
+  f->secs = alloc<Sec>(f->numSecs);
+  f->state = alloc<atomic<u8>>(f->numSecs);
+  f->secOff = alloc<u64>(f->numSecs);
+  for (u32 i = 0; i < ctx.commonSyms.n; ++i) {
+    u32 id = ctx.commonSyms[i];
+    const Common &c = ctx.commons[id];
+    if (c.size > UINT32_MAX)
+      unsupported(ctx, "a common symbol of 4 GiB or more");
+    if (c.align & (c.align - 1))
+      errorOrWarn(ctx, fileOf(ctx, id) + ":(COMMON): sh_addralign is not a power of 2");
+    Sec &s = f->secs[firstSec + i];
+    s.size = c.size;
+    s.file = f->id;
+    s.osec = OBss;
+    s.flags = SAlloc | SWrite | SNobits;
+    s.type = SHT_NOBITS;
+    s.p2align = c.align & (c.align - 1) ? 0 : __builtin_ctzll(c.align | 1ull << 32);
+    ctx.symSec[id] = &s;
+    ctx.symFlags[id].store(Plain, relaxed);
+    traceSymbol(ctx, id, ctx.symState[id], ctx.symDef[id].file, "definition of");
+    const ElfSym &sym = elfSym(ctx, id);
+    overwrite(&sym.info, u8((sym.info & 0xf0) | c.type));
+    overwrite(&sym.value, u64(0));
+    overwrite(&sym.size, c.size);
+  }
+  ctx.objs.push_back(f);
+  ctx.liveObjs.push(nullptr);
+  for (u32 i = ctx.liveObjs.n - 1; i; --i) {
+    ctx.liveObjs[i] = ctx.liveObjs[i - 1];
+    ctx.liveObjs[i]->pos = i;
+  }
+  ctx.liveObjs[0] = f;
+}
+
 // lld: handleUndefined
 static void require(Ctx &ctx, u32 id) {
   ctx.symState[id] |= UsedInObj;
@@ -213,6 +319,58 @@ static void requireGlob(Ctx &ctx, const string &pattern) {
     require(ctx, id);
 }
 
+// lld: addWrappedSymbols
+static void addWrappedSymbols(Ctx &ctx) {
+  std::unordered_set<string_view> seen;
+  auto addUndefined = [&](const string &name, u32 binding) {
+    u32 id = insertSymbol(ctx, save(name));
+    if (ObjFile *extract = resolveUndefined(ctx, id, binding & Weak ? IWeak : binding & Unique ? IUnique : 0, {0, 0})) {
+      beginObject(ctx, *extract);
+      run(ctx);
+    }
+    return id;
+  };
+  for (const string &name : ctx.arg.wrap) {
+    u32 sym = findSymbol(ctx, name);
+    if (!seen.insert(name).second || !sym || kindOf(ctx, sym) == KNone)
+      continue;
+    u32 wrap = addUndefined("__wrap_" + name, ctx.symState[sym]);
+    if (u32 real = findSymbol(ctx, "__real_" + name); real && kindOf(ctx, real) != KNone) {
+      addUndefined(name, ctx.symState[sym]);
+      ctx.symState[sym] = (ctx.symState[sym] & ~BindingMask) | (ctx.symState[real] & BindingMask);
+    }
+    ctx.wrapped.push({sym, addUndefined("__real_" + name, 0), wrap});
+  }
+}
+
+// lld: redirectSymbols
+void redirectSymbols(Ctx &ctx) {
+  for (auto [sym, real, wrap] : ctx.wrapped) {
+    ctx.redirected[sym] = wrap;
+    ctx.redirected[real] = sym;
+  }
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+    ObjFile &f = *ctx.liveObjs[pos];
+    for (u32 i = 0; i < f.numSyms - f.firstGlobal; ++i)
+      if (auto it = ctx.redirected.find(f.symId[i]); it != ctx.redirected.end())
+        f.symId[i] = it->second;
+  });
+  for (auto [sym, real, wrap] : ctx.wrapped) {
+    u32 st = ctx.symState[sym];
+    ctx.symState[wrap] |= st & UsedInObj;
+    if (ctx.symState[real] & UsedInObj)
+      st |= UsedInObj;
+    else if ((st & KindMask) != KDefined || st & IsCommon)
+      st &= ~UsedInObj;
+    ctx.symState[sym] = st;
+    // Nothing refers to __real_ any more.
+    ctx.symState[real] = st & ~UsedInObj;
+    ctx.symDef[real] = ctx.symDef[sym];
+    ctx.symSec[real] = ctx.symSec[sym];
+    ctx.symFlags[real].store(ctx.symFlags[sym].load(relaxed), relaxed);
+  }
+}
+
 void resolveSymbols(Ctx &ctx) {
   for (const string &s : ctx.arg.tracedSymbols)
     ctx.symState[insertSymbol(ctx, s)] |= Traced;
@@ -221,31 +379,36 @@ void resolveSymbols(Ctx &ctx) {
     resolveUndefined(ctx, id, 0, {0, 0});
     ctx.symState[id] |= Referenced;
   }
-  parallelRun(ctx, [&] {
-    if (threadId) {
-      while (digestNext(ctx))
-        ;
-      return;
-    }
-    for (InputItem it : ctx.items) {
-      if (it.kind == InputItem::Dso) {
-        waitDigest(ctx, *ctx.dsos[it.id]);
-        addShared(ctx, *ctx.dsos[it.id]);
-        continue;
+  for (size_t next = 0, end; next < (end = ctx.items.size()); addDependentLibraries(ctx)) {
+    parallelRun(ctx, [&] {
+      if (threadId) {
+        while (digestNext(ctx))
+          ;
+        return;
       }
-      ObjFile &f = *ctx.objs[it.id];
-      waitDigest(ctx, f);
-      if (it.kind == InputItem::Obj)
-        beginObject(ctx, f);
-      else if (!f.extracted)
-        ctx.resolveStack.push({&f, 0, true});
-      run(ctx);
-    }
-    if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
-      require(ctx, id);
-    for (const string &s : ctx.arg.undefinedGlobs)
-      requireGlob(ctx, s);
-  });
+      while (next < end) {
+        InputItem it = ctx.items[next++];
+        if (it.kind == InputItem::Dso) {
+          if (waitDigest(ctx, *ctx.dsos[it.id]))
+            addShared(ctx, *ctx.dsos[it.id]);
+          continue;
+        }
+        ObjFile &f = *ctx.objs[it.id];
+        if (!waitDigest(ctx, f))
+          continue;
+        if (it.kind == InputItem::Obj)
+          beginObject(ctx, f);
+        else if (!f.extracted)
+          ctx.resolveStack.push({&f, 0, true});
+        run(ctx);
+      }
+    });
+  }
+  if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
+    require(ctx, id);
+  for (const string &s : ctx.arg.undefinedGlobs)
+    requireGlob(ctx, s);
+  addWrappedSymbols(ctx);
   addVersionString(ctx);
   if (ctx.arg.trace || !ctx.arg.tracedSymbols.empty())
     fflush(stdout);
@@ -253,6 +416,9 @@ void resolveSymbols(Ctx &ctx) {
 
 // lld: the check for --no-allow-shlib-undefined
 void checkSharedReferences(Ctx &ctx) {
+  if (ctx.arg.unresolvedInShlib == Unresolved::Ignore)
+    return;
+  bool isWarning = ctx.arg.unresolvedInShlib == Unresolved::Warn;
   auto known = [&](string_view soname) {
     return std::any_of(ctx.liveDsos.begin(), ctx.liveDsos.end(), [&](DsoFile *d) { return d->soname == soname; });
   };
@@ -284,7 +450,8 @@ void checkSharedReferences(Ctx &ctx) {
         if (!ok)
           diag(ctx, {k, i},
                "undefined reference: " + demangle(ctx, name) + "@" + want + "\n>>> referenced by " + str(d.path) +
-                   " (disallowed by --no-allow-shlib-undefined)");
+                   " (disallowed by --no-allow-shlib-undefined)",
+               isWarning);
         continue;
       }
       u32 id = d.symId[i - d.firstGlobal], st = ctx.symState[id], kind = st & KindMask;
@@ -294,11 +461,13 @@ void checkSharedReferences(Ctx &ctx) {
       if (undefined)
         diag(ctx, {k, i},
              "undefined reference: " + demangle(ctx, name) + "\n>>> referenced by " + str(d.path) +
-                 " (disallowed by --no-allow-shlib-undefined)");
+                 " (disallowed by --no-allow-shlib-undefined)",
+             isWarning);
       else
         diag(ctx, {k, i},
              "non-exported symbol '" + demangle(ctx, name) + "' in '" + fileOf(ctx, id) + "' is referenced by DSO '" +
-                 str(d.path) + "'");
+                 str(d.path) + "'",
+             isWarning);
     }
   });
   checkErrors(ctx);

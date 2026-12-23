@@ -22,7 +22,7 @@ enum RelClass : u8 {
 // A target. The virtual functions are called for a pass or a section, not for each relocation.
 struct Arch {
   u16 machine;
-  std::vector<string_view> emulations; // values of -m; the first is for messages
+  std::vector<string_view> emulations; // values of -m
   string_view outputFormat;
   const RelClass *classes; // by relocation type
   u32 numClasses;
@@ -34,6 +34,9 @@ struct Arch {
   u32 pltSecFeature; // its bit that asks for .plt.sec
   u8 trap;           // fills gaps in code
 
+  bool accepts(const Ehdr &eh) const {
+    return eh.ident[EI_CLASS] == ELFCLASS64 && eh.ident[EI_DATA] == ELFDATA2LSB && eh.machine == machine;
+  }
   RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
   virtual string relocName(u32 type) const = 0;
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
@@ -46,6 +49,6 @@ struct Arch {
 };
 
 const Arch *getX86_64();
-const Arch *findArch(u16 machine); // null if it is not supported
+const Arch *findArch(const Ehdr &eh); // null if it is not supported
 const Arch *findArch(string_view emulation);
 const Arch *findArchOfFormat(string_view outputFormat);

@@ -22,7 +22,7 @@ static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
   } else {
     auto isNull = [&](u32 o) { return std::all_of(p + o, p + o + ent, [](u8 c) { return !c; }); };
     if (!isNull(s.size - ent))
-      fatal(ctx, f.name() + ":(" + f.secName(&s) + "): string is not null terminated");
+      fatal(ctx, withoutRecovery(ctx, f.name() + ":(" + f.secName(&s) + "): string is not null terminated"));
     for (u32 o = 0; o < s.size;) {
       u32 e = o;
       if (ent == 1)
@@ -61,7 +61,8 @@ static void splitEh(Ctx &ctx, ObjFile &f, EhSec &eh) {
   const Rela *rels = f.rels(&s);
   u32 off = 0;
   auto corrupt = [&](const char *why) {
-    fatal(ctx, string("corrupted .eh_frame: ") + why + "\n>>> defined in " + placeOf(ctx, f, &s, off));
+    fatal(ctx,
+          withoutRecovery(ctx, string("corrupted .eh_frame: ") + why + "\n>>> defined in " + placeOf(ctx, f, &s, off)));
   };
   for (u32 i = 1; i < s.numRel; ++i)
     if (rels[i - 1].offset > rels[i].offset)
@@ -142,7 +143,7 @@ void Binder::bindFile(u32 pos) {
     u8 info = f.symInfo[i];
     if (unlikely(info & ITls || f.typedUndef))
       checkTls(i);
-    if (!(info & IDefined))
+    if ((info & (IDefined | ICommon)) != IDefined)
       continue;
     u32 id = f.symId[i], s = info & IAbs ? noSec : f.secIdx[f.syms[first + i].shndx];
     SymDef d = ctx.symDef[id];
@@ -181,6 +182,10 @@ void bindSymbols(Ctx &ctx) {
       traceSymbol(ctx, id, ctx.symState[id], ctx.symDef[id].file, "reference to");
     }
   });
+  if (ctx.wrapped.n)
+    redirectSymbols(ctx);
+  if (!ctx.commons.empty())
+    addCommonSections(ctx);
 }
 
 // Marking
@@ -475,6 +480,9 @@ void markLive(Ctx &ctx) {
 }
 
 void printGcSections(Ctx &ctx) {
+  for (u32 i = 0; i < ctx.commonSyms.n; ++i)
+    if (!ctx.liveObjs[0]->state[firstSec + i].load(relaxed))
+      printf("removing unused section %s:(COMMON)\n", fileOf(ctx, ctx.commonSyms[i]).c_str());
   for (ObjFile *f : ctx.liveObjs)
     for (u32 h = 1; h < f->numShdrs; ++h)
       if (u32 s = f->secIdx[h]; s >= firstSec && !f->state[s].load(relaxed))
@@ -531,8 +539,13 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     if (r.sym >= f.numSyms)
       fatal(ctx, f.name() + ": invalid symbol index");
     DiagKey key = scanKey(f, s, i);
+    auto ignore = [&] { // the relocation, if the message is a warning
+      if (ctx.e.noinhibitExec)
+        overwrite(&r.type, 0u);
+    };
     if (cls == CUnknown) {
       diag(ctx, key, "unknown relocation (" + std::to_string(r.type) + ") against symbol " + symbolName(ctx, f, r.sym));
+      ignore();
       continue;
     }
     Target t = targetOf(ctx, f, r.sym);
@@ -549,10 +562,12 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       diag(ctx, key,
            "relocation " + ctx.arch->relocName(r.type) + " cannot be used against " + name() +
                "; recompile with -fPIC" + where());
+      ignore();
     };
-    if (t.undef && r.sym && !(t.id && ctx.symState[t.id] & Weak)) {
+    if (Unresolved u = t.undef && r.sym ? policyFor(ctx, t.id) : Unresolved::Ignore; u != Unresolved::Ignore) {
       (*undefRefs).push({key, r.sym, &f, s, r.offset});
-      continue;
+      if (u == Unresolved::Error)
+        continue;
     }
     if (r.offset >= s->size)
       fatal(ctx, locationOf(ctx, f, s, r.offset) + ": relocation is past the end of the section");

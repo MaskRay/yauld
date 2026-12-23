@@ -15,7 +15,6 @@ enum SymtabPart { NotInSymtab, Localized, Global };
 SymtabPart symtabPart(Ctx &ctx, u32 id);
 u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // in the output section
 bool localInSymtab(const ObjFile &f, u32 i);
-u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie);
 // The size of a pointer with a DW_EH_PE_* encoding, 0 if it is unknown.
 inline u32 ehPointerSize(u8 enc) {
   u8 e = enc & 15;

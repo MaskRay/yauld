@@ -149,9 +149,66 @@ void ThreadPool::run(void (*f)(void *), void *arg) {
 
 // Diagnostics
 
+// FILE(LINE) for the FILE:LINE at the start of `s`, or for the last one in parentheses.
+static string sourceLine(string_view s, bool inParens) {
+  for (size_t p = inParens ? s.rfind('(') : 0; p != string_view::npos;
+       p = p ? s.rfind('(', p - 1) : string_view::npos) {
+    string_view t = s.substr(p + inParens);
+    t = t.substr(0, t.find_first_of(" \t"));
+    for (size_t c = t.rfind(':'); c && c != string_view::npos; c = t.rfind(':', c - 1)) {
+      size_t end = std::min(t.find_first_not_of("0123456789", c + 1), t.size());
+      if (end > c + 1 && (!inParens || (end < t.size() && t[end] == ')')))
+        return str(t.substr(0, c)) + "(" + str(t.substr(c + 1, end - c - 1)) + ")";
+    }
+    if (!inParens)
+      break;
+  }
+  return "";
+}
+
+static std::vector<string_view> splitLines(string_view s) {
+  std::vector<string_view> lines;
+  for (size_t p = 0, end; p <= s.size(); p = end + 1) {
+    end = std::min(s.find('\n', p), s.size());
+    lines.push_back(s.substr(p, end - p));
+  }
+  return lines;
+}
+
+// lld: ErrorHandler::getLocation
+static string locationOf(Ctx &ctx, const string &msg) {
+  constexpr string_view referenced = ">>> referenced by ", definedAt = ">>> defined at ", definedIn = ">>> defined in ";
+  if (!ctx.e.vsDiagnostics)
+    return "bold";
+  std::vector<string_view> lines = splitLines(msg);
+  string_view first = lines[0];
+  auto place = [&](size_t i, string_view prefix) -> string {
+    if (i >= lines.size() || !lines[i].starts_with(prefix))
+      return "";
+    string s = sourceLine(lines[i].substr(prefix.size()), true);
+    return s.empty() ? sourceLine(lines[i].substr(prefix.size()), false) : s;
+  };
+  string s;
+  if (first.starts_with("undefined ")) {
+    s = place(1, referenced);
+    if (s.empty() && first.starts_with("undefined symbol:") && lines.size() > 1 && lines[1].starts_with(referenced))
+      if (size_t colon = lines[1].rfind(':'); colon != string_view::npos)
+        s = lines[1].substr(referenced.size(), colon - referenced.size());
+  } else if (first.starts_with("duplicate symbol: ")) {
+    if (lines.size() > 2 && lines[1].starts_with(definedIn) && lines[2].starts_with(definedIn))
+      s = lines[1].substr(definedIn.size());
+    else
+      s = place(1, definedAt);
+  }
+  for (size_t i = 1; s.empty() && i < lines.size(); ++i)
+    if (lines[i].starts_with(definedIn))
+      s = place(i + 1, referenced);
+  return s.empty() ? "bold" : s;
+}
+
 static void print(Ctx &ctx, const char *color, const char *kind, const string &msg) {
-  string s = string(ctx.e.separate ? "\n" : "") + "bold: " + (ctx.e.color ? color : "") + kind + ": " +
-             (ctx.e.color ? "\033[0m" : "") + msg + "\n";
+  string s = string(ctx.e.separate ? "\n" : "") + locationOf(ctx, msg) + ": " + (ctx.e.color ? color : "") + kind +
+             ": " + (ctx.e.color ? "\033[0m" : "") + msg + "\n";
   ctx.e.separate = msg.find('\n') != string::npos;
   fwrite(s.data(), 1, s.size(), stderr);
 }
@@ -164,6 +221,19 @@ static void print(Ctx &ctx, const char *color, const char *kind, const string &m
 }
 
 void error(Ctx &ctx, const string &msg) {
+  if (ctx.e.vsDiagnostics) {
+    // One message for each of two locations with source lines.
+    std::vector<string_view> l = splitLines(msg);
+    constexpr string_view definedAt = ">>> defined at ";
+    auto hasLine = [&](string_view s) {
+      return s.starts_with(definedAt) && !sourceLine(s.substr(definedAt.size()), false).empty();
+    };
+    if (l.size() == 5 && l[0].starts_with("duplicate symbol: ") && hasLine(l[1]) && hasLine(l[3])) {
+      for (int i : {1, 3})
+        error(ctx, str(l[0]) + "\n" + str(l[i]) + "\n" + str(l[i + 1]));
+      return;
+    }
+  }
   bool tooMany = ctx.e.count++ == ctx.e.limit && ctx.e.limit;
   print(ctx, "\033[0;31m", "error",
         tooMany ? "too many errors emitted, stopping now (use --error-limit=0 to see all errors)" : msg);
@@ -187,19 +257,36 @@ void fatal(Ctx &ctx, const string &msg) {
 }
 void unsupported(Ctx &ctx, const string &what) { fatal(ctx, what + " is not supported yet"); }
 
-bool isWanted(Ctx &ctx, DiagKey key) {
+void errorOrWarn(Ctx &ctx, const string &msg) { (ctx.e.noinhibitExec ? warn : error)(ctx, msg); }
+
+void fatalOrWarn(Ctx &ctx, const string &msg) {
+  if (!ctx.e.noinhibitExec)
+    fatal(ctx, msg);
   ctx.e.mutex.lock();
-  bool r = !ctx.e.limit || ctx.e.diags.size() <= ctx.e.limit || key < ctx.e.diags[0].first;
+  warn(ctx, msg);
+  ctx.e.mutex.unlock();
+}
+
+string withoutRecovery(Ctx &ctx, const string &msg) {
+  return ctx.e.noinhibitExec ? "--noinhibit-exec after the error '" + msg + "' is not supported yet" : msg;
+}
+
+bool isWanted(Ctx &ctx, DiagKey key) {
+  if (ctx.e.noinhibitExec || !ctx.e.limit)
+    return true;
+  ctx.e.mutex.lock();
+  bool r = ctx.e.diags.size() <= ctx.e.limit || key < ctx.e.diags[0].key;
   ctx.e.mutex.unlock();
   return r;
 }
 
-void diag(Ctx &ctx, DiagKey key, const string &msg) {
+void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning) {
   auto &diags = ctx.e.diags;
   ctx.e.mutex.lock();
-  diags.emplace_back(key, msg);
+  isWarning |= ctx.e.noinhibitExec;
+  diags.push_back({key, msg, isWarning});
   std::push_heap(diags.begin(), diags.end());
-  if (ctx.e.limit && diags.size() > ctx.e.limit + 1) {
+  if (!isWarning && ctx.e.limit && diags.size() > ctx.e.limit + 1) {
     std::pop_heap(diags.begin(), diags.end());
     diags.pop_back();
   }
@@ -208,8 +295,8 @@ void diag(Ctx &ctx, DiagKey key, const string &msg) {
 
 void reportDiags(Ctx &ctx) {
   std::sort(ctx.e.diags.begin(), ctx.e.diags.end());
-  for (auto &[key, msg] : ctx.e.diags)
-    error(ctx, msg);
+  for (const ErrorHandler::Diag &d : ctx.e.diags)
+    (d.isWarning ? warn : error)(ctx, d.msg);
   ctx.e.diags.clear();
 }
 

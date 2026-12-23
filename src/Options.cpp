@@ -212,7 +212,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_Bsymbolic_functions, OPT_Bno_symbolic},
     {OPT_Bsymbolic_non_weak, OPT_Bno_symbolic},
     {OPT_Bsymbolic_non_weak_functions, OPT_Bno_symbolic},
-    {OPT_allow_shlib_undefined, OPT_no_allow_shlib_undefined},
     {OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs},
     {OPT_branch_to_branch, OPT_no_branch_to_branch},
     {OPT_debug_names, OPT_no_debug_names},
@@ -225,7 +224,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_icf_safe, OPT_icf_none},
     {OPT_nmagic, OPT_no_nmagic},
     {OPT_no_check_sections, OPT_check_sections},
-    {OPT_no_dependent_libraries, OPT_dependent_libraries},
     {OPT_no_gnu_unique, OPT_gnu_unique},
     {OPT_no_relax, OPT_relax},
     {OPT_no_rosegment, OPT_rosegment},
@@ -237,8 +235,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_undefined_version, OPT_no_undefined_version},
     {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
     {OPT_warn_backrefs, OPT_no_warn_backrefs},
-    {OPT_warn_common, OPT_no_warn_common},
-    {OPT_warn_unresolved_symbols, OPT_error_unresolved_symbols},
     {OPT_xosegment, OPT_no_xosegment},
 };
 // The same for the keywords of -z.
@@ -259,7 +255,6 @@ static constexpr const char *unsupportedZOr[][2] = {
     {"notext", "text"},
     {"nosectionheader", "sectionheader"},
     {"rel", "rela"},
-    {"undefs", "defs"},
     {"pac-plt", "nopac-plt"},
 };
 static constexpr string_view unsupportedZ =
@@ -270,18 +265,21 @@ static constexpr string_view unsupportedZ =
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Options without any effect on the links that are supported.
 static constexpr OptId noEffect[] = {
-    OPT_ignored,  OPT_plugin,       OPT_merge_exidx_entries, OPT_no_merge_exidx_entries, OPT_mmap_output_file,
-    OPT_nostdlib, OPT_no_undefined, OPT_no_mmap_output_file, OPT_warn_ifunc_textrel,     OPT_no_warn_ifunc_textrel,
+    OPT_ignored,
+    OPT_plugin,
+    OPT_merge_exidx_entries,
+    OPT_no_merge_exidx_entries,
+    OPT_mmap_output_file,
+    OPT_nostdlib,
+    OPT_no_mmap_output_file,
+    OPT_warn_ifunc_textrel,
+    OPT_no_warn_ifunc_textrel,
 };
 // Values that are the default.
 static constexpr std::pair<OptId, const char *> defaultValues[] = {
-    {OPT_build_id, "none"},
-    {OPT_compress_debug_sections, "none"},
-    {OPT_pack_dyn_relocs, "none"},
-    {OPT_orphan_handling, "place"},
-    {OPT_rsp_quoting, "posix"},
-    {OPT_unresolved_symbols, "report-all"},
-    {OPT_O, "1"},
+    {OPT_build_id, "none"},        {OPT_compress_debug_sections, "none"},
+    {OPT_pack_dyn_relocs, "none"}, {OPT_orphan_handling, "place"},
+    {OPT_rsp_quoting, "posix"},    {OPT_O, "1"},
 };
 
 std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
@@ -332,6 +330,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     error(ctx, a->text + ": number expected, but got '" + a->value + "'");
   ctx.e.suppressWarnings = last({OPT_no_warnings});
   ctx.e.fatalWarnings = flag(OPT_fatal_warnings, OPT_no_fatal_warnings, false) && !ctx.e.suppressWarnings;
+  ctx.e.noinhibitExec = last({OPT_noinhibit_exec});
   bool help = last({OPT_help}), version = last({OPT_version}), v = last({OPT_v});
   if (help)
     printHelp(argv[0]);
@@ -360,8 +359,34 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.trace = last({OPT_trace});
   c.allowMultipleDefinition = flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
   c.allowMultipleDefinition |= bool(lastZ({"muldefs"}));
+  c.dependentLibraries = flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
+  ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
+  if (OptArg *a = last({OPT_error_handling_script}))
+    c.errorHandlingScript = a->value;
+  c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
     c.entry = a->value;
+  // lld: setUnresolvedSymbolPolicy
+  bool inObjects = true, inShlib = true;
+  for (OptArg *a : named)
+    if (a->id == OPT_unresolved_symbols) {
+      const string &v = a->value;
+      if (v != "ignore-all" && v != "ignore-in-object-files" && v != "ignore-in-shared-libs" && v != "report-all")
+        error(ctx, "unknown --unresolved-symbols value: " + v);
+      else {
+        inObjects = v == "report-all" || v == "ignore-in-shared-libs";
+        inShlib = v == "report-all" || v == "ignore-in-object-files";
+      }
+    } else if (a->id == OPT_no_undefined || (a->id == OPT_z && (a->value == "defs" || a->value == "undefs")))
+      inObjects = a->value != "undefs";
+    else if (a->id == OPT_allow_shlib_undefined || a->id == OPT_no_allow_shlib_undefined)
+      inShlib = a->id == OPT_no_allow_shlib_undefined;
+  last({OPT_unresolved_symbols, OPT_no_undefined, OPT_allow_shlib_undefined, OPT_no_allow_shlib_undefined});
+  lastZ({"defs", "undefs"});
+  Unresolved report =
+      flag(OPT_error_unresolved_symbols, OPT_warn_unresolved_symbols, true) ? Unresolved::Error : Unresolved::Warn;
+  c.unresolved = inObjects ? report : Unresolved::Ignore;
+  c.unresolvedInShlib = inShlib ? report : Unresolved::Ignore;
   c.tagAll = last({OPT_tag_all_sections});
   for (OptArg *a : named)
     if (a->id == OPT_rpath)
@@ -374,7 +399,9 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       c.undefinedGlobs.push_back(a->value);
     else if (a->id == OPT_trace_symbol)
       c.tracedSymbols.push_back(a->value);
-  last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol});
+    else if (a->id == OPT_wrap)
+      c.wrap.push_back(a->value);
+  last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol, OPT_wrap});
   for (auto *names : {&c.undefined, &c.tracedSymbols})
     for (const string &s : *names)
       if (s.find('@') != string::npos)
@@ -395,7 +422,12 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   } else
     c.threads = std::min(16u, std::thread::hardware_concurrency());
   if (OptArg *a = last({OPT_m})) {
-    ctx.arch = findArch(a->value);
+    string_view name = c.emulation = a->value;
+    if (name.ends_with("_fbsd")) {
+      name.remove_suffix(strlen("_fbsd"));
+      ctx.osabi = ELFOSABI_FREEBSD;
+    }
+    ctx.arch = findArch(name);
     a->handled = ctx.arch;
   }
   if (OptArg *a = last({OPT_hash_style})) {
@@ -487,5 +519,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       if (!a.handled)
         unsupported(ctx, "option " + a.text);
     }
+  c.lastState = state;
+  c.lastInLib = inLib;
   return args;
 }

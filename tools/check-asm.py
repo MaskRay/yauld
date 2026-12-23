@@ -2,7 +2,12 @@
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
 usage: check-asm.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG]"""
-import argparse, os, shlex, subprocess, tempfile
+import argparse, concurrent.futures, os, shlex, subprocess, tempfile
+
+
+def deplibs(*names):
+    return '.section .deplibs,"MS",@0x6fff4c04,1\n' + "".join(f'.asciz "{n}"\n' for n in names)
+
 
 START = '.file "a.c"\n.globl _start\n_start: ret\n'
 MERGE = START + """.section .rodata.str1.1,"aMS",@progbits,1
@@ -18,7 +23,9 @@ local8:
 .data
 .p2align 3
 """
+M32 = "# for i386\n"
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
+FORMAT = 'OUTPUT_FORMAT("elf64-x86-64-freebsd", elf64-big, elf64-little) OUTPUT_FORMAT(elf64-x86-64)'
 N = 5000  # enough to notice quadratic time in the sanitizer builds
 CASES = {  # the files to link
     # Symbols and offsets at the end of a merge section and past it.
@@ -69,11 +76,97 @@ OPTIONS = {  # the files, and the command lines that link them
                ".byte 1,120,16,6,3\n.long big\n.byte 27,0\n"
                ".long 16\n.long .-c\n.long .text-.\n.long 1\n.long 0\n.text\nnop\n.section .rodata,\"a\"\n.long big\n",
                ".globl big\nbig = 0x100000000\n"], ["--threads=1 1.o 2.o 2.o 3.o"]),
+    "target": ([START, M32 + ".globl a\na: ret\n"], [
+        "1.o 2.o", "--start-lib 1.o --end-lib 2.o", "--start-lib 2.o --end-lib 2.o 1.o -m elf_x86_64",
+        "lib.so lib2.so 2.o 1.o", "1.o root/lib/liba.a -m elf_amd64_fbsd", "-m elf_amd64_fbsd lib.so 1.o",
+        "format 1.o lib.so", "2.o 1.o format -m elf_x86_64"]),
+    "unresolved": ([START + ".globl b\n.hidden h\n.protected p\ncall a\nmov a@gotpcrel(%rip), %rax\n"
+                    ".data\n.quad a, b+1\n",
+                    ".text\n.quad h\n.quad p\n.long b\n", ".globl d\nd: call c\n",
+                    ".section .text.a,\"axG\",@progbits,g,comdat\nlocal: .globl g\ng: ret\n.text\ncall local\n"], [
+        *(f"{policy} {files}" for files in ("-pie --threads=1 1.o 2.o lib.so", "1.o lib2.so") for policy in (
+            "--noinhibit-exec", "--unresolved-symbols=ignore-all", "--unresolved-symbols=ignore-in-object-files",
+            "--unresolved-symbols ignore-in-shared-libs", "--warn-unresolved-symbols", "-z undefs",
+            "-z undefs --no-undefined", "--allow-shlib-undefined --warn-unresolved-symbols")),
+        "--unresolved-symbols=x 1.o", "--threads=1 --noinhibit-exec 1.o 4.o 4.o 1.o",
+        "--noinhibit-exec --fatal-warnings 1.o"]),
+    "common": ([START + ".comm c1,4,4\n.comm c2,8,32\n.bss\n.quad 0\n.data\n.p2align 3\n.quad c1,d,w,h\n",
+                ".data\n.p2align 3\n.quad c2\n.comm c1,400,16\n.comm c2,1,1\n.comm d,8,8\n"
+                ".hidden h\n.comm h,1,1\n.comm unused,64,64\n",
+                ".globl d\nd: nop\n.weak w\nw: nop\n.weak c1\nc1: nop\n",
+                ".comm w,4,4\n.data\n.globl c1,c2\n.type c1,@object\n.size c1,1000\nc1: .zero 1000\nc2:\n"], [
+        "-y c1 -y d -y w --warn-common 1.o 2.o 3.o lib.so", "-y c1 -y d -y w --warn-common 3.o 1.o 2.o 4.o -pie",
+        "--gc-sections --print-gc-sections 2.o 1.o 3.o", "-y c1 -y c2 lib2.so 1.o 2.o 3.o -pie",
+        "-y c1 1.o --start-lib 2.o --end-lib 3.o lib2.so", "--warn-common --fatal-warnings 1.o 2.o 3.o"]),
+    "wrap": (["call foo\ncall __real_foo\ncall __wrap_foo\n.globl c\n.data\n.p2align 3\n.quad foo, c\n" + START,
+              ".globl foo\nfoo: call foo\n.weak bar\nbar: ret\n", ".globl __wrap_foo\n__wrap_foo: call __real_foo\n",
+              ".weak foo, __real_c\ncall foo\ncall bar\ncall __real_c\n.comm c,8,8\n",
+              ".globl __real_foo\n__real_foo: nop\n"], [
+        "1.o 2.o 3.o 4.o --wrap foo --wrap bar --wrap=foo --wrap nosuch",
+        "--threads=1 1.o 2.o 3.o 4.o --wrap c -y c -y __real_c -y __wrap_c",
+        "-y foo -y __wrap_foo -y __real_foo 1.o --start-lib 5.o 2.o 3.o 4.o --wrap foo",
+        "4.o --wrap foo --wrap bar --start-lib 2.o 3.o --gc-sections",
+        "--threads=1 1.o 4.o 3.o lib2.so --wrap foo --wrap bar -pie",
+        "1.o 2.o 4.o lib3.so --wrap foo --wrap _start -pie", "1.o 2.o 3.o 5.o --wrap foo --wrap __wrap_foo --wrap c",
+        "1.o 2.o 3.o 4.o --wrap __wrap_foo --wrap foo --gc-sections --print-gc-sections"]),
+    "script": ([START + "call _Z1fv\n"], [f"{o} --error-limit=2 1.o -lnone 1.o" for o in (
+        "--error-handling-script=./exit0", "--error-handling-script ./exit1", "--error-handling-script=./crash",
+        "--error-handling-script=./format", "--error-handling-script=./none")] + [
+        "--error-handling-script=./exit1 1.o", "--error-handling-script=./exit1 --warn-unresolved-symbols 1.o"]),
+    "deplibs": ([START + "call f\n" + deplibs("a", "2.o"), ".globl g\ng: ret\n" + deplibs("none", "lib.so", "a"),
+                 deplibs(":liba.a", "lib2.so") + ".section .deplibs,\"MS\",@0x6fff4c04,1,unique,1\n.ascii \"x\"\n",
+                 ".globl f\nf: call g\n" + deplibs("a")], [
+        "-t 1.o -Lroot/lib", "-t 1.o 2.o -Lroot/lib", "-t 1.o 2.o -Lroot/lib --no-dependent-libraries",
+        "-t 1.o 3.o -Lroot/lib -L.", "-t 4.o --start-lib 1.o -Lroot/lib -e _start",
+        "-t 1.o 3.o -Lroot/lib --noinhibit-exec"]),
     "sysroot": ([START + "call a\n", ".globl a\na: ret\n"], [
         "1.o --sysroot=root -L=/lib -la", "1.o --sysroot root/ -L =lib -la", "1.o --sysroot=root -L/lib -la",
         "1.o -L=root/lib -la", "1.o --sysroot=root root/lib/s1", "1.o --sysroot=root root/lib/s2", "1.o root/lib/s2",
         "1.o --sysroot=root s1"]),
 }
+
+
+# Files next to the objects.
+SCRIPTS = {"root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", "s1": "INPUT(=lib/liba.a)",
+           "format": FORMAT, "exit1": "#!/bin/sh\necho $*\nexit 1\n", "exit0": "#!/bin/sh\necho $*\n",
+           "crash": "#!/bin/sh\nkill -9 $$\n"}
+
+
+def check(a, name, files, lines):
+    """Links the files as each line says with both linkers. Returns whether all results are the same, and a report."""
+    allSame, report = True, []
+    with tempfile.TemporaryDirectory() as d:
+        for i, text in enumerate(["", *files]):
+            subprocess.run([a.cc, "-m32" if text.startswith(M32) else "-m64", "-c", "-x", "assembler", "-", "-o",
+                            f"{d}/{i}.o"], input=text, text=True, check=True)
+        # A link with -no-pie and no shared library would be static.
+        for so, obj in ("lib.so", "0.o"), ("lib2.so", f"{len(files)}.o"):
+            if so == "lib.so" or name in OPTIONS:
+                subprocess.run([a.reference, "-shared", "--no-dependent-libraries", "-soname=" + so, obj, "-o", so],
+                               cwd=d, check=True)
+        os.makedirs(d + "/root/lib")
+        subprocess.run(["ar", "rc", "root/lib/liba.a", f"{len(files)}.o"], cwd=d, check=True)
+        for script, text in SCRIPTS.items():
+            with open(f"{d}/{script}", "w") as f:
+                f.write(text)
+            os.chmod(f"{d}/{script}", 0o755)
+        for line in lines:
+            results = []
+            for ld in a.reference, os.path.abspath(a.linker):
+                cmd = [ld, "--hash-style=gnu", "--eh-frame-hdr", "-z", "pack-relative-relocs", "-o", "out",
+                       *shlex.split(line)]
+                r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=20)
+                output = None
+                if os.path.exists(d + "/out"):
+                    with open(d + "/out", "rb") as f:
+                        output = f.read()
+                    os.unlink(d + "/out")
+                messages = r.stderr.replace("ld.lld: ", "").replace("bold: ", "")
+                results.append((r.returncode, r.stdout, messages, output))
+            same = results[0] == results[1]
+            allSame &= same
+            report.append(f"{name:17} {line:40} " + ("same" if same else f"DIFFERENT: {[r[:3] for r in results]}"))
+    return allSame, "\n".join(report)
 
 
 def main():
@@ -82,40 +175,14 @@ def main():
     p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang")
     a = p.parse_args()
-    failed = False
     cases = [(name, files, [f"{o} {' '.join(f'{i + 1}.o' for i in range(len(files)))} lib.so" for o in PIC])
              for name, files in CASES.items()]
-    for name, files, lines in cases + [(name, *case) for name, case in OPTIONS.items()]:
-        with tempfile.TemporaryDirectory() as d:
-            for i, text in enumerate(["", *files]):
-                subprocess.run([a.cc, "-c", "-x", "assembler", "-", "-o", f"{d}/{i}.o"], input=text, text=True,
-                               check=True)
-            # A link with -no-pie and no shared library would be static.
-            for so, obj in ("lib.so", "0.o"), ("lib2.so", f"{len(files)}.o"):
-                if so == "lib.so" or name in OPTIONS:
-                    subprocess.run([a.reference, "-shared", "-soname=" + so, obj, "-o", so], cwd=d, check=True)
-            os.makedirs(d + "/root/lib")
-            subprocess.run(["ar", "rc", "root/lib/liba.a", f"{len(files)}.o"], cwd=d, check=True)
-            for script, text in (("root/lib/s1", "INPUT(/lib/liba.a)"), ("root/lib/s2", "INPUT(=/none)"),
-                                 ("s1", "INPUT(=lib/liba.a)")):
-                with open(f"{d}/{script}", "w") as f:
-                    f.write(text)
-            for line in lines:
-                results = []
-                for ld in a.reference, os.path.abspath(a.linker):
-                    cmd = [ld, "--hash-style=gnu", "--eh-frame-hdr", "-z", "pack-relative-relocs", "-o", "out",
-                           *shlex.split(line)]
-                    r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=60)
-                    output = None
-                    if os.path.exists(d + "/out"):
-                        with open(d + "/out", "rb") as f:
-                            output = f.read()
-                        os.unlink(d + "/out")
-                    messages = r.stderr.replace("ld.lld: ", "").replace("bold: ", "")
-                    results.append((r.returncode, r.stdout, messages, output))
-                same = results[0] == results[1]
-                failed |= not same
-                print(f"{name:17} {line:40}", "same" if same else f"DIFFERENT: {[r[:3] for r in results]}")
+    failed = False
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for same, report in pool.map(lambda case: check(a, *case),
+                                     cases + [(name, *case) for name, case in OPTIONS.items()]):
+            failed |= not same
+            print(report)
     raise SystemExit(failed)
 
 

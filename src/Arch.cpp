@@ -6,8 +6,8 @@ template <class Pred> static const Arch *find(Pred pred) {
   auto it = std::find_if(std::begin(all), std::end(all), pred);
   return it == std::end(all) ? nullptr : *it;
 }
-const Arch *findArch(u16 machine) {
-  return find([&](const Arch *a) { return a->machine == machine; });
+const Arch *findArch(const Ehdr &eh) {
+  return find([&](const Arch *a) { return a->accepts(eh); });
 }
 const Arch *findArch(string_view emulation) {
   return find([&](const Arch *a) {

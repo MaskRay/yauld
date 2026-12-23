@@ -167,8 +167,7 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
         continue;
       if (d.cie != lastCie) {
         lastCie = d.cie;
-        const EhPiece &c = eh.cies[d.cie];
-        width = ehPointerSize(fdeEncoding(ctx, f, s, c));
+        width = ehPointerSize(ctx.fdeEncodings.find(eh.cies[d.cie].cie)->second);
       }
       const u8 *range = data + d.off + 8 + width;
       if (width && d.size >= 8 + 2 * width && std::all_of(range, range + width, [](u8 c) { return !c; })) {

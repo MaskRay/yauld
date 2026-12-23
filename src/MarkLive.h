@@ -29,6 +29,7 @@ struct UndefRef {
   const Sec *sec;
   u64 off;
 };
+Unresolved policyFor(Ctx &ctx, u32 id); // for references to an undefined symbol; id 0: to a local one
 void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs);
 string duplicateSymbol(Ctx &ctx, const ObjFile &f, u32 sym); // f has the second definition
 string symbolName(Ctx &ctx, const ObjFile &f, u32 sym);

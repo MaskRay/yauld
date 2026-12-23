@@ -208,21 +208,39 @@ struct DiagKey {
 // of their keys.
 struct ErrorHandler {
   bool color = false, fatalWarnings = false, suppressWarnings = false;
-  bool separate = false;     // the last message had several lines: a blank line follows it
-  u64 count = 0, limit = 20; // of errors; limit 0: none
-  string tempFile;           // removed if the link fails
+  bool vsDiagnostics = false; // print the location of an error in the source as Visual Studio wants it
+  bool noinhibitExec = false; // errorOrWarn() and diag() warn
+  bool separate = false;      // the last message had several lines: a blank line follows it
+  u64 count = 0, limit = 20;  // of errors; limit 0: none
+  string tempFile;            // removed if the link fails
   Mutex mutex;
-  std::vector<std::pair<DiagKey, string>> diags; // a heap of the first limit + 1
+  struct Diag {
+    DiagKey key;
+    string msg;
+    bool isWarning;
+    auto operator<=>(const Diag &) const = default;
+  };
+  std::vector<Diag> diags; // if they are errors, a heap of the first limit + 1
   atomic<bool> dying{false};
 };
 [[noreturn]] void fatal(Ctx &ctx, const string &msg);
 void error(Ctx &ctx, const string &msg); // checkErrors() or fatal() ends the link
 [[noreturn]] void unsupported(Ctx &ctx, const string &what);
 void warn(Ctx &ctx, const string &msg);
-void diag(Ctx &ctx, DiagKey key, const string &msg); // an error; from any thread
-bool isWanted(Ctx &ctx, DiagKey key);                // whether diag() would keep the message
-void reportDiags(Ctx &ctx);                          // prints them
-void checkErrors(Ctx &ctx);                          // prints them, and exits if there was any error
+void errorOrWarn(Ctx &ctx, const string &msg);
+void fatalOrWarn(Ctx &ctx, const string &msg); // from any thread
+// The message of an error that ends the link although lld goes on with --noinhibit-exec.
+string withoutRecovery(Ctx &ctx, const string &msg);
+void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning = false); // from any thread
+bool isWanted(Ctx &ctx, DiagKey key);                                        // whether diag() would keep the message
+void reportDiags(Ctx &ctx);                                                  // prints them
+void checkErrors(Ctx &ctx); // prints them, and exits if there was any error
+// Changes a mapped input file, to go on after an error.
+void makeWritable(const void *p, size_t size);
+template <class T> void overwrite(const void *at, T v) {
+  makeWritable(at, sizeof(T));
+  memcpy((void *)at, &v, sizeof(T));
+}
 string hex(u64 v);
 bool toInteger(const string &s, u64 &v, int base = 0); // all of s, which starts with a digit
 inline string str(string_view s) { return string(s); }

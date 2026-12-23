@@ -77,7 +77,7 @@ struct EhSec {
 };
 
 // ObjFile::symInfo
-enum : u8 { IVis = 3, IWeak = 4, IUnique = 8, IDefined = 16, IAbs = 32, ITls = 64 };
+enum : u8 { IVis = 3, IWeak = 4, IUnique = 8, IDefined = 16, IAbs = 32, ITls = 64, ICommon = 128 };
 
 struct ObjFile {
   const u8 *data;
@@ -88,7 +88,7 @@ struct ObjFile {
   bool thin;              // a member of a thin archive; digest() maps it
   bool typedUndef;        // has an undefined symbol with a type other than STT_NOTYPE and STT_TLS
   bool definesTls;        // a global STT_TLS symbol
-  atomic<u8> digestState; // 0: free, 1: claimed, 2: done
+  atomic<u8> digestState; // 0: free, 1: claimed, 2: done, 3: for another target
   const char *problem;    // what makes the file unsupported
   u32 features;           // Arch::featureAnd
   u32 pos;                // in liveObjs
@@ -115,6 +115,7 @@ struct ObjFile {
   Vec<EhSec> ehs;
   u32 ehSize, numFdes; // of the live FDEs
   bool hasFile;        // has an STT_FILE symbol
+  bool hasDependentLibraries;
 
   u32 numLocals, localStart, localName; // .symtab: number of locals, their first index, their first offset in .strtab
   u64 localNameSize;
@@ -170,6 +171,11 @@ enum : u32 {
   DsoDefined = 1 << 13, // in some shared library
   TypeShift = 14,       // STT_* of the last weak reference to a KLazy symbol, or of an undefined one without a file
   TypeMask = 15 << TypeShift,
+  IsCommon = 1 << 18, // KDefined, by a common symbol; until addCommonSections()
+};
+struct Common {
+  u64 align, size;
+  u32 type;
 };
 struct SymKey {
   u64 name; // pointer; hash bits 48-63 on top
@@ -341,13 +347,25 @@ struct FdeEntry {
   i32 pc, fde;
 };
 
+// Positional options that apply to an input file.
+struct InputState {
+  bool asNeeded = false, wholeArchive = false, isStatic = false;
+};
+struct Arg;
+
+enum class Unresolved : u8 { Error, Warn, Ignore };
 struct Config {
+  string emulation, bfdName; // from -m and OUTPUT_FORMAT
   string output = "a.out", chroot, interp, rpath, dependencyFile, sysroot, entry = "_start", init = "_init",
          fini = "_fini";
-  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols;
+  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols, wrap;
+  InputState lastState; // at the end of the command line, for dependent libraries
+  bool lastInLib = false, dependentLibraries = true;
+  string errorHandlingScript;
   bool pie = false, gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
        relrPack = false, tagAll = false, time = false, printGcSections = false, demangle = true,
-       allowMultipleDefinition = false;
+       allowMultipleDefinition = false, warnCommon = false;
+  Unresolved unresolved, unresolvedInShlib;
   int threads = 0;
 };
 
@@ -388,6 +406,7 @@ struct Ctx {
   std::vector<ObjFile *> objs{nullptr};
   std::vector<DsoFile *> dsos;
   std::unordered_map<string, std::vector<u32>> archives; // lazy members by path
+  std::vector<Arg> dependentLibraries;                   // of extracted files, not in items yet
   std::vector<string> dependencies;
   std::unordered_set<string> seenDependencies;
   u64 inputBytes = 0;
@@ -421,6 +440,13 @@ struct Ctx {
   Vec<ObjFile *> liveObjs; // lld's objectFiles: in the order of extraction
   Vec<DsoFile *> liveDsos;
   std::unordered_map<string_view, DsoFile *> sonames;
+  std::unordered_map<u32, Common> commons; // by symbol id
+  Vec<u32> commonSyms;                     // with a section in the first of liveObjs, in this order
+  struct Wrapped {
+    u32 sym, real, wrap;
+  };
+  Vec<Wrapped> wrapped;                    // --wrap
+  std::unordered_map<u32, u32> redirected; // by symbol id, for --wrap. findSymbol() follows it
 
   // Scan
   PerThread<Vec<Sec *>> tagged;      // left to the exact scan
@@ -463,6 +489,7 @@ struct Ctx {
   u32 numFdes = 0;
   Vec<u32> firstFde; // by position in liveObjs
   FdeEntry *fdeEntries = nullptr;
+  std::unordered_map<u32, u8> fdeEncodings; // DW_EH_PE_* by the output offset of the CIE
   // .symtab
   Vec<SymChunk> symChunks;
   u32 numLocalSyms = 0, numSymtab = 0;
@@ -512,7 +539,8 @@ template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &f, const char *
 string fileName(Ctx &ctx, u32 file); // of SymDef
 string fileOf(Ctx &ctx, u32 id);     // that defines the symbol, or the first one that refers to it
 string demangle(string_view name);
-string demangle(Ctx &ctx, string_view name); // as it is with --no-demangle
+void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name); // for --error-handling-script
+string demangle(Ctx &ctx, string_view name);                                            // as it is with --no-demangle
 
 // For --trace-symbol. st: the state of the symbol; file: as in SymDef.
 [[gnu::cold]] void printTraced(Ctx &ctx, u32 id, u32 file, const char *what);
@@ -539,6 +567,8 @@ u32 insertSymbol(Ctx &ctx, string_view name); // interns and appends to symVecto
 u32 findSymbol(Ctx &ctx, string_view name);   // 0 if there is none
 void resolveSymbols(Ctx &ctx);
 void addSymbolsOfLinker(Ctx &ctx);
+void redirectSymbols(Ctx &ctx);
+void addCommonSections(Ctx &ctx);
 void writeDependencyFile(Ctx &ctx);
 void bindSymbols(Ctx &ctx);
 void markLive(Ctx &ctx);

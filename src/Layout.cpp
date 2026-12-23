@@ -305,7 +305,7 @@ static void layoutInputs(Ctx &ctx) {
   for (u32 c : order) {
     const ClassInfo &i = info[c];
     if (i.badType)
-      fatal(ctx, "incompatible types or flags of input sections for " + str(className(ctx, c)));
+      fatal(ctx, withoutRecovery(ctx, "incompatible types or flags of input sections for " + str(className(ctx, c))));
     ctx.outOfClass[c] = ctx.outs.size();
     OutSec &o = ctx.outs.emplace_back();
     o.name = className(ctx, c);
@@ -648,15 +648,17 @@ static void buildSysvHash(Ctx &ctx) {
 
 constexpr u8 ehAbs = 0, ehPcRel = 0x10; // DW_EH_PE_*
 
-u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie) {
+// lld: EhReader, which goes on after an error
+static u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie) {
   const u8 *data = f.data + s.off, *p = data + cie.off, *end = p + cie.size;
   auto corrupt = [&](const u8 *at, const string &why) {
-    fatal(ctx, "corrupted .eh_frame: " + why + "\n>>> defined in " + placeOf(ctx, f, &s, at - data));
+    errorOrWarn(ctx, "corrupted .eh_frame: " + why + "\n>>> defined in " + placeOf(ctx, f, &s, at - data));
   };
   auto byte = [&]() -> u8 {
-    if (p >= end)
-      corrupt(p, "unexpected end of CIE");
-    return *p++;
+    if (p < end)
+      return *p++;
+    corrupt(p, "unexpected end of CIE");
+    return 0;
   };
   auto leb = [&] {
     const u8 *start = p;
@@ -665,39 +667,53 @@ u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie) {
         return;
     corrupt(start, "corrupted CIE (failed to read LEB128)");
   };
-  p += 8;
-  u8 version = byte();
-  if (version != 1 && version != 3)
-    corrupt(p - 1, "FDE version 1 or 3 expected, but got " + std::to_string(version));
-  const u8 *aug = p;
-  p += strnlen((const char *)p, end - p) + 1;
-  if (p > end)
-    corrupt(aug, "corrupted CIE (failed to read string)");
-  leb();
-  leb();
-  if (version == 1)
-    byte();
-  else
+  auto augmentation = [&]() -> string_view {
+    p += 8;
+    u8 version = byte();
+    if (version != 1 && version != 3) {
+      corrupt(p - 1, "FDE version 1 or 3 expected, but got " + std::to_string(version));
+      return "";
+    }
+    string_view aug((const char *)p, strnlen((const char *)p, end - p));
+    if (p + aug.size() == end) {
+      corrupt(p, "corrupted CIE (failed to read string)");
+      aug = "";
+    } else
+      p += aug.size() + 1;
     leb();
-  for (const u8 *c = aug; *c; ++c) {
-    if (*c == 'R')
-      return byte();
-    if (*c == 'z')
-      leb();
-    else if (*c == 'L')
+    leb();
+    if (version == 1)
       byte();
-    else if (*c == 'P') {
-      u8 enc = byte();
-      if ((enc & 0xf0) == 0x50)
-        corrupt(p - 1, "DW_EH_PE_aligned encoding is not supported");
-      u32 size = ehPointerSize(enc);
-      if (!size)
-        corrupt(p - 1, "unknown FDE encoding");
-      if (size >= end - p)
-        corrupt(p - 1, "corrupted CIE");
+    else
+      leb();
+    return aug;
+  };
+  auto personality = [&] {
+    u8 enc = byte();
+    u32 size = ehPointerSize(enc);
+    if ((enc & 0xf0) == 0x50)
+      corrupt(p - 1, "DW_EH_PE_aligned encoding is not supported");
+    else if (!size)
+      corrupt(p - 1, "unknown FDE encoding");
+    else if (size >= end - p)
+      corrupt(p - 1, "corrupted CIE");
+    else
       p += size;
-    } else if (*c != 'B' && *c != 'S' && *c != 'G')
-      corrupt(aug, string("unknown .eh_frame augmentation string: ") + (const char *)aug);
+  };
+  string_view aug = augmentation();
+  for (char c : aug) {
+    if (c == 'R')
+      return byte();
+    if (c == 'z')
+      leb();
+    else if (c == 'L')
+      byte();
+    else if (c == 'P')
+      personality();
+    else if (c != 'B' && c != 'S' && c != 'G') {
+      corrupt((const u8 *)aug.data(), "unknown .eh_frame augmentation string: " + str(aug));
+      break;
+    }
   }
   return ehAbs;
 }
@@ -737,8 +753,9 @@ static u64 layoutEhFrame(Ctx &ctx) {
           if (inserted) {
             c.out = off;
             off += c.size;
-            if (u8 enc = fdeEncoding(ctx, *f, *eh.sec, c) & 0x70; enc && enc != ehPcRel)
-              fatal(ctx, "unknown FDE size encoding");
+            u8 enc = ctx.fdeEncodings[c.out] = fdeEncoding(ctx, *f, *eh.sec, c);
+            if (enc &= 0x70; enc && enc != ehPcRel)
+              errorOrWarn(ctx, "unknown FDE size encoding");
           }
         }
       }
@@ -1219,6 +1236,9 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
         if (ctx.symDef[id].file == f.id && ctx.symDef[id].sym == i && kindOf(ctx, id) == KDefined)
           ctx.symVA[id] = value(f.syms[i]);
       }
+    for (auto [id, real, wrap] : ctx.wrapped) // no file has the symbol unless it refers to __real_
+      if (ctx.symDef[id].file == f.id && kindOf(ctx, id) == KDefined)
+        ctx.symVA[id] = value(f.syms[ctx.symDef[id].sym]);
   });
   parallelForSymbols(ctx, [&](u32 id) {
     if (kindOf(ctx, id) != KDefined)
@@ -1226,6 +1246,9 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
                                       ? pltEntryVA(ctx, ctx.slots[id].plt) | (kindOf(ctx, id) == KShared ? 0 : slowVA)
                                       : 0);
   });
+  for (u32 i = 0; i < ctx.commonSyms.n; ++i)
+    if (kindOf(ctx, ctx.commonSyms[i]) == KDefined)
+      ctx.symVA[ctx.commonSyms[i]] = classAddr[OBss] + ctx.liveObjs[0]->secOff[firstSec + i];
 
   for (LinkerSym &s : ctx.linkerSyms) {
     bool end = false;
@@ -1306,6 +1329,7 @@ void layoutOutput(Ctx &ctx) {
   checkSharedReferences(ctx);
   phase(ctx, "symbols");
   u64 ehSize = layoutEhFrame(ctx);
+  checkErrors(ctx);
   phase(ctx, "eh_frame");
 
   bool usesGotSym = false;

@@ -188,8 +188,8 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
       memcpy(loc - 3, r8 ? "\x49\xc7" : "\x48\xc7", 2);
       loc[-1] = 0xc0 | reg;
     } else
-      fatal(ctx,
-            locationOf(ctx, f, &s, r.offset) + ": R_X86_64_GOTTPOFF must be used in MOVQ or ADDQ instructions only");
+      fatal(ctx, withoutRecovery(ctx, locationOf(ctx, f, &s, r.offset) +
+                                          ": R_X86_64_GOTTPOFF must be used in MOVQ or ADDQ instructions only"));
     put32(loc, tp + 4);
     break;
   }

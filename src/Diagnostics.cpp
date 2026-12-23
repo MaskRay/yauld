@@ -1,8 +1,12 @@
 // Messages about symbols and relocations.
 #include "MarkLive.h"
 #include <algorithm>
+#include <spawn.h>
 #include <strings.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
+#include <utility>
 
 string fileName(Ctx &ctx, u32 file) {
   return !file ? "<internal>" : file & dsoBit ? ctx.dsos[file & ~dsoBit]->name() : ctx.objs[file]->name();
@@ -192,6 +196,37 @@ static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
   return "";
 }
 
+Unresolved policyFor(Ctx &ctx, u32 id) {
+  if (id && ctx.symState[id] & Weak)
+    return Unresolved::Ignore;
+  Unresolved r = id && !visOf(ctx, id) ? ctx.arg.unresolved : Unresolved::Error;
+  return r == Unresolved::Error && ctx.e.noinhibitExec ? Unresolved::Warn : r;
+}
+
+void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name) {
+  const string &script = ctx.arg.errorHandlingScript;
+  pid_t pid;
+  int status = 0;
+  const char *argv[] = {script.c_str(), tag, name.c_str(), nullptr};
+  if (script.empty())
+    return error(ctx, msg);
+  bool executed = !posix_spawn(&pid, script.c_str(), nullptr, nullptr, (char **)argv, environ);
+  while (executed && waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    ;
+  int code = WEXITSTATUS(status);
+  if (executed && !status)
+    return error(ctx, msg);
+  // Both messages count as one error.
+  u64 limit = std::exchange(ctx.e.limit, 0);
+  error(ctx, msg);
+  ctx.e.limit = limit;
+  --ctx.e.count;
+  error(ctx, "error handling script '" + script + "' " +
+                 (!executed || (WIFEXITED(status) && (code == 126 || code == 127)) ? "failed to execute"
+                  : WIFSIGNALED(status) ? "crashed or timeout"
+                                        : "exited with code " + std::to_string(code)));
+}
+
 void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
   std::sort(refs.begin(), refs.end(), [](const UndefRef &a, const UndefRef &b) { return a.key < b.key; });
   std::unordered_map<u64, u32> indexOf;
@@ -232,6 +267,9 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
     if (ctx.arg.gcSections && name.starts_with("__start_"))
       msg += "\n>>> the encapsulation symbol needs to be retained under --gc-sections properly; consider "
              "-z nostart-stop-gc (see https://lld.llvm.org/ELF/start-stop-gc)";
-    error(ctx, msg);
+    if (policyFor(ctx, id) == Unresolved::Warn)
+      warn(ctx, msg);
+    else
+      errorWithScript(ctx, msg, "undefined-symbol", str(name));
   }
 }

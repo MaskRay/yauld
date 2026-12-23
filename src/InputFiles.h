@@ -9,11 +9,6 @@ struct Mapped {
   std::vector<ObjFile *> members; // of an archive
 };
 
-// Positional options that apply to an input file.
-struct InputState {
-  bool asNeeded = false, wholeArchive = false, isStatic = false;
-};
-
 struct Arg {
   string name; // a path, or the name of a library
   bool isLibrary = false;
@@ -27,6 +22,8 @@ string joinPath(const string &dir, string_view name);
 std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv); // does not return for --help, --version, and -v
 void mapFile(Mapped &m);
 void readFiles(Ctx &ctx, std::vector<Arg> &args);
+void findDependentLibraries(Ctx &ctx, const ObjFile &f); // appends to ctx.dependentLibraries
+void addDependentLibraries(Ctx &ctx);
 
 template <class T> bool digestNow(Ctx &ctx, T &f); // false if another thread has claimed the file
 bool digestNext(Ctx &ctx);                         // digests some file; false if none is left
