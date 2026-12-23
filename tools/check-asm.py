@@ -817,6 +817,10 @@ fn: _ZN1a1bEi: ret
         for f in ("1.o 2.o lib2.so", "2.o 1.o lib2.so", "3.o --as-needed lib2.so", "4.o --start-lib 5.o --end-lib lib2.so",
                   "4.o 1.o -z muldefs 5.o --as-needed lib2.so", "7.o 6.o", "8.o 9.o lib2.so", "6.o --section-start=.text=0x10 --section-start=.data=0xfffffffffffffffc")
     ] + ["-Map=/nonexistent/x 1.o 2.o lib2.so"]),
+    # A type unit, and a group whose dependent section is in another one
+    "debug-groups": ([START, '.section .debug_info,"G",@progbits,g,comdat\n.L0: .long 1\n.section .debug_names,"",@progbits\n'
+                      '.quad .L0\n.section .debug_x,"",@progbits\n.section .y,"oG",@progbits,.debug_x,h,comdat\n.long 2\n'], [
+        f"{o} 1.o 2.o 2.o" for o in ("", "--gc-sections", "--gc-sections --print-gc-sections -M")]),
     # Compressed input sections, of which two allocated ones and one whose relocation is past the compressed data
     "compressed": ([
         START + ".rept 3\nnop\n.endr\n" + compressed(".rodata.a", 2, b"abcd" * 9, 32) + ".reloc 24, R_X86_64_64, _start+1\n"

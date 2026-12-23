@@ -421,10 +421,12 @@ static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
   for (u32 s = firstSec; s < f.numSecs; ++s) {
     u16 fl = f.secs[s].flags;
     if (!(fl & (SAlloc | SRetain | SLinkOrder)) && !f.secs[s].group) {
+      if (unlikely(f.state[s].load(relaxed) & Discarded))
+        continue;
       f.state[s].store(Live, relaxed); // keeps nothing that it refers to, not even as a root
       if (unlikely(fl & SHasDependents) && f.secs[s].osec != OStripped)
         for (Dependent d : dependentsOf(f, s))
-          if (!f.state[d.sec].exchange(Live, relaxed) && f.secs[d.sec].flags & SAlloc)
+          if (!f.state[d.sec].load(relaxed) && !f.state[d.sec].exchange(Live, relaxed) && f.secs[d.sec].flags & SAlloc)
             (*ctx.tagged).push(&f.secs[d.sec]); // a scan would keep what it refers to
     } else if (fl & (SRoot | SEh)) {
       if (fl & SPieces && fl & SRoot)
