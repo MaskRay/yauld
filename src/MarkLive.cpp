@@ -730,7 +730,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       u32 type = typeOf(ctx, t.id);
       if (t.undef || shared || (pic && cls != CPc && cls != CSize))
         return needPic();
-      if ((elfSym(ctx, t.id).other & 3) == STV_PROTECTED) {
+      if ((elfSym(ctx, t.id).other & 3) == STV_PROTECTED && !(type == STT_FUNC && ctx.arg.ignoreFunctionAddress) &&
+          !(type == STT_OBJECT && ctx.arg.ignoreDataAddress)) {
         diag(ctx, key, "cannot preempt symbol: " + symbolName(ctx, f, r.sym) + where());
         ignore();
         return;

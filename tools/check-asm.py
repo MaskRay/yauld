@@ -862,7 +862,8 @@ fn: _ZN1a1bEi: ret
     "tails": ([START + "".join(f'.section .str{i},"aMS",@progbits,{w}\n.p2align {p}\nl{i}:\n' + "".join(
                    f".balign {1 << p}\n.byte {', '.join(str(b) for c in t for b in (ord(c), 1)[:w])}{',0' * w}\n" if t else
                    f".balign {1 << p}\n.byte 0{',0' * (w - 1)}\n"
-                   for t in ("abcdefghijk", "k", "bc", "", "c", "zbcdefghijk", "xbcdefghijk", "cdefghijk", "abc", "defghijk"))
+                   for t in ("abcdefghijk", "k", "bc", "", "c", "zbcdefghijk", "xbcdefghijk", "cdefghijk", "abc",
+                   "defghijk"))
                    for i, (w, p) in enumerate(((1, 0), (1, 1), (2, 1), (1, 3))))
                + ".data\n.quad .str0+14, .str1+16, .str2+20, .str3+24, l3+40\n",
                '.section .str0,"aMS",@progbits,1\n.asciz "hijk"\n.asciz "y"\n.section .data.rel,"aw"\n.quad .str0+1,.str0+5\n'
@@ -890,9 +891,40 @@ fn: _ZN1a1bEi: ret
                   '.section .wtext,"awx"\n.globl written\nwritten: jmp c9\n.section .text.p,"ax"\npreempt: jmp c9\n',
                   ".globl preempt\npreempt: ret\n"], [
         *(f"{o} {f}" for f in ("1.o 2.o", "2.o 1.o") for o in (
-            "--branch-to-branch", "-O2 -pie", "-O2 -shared", "-O2 --no-branch-to-branch", "--branch-to-branch --gc-sections",
-            "-O2 -shared -Bsymbolic -z notext", "-O2 -shared --noinhibit-exec --threads=1")), "--branch-to-branch --wrap=c3 -z undefs 1.o 2.o",
+            "--branch-to-branch", "-O2 -pie", "-O2 -shared", "-O2 --no-branch-to-branch",
+            "--branch-to-branch --gc-sections",
+            "-O2 -shared -Bsymbolic -z notext", "-O2 -shared --noinhibit-exec --threads=1")),
+            "--branch-to-branch --wrap=c3 -z undefs 1.o 2.o",
         "-O2 1.o 2.o lib2.so --wrap=c9 -z undefs"]),
+    # --format=binary: the sections of such files follow those of all objects, but not their symbols.
+    "binary": ([START + ".globl _binary_extracted_start\nmov $_binary_extracted_start, %eax\nmov $_binary_group_size, %eax\n"
+                ".weak _binary_group_size\n.data\n.long 1\n",
+                IBT + '.globl g\n.type g,@gnu_indirect_function\ng: ret\n.data\n.byte 2\n',
+                ".globl _binary_extracted_start\n_binary_extracted_start: ret\n", ".globl z\nz: ret\n"], [
+        "-b binary extracted --format=elf 1.o -M", "1.o -b binary extracted group -b default 2.o --cref -t",
+        "1.o --gc-sections --print-gc-sections -b binary extracted group", "-b binary extracted 1.o",
+        "-m elf_x86_64 -b binary extracted 1.o group lib2.so -M", "2.o -b binary extracted -z cet-report=warning",
+        "-m elf_x86_64 -b binary extracted -z force-ibt -shared",
+        "-b binary extracted --push-state -b elf --pop-state 1.o",
+        "1.o -b binary extracted group extracted", "1.o -b binary --start-lib extracted --end-lib group",
+        "1.o -b binary -Lroot/lib -la extracted", "1.o -b x extracted", "3.o -b binary extracted group",
+        "-b binary extracted -b elf 1.o 3.o", "-u z 1.o -b binary extracted root/lib/liba.a -b elf root/lib/liba.a",
+        "1.o -b binary none", "1.o -b binary 1.o -b elf 1.o",
+        "1.o -b binary extracted --why-extract=- --warn-backrefs --dependency-file=-"]),
+    # Protected symbols of a shared library whose address is taken, a read-only .dynamic, RELR without the glibc version
+    "small-options": ([START + "mov $f, %eax\n.data\n.p2align 3\n.quad _start, _start\n", START + "mov $v, %eax\n",
+                       ".globl f,v\n.protected f,v\n.type f,@function\nf: ret\n.data\n.type v,@object\n.size v,4\nv: .long 1\n"], [
+        *(f"{o} {i}.o lib2.so" for i in (1, 2) for o in (
+            "", "--ignore-function-address-equality", "--ignore-data-address-equality")),
+        *(f"{o} -z rodynamic 3.o" for o in ("-shared", "-pie", "-pie -z norelro -M")),
+        *(f"--pack-dyn-relocs={o} -shared 1.o -z undefs -z notext" for o in (
+            "none", "relr", "relr -z pack-relative-relocs", "relr -z nopack-relative-relocs", "x",
+            "x -z pack-relative-relocs")),
+        *(f"3.o {o} endian" for o in ("-EL", "-EB", "-EB -EL", "-EL -EB"))]),
+    "glibc": ([START + "call f\n.data\n.p2align 3\n.quad _start\n", ".globl f\nf: ret\n"], [
+        f"-pie {o} 1.o lib2.so" for o in ("", "-z nopack-relative-relocs",
+        "-z nopack-relative-relocs --pack-dyn-relocs=relr")],
+        {"lib2.ver": "GLIBC_2.5 { f; };", "soname": "libc.so.6"}),
     # GNU properties and PLTs with retpolines
     "cet": ([START + "call foo@plt\ncall bar@plt\ncall ifunc\n.weak undef\ncall undef@plt\n.data\n.quad ifunc\n",
              '.section .note.gnu.property,"a"\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,1,0\n'
@@ -902,38 +934,46 @@ fn: _ZN1a1bEi: ret
              ".text\n.globl foo,bar\nfoo: ret\nbar: ret\n",
              '.section .note.gnu.property,"a"\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,1,0\n'
              ".text\ncall foo@plt\ncall bar@plt\ncall ifunc\n", ""], [
-        *(f"{z} {f}" for z in ("-z force-ibt", "-z shstk", "-z cet-report=warning", "-z cet-report=error", "-z retpolineplt",
+        *(f"{z} {f}" for z in ("-z force-ibt", "-z shstk", "-z cet-report=warning", "-z cet-report=error",
+        "-z retpolineplt",
                                "-z retpolineplt -z now -M", "-z retpolineplt -z shstk -M")
           for f in ("1.o 2.o 3.o", "-pie 2.o 1.o -z undefs", "-shared 2.o 1.o -z undefs", "2.o 3.o",
                     "-shared 4.o 2.o 3.o", "-shared 4.o -z undefs")),
         "-z cet-report=error --noinhibit-exec 1.o 2.o 3.o", "-z cet-report=error -z cet-report=none 1.o 2.o 3.o",
         "-z cet-report=warning -z force-ibt 1.o 2.o 3.o", "-z cet-report 1.o 2.o 3.o", "-z cet-report=x 1.o",
         "-z cet-report=x --noinhibit-exec 1.o 2.o 3.o", "-z force-ibt -z retpolineplt 1.o 2.o 3.o",
-        "--orphan-handling=error 1.o 2.o 3.o", "--orphan-handling=warn 1.o 2.o 3.o", "--orphan-handling=x 1.o", *(f"-shared {z} lib2.so" for z in ("", "-z force-ibt", "-z shstk", "-z cet-report=error"))]),
+        "--orphan-handling=error 1.o 2.o 3.o", "--orphan-handling=warn 1.o 2.o 3.o", "--orphan-handling=x 1.o",
+        *(f"-shared {z} lib2.so" for z in ("", "-z force-ibt", "-z shstk", "-z cet-report=error"))]),
     # Compressed input sections, of which two allocated ones and one whose relocation is past the compressed data
     "compressed": ([
-        START + ".rept 3\nnop\n.endr\n" + compressed(".rodata.a", 2, b"abcd" * 9, 32) + ".reloc 24, R_X86_64_64, _start+1\n"
+        START + ".rept 3\nnop\n.endr\n" + compressed(".rodata.a", 2, b"abcd" * 9,
+        32) + ".reloc 24, R_X86_64_64, _start+1\n"
         + compressed(".data.b", 3, b"0123456789abcdef", 8, 2) + compressed(".debug_str", 0x30, b"foo\0bar\0foo\0")
         + ".Lstr:\n" + compressed(".debug_info", 0, bytes(4000), 4) + ".reloc 3000, R_X86_64_64, _start\n"
         ".reloc 40, R_X86_64_32, .debug_str+4\n" + compressed("other", 0, b"x" * 100, 1, 2),
-        compressed(".debug_str", 0x30, b"bar\0" + b"".join(b"string%d\0" % i for i in range(300)), 1, 2) + compressed(".debug_line", 0, b"")
+        compressed(".debug_str", 0x30, b"bar\0" + b"".join(b"string%d\0" % i for i in range(300)), 1,
+        2) + compressed(".debug_line", 0, b"")
         + '.section .debug_big,"",@progbits\n.fill 500000, 8, 0x1234567\n.quad _start\n.Lx = 1\n'
         '.section .debug_random,"",@progbits\n.rept 40000\n.Lx = .Lx * 0x5851f42d4c957f2d + 1\n.quad .Lx >> 32\n.endr\n'
         '.section .debug_tiny,"",@progbits\n.p2align 4\n.byte 1\n',
         '.section .debug_info,"0x800",@progbits,unique,1\n.zero 23\n', compressed(".debug_info", 0, b"abc", 1, 3),
         compressed(".debug_info", 0, b"abcd" * 99, 1, 1, lambda z: z[:9] + b"\xff" + z[10:]),
-        compressed(".debug_str", 0x30, b"abc\0" * 9, 1, 1, lambda z: z[:-4]), compressed(".data", 3, b"abcd", 1, 2, lambda z: z[:-1]), ""], [
+        compressed(".debug_str", 0x30, b"abc\0" * 9, 1, 1, lambda z: z[:-4]), compressed(".data", 3, b"abcd", 1, 2,
+        lambda z: z[:-1]), ""], [
         *(f"{o} {f}" for f in ("1.o 2.o", "2.o 1.o") for o in (
-            "", "-pie", "--gc-sections", "-S", "--compress-debug-sections=zlib", "--compress-debug-sections=zstd --build-id -M",
+            "", "-pie", "--gc-sections", "-S", "--compress-debug-sections=zlib",
+            "--compress-debug-sections=zstd --build-id -M",
             "--compress-debug-sections=zlib --compress-sections=.debug_big=none", "--compress-debug-sections=none",
             "--compress-sections=o?her=zstd:5 --compress-sections .debug_[ib]*=zlib:9", "--compress-sections=*=zlib")),
         *(f"--threads=1 1.o {o}" for o in (
             "3.o", "4.o", "5.o", "5.o --noinhibit-exec", "6.o", "7.o", "--compress-sections=.debug_info=zlib:10 -M",
-            "--compress-debug-sections=x", "--compress-sections=a", "--compress-sections=a=", "--compress-sections=a=b=c",
+            "--compress-debug-sections=x", "--compress-sections=a", "--compress-sections=a=",
+            "--compress-sections=a=b=c",
             "--compress-sections=a=zlib:", "--compress-sections=a=x:-1", "--compress-sections=[=zlib"))]),
     # The hash is of chunks of 1 MiB.
     "build-id": ([START + ".data\n.fill 300000, 8, 0x1234567\n", START], [
-        f"{o} {f}" for o in ("--build-id", "--build-id=fast", "--build-id=md5", "--build-id=tree -shared", "--build-id --build-id=none",
+        f"{o} {f}" for o in ("--build-id", "--build-id=fast", "--build-id=md5", "--build-id=tree -shared",
+        "--build-id --build-id=none",
                              "--build-id=0x1234567 -s", "--build-id=0x -pie", "--build-id=0xABg1h2", "--build-id=1234",
                              "--build-id --section-start=.note.gnu.build-id=0x1000000")
         for f in ("1.o", "2.o")]),
@@ -1155,7 +1195,7 @@ call __bss_start
 SCRIPTS = {"extracted": "INPUT(1.o)", "archive-group": "GROUP(root/lib/liba.a 5.o)",
            "group": "INPUT(3.o) GROUP(2.o 1.o)",
            "root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", "s1": "INPUT(=lib/liba.a)",
-           "format": FORMAT, "exit1": "#!/bin/sh\necho $*\nexit 1\n", "exit0": "#!/bin/sh\necho $*\n",
+           "format": FORMAT, "endian": "OUTPUT_FORMAT(elf64-big, elf64-x86-64, elf64-x86-64-freebsd)", "exit1": "#!/bin/sh\necho $*\nexit 1\n", "exit0": "#!/bin/sh\necho $*\n",
            "crash": "#!/bin/sh\nkill -9 $$\n"}
 
 
@@ -1193,7 +1233,7 @@ def patch(path, edits):
 def check(a, name, files, lines, scripts={}):
     """Links the files as each line says with both linkers. Returns whether all results are the same, and a report.
 
-    lib2.so has the last file, linked with the version script lib2.ver if there is one."""
+    lib2.so has the last file, linked with the version script lib2.ver and the name `soname` if there are such scripts."""
     allSame, report = True, []
     with tempfile.TemporaryDirectory() as d:
         for i, text in enumerate(["", *files]):
@@ -1209,7 +1249,7 @@ def check(a, name, files, lines, scripts={}):
         # A link with -no-pie and no shared library would be static.
         for so, obj in ("lib.so", "0.o"), ("lib2.so", f"{len(files)}.o"):
             if so == "lib.so" or name in OPTIONS:
-                subprocess.run([a.reference, "-shared", "--no-dependent-libraries", "-soname=" + so, obj, "-o", so,
+                subprocess.run([a.reference, "-shared", "--no-dependent-libraries", "-soname=" + (scripts.get("soname") if so == "lib2.so" and "soname" in scripts else so), obj, "-o", so,
                                 *(["--version-script=lib2.ver"] if so == "lib2.so" and "lib2.ver" in scripts else [])],
                                cwd=d, check=True)
         subprocess.run(["ar", "rc", "root/lib/liba.a", f"{len(files)}.o"], cwd=d, check=True)

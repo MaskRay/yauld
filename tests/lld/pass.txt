@@ -82,6 +82,7 @@ ELF/dso_handle.s
 ELF/dt_flags.s
 ELF/dt_tags.s
 ELF/duplicated-plt-entry.s
+ELF/duplicated-synthetic-sym.s
 ELF/dynamic-list-archive.s
 ELF/dynamic-list-empty.s
 ELF/dynamic-list-extern.s
@@ -93,6 +94,7 @@ ELF/dynamic-list-preempt2.s
 ELF/dynamic-list-unexpected-end.s
 ELF/dynamic-list-weak-archive.s
 ELF/dynamic-list.s
+ELF/dynamic-no-rosegment.s
 ELF/dynamic-reloc-index.s
 ELF/dynamic-reloc-weak.s
 ELF/dynamic-reloc.s
@@ -117,6 +119,7 @@ ELF/eh-frame-relocation.s
 ELF/ehframe-relocation.s
 ELF/elf-header.s
 ELF/empty-archive.s
+ELF/empty-pack-dyn-relocs.s
 ELF/empty-pt-load.s
 ELF/empty-ver.s
 ELF/empty-ver2.s
@@ -281,6 +284,7 @@ ELF/note-noalloc2.s
 ELF/note.s
 ELF/obj-preempt-dso.s
 ELF/output-section.s
+ELF/pack-dyn-relocs-glibc.s
 ELF/package-metadata.s
 ELF/pie.s
 ELF/pr34872.s
@@ -289,6 +293,8 @@ ELF/pre_init_fini_array_missing.s
 ELF/print-archive-stats.s
 ELF/progname.s
 ELF/program-header-layout.s
+ELF/protected-data-access.s
+ELF/protected-function-access.s
 ELF/pt-gnu-property.s
 ELF/push-state.s
 ELF/rel-offset.s
@@ -299,6 +305,7 @@ ELF/relocation-common.s
 ELF/relocation-copy-align-common.s
 ELF/relocation-copy-align.s
 ELF/relocation-copy-flags.s
+ELF/relocation-copy-relro.s
 ELF/relocation-copy.s
 ELF/relocation-in-merge.s
 ELF/relocation-nocopy.s
@@ -315,6 +322,7 @@ ELF/relro-tls.s
 ELF/relro.s
 ELF/resolution-shared.s
 ELF/resolution.s
+ELF/rodynamic.s
 ELF/section-align-0.test
 ELF/section-layout.s
 ELF/section-name.s

@@ -105,6 +105,7 @@ struct ObjFile {
   u32 id;
   u32 order; // files in one group have the same number
   bool extracted;
+  bool isBinary;          // made of a file for --format=binary
   bool thin;              // a member of a thin archive; digest() maps it
   bool checkGlobals;      // bindFile() checks the type and binding of each global symbol
   bool definesTls;        // a global STT_TLS symbol
@@ -450,7 +451,7 @@ struct FdeEntry {
 
 // Positional options that apply to an input file.
 struct InputState {
-  bool asNeeded = false, wholeArchive = false, isStatic = false;
+  bool asNeeded = false, wholeArchive = false, isStatic = false, isBinary = false;
 };
 struct Arg;
 
@@ -506,11 +507,14 @@ struct Config {
   u32 dtFlags = 0, dtFlags1 = 0;
   int optimize = 1; // -O
   enum Report { NoReport, Warning, Error } zCetReport = NoReport;
-  bool zForceIbt = false, zShstk = false, zRetpolineplt = false;
+  // Whether a PLT entry or a copy may stand in for a protected function or variable of a shared library.
+  bool ignoreFunctionAddress = false, ignoreDataAddress = false;
+  bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
+  bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
   bool branchToBranch = false;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
-       tagAll = false, time = false, demangle = true, allowMultipleDefinition = false, warnCommon = false,
-       warnBackrefs = false;
+       relrGlibc = false, tagAll = false, time = false, demangle = true, allowMultipleDefinition = false,
+       warnCommon = false, warnBackrefs = false;
   std::vector<GlobPattern> warnBackrefsExclude;
   string printArchiveStats, printGcSections, whyExtract;
   u32 numGroups = 0; // --start-group and GROUP

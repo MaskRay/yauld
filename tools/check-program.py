@@ -18,6 +18,7 @@ MUST_LINK = {  # compiler options, linker options
     "no-pie-gc": ("-O1 -fPIC -fno-plt -ftls-model=global-dynamic", "-no-pie -Wl,--gc-sections"),
     "thin-archive": ("-O2 -fPIE", "-pie"),
     "sysv-hash": ("-O2 -fPIE", "-pie -Wl,--hash-style=sysv"),
+    "O2-retpoline": ("-O2 -fPIE -fcf-protection=none", "-pie -Wl,-O2,-z,retpolineplt"),
 }
 MATRIX = {
     f"{cc}{pic}{pie}{g}": (f"-O1 {pic} {g}", pie)

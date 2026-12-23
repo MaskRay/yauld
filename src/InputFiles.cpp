@@ -1024,7 +1024,7 @@ static void openArg(Ctx &ctx, Arg &a) {
   }
   a.file.path = chrooted(ctx, path);
   mapFile(a.file);
-  if (!a.file.error && isArchive(a.file))
+  if (!a.file.error && !a.state.isBinary && isArchive(a.file))
     readMembers(ctx, a.file, a.state.wholeArchive);
 }
 
@@ -1035,6 +1035,46 @@ static u32 addObj(Ctx &ctx, ObjFile *f) {
 }
 
 static void addFile(Ctx &ctx, Arg &a);
+
+// Makes an object that has the contents of a file as its .data. readFiles() sets the machine.
+static ObjFile *wrapBinary(const Mapped &m) {
+  string symbol = "_binary_" + m.path;
+  for (char &c : symbol)
+    if (!isalnum((unsigned char)c))
+      c = '_';
+  string strtab("\0.data\0.symtab\0.strtab\0", 24);
+  Shdr shdrs[4] = {};
+  shdrs[1] = {1, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, sizeof(Ehdr), m.size, 0, 0, 8, 0};
+  ElfSym syms[4] = {};
+  for (int i = 0; i < 3; ++i) {
+    const u8 info = STB_GLOBAL << 4 | STT_OBJECT;
+    syms[i + 1] = {u32(strtab.size()), info, STV_DEFAULT, u16(i == 2 ? SHN_ABS : 1), i ? m.size : 0, 0};
+    strtab += symbol + (i == 0 ? "_start" : i == 1 ? "_end" : "_size") + '\0';
+  }
+  const u64 symOff = alignTo(sizeof(Ehdr) + m.size, 8), strOff = symOff + sizeof(syms),
+            shOff = alignTo(strOff + strtab.size(), 8), size = shOff + sizeof(shdrs);
+  shdrs[2] = {7, SHT_SYMTAB, 0, 0, symOff, sizeof(syms), 3, 1, 8, sizeof(ElfSym)};
+  shdrs[3] = {15, SHT_STRTAB, 0, 0, strOff, strtab.size(), 0, 0, 1, 0};
+  Ehdr eh = {};
+  memcpy(eh.ident, ELFMAG "\2\1\1", 7);
+  eh.type = ET_REL;
+  eh.version = 1;
+  eh.shoff = shOff;
+  eh.ehsize = sizeof(Ehdr);
+  eh.shentsize = sizeof(Shdr);
+  eh.shnum = 4;
+  eh.shstrndx = 3;
+  u8 *p = alloc<u8>(size + 16);
+  memcpy(p, &eh, sizeof(eh));
+  if (m.size)
+    memcpy(p + sizeof(Ehdr), m.data, m.size);
+  memcpy(p + symOff, syms, sizeof(syms));
+  memcpy(p + strOff, strtab.data(), strtab.size());
+  memcpy(p + shOff, shdrs, sizeof(shdrs));
+  ObjFile *f = newObj(p, size, save(m.path), {});
+  f->isBinary = true;
+  return f;
+}
 
 static bool isUnder(string path, const string &dir) {
   struct stat want, st;
@@ -1118,10 +1158,11 @@ static void readScript(Ctx &ctx, const Arg &a) {
       expect("(");
       string_view formats[] = {next(), next()}; // the default; big endian and little endian may follow
       if (formats[1] == ",") {
-        next();
+        string_view big = next();
         expect(",");
-        next();
+        string_view little = next();
         expect(")");
+        formats[0] = ctx.arg.bigEndian ? big : ctx.arg.littleEndian ? little : formats[0];
       } else if (formats[1] != ")")
         fatal(ctx, a.file.path + ": ) expected, but got " + str(formats[1]));
       if (ctx.arg.bfdName.empty())
@@ -1162,6 +1203,13 @@ static void addFile(Ctx &ctx, Arg &a) {
     ctx.lastGroup = a.group;
     return ctx.lastOrder;
   };
+  if (a.state.isBinary) {
+    ObjFile *f = wrapBinary(m);
+    f->order = nextOrder();
+    ctx.inputBytes += f->size;
+    ctx.items.push_back({InputItem::Obj, addObj(ctx, f)});
+    return;
+  }
   if (isArchive(m)) {
     u32 order = nextOrder();
     std::vector<u32> &shared = ctx.archives[m.path];
@@ -1286,7 +1334,8 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
   std::vector<u32> same(args.size());
   for (u32 i = 0; i < args.size(); ++i) {
     const Arg &a = args[i];
-    string key = (!a.isLibrary ? "" : a.state.isStatic ? "-Bstatic -l" : "-l") + a.name;
+    string key = a.state.isBinary ? "-b " : "";
+    key += (!a.isLibrary ? "" : a.state.isStatic ? "-Bstatic -l" : "-l") + a.name;
     same[i] = a.state.wholeArchive || !a.error.empty() ? i : firstUse.try_emplace(key, i).first->second;
   }
   parallelFor(ctx, args.size(), [&](size_t i) {
@@ -1305,10 +1354,10 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
   checkErrors(ctx);
   // lld: inferMachineType
   bool inferred = !ctx.arch;
-  if (!ctx.arch && ctx.items.empty())
-    fatal(ctx, "target emulation unknown: -m or at least one .o file required");
   for (size_t i = 0; inferred && !ctx.osabi && i < ctx.items.size(); ++i) {
     InputItem it = ctx.items[i];
+    if (it.kind != InputItem::Dso && ctx.objs[it.id]->isBinary)
+      continue;
     if (it.kind != InputItem::Dso)
       mapThin(ctx, *ctx.objs[it.id]);
     const u8 *p = it.kind == InputItem::Dso ? ctx.dsos[it.id]->data : ctx.objs[it.id]->data;
@@ -1317,6 +1366,11 @@ void readFiles(Ctx &ctx, std::vector<Arg> &args) {
       unsupported(ctx, "the machine type " + std::to_string(((const Ehdr *)p)->machine));
   }
 
+  if (!ctx.arch)
+    fatal(ctx, "target emulation unknown: -m or at least one .o file required");
+  for (ObjFile *f : ctx.objs)
+    if (f && f->isBinary)
+      ((Ehdr *)f->data)->machine = ctx.arch->machine;
   if (ctx.osabi == ELFOSABI_OPENBSD)
     unsupported(ctx, "ELFOSABI_OPENBSD");
 

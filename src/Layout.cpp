@@ -839,7 +839,7 @@ static void countSymbols(Ctx &ctx) {
       auxs.push_back(
           {hashSysV(d->verdefs[i]), u16(x[i].weak ? VER_FLG_WEAK : 0), u16(x[i].id), ctx.dynstr.add(d->verdefs[i])});
     }
-    if (glibc2 && ctx.arg.relrPack) {
+    if (glibc2 && ctx.arg.relrGlibc) {
       const char *v = "GLIBC_ABI_DT_RELR";
       auxs.push_back({hashSysV(v), 0, u16(++lastVersion), ctx.dynstr.add(v)});
     }
@@ -1605,7 +1605,7 @@ static void computeDynamic(Ctx &ctx) {
     add(DT_FLAGS, flags);
   if (u32 flags = ctx.arg.dtFlags1 | (ctx.arg.pie ? DF_1_PIE : 0) | (ctx.arg.zNow ? DF_1_NOW : 0))
     add(DT_FLAGS_1, flags);
-  if (!ctx.arg.shared)
+  if (!ctx.arg.shared && !ctx.arg.zRodynamic)
     add(DT_DEBUG, 0);
   auto range = [&](Synthetic s, i64 tag, i64 sizeTag) {
     OutSec *o = synOut(ctx, s);
@@ -1897,7 +1897,7 @@ void layoutOutput(Ctx &ctx) {
   add(SynVerneed, ".gnu.version_r", SHT_GNU_verneed, A, 4, 0, ctx.verneed.n, ctx.verneed.n);
   add(SynGnuHash, ".gnu.hash", SHT_GNU_HASH, A, 8, 0, 4 * ctx.gnuHash.n, ctx.gnuHash.n);
   add(SynHash, ".hash", SHT_HASH, A, 4, 4, 4 * ctx.sysvHash.n, ctx.sysvHash.n);
-  add(SynDynamic, ".dynamic", SHT_DYNAMIC, AW, 8, 16, 0, ctx.hasDynsym);
+  add(SynDynamic, ".dynamic", SHT_DYNAMIC, ctx.arg.zRodynamic ? A : AW, 8, 16, 0, ctx.hasDynsym);
   add(SynDynstr, ".dynstr", SHT_STRTAB, A, 1, 0, 0, ctx.hasDynsym);
   add(SynRelaDyn, ".rela.dyn", SHT_RELA, A, 8, 24, 24 * numRela,
       numRela || (ctx.arg.pic && !ctx.arg.relrPack && ctx.gotRelaxed));

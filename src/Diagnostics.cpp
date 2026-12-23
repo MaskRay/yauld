@@ -114,7 +114,8 @@ string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym) {
   string msg = "duplicate symbol: " + demangle(ctx, fullName(ctx, id));
   const Sec *first = ctx.symSec[id];
   u32 second = f.secOf(f.syms[sym]);
-  if (!first || second < firstSec)
+  // ld.lld does not know the sections of an object yet when it adds a binary file.
+  if (!first || second < firstSec || (f.isBinary && !ctx.objs[ctx.symDef[id].file]->isBinary))
     return msg + "\n>>> defined in " + fileOf(ctx, id) + "\n>>> defined in " + f.name();
   return msg + at(ctx, "defined at", *ctx.objs[ctx.symDef[id].file], first, elfSym(ctx, id).value, symName(ctx, id)) +
          at(ctx, "defined at", f, &f.secs[second], f.syms[sym].value, symName(ctx, id));

@@ -283,6 +283,13 @@ static void addShared(Ctx &ctx, DsoFile &f) {
   }
 }
 
+// Their sections follow those of all other files.
+static void moveBinaryFiles(Ctx &ctx) {
+  std::stable_partition(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return !f->isBinary; });
+  for (u32 i = 0; i < ctx.liveObjs.n; ++i)
+    ctx.liveObjs[i]->pos = i;
+}
+
 // lld's version string is the last input of .comment.
 static void addVersionString(Ctx &ctx) {
   const char *env = getenv("LLD_VERSION");
@@ -292,7 +299,6 @@ static void addVersionString(Ctx &ctx) {
   f->path = "<internal>";
   f->id = ctx.objs.size();
   f->pos = ctx.liveObjs.n;
-  f->features = ~0u;
   f->numSecs = firstSec + 1;
   f->secs = alloc<Sec>(f->numSecs);
   f->state = alloc<atomic<u8>>(f->numSecs);
@@ -323,7 +329,6 @@ void addCommonSections(Ctx &ctx) {
   ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
   f->path = "<internal>";
   f->id = ctx.objs.size();
-  f->features = ~0u;
   f->numSecs = firstSec + ctx.commonSyms.n;
   f->secs = alloc<Sec>(f->numSecs);
   f->state = alloc<atomic<u8>>(f->numSecs);
@@ -523,6 +528,7 @@ void resolveSymbols(Ctx &ctx) {
   for (const string &s : ctx.arg.undefinedGlobs)
     requireGlob(ctx, s);
   addWrappedSymbols(ctx);
+  moveBinaryFiles(ctx);
   addVersionString(ctx);
   if (ctx.arg.trace || !ctx.arg.tracedSymbols.empty())
     fflush(stdout);

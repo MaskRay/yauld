@@ -28,7 +28,7 @@ struct Text {
 // The symbols with a line below an input section of their file, by section and address
 static std::vector<MapSym> symbolsOf(Ctx &ctx, const ObjFile &f) {
   std::vector<MapSym> v;
-  for (u32 i = 1; i < f.numSyms; ++i) {
+  for (u32 i = 1; i < f.numSyms && !f.isBinary; ++i) { // lld lists none of those
     const ElfSym &sym = f.syms[i];
     u32 s = f.secOf(sym);
     if (sym.type() == STT_SECTION || s < firstSec || !(f.state[s].load(relaxed) & Live) ||
@@ -193,7 +193,7 @@ static void writeCref(Ctx &ctx, FILE *file) {
   std::unordered_map<u32, u32> index; // by symbol id
   std::vector<std::pair<u32, std::vector<const ObjFile *>>> table;
   for (const ObjFile *f : ctx.liveObjs)
-    for (u32 i = f->firstGlobal; i < f->numSyms; ++i) {
+    for (u32 i = f->firstGlobal; i < f->numSyms && !f->isBinary; ++i) {
       u32 id = f->symId[i - f->firstGlobal], kind = kindOf(ctx, id);
       if (kind == KDefined ? symtabPart(ctx, id) == Localized : kind != KShared)
         continue;

@@ -229,7 +229,7 @@ static constexpr const char *unsupportedZOr[][2] = {
     {"pac-plt", "nopac-plt"},
 };
 static constexpr string_view unsupportedZ =
-    " force-bti hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi rodynamic wxneeded "
+    " force-bti hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi wxneeded "
     "zicfilp zicfiss gcs memtag-mode bti-report execute-only-report gcs-report gcs-report-dynamic "
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
@@ -257,7 +257,6 @@ static constexpr OptId noEffect[] = {
 };
 // Values that are the default.
 static constexpr std::pair<OptId, const char *> defaultValues[] = {
-    {OPT_pack_dyn_relocs, "none"},
     {OPT_rsp_quoting, "posix"},
 };
 
@@ -590,6 +589,11 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   // It is about sections that SECTIONS does not mention.
   if (OptArg *a = last({OPT_orphan_handling}); a && a->value != "place" && a->value != "warn" && a->value != "error")
     error(ctx, "unknown --orphan-handling mode: " + a->value);
+  c.ignoreFunctionAddress = last({OPT_ignore_function_address_equality});
+  c.ignoreDataAddress = last({OPT_ignore_data_address_equality});
+  if (OptArg *a = last({OPT_eb, OPT_el}))
+    (a->id == OPT_eb ? c.bigEndian : c.littleEndian) = true;
+  c.zRodynamic = lastZ({"rodynamic"});
   c.zForceIbt = lastZ({"force-ibt"});
   c.zShstk = lastZ({"shstk"});
   c.zRetpolineplt = lastZ({"retpolineplt"});
@@ -668,7 +672,13 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   for (auto [id, name] : {std::pair{OPT_Ttext, ".text"}, {OPT_Tdata, ".data"}, {OPT_Tbss, ".bss"}})
     if (OptArg *a = last({id}))
       c.sectionStarts.push_back({name, sectionAddress(ctx, *a, a->value)});
-  c.relrPack = zFlag("pack-relative-relocs", "nopack-relative-relocs", false);
+  c.relrPack = c.relrGlibc = zFlag("pack-relative-relocs", "nopack-relative-relocs", false);
+  if (OptArg *a = last({OPT_pack_dyn_relocs}); a && !c.relrPack) {
+    c.relrPack = a->value == "relr";
+    a->handled = !a->value.starts_with("android");
+    if (a->value != "relr" && a->value != "none" && a->value != "android" && a->value != "android+relr")
+      error(ctx, "unknown --pack-dyn-relocs format: " + a->value);
+  }
 
   for (auto [option, byDefault] : unsupportedOr)
     if (OptArg *a = last({option, byDefault}))
@@ -699,7 +709,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
 
   std::vector<Arg> args;
   args.reserve(opts.size());
-  auto positionalError = [&](const char *message) { args.push_back({.name = "", .error = message}); };
+  auto positionalError = [&](const string &message) { args.push_back({.name = "", .error = message}); };
   std::vector<InputState> states;
   InputState state;
   bool inGroup = false, inLib = false;
@@ -723,6 +733,11 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     case OPT_omagic:
       state.isStatic = a.id != OPT_Bdynamic;
       break;
+    case OPT_format:
+      state.isBinary = a.value == "binary";
+      if (a.value != "binary" && a.value != "elf" && a.value != "default")
+        positionalError("unknown --format value: " + a.value + " (supported formats: elf, default, binary)");
+      break;
     case OPT_push_state:
       states.push_back(state);
       break;
@@ -731,6 +746,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
         positionalError("unbalanced --push-state/--pop-state");
         break;
       }
+      states.back().isBinary = state.isBinary;
       state = states.back();
       states.pop_back();
       break;
@@ -762,8 +778,12 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
 // lld: readSecurityNotes. The output has the features that all files have.
 void yauld::combineFeatures(Ctx &ctx) {
   const Config &c = ctx.arg;
-  ctx.features = ctx.liveObjs.n > 1 ? ~0u : 0; // The last one is of the linker.
+  ctx.features = ~0u;
+  bool any = false;
   for (ObjFile *f : ctx.liveObjs) {
+    if (!f->shdrs || f->isBinary) // made by the linker
+      continue;
+    any = true;
     auto check = [&](u32 bit, const char *property) {
       if (!(f->features & bit) && c.zCetReport) {
         string message = f->name() + ": -z cet-report: file does not have " + property + " property";
@@ -776,6 +796,8 @@ void yauld::combineFeatures(Ctx &ctx) {
       warn(ctx, f->name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
     ctx.features &= f->features | (c.zForceIbt ? GNU_PROPERTY_X86_FEATURE_1_IBT : 0);
   }
+  if (!any)
+    ctx.features = 0;
   if (c.zShstk)
     ctx.features |= GNU_PROPERTY_X86_FEATURE_1_SHSTK;
 }
