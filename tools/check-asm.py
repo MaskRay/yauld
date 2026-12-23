@@ -858,6 +858,41 @@ fn: _ZN1a1bEi: ret
     "debug-groups": ([START, '.section .debug_info,"G",@progbits,g,comdat\n.L0: .long 1\n.section .debug_names,"",@progbits\n'
                       '.quad .L0\n.section .debug_x,"",@progbits\n.section .y,"oG",@progbits,.debug_x,h,comdat\n.long 2\n'], [
         f"{o} 1.o 2.o 2.o" for o in ("", "--gc-sections", "--gc-sections --print-gc-sections -M")]),
+    # -O2: strings that end others, with characters of 1 and 2 bytes and alignment. Enough of them for a parallel sort.
+    "tails": ([START + "".join(f'.section .str{i},"aMS",@progbits,{w}\n.p2align {p}\nl{i}:\n' + "".join(
+                   f".balign {1 << p}\n.byte {', '.join(str(b) for c in t for b in (ord(c), 1)[:w])}{',0' * w}\n" if t else
+                   f".balign {1 << p}\n.byte 0{',0' * (w - 1)}\n"
+                   for t in ("abcdefghijk", "k", "bc", "", "c", "zbcdefghijk", "xbcdefghijk", "cdefghijk", "abc", "defghijk"))
+                   for i, (w, p) in enumerate(((1, 0), (1, 1), (2, 1), (1, 3))))
+               + ".data\n.quad .str0+14, .str1+16, .str2+20, .str3+24, l3+40\n",
+               '.section .str0,"aMS",@progbits,1\n.asciz "hijk"\n.asciz "y"\n.section .data.rel,"aw"\n.quad .str0+1,.str0+5\n'
+               '.section .rodata.x,"aM",@progbits,8\n.quad 1,2,1\n',
+               '.section .debug_str,"MS",@progbits,1\n'
+               + "".join(f'.asciz "{i * 7919 % 10007:x}{"_suffix_of_many" * (i % 3 // 2)}{i % 100}"\n' for i in range(20000))
+               + '.section .debug_x,"",@progbits\n.long ' + ", ".join(f".debug_str+{i * 97}" for i in range(1500)) + "\n"], [
+        *(f"{o} 1.o 2.o 3.o {p}" for o in ("-O0", "-O1", "-O2", "-O2 --gc-sections -M") for p in ("", "-pie")),
+        "-O3 -s 2.o 1.o 3.o 1.o --allow-multiple-definition", "-O2 --compress-debug-sections=zlib 3.o 1.o --threads=1",
+        "-Ox 1.o", "-O 1.o"]),
+    # c0 to c9 form a chain; circle1 and circle2 jump to each other; self to itself.
+    "branches": ([START + "call c0\ncall local\ncall c9\ncall circle1\ncall circle2\ncall self\ncall ifunc\ncall toifunc\n"
+                  "call topreempt\ncall weak\ncall toweak\ncall written\ncall middle\ncall short\ncall intochain\ncall .Llocal2\ncall c0+5\n"
+                  "jmp c1\njne c1\n.byte 0xe8\n.reloc ., R_X86_64_PC32, c1-4\n.long 0\n.reloc ., R_X86_64_NONE, c0\n.long c2@plt-.\n"
+                  ".weak weak\n.section .text.local,\"ax\"\nnop\nlocal: jmp c8\n.Llocal2: nop\n.Lin: jmp c3\n"
+                  ".text\ncall .Lin\n.section .rodata,\"a\"\n.long c0@plt-.\n.long c1@plt+8-.\n.long c5@plt+4-.\n.data\n.long c4@plt-.\n",
+                  "".join(f'.section .text.c{i},"ax"\n.globl c{i}\n.hidden c{i}\nc{i}: jmp c{i + 1}\nnop\n' for i in range(9))
+                  + '.section .text.in,"ax"\nnop\n.Lin: jmp c1\n.section .text.into,"ax"\n.globl intochain\nintochain: jmp .Lin\n'
+                  '.section .text.c,"ax"\n.globl c9,circle1,circle2,self,toifunc,ifunc,topreempt,toweak,middle,short,preempt\n'
+                  ".hidden intochain,circle1,circle2,self,toifunc,ifunc,topreempt,toweak,middle,short,written\n"
+                  "c9: ret\ncircle1: jmp circle2\ncircle2: jmp circle1\nself: jmp self\ntoifunc: jmp ifunc\n"
+                  ".type ifunc,@gnu_indirect_function\nifunc: jmp c9\ntopreempt: jmp preempt@plt\ntoweak: jmp weak\n.weak weak\n"
+                  "middle: .reloc ., R_X86_64_NONE, c0\n.byte 0xe9\n.reloc ., R_X86_64_NONE, c0\n.reloc ., R_X86_64_PC32, c5-1\n.long 0\n"
+                  "short: .byte 0xeb\n.reloc ., R_X86_64_PC8, c9-1\n.byte 0\n.byte 0xe9\n"
+                  '.section .wtext,"awx"\n.globl written\nwritten: jmp c9\n.section .text.p,"ax"\npreempt: jmp c9\n',
+                  ".globl preempt\npreempt: ret\n"], [
+        *(f"{o} {f}" for f in ("1.o 2.o", "2.o 1.o") for o in (
+            "--branch-to-branch", "-O2 -pie", "-O2 -shared", "-O2 --no-branch-to-branch", "--branch-to-branch --gc-sections",
+            "-O2 -shared -Bsymbolic -z notext", "-O2 -shared --noinhibit-exec --threads=1")), "--branch-to-branch --wrap=c3 -z undefs 1.o 2.o",
+        "-O2 1.o 2.o lib2.so --wrap=c9 -z undefs"]),
     # Compressed input sections, of which two allocated ones and one whose relocation is past the compressed data
     "compressed": ([
         START + ".rept 3\nnop\n.endr\n" + compressed(".rodata.a", 2, b"abcd" * 9, 32) + ".reloc 24, R_X86_64_64, _start+1\n"

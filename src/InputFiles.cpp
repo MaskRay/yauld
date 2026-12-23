@@ -494,7 +494,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     }
     if (s.osec == OEhFrame) {
       flags |= SEh;
-    } else if (flags & SMerge && s.size && sh.entsize && !(flags & SLinkOrder)) {
+    } else if (flags & SMerge && s.size && sh.entsize && !(flags & SLinkOrder) && ctx.arg.optimize) {
       flags |= SPieces;
       ++numMerges;
       if (flags & SNobits)

@@ -44,6 +44,12 @@ struct Arch {
   u32 featureAnd;    // the type of the GNU property that is the AND of all files
   u32 pltSecFeature; // its bit that asks for .plt.sec
   u8 trap;           // fills gaps in code
+  // For --branch-to-branch
+  i32 branchAddend;                                         // of a relocation whose target is the symbol itself
+  u32 jumpField;                                            // offset of the relocation in a jump
+  virtual bool isBranch(const Rela *rels, u32 i) const = 0; // or another use of the symbol as code
+  virtual bool isJump(const u8 *loc) const = 0;             // reads one byte
+  virtual bool isJumpRel(u32 type) const = 0;
 
   bool accepts(const Ehdr &eh) const {
     return eh.ident[EI_CLASS] == ELFCLASS64 && eh.ident[EI_DATA] == ELFDATA2LSB && eh.machine == machine;

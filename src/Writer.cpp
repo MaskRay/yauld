@@ -195,6 +195,8 @@ static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 v
   }
   if (!(s.flags & SAlloc))
     return relocateNonAlloc(ctx, f, s, at);
+  if (unlikely(s.flags & SRedirected))
+    return relocateRedirected(ctx, f, s, at, va);
   const Rela *r = f.rels(&s);
   ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
 }

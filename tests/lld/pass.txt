@@ -137,6 +137,7 @@ ELF/export-dynamic-symbol.s
 ELF/filter.s
 ELF/gc-absolute.s
 ELF/gc-collect-undefined.s
+ELF/gc-merge-local-sym.s
 ELF/gc-sections-alloc.s
 ELF/gc-sections-eh.s
 ELF/gc-sections-group-debug.s
@@ -246,6 +247,7 @@ ELF/magic-page-combo-warn.s
 ELF/map-file-copy.s
 ELF/map-file.s
 ELF/map-gc-sections.s
+ELF/merge-addr.s
 ELF/merge-align.s
 ELF/merge-entsize.s
 ELF/merge-gc-piece.s
@@ -345,6 +347,7 @@ ELF/symver-non-default.s
 ELF/symver.s
 ELF/sysroot.s
 ELF/sysv-hash-no-rosegment.s
+ELF/tail-merge-string-align.s
 ELF/threads.s
 ELF/tls-got-entry.s
 ELF/tls-opt.s

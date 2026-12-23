@@ -210,7 +210,6 @@ bool toInteger(const string &s, u64 &v, int base) {
 
 // An option that is not supported yet, and the default that cancels it. The last one of the two wins.
 static constexpr OptId unsupportedOr[][2] = {
-    {OPT_branch_to_branch, OPT_no_branch_to_branch},
     {OPT_debug_names, OPT_no_debug_names},
     {OPT_execute_only, OPT_no_execute_only},
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
@@ -258,11 +257,9 @@ static constexpr OptId noEffect[] = {
 };
 // Values that are the default.
 static constexpr std::pair<OptId, const char *> defaultValues[] = {
-
     {OPT_pack_dyn_relocs, "none"},
     {OPT_orphan_handling, "place"},
     {OPT_rsp_quoting, "posix"},
-    {OPT_O, "1"},
 };
 
 static u64 sectionAddress(Ctx &ctx, const OptArg &a, string_view s) {
@@ -584,6 +581,13 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.discard = a->id == OPT_discard_all      ? Config::DiscardAll
                 : a->id == OPT_discard_locals ? Config::DiscardLocals
                                               : Config::DiscardNone;
+  if (OptArg *a = last({OPT_O})) {
+    u64 v = 0;
+    if (!toInteger(a->value, v, 10))
+      error(ctx, a->text.substr(0, a->text.find(' ')) + ": number expected, but got '" + a->value + "'");
+    c.optimize = std::min<u64>(v, 2);
+  }
+  c.branchToBranch = flag(OPT_branch_to_branch, OPT_no_branch_to_branch, c.optimize == 2);
   if (OptArg *a = last({OPT_package_metadata}))
     parsePackageMetadata(ctx, *a);
   if (OptArg *a = last({OPT_compress_debug_sections}))

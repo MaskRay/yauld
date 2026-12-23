@@ -28,7 +28,16 @@ struct X86_64 final : Arch {
     featureAnd = GNU_PROPERTY_X86_FEATURE_1_AND;
     pltSecFeature = GNU_PROPERTY_X86_FEATURE_1_IBT;
     trap = 0xcc; // int3
+    branchAddend = -4;
+    jumpField = 1;
   }
+  bool isBranch(const Rela *rels, u32 i) const override {
+    // Relaxing the relocation before a call of __tls_get_addr removes the call.
+    return rels[i].type == R_X86_64_PLT32 &&
+           !(i && (rels[i - 1].type == R_X86_64_TLSGD || rels[i - 1].type == R_X86_64_TLSLD));
+  }
+  bool isJump(const u8 *loc) const override { return *loc == 0xe9; }
+  bool isJumpRel(u32 type) const override { return type == R_X86_64_PC32 || type == R_X86_64_PLT32; }
   string relocName(u32 type) const override;
   // The TLS segment ends at the thread pointer.
   u64 threadPointer(u64 addr, u64 size, u64 align) const override {

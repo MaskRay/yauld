@@ -23,6 +23,7 @@ enum : u16 {
   SLarge = 1 << 11,  // SHF_X86_64_LARGE
   SLinkOrder = 1 << 12,
   SHasDependents = 1 << 13, // the sh_link of a SHF_LINK_ORDER section refers to it
+  SRedirected = 1 << 15,    // has relocations in Ctx::redirects
   SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
@@ -322,6 +323,11 @@ enum Synthetic {
 struct Compression {
   u32 type, level; // ELFCOMPRESS_*, or 0; level 0 is the default
 };
+// For --branch-to-branch: the relocation that replaces the one with this index
+struct Redirect {
+  u32 index, file; // file: the object whose symbols rela refers to
+  Rela rela;
+};
 struct OutSec {
   string_view name;
   int cls = -1; // class of its input sections, or
@@ -498,6 +504,8 @@ struct Config {
   bool stripDebug = false, stripAll = false /* implies stripDebug */, sectionHeader = true;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
+  int optimize = 1; // -O
+  bool branchToBranch = false;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
        tagAll = false, time = false, demangle = true, allowMultipleDefinition = false, warnCommon = false,
        warnBackrefs = false;
@@ -650,7 +658,8 @@ struct Ctx {
   Vec<u32> gnuHash, sysvHash;
   u32 numVerneed = 0, features = 0;
   // .relr.dyn, and R_*_RELATIVE relocations in .rela.dyn
-  std::vector<RelativeWords> relativeWords; // by class and start
+  std::unordered_map<const Sec *, std::vector<Redirect>> redirects; // sorted
+  std::vector<RelativeWords> relativeWords;                         // by class and start
   std::vector<RelativePart> relativeParts;
   atomic<bool> hasRelr{false};
   atomic<u32> numRelative{0}; // in .rela.dyn
@@ -764,6 +773,8 @@ void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
 
 namespace yauld {
+void redirectBranches(Ctx &ctx);
+void relocateRedirected(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va);
 void writeBuildId(Ctx &ctx);
 void writeMapAndCref(Ctx &ctx);
 // Reports go to standard output if the path is "-". One with the path of another is appended to it. openReport()
