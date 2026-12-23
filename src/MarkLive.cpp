@@ -202,20 +202,19 @@ static inline void markSection(ObjFile &f, u32 s, Vec<Sec *> &stack) {
     stack.push(&f.secs[s]);
 }
 
-// section: the reference is through a section symbol.
-static inline void markTarget(ObjFile &f, u32 s, u64 off, bool section, Vec<Sec *> &stack) {
+// section: the reference is through a section symbol. Returns false if the offset is in no piece: that keeps nothing.
+static inline bool markTarget(ObjFile &f, u32 s, u64 off, bool section, Vec<Sec *> &stack) {
   const Sec &sec = f.secs[s];
   if (sec.flags & SPieces) {
-    if (section && off >= sec.size)
-      return;
     const Merge &m = f.merges[sec.relOff];
-    if (!m.numPieces)
-      return;
+    if ((section && off >= sec.size) || !m.numPieces)
+      return false;
     atomic<u32> &h = m.hash[pieceAt(m, off)];
     if (!(h.load(relaxed) & 1))
       h.fetch_or(1, relaxed);
   }
   markSection(f, s, stack);
+  return true;
 }
 
 [[gnu::noinline]] static void firstReference(Ctx &ctx, u32 id, Vec<Sec *> &stack) {
@@ -283,9 +282,11 @@ template <bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stac
       u32 t = sym.shndx < SHN_LORESERVE ? f.secIdx[sym.shndx] : noSec;
       if (t >= firstSec) {
         u8 st = f.state[t].load(relaxed);
+        bool inPiece = true;
         if (Gc && (!st || f.secs[t].flags & SPieces))
-          markTarget(f, t, sym.value + (sym.type() == STT_SECTION ? r->addend : 0), sym.type() == STT_SECTION, stack);
-        if (!(st & Discarded) && sym.type() != STT_TLS) {
+          inPiece = markTarget(f, t, sym.value + (sym.type() == STT_SECTION ? r->addend : 0), sym.type() == STT_SECTION,
+                               stack);
+        if (inPiece && !(st & Discarded) && sym.type() != STT_TLS) {
           if (cls <= CPlt)
             continue;
           if (cls == CAbs64) {
@@ -498,7 +499,8 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   if (sym < f.firstGlobal) {
     const ElfSym &s = f.syms[sym];
     u32 sec = f.secOf(s);
-    t.discarded = f.state[sec].load(relaxed) & Discarded;
+    u8 st = f.state[sec].load(relaxed);
+    t.discarded = st & Discarded || (sec >= firstSec && !(st & Live) && f.secs[sec].flags & SPieces);
     t.undef = s.shndx == SHN_UNDEF || t.discarded;
     t.absolute = sec < firstSec || t.undef;
     t.tls = s.type() == STT_TLS;
@@ -607,7 +609,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       error("relocation " + relocName(r.type) + " cannot be used against " + name() + "; recompile with -fPIC");
     };
     if (t.discarded) {
-      error("relocation refers to a discarded section");
+      error("relocation refers to a discarded section: " + f.secName(&f.secs[f.secOf(f.syms[r.sym])]) +
+            "\n>>> defined in " + f.name());
       continue;
     }
     if (t.undef && r.sym && !(t.id && ctx.symState[t.id] & Weak)) {

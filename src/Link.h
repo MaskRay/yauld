@@ -235,6 +235,7 @@ enum Synthetic {
   SynVersym,
   SynVerneed,
   SynGnuHash,
+  SynHash,
   SynDynamic,
   SynDynstr,
   SynRelaDyn,
@@ -338,8 +339,8 @@ struct FdeEntry {
 struct Config {
   string output = "a.out", chroot, interp, rpath, dependencyFile, entry = "_start";
   std::vector<string> searchPaths;
-  bool pie = false, gcSections = false, trace = false, relrPack = false, tagAll = false, time = false,
-       printGcSections = false;
+  bool pie = false, gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
+       relrPack = false, tagAll = false, time = false, printGcSections = false;
 };
 
 struct StringTable {
@@ -441,7 +442,7 @@ struct Ctx {
   StringTable dynstr, shstrtab;
   Vec<std::pair<i64, u64>> dynamicEntries;
   Vec<u8> verneed;
-  Vec<u32> gnuHash;
+  Vec<u32> gnuHash, sysvHash;
   u32 numVerneed = 0, features = 0;
   // .relr.dyn
   std::vector<RelrPart> relrParts;

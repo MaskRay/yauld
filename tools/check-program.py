@@ -17,6 +17,7 @@ MUST_LINK = {  # compiler options, linker options
     "no-pie": ("-O2 -fPIC", "-no-pie"),
     "no-pie-gc": ("-O1 -fPIC -fno-plt -ftls-model=global-dynamic", "-no-pie -Wl,--gc-sections"),
     "thin-archive": ("-O2 -fPIE", "-pie"),
+    "sysv-hash": ("-O2 -fPIE", "-pie -Wl,--hash-style=sysv"),
 }
 MATRIX = {
     f"{cc}{pic}{pie}{g}": (f"-O1 {pic} {g}", pie)

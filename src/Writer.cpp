@@ -327,6 +327,8 @@ static void writeEhFrame(Ctx &ctx, u32 pos) {
         continue;
       copy(d);
       write<u32>(base + d.out + 4, d.out + 4 - eh.cies[d.cie].cie);
+      if (!hdr)
+        continue;
       if (d.cie != lastCie) {
         lastCie = d.cie;
         const EhPiece &c = eh.cies[d.cie];
@@ -503,9 +505,13 @@ static void writeHeaders(Ctx &ctx) {
         d.vaddr = ctx.outs[q.first].addr;
       } else
         d.vaddr = ctx.imageBase;
-      const OutSec &l = ctx.outs[q.last];
-      d.filesz = l.off - d.offset + (l.type == SHT_NOBITS ? 0 : l.size);
-      d.memsz = l.addr + l.size - d.vaddr;
+      if (q.last < 0) {
+        d.filesz = d.memsz = ctx.headerSize;
+      } else {
+        const OutSec &l = ctx.outs[q.last];
+        d.filesz = l.off - d.offset + (l.type == SHT_NOBITS ? 0 : l.size);
+        d.memsz = l.addr + l.size - d.vaddr;
+      }
     }
     d.paddr = d.vaddr;
     *p++ = d;
@@ -554,6 +560,7 @@ static void writeSmall(Ctx &ctx) {
   copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
   copy(SynVerneed, ctx.verneed.p, ctx.verneed.n);
   copy(SynGnuHash, ctx.gnuHash.p, 4 * ctx.gnuHash.n);
+  copy(SynHash, ctx.sysvHash.p, 4 * ctx.sysvHash.n);
   copy(SynRelrDyn, ctx.relr.p, 8 * ctx.relr.n);
   copy(SynDynamic, ctx.dynamicEntries.p, 16 * ctx.dynamicEntries.n);
   if (u8 *p = at(SynGnuProperty)) {

@@ -1016,7 +1016,7 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
       expand(ctx, argv[i], av, active);
 
   std::vector<Arg> args;
-  bool asNeeded = false, wholeArchive = false, gnuHash = false, ehFrameHdr = false, emulation = false, inGroup = false;
+  bool asNeeded = false, wholeArchive = false, emulation = false, inGroup = false;
   int threads = 0;
   std::vector<std::pair<bool, bool>> states;
   size_t i = 0;
@@ -1083,7 +1083,9 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
         fatal(ctx, start ? "nested --start-group" : "stray --end-group");
       inGroup = start;
     } else if (flag("eh-frame-hdr"))
-      ehFrameHdr = true;
+      ctx.arg.ehFrameHdr = true;
+    else if (flag("no-eh-frame-hdr"))
+      ctx.arg.ehFrameHdr = false;
     else if (flag("trace") || a == "-t")
       ctx.arg.trace = true;
     else if (flag("print-gc-sections"))
@@ -1104,8 +1106,10 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
       else
         need({"relro", "lazy", "noexecstack"}, "-z");
     } else if (valued("hash-style")) {
-      need({"gnu"}, "--hash-style");
-      gnuHash = true;
+      if (value != "gnu" && value != "sysv" && value != "both")
+        fatal(ctx, "unknown --hash-style: " + value);
+      ctx.arg.gnuHash = value != "sysv";
+      ctx.arg.sysvHash = value != "gnu";
     } else if (valued("m")) {
       need({"elf_x86_64"}, "-m");
       emulation = true;
@@ -1130,8 +1134,6 @@ void readFiles(Ctx &ctx, int argc, char **argv) {
   }
   if (args.empty())
     fatal(ctx, "no input files");
-  if (!gnuHash || !ehFrameHdr)
-    unsupported(ctx, string("linking without ") + (gnuHash ? "--eh-frame-hdr" : "--hash-style=gnu"));
   if (!threads)
     threads = std::min(16u, std::thread::hardware_concurrency());
   ctx.pool.start(ctx, std::min(threads, maxThreads));

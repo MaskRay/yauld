@@ -55,12 +55,17 @@ static void addSymbolsOfSections(Ctx &ctx) {
       define(ctx, "__start_" + str(o.name), STV_PROTECTED, LinkerSym::ClassStart, o.cls);
       define(ctx, "__stop_" + str(o.name), STV_PROTECTED, LinkerSym::ClassEnd, o.cls);
     }
-  u32 id = insertSymbol(ctx, "_DYNAMIC");
-  if (define(ctx, "_DYNAMIC", STV_HIDDEN, LinkerSym::Dynamic))
-    ctx.symState[id] |= Weak;
-  for (const char *s : {"__rela_iplt_start", "__rela_iplt_end", "_TLS_MODULE_BASE_"})
-    if (u32 id = findSymbol(ctx, s); id && ctx.symState[id] & UsedInObj && kindOf(ctx, id) != KDefined)
-      unsupported(ctx, string("symbol ") + s);
+  if (ctx.hasDynsym) {
+    u32 id = insertSymbol(ctx, "_DYNAMIC");
+    if (define(ctx, "_DYNAMIC", STV_HIDDEN, LinkerSym::Dynamic))
+      ctx.symState[id] |= Weak;
+  }
+  // Without R_X86_64_IRELATIVE the range is empty.
+  for (const char *s : {"__rela_iplt_start", "__rela_iplt_end"})
+    if (!ctx.arg.pie)
+      define(ctx, s, STV_HIDDEN, LinkerSym::Header);
+  if (u32 id = findSymbol(ctx, "_TLS_MODULE_BASE_"); id && ctx.symState[id] & UsedInObj && kindOf(ctx, id) != KDefined)
+    unsupported(ctx, "symbol _TLS_MODULE_BASE_");
 }
 
 // Merge sections
@@ -415,6 +420,15 @@ struct Vernaux {
   bool weak = true;
 };
 
+static u32 hashSysV(string_view s) {
+  u32 h = 0;
+  for (char c : s) {
+    h = (h << 4) + u8(c);
+    h ^= h >> 24 & 0xf0;
+  }
+  return h & 0x0fffffff;
+}
+
 static void countSymbols(Ctx &ctx) {
   ctx.symChunks.reserve(divCeil(ctx.symVector.n, symChunkSize));
   ctx.symChunks.n = divCeil(ctx.symVector.n, symChunkSize);
@@ -524,14 +538,6 @@ static void countSymbols(Ctx &ctx) {
       x[ver].weak &= bool(ctx.symState[id] & Weak);
     }
 
-  auto hashSysV = [](const char *s) {
-    u32 h = 0;
-    for (; *s; ++s) {
-      h = (h << 4) + u8(*s);
-      h ^= h >> 24 & 0xf0;
-    }
-    return h & 0x0fffffff;
-  };
   struct Aux {
     u32 hash;
     u16 flags, id;
@@ -575,7 +581,8 @@ static void countSymbols(Ctx &ctx) {
   ctx.numVerneed = needed.size();
 }
 
-static void hashDynamicSymbols(Ctx &ctx) {
+// Also sorts the symbols.
+static void buildGnuHash(Ctx &ctx) {
   auto mid = std::stable_partition(ctx.dynSyms.begin(), ctx.dynSyms.end(),
                                    [&](const DynSym &s) { return kindOf(ctx, s.id) != KDefined; });
   u32 numHashed = ctx.dynSyms.end() - mid;
@@ -594,8 +601,6 @@ static void hashDynamicSymbols(Ctx &ctx) {
             [](const Entry &a, const Entry &b) { return std::tie(a.bucket, a.name) < std::tie(b.bucket, b.name); });
   for (u32 i = 0; i < v.size(); ++i)
     mid[i] = {v[i].id, v[i].name};
-  for (u32 i = 0; i < ctx.dynSyms.n; ++i)
-    ctx.slots[ctx.dynSyms[i].id].dynsym = i + 1;
 
   u32 words = numHashed ? std::bit_floor(numHashed * 12 / 64) * 2 : 1, first = ctx.dynSyms.n + 1 - numHashed;
   words = std::max(words, 1u);
@@ -614,6 +619,19 @@ static void hashDynamicSymbols(Ctx &ctx) {
     values[i] = last ? h | 1 : h & ~1u;
     if (!buckets[v[i].bucket])
       buckets[v[i].bucket] = first + i;
+  }
+}
+
+static void buildSysvHash(Ctx &ctx) {
+  u32 n = ctx.dynSyms.n + 1;
+  ctx.sysvHash.reserve(2 + 2 * n);
+  ctx.sysvHash.n = 2 + 2 * n;
+  u32 *buckets = ctx.sysvHash.p + 2, *chains = buckets + n;
+  ctx.sysvHash[0] = ctx.sysvHash[1] = n;
+  for (u32 i = 1; i < n; ++i) {
+    u32 &bucket = buckets[hashSysV(symName(ctx, ctx.dynSyms[i - 1].id)) % n];
+    chains[i] = bucket;
+    bucket = i;
   }
 }
 
@@ -1109,7 +1127,10 @@ static void computeDynamic(Ctx &ctx) {
   add(DT_SYMENT, 24);
   add(DT_STRTAB, synAddr(ctx, SynDynstr));
   add(DT_STRSZ, synOut(ctx, SynDynstr)->size);
-  add(DT_GNU_HASH, synAddr(ctx, SynGnuHash));
+  if (ctx.arg.gnuHash)
+    add(DT_GNU_HASH, synAddr(ctx, SynGnuHash));
+  if (ctx.arg.sysvHash)
+    add(DT_HASH, synAddr(ctx, SynHash));
   for (auto [cls, tag, sizeTag] :
        {std::tuple(OPreinitArray, DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ),
         std::tuple(OInitArray, DT_INIT_ARRAY, DT_INIT_ARRAYSZ), std::tuple(OFiniArray, DT_FINI_ARRAY, DT_FINI_ARRAYSZ)})
@@ -1130,7 +1151,28 @@ static void computeDynamic(Ctx &ctx) {
 
 // Values of symbols
 
-static void assignValues(Ctx &ctx) {
+// The output sections that _end, _etext and _edata are at the end of.
+struct LastSections {
+  int load = -1, readOnly = -1, data = -1; // load: -1 for the headers
+};
+
+// As in lld, segments that turn out to be empty count.
+static LastSections findLastSections(Ctx &ctx) {
+  LastSections r;
+  for (OutPhdr &p : ctx.phdrs)
+    if (p.type == PT_LOAD)
+      r.load = p.last;
+  for (int i = 0; i < int(ctx.outs.size()); ++i) {
+    const OutSec &o = ctx.outs[i];
+    if (o.load >= 0 && !(ctx.phdrs[o.load].flags & PF_W))
+      r.readOnly = i;
+    if ((r.load < 0 || i <= r.load) && o.type != SHT_NOBITS)
+      r.data = i;
+  }
+  return r;
+}
+
+static void assignValues(Ctx &ctx, const LastSections &last) {
   std::vector<u64> classAddr(ctx.outOfClass.size());
   for (u32 c = 0; c < classAddr.size(); ++c)
     classAddr[c] = ctx.outOfClass[c] < 0 ? 0 : ctx.outs[ctx.outOfClass[c]].addr;
@@ -1175,16 +1217,6 @@ static void assignValues(Ctx &ctx) {
                                       : 0);
   });
 
-  int lastLoad = -1, lastRo = -1, edata = -1;
-  for (int i = 0; i < int(ctx.phdrs.size()); ++i)
-    if (ctx.phdrs[i].type == PT_LOAD)
-      lastLoad = i;
-  for (int i = 0; i < int(ctx.outs.size()); ++i)
-    if (ctx.outs[i].load >= 0 && !(ctx.phdrs[ctx.outs[i].load].flags & PF_W))
-      lastRo = i;
-  for (int i = 0; i <= ctx.phdrs[lastLoad].last; ++i)
-    if (ctx.outs[i].type != SHT_NOBITS)
-      edata = i;
   for (LinkerSym &s : ctx.linkerSyms) {
     bool end = false;
     switch (s.base) {
@@ -1203,15 +1235,15 @@ static void assignValues(Ctx &ctx) {
         unsupported(ctx, "__bss_start without .bss");
       break;
     case LinkerSym::End:
-      s.out = ctx.phdrs[lastLoad].last;
+      s.out = last.load;
       end = true;
       break;
     case LinkerSym::Etext:
-      s.out = lastRo;
+      s.out = last.readOnly;
       end = true;
       break;
     case LinkerSym::Edata:
-      s.out = edata;
+      s.out = last.data;
       end = true;
       break;
     case LinkerSym::ClassEnd:
@@ -1221,7 +1253,8 @@ static void assignValues(Ctx &ctx) {
       s.out = ctx.outOfClass[s.cls];
       break;
     }
-    ctx.symVA[s.id] = s.out < 0 ? ctx.imageBase : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0);
+    ctx.symVA[s.id] = s.out < 0 ? ctx.imageBase + (s.base == LinkerSym::End ? ctx.headerSize : 0)
+                                : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0);
   }
   for (OutPhdr &p : ctx.phdrs)
     if (p.type == PT_TLS) {
@@ -1240,8 +1273,6 @@ static void assignValues(Ctx &ctx) {
 
 void layoutOutput(Ctx &ctx) {
   ctx.imageBase = ctx.arg.pie ? 0 : 0x200000;
-  if (!ctx.hasDynsym)
-    unsupported(ctx, "a static link");
   ctx.features = ctx.liveObjs.n ? ~0u : 0;
   for (ObjFile *f : ctx.liveObjs)
     ctx.features &= f->features;
@@ -1256,7 +1287,12 @@ void layoutOutput(Ctx &ctx) {
   phase(ctx, "exact scan");
 
   countSymbols(ctx);
-  hashDynamicSymbols(ctx);
+  if (ctx.hasDynsym && ctx.arg.gnuHash)
+    buildGnuHash(ctx);
+  if (ctx.hasDynsym && ctx.arg.sysvHash)
+    buildSysvHash(ctx);
+  for (u32 i = 0; i < ctx.dynSyms.n; ++i)
+    ctx.slots[ctx.dynSyms[i].id].dynsym = i + 1;
   checkSharedReferences(ctx);
   phase(ctx, "symbols");
   u64 ehSize = layoutEhFrame(ctx);
@@ -1291,16 +1327,17 @@ void layoutOutput(Ctx &ctx) {
   // Sections of the same rank keep this order. Sizes of 0 are set below.
   constexpr u64 A = SHF_ALLOC, AW = SHF_ALLOC | SHF_WRITE, AX = SHF_ALLOC | SHF_EXECINSTR;
   add(SynInterp, ".interp", SHT_PROGBITS, A, 1, 0, ctx.arg.interp.size() + 1, !ctx.arg.interp.empty());
-  add(SynDynsym, ".dynsym", SHT_DYNSYM, A, 8, 24, 24 * (ctx.dynSyms.n + 1), true);
+  add(SynDynsym, ".dynsym", SHT_DYNSYM, A, 8, 24, 24 * (ctx.dynSyms.n + 1), ctx.hasDynsym);
   add(SynVersym, ".gnu.version", SHT_GNU_versym, A, 2, 2, 2 * (ctx.dynSyms.n + 1), ctx.verneed.n);
   add(SynVerneed, ".gnu.version_r", SHT_GNU_verneed, A, 4, 0, ctx.verneed.n, ctx.verneed.n);
-  add(SynGnuHash, ".gnu.hash", SHT_GNU_HASH, A, 8, 0, 4 * ctx.gnuHash.n, true);
-  add(SynDynamic, ".dynamic", SHT_DYNAMIC, AW, 8, 16, 0, true);
-  add(SynDynstr, ".dynstr", SHT_STRTAB, A, 1, 0, 0, true);
+  add(SynGnuHash, ".gnu.hash", SHT_GNU_HASH, A, 8, 0, 4 * ctx.gnuHash.n, ctx.gnuHash.n);
+  add(SynHash, ".hash", SHT_HASH, A, 4, 4, 4 * ctx.sysvHash.n, ctx.sysvHash.n);
+  add(SynDynamic, ".dynamic", SHT_DYNAMIC, AW, 8, 16, 0, ctx.hasDynsym);
+  add(SynDynstr, ".dynstr", SHT_STRTAB, A, 1, 0, 0, ctx.hasDynsym);
   add(SynRelaDyn, ".rela.dyn", SHT_RELA, A, 8, 24, 24 * numRela, numRela);
   add(SynRelrDyn, ".relr.dyn", 19 /*SHT_RELR*/, A, 8, 8, 0,
       ctx.arg.pie && ctx.arg.relrPack && (!ctx.relrParts.empty() || ctx.gotRelaxed));
-  add(SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 4, 0, 12 + 8 * u64(ctx.numFdes), anyEh);
+  add(SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 4, 0, 12 + 8 * u64(ctx.numFdes), ctx.arg.ehFrameHdr && anyEh);
   add(SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 1u << ctx.ehP2align, 0, ehSize, anyEh);
   add(SynGot, ".got", SHT_PROGBITS, AW, 8, 0, 8 * ctx.gotEntries.n, ctx.gotEntries.n || ctx.gotRelaxed);
   add(SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 8, 0, 8 * (3 + numPlt), numPlt || usesGotSym);
@@ -1333,11 +1370,13 @@ void layoutOutput(Ctx &ctx) {
   link(SynVersym, SynDynsym);
   link(SynVerneed, SynDynstr);
   link(SynGnuHash, SynDynsym);
+  link(SynHash, SynDynsym);
   link(SynDynamic, SynDynstr);
   link(SynRelaDyn, SynDynsym);
   link(SynRelaPlt, SynDynsym);
   link(SynSymtab, SynStrtab);
-  synOut(ctx, SynDynsym)->info = 1;
+  if (OutSec *o = synOut(ctx, SynDynsym))
+    o->info = 1;
   if (OutSec *o = synOut(ctx, SynVerneed))
     o->info = ctx.numVerneed;
   synOut(ctx, SynSymtab)->info = ctx.numLocalSyms;
@@ -1348,22 +1387,26 @@ void layoutOutput(Ctx &ctx) {
 
   createPhdrs(ctx);
   ctx.headerSize = sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr);
-  computeDynamic(ctx);
-  synOut(ctx, SynDynstr)->size = ctx.dynstr.data.size();
-  synOut(ctx, SynDynamic)->size = 16 * ctx.dynamicEntries.n;
+  if (ctx.hasDynsym) {
+    computeDynamic(ctx);
+    synOut(ctx, SynDynstr)->size = ctx.dynstr.data.size();
+    synOut(ctx, SynDynamic)->size = 16 * ctx.dynamicEntries.n;
+  }
   assignAddresses(ctx);
   if (OutSec *o = synOut(ctx, SynRelrDyn))
     while (encodeRelr(ctx)) {
       o->size = 8 * ctx.relr.n;
       assignAddresses(ctx);
     }
+  LastSections last = findLastSections(ctx);
   removeEmptyLoads(ctx);
   assignFileOffsets(ctx);
   for (OutSec &o : ctx.outs)
     if (o.flags & SHF_ALLOC && o.addr + o.size - ctx.imageBase > INT32_MAX)
       unsupported(ctx, "an output of 2 GiB or more");
   phase(ctx, "addresses");
-  assignValues(ctx);
-  computeDynamic(ctx);
+  assignValues(ctx, last);
+  if (ctx.hasDynsym)
+    computeDynamic(ctx);
   phase(ctx, "values");
 }

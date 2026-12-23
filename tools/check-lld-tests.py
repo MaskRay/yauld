@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Runs every link of lld's test suite with ld.lld and LINKER and compares messages, status and bytes.
 
-Each link runs as it is and, unless it makes no executable, with -pie and with -no-pie. A link that LINKER refuses with
+Each link runs as it is and, unless it makes no executable, with -pie twice and with -no-pie. A link that LINKER refuses with
 "not supported yet" is no failure. Needs the lit driver of auld, which runs this script in place of ld.lld.
 
 usage: check-lld-tests.py [--linker build/bold] [--reference LD.LLD] [--driver AULD/tools/lit/run.py] [--filter REGEX]
                           [--list KIND] [-j N]"""
 import argparse, collections, json, os, re, shutil, subprocess, sys, tempfile
 
+RELR = ["-z", "pack-relative-relocs"]
 VARIANTS = {
     "as is": [],
-    "pie": ["-pie", "--hash-style=gnu", "--eh-frame-hdr", "-z", "pack-relative-relocs"],
-    "no-pie": ["-no-pie", "--hash-style=gnu", "--eh-frame-hdr", "-z", "pack-relative-relocs"],
+    "pie": ["-pie", "--hash-style=gnu", "--eh-frame-hdr", *RELR],
+    "pie sysv": ["-pie", "--hash-style=sysv", "--no-eh-frame-hdr", *RELR],
+    "no-pie": ["-no-pie", "--hash-style=both", "--eh-frame-hdr", *RELR],
 }
 BAD = ("DIFFERENT", "DIFFERENT REPLACED", "WRONGLY ACCEPTED", "WRONGLY REJECTED", "CRASHED")
 

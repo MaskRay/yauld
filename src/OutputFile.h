@@ -28,7 +28,7 @@ private:
   bool overwriting = false;         // the file has old contents: gaps need zeros
   atomic<u8> *blockState = nullptr; // null: blocks need no preparation
   string tempPath;
-  int fd = -1;
+  int fd = -1; // -1: the output is no regular file, and close() writes it
   u64 size = 0, oldSize = 0;
   atomic<bool> stopCollapsing{false};
 };

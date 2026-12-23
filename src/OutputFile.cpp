@@ -41,8 +41,11 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
   };
   struct stat st;
   bool exists = !stat(path.c_str(), &st);
-  if (exists && !S_ISREG(st.st_mode))
-    unsupported(ctx, "an output that is not a regular file");
+  if (path == "-" || (exists && !S_ISREG(st.st_mode))) {
+    buf = (u8 *)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(buf != MAP_FAILED, "cannot map");
+    return;
+  }
   // Write into the old file if this is its only name and nobody else has it open. open() fails if it is running.
   if (exists && !lstat(path.c_str(), &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == geteuid() &&
       st.st_size && (fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)) >= 0) {
@@ -78,6 +81,20 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
 }
 
 void OutputFile::close(Ctx &ctx) {
+  auto failed = [&] { fatal(ctx, "failed to write output '" + ctx.arg.output + "': " + strerror(errno)); };
+  if (fd < 0) {
+    memcpy(buf, ELFMAG, SELFMAG);
+    int out = ctx.arg.output == "-" ? 1 : ::open(ctx.arg.output.c_str(), O_WRONLY | O_CLOEXEC);
+    if (out < 0)
+      failed();
+    for (u64 off = 0; off < size;) {
+      ssize_t n = write(out, buf + off, size - off);
+      if (n < 0 && errno != EINTR)
+        failed();
+      off += std::max<ssize_t>(n, 0);
+    }
+    return;
+  }
   if (!blockState || stopCollapsing || overwriting)
     parallelFor(ctx, divCeil(size, blockSize), [&](size_t b) {
       madvise(buf + b * blockSize, std::min(blockSize, size - b * blockSize), MADV_DONTNEED);
@@ -88,7 +105,7 @@ void OutputFile::close(Ctx &ctx) {
   umask(mask);
   if (fchmod(fd, 0777 & ~mask) ||
       (overwriting ? futimens(fd, nullptr) : rename(tempPath.c_str(), ctx.arg.output.c_str())))
-    fatal(ctx, "failed to write output '" + ctx.arg.output + "': " + strerror(errno));
+    failed();
   ::close(fd); // or the helper of exitFast() has it open for writing, and running the file fails
 }
 
