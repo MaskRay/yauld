@@ -263,9 +263,11 @@ enum OutClass : u16 {
   OGccExceptTable,
   OEhFrame,
   OComment,
+  OStripped, // has no output section: symbols become absolute
   OInit,
   OFini,
-  OStripped, // has no output section: symbols become absolute
+  OCtors,
+  ODtors,
   numKnownClasses
 };
 

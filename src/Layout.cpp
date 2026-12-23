@@ -410,16 +410,8 @@ static void layoutInputs(Ctx &ctx) {
   PerThread<ClassInfos> infos;
   PerThread<Vec<u32>> runOf;
   std::vector<u8> isOrdered(nc);
-  isOrdered[OInitArray] = isOrdered[OFiniArray] = true;
-  auto classNamed = [&](const char *name) {
-    auto it = ctx.classOf.find(name);
-    return it == ctx.classOf.end() ? 0 : it->second;
-  };
-  const u32 ctors = classNamed(".ctors"), dtors = classNamed(".dtors");
-  if (ctors)
-    isOrdered[ctors] = true;
-  if (dtors)
-    isOrdered[dtors] = true;
+  for (u32 c : {OInitArray, OFiniArray, OCtors, ODtors})
+    isOrdered[c] = true;
   for (u32 i = 0; ctx.hasLinkOrder && i < ctx.liveObjs.n; ++i)
     for (Dependent d : ctx.liveObjs[i]->dependents)
       if (hasPlace(ctx, *ctx.liveObjs[i], d.sec))
@@ -465,7 +457,7 @@ static void layoutInputs(Ctx &ctx) {
         u32 cls = f.secs[i].osec;
         orderedSecs.push({cls,
                           cls == OInitArray || cls == OFiniArray ? priority(name)
-                          : cls == ctors || cls == dtors         ? ctorsPriority(f, name)
+                          : cls == OCtors || cls == ODtors       ? ctorsPriority(f, name)
                                                                  : 0,
                           u32(pos), i, f.secs[i].flags & SLinkOrder ? f.secIdx[f.shdrs[h].link] : 0});
       }

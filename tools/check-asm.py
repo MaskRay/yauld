@@ -1049,6 +1049,10 @@ nl: .quad nl
         [*(f"{o} {i}.o" for i in range(1, 17) for o in ("", "-pie")), *(f"--noinhibit-exec {i}.o" for i in (1, 2, 3, 6, 7, 8, 9, 10, 11, 15, 16)),
          "2.o 2.o", "2.o 13.o"]),
     # SHF_LINK_ORDER, .ctors, and what __start_ symbols keep
+    # .text has SHF_LINK_ORDER sections, and .text.N no priority like .ctors.N.
+    "link-order-text": ([START + "".join(
+        f'.section .text.{i},"ax{"o" * bool(to)}",@progbits{to}\n.byte {i}\n'
+        for i, to in ((5, ""), (9, ""), (1, ""), (7, ",.text.1"), (3, ",.text.5")))], ["1.o"]),
     "link-order": ([LINK_ORDER.replace("PIC", ""), LINK_ORDER.replace("PIC", "#"), """.section .text.b2,"ax",@progbits
 b2: ret
 .section meta,"awo",@progbits,.text.b2

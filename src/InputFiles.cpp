@@ -19,23 +19,13 @@ using namespace yauld;
 
 // Output section classes
 
-static const char *const knownClasses[] = {".text",
-                                           ".rodata",
-                                           ".data.rel.ro",
-                                           ".data",
-                                           ".bss",
-                                           ".bss.rel.ro",
-                                           ".tbss",
-                                           ".tdata",
-                                           ".init_array",
-                                           ".fini_array",
-                                           ".preinit_array",
-                                           ".gcc_except_table",
-                                           ".eh_frame",
-                                           ".comment",
-                                           ".init",
-                                           ".fini",
-                                           ""};
+static const string_view knownClasses[] = {".text",       ".rodata",        ".data.rel.ro",
+                                           ".data",       ".bss",           ".bss.rel.ro",
+                                           ".tbss",       ".tdata",         ".init_array",
+                                           ".fini_array", ".preinit_array", ".gcc_except_table",
+                                           ".eh_frame",   ".comment",       {},
+                                           ".init",       ".fini",          ".ctors",
+                                           ".dtors"};
 
 u32 numClasses(Ctx &ctx) { return ctx.classNames.size(); }
 string_view className(Ctx &ctx, u32 c) { return ctx.classNames[c]; }
@@ -502,7 +492,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     }
     if (type >= SHT_INIT_ARRAY && type <= SHT_PREINIT_ARRAY)
       flags |= SRoot;
-    if (s.osec >= numKnownClasses || s.osec == OInitArray || s.osec == OInit || s.osec == OFini) {
+    if (s.osec >= OInit || s.osec == OInitArray) {
       if (isName(name, ".init") || isName(name, ".fini") || startsWith(name, ".init_array") || isName(name, ".jcr") ||
           startsWith(name, ".ctors") || startsWith(name, ".dtors"))
         flags |= SRoot;
