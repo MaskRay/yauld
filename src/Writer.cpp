@@ -59,6 +59,13 @@ u32 localSlot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
   return ctx.localSlots[it - ctx.localNeeds.begin()];
 }
 
+u64 sizeOf(Ctx &ctx, const ObjFile &f, u32 sym) {
+  if (sym < f.firstGlobal)
+    return f.syms[sym].type() == STT_GNU_IFUNC && localSlot(ctx, f, sym, IfuncAddress) ? 0 : f.syms[sym].size;
+  u32 id = f.symId[sym - f.firstGlobal], fl = ctx.symFlags[id].load(relaxed);
+  return fl & NeedAddress || (fl & NeedCopy && typeOf(ctx, id) != STT_OBJECT) ? 0 : elfSym(ctx, id).size;
+}
+
 void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min, u64 max) {
   // lld: getErrorPlace, for which .eh_frame is one section
   bool eh = s.flags & SEh;
@@ -141,17 +148,19 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
       // lld reads a stale field for a symbol that is not in the output.
       if (t.undef)
         unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": the size of a symbol that is not in the output");
-      v = r.addend + (t.id ? elfSym(ctx, t.id) : f.syms[r.sym]).size;
+      v = r.addend + sizeOf(ctx, f, r.sym);
     } else if (cls == CPc) {
       v -= offsetOf(ctx, s) + r.offset;
       diag(ctx, key,
            locationOf(ctx, f, &s, r.offset) + ": has non-ABS relocation " + arch.relocName(r.type) +
                " against symbol '" + symbolName(ctx, f, r.sym) + "'",
            true);
-    } else if (cls == CUnsupported)
-      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": relocation " + arch.relocName(r.type) +
-                           " in a section without SHF_ALLOC");
-    else if (!isAbs) {
+    } else if (cls == CGotBasePc) {
+      diag(ctx, key,
+           locationOf(ctx, f, &s, r.offset) + ": has non-ABS relocation " + arch.relocName(r.type) +
+               " against symbol '" + symbolName(ctx, f, r.sym) + "'");
+      continue;
+    } else if (!isAbs && cls != CGotBaseRel) {
       diag(ctx, key,
            locationOf(ctx, f, &s, r.offset) + ": unknown relocation (" + std::to_string(r.type) + ") against symbol " +
                symbolName(ctx, f, r.sym));
@@ -596,7 +605,7 @@ static void writeSmall(Ctx &ctx) {
 
   Vec<Rela> rela;
   for (const DynReloc &r : ctx.dynRelocs)
-    rela.push({ctx.outs[ctx.outOfClass[r.sec->osec]].addr + offsetOf(ctx, *r.sec) + r.off, ctx.arch->symbolicRel,
+    rela.push({ctx.outs[ctx.outOfClass[r.sec->osec]].addr + offsetOf(ctx, *r.sec) + r.off, r.type,
                ctx.slots[r.sym].dynsym, r.addend});
   for (const CopiedSym &c : ctx.copiedSyms)
     if (!c.alias)

@@ -3,28 +3,34 @@
 #include "../Arch.h"
 #include <array>
 
+#ifndef R_X86_64_CODE_4_GOTPCRELX // glibc before 2.41
+enum { R_X86_64_CODE_4_GOTPCRELX = 43, R_X86_64_CODE_4_GOTTPOFF, R_X86_64_CODE_4_GOTPC32_TLSDESC };
+constexpr int R_X86_64_CODE_6_GOTTPOFF = 50;
+#endif
+
 struct X86_64Scan {
   static constexpr auto classes = [] {
     std::array<RelClass, 51> c;
-    c.fill(CUnsupported);
-    for (u32 type : {R_X86_64_COPY, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT, R_X86_64_RELATIVE, R_X86_64_DTPMOD64,
-                     R_X86_64_TLSDESC, R_X86_64_IRELATIVE, R_X86_64_RELATIVE64, 39, 40, 46, 47, 48, 49})
-      c[type] = CUnknown;
+    c.fill(CUnknown);
     c[R_X86_64_NONE] = CNone;
     c[R_X86_64_PC8] = c[R_X86_64_PC16] = c[R_X86_64_PC32] = c[R_X86_64_PC64] = CPc;
     c[R_X86_64_PLT32] = CPlt;
     c[R_X86_64_8] = c[R_X86_64_16] = c[R_X86_64_32] = c[R_X86_64_32S] = CAbs;
     c[R_X86_64_64] = CWord;
-    c[R_X86_64_GOTPCRELX] = c[R_X86_64_REX_GOTPCRELX] = CGotRelaxed;
+    c[R_X86_64_GOTPCRELX] = c[R_X86_64_REX_GOTPCRELX] = c[R_X86_64_CODE_4_GOTPCRELX] = CGotRelaxed;
     c[R_X86_64_GOTPCREL] = CGot;
     c[R_X86_64_TPOFF32] = c[R_X86_64_TPOFF64] = CTlsLe;
     c[R_X86_64_DTPOFF32] = c[R_X86_64_DTPOFF64] = CTlsOff;
     c[R_X86_64_SIZE32] = c[R_X86_64_SIZE64] = CSize;
-    c[R_X86_64_GOTTPOFF] = CTlsIe;
-    c[R_X86_64_GOTPC32_TLSDESC] = CTlsDesc;
+    c[R_X86_64_GOTTPOFF] = c[R_X86_64_CODE_4_GOTTPOFF] = c[R_X86_64_CODE_6_GOTTPOFF] = CTlsIe;
+    c[R_X86_64_GOTPC32_TLSDESC] = c[R_X86_64_CODE_4_GOTPC32_TLSDESC] = CTlsDesc;
     c[R_X86_64_TLSDESC_CALL] = CTlsDescCall;
     c[R_X86_64_TLSGD] = CTlsGd;
     c[R_X86_64_TLSLD] = CTlsLd;
+    c[R_X86_64_GOTPC32] = c[R_X86_64_GOTPC64] = CGotBasePc;
+    c[R_X86_64_GOTOFF64] = CGotBaseRel;
+    c[R_X86_64_GOT32] = c[R_X86_64_GOT64] = CGotBaseGot;
+    c[R_X86_64_PLTOFF64] = CGotBasePlt;
     return c;
   }();
   static bool relaxesGot(bool pic, const u8 *loc, const Rela &r) {
@@ -33,7 +39,7 @@ struct X86_64Scan {
     u8 op = loc[-2], modRm = loc[-1];
     if (op == 0x8b || (op == 0xff && (modRm == 0x15 || modRm == 0x25)))
       return true;
-    return !pic && r.type == R_X86_64_REX_GOTPCRELX;
+    return !pic && r.type != R_X86_64_GOTPCRELX;
   }
 };
 

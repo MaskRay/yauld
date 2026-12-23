@@ -217,7 +217,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_icf_safe, OPT_icf_none},
     {OPT_nmagic, OPT_no_nmagic},
     {OPT_no_check_sections, OPT_check_sections},
-    {OPT_no_relax, OPT_relax},
     {OPT_no_rosegment, OPT_rosegment},
     {OPT_no_warn_symbol_ordering, OPT_warn_symbol_ordering},
     {OPT_omagic, OPT_no_omagic},
@@ -341,6 +340,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
 
   Config &c = ctx.arg;
   c.demangle = flag(OPT_demangle, OPT_no_demangle, true);
+  c.relax = flag(OPT_relax, OPT_no_relax, true);
   if (OptArg *a = last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
     c.interp = a->value;
   for (auto [id, value] : {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),

@@ -246,7 +246,7 @@ enum OutClass : u16 {
 
 // Arch::symbolicRel against a preemptible symbol.
 struct DynReloc {
-  u32 sym;
+  u32 sym, type;
   const Sec *sec;
   u64 off; // in the section
   i64 addend;
@@ -434,7 +434,7 @@ struct Config {
   string errorHandlingScript;
   bool pie = false, shared = false, pic = false /* either */, exportDynamic = false, warnMissingEntry = true,
        undefinedVersion = false, newDtags = true, gnuUnique = true, applyDynamicRelocs = false, zNow = false,
-       zText = true, zCombreloc = true, zCopyreloc = true;
+       relax = true, zText = true, zCombreloc = true, zCopyreloc = true;
   // The definitions of a shared library that its own references bind to.
   enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
   bool symbolicList = false;  // --dynamic-list: as All for symbols that are not in the list
@@ -538,7 +538,7 @@ struct Ctx {
   Vec<DynReloc> dynRelocs;           // unordered
   std::vector<LocalNeed> localNeeds; // sorted
   Vec<u32> localSlots;               // of localNeeds: index of the GOT entry + 1
-  atomic<bool> needsTlsLd{false}, needsCopy{false};
+  atomic<bool> needsTlsLd{false}, needsCopy{false}, needsGotBase{false};
   atomic<bool> gotRelaxed{false}; // some CGotRelaxed relocation does not use its GOT slot
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible

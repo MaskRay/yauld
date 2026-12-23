@@ -13,14 +13,18 @@ enum RelClass : u8 {
   CGot,
   CTlsLe,   // offset from the thread pointer
   CTlsOff,  // offset in the TLS segment; in code, as CTlsLe after the relaxation of CTlsLd
-  CSize,    // the size of the symbol plus A, for sections without SHF_ALLOC only
+  CSize,    // the size of the symbol plus A: may be dynamic
   CTlsIe,   // the GOT entry with that offset
   CTlsDesc, // the GOT entries with a TLS descriptor
   CTlsDescCall,
   CTlsGd,
-  CTlsLd,       // with CTlsGd, the relocation of the call to __tls_get_addr follows
-  CUnsupported, // not implemented
-  CUnknown,     // not for relocatable files
+  CTlsLd, // with CTlsGd, the relocation of the call to __tls_get_addr follows
+  // Relative to _GLOBAL_OFFSET_TABLE_
+  CGotBasePc,  // GOT + A - P
+  CGotBaseRel, // S + A - GOT
+  CGotBaseGot, // the address of the GOT entry + A - GOT
+  CGotBasePlt, // as CGotBaseRel, may refer to a PLT entry
+  CUnknown,    // not for relocatable files
 };
 
 // A target. The virtual functions are called for a pass or a section, not for each relocation.
@@ -44,6 +48,7 @@ struct Arch {
     return eh.ident[EI_CLASS] == ELFCLASS64 && eh.ident[EI_DATA] == ELFDATA2LSB && eh.machine == machine;
   }
   RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
+  bool usesPlt(u32 type) const { return classOf(type) == CPlt || classOf(type) == CGotBasePlt; }
   virtual string relocName(u32 type) const = 0;
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
   bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &r);

@@ -1524,7 +1524,7 @@ void layoutOutput(Ctx &ctx) {
   checkErrors(ctx);
   phase(ctx, "eh_frame");
 
-  bool usesGotSym = false;
+  bool usesGotSym = ctx.needsGotBase;
   for (LinkerSym &s : ctx.linkerSyms)
     usesGotSym |= s.base == LinkerSym::GotPlt;
   bool anyEh = std::any_of(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return f->ehs.n; });

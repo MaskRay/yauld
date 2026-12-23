@@ -13,6 +13,14 @@ def deplibs(*names):
     return '.section .deplibs,"MS",@0x6fff4c04,1\n' + "".join(f'.asciz "{n}"\n' for n in names)
 
 
+
+
+def apx(type, symbol, *code):
+    """An instruction whose last four bytes are for the relocation."""
+    return f".byte {', '.join(map(str, code))}\n.reloc ., R_X86_64_CODE_{type}, {symbol}-4\n.long 0\n"
+
+
+SIZES = "".join(f".long {s}@size\nmovabs ${s}@size+1, %rax\n" for s in ("local", "h", "c", "i", "li"))
 # Asks for .plt.sec
 IBT = """.section .note.gnu.property,"a"
 .p2align 3
@@ -458,6 +466,41 @@ string: .asciz "string"
                       '.section .c,"aM",@progbits,4,unique,1\n.long 7,8\n', ""], [
         f"--threads=1 {o} {files}" for o in ("", "--noinhibit-exec", "--gc-sections --noinhibit-exec")
         for files in ("1.o", "2.o", "1.o 3.o", "4.o", "4.o 3.o 2.o")]),
+    # Instructions with a REX2 or an EVEX prefix, valid and invalid ones
+    "apx": ([START + "".join(apx("4_GOTPCRELX", s, 0xd5, rex, op, modRm)
+                             for s in ("local", "g") for rex in (0x48, 0x4c, 0x18, 0x59) for op in (0x8b, 0x85, 0x03, 0x3b, 0x2b)
+                             for modRm in (0x05, 0x3d)) + "local: ret\n.globl g\ng: ret\n",
+             START + "".join(apx("4_GOTTPOFF", s, 0xd5, rex, op, modRm)
+                             for s in ("t1", "local") for rex in (0x48, 0x4c, 0x18, 0x5d) for op in (0x8b, 0x03)
+                             for modRm in (0x05, 0x25)) +
+             "".join(apx("4_GOTPC32_TLSDESC", s, 0xd5, rex, 0x8d, 0x05) for s in ("t1", "local") for rex in (0x48, 0x4c)) +
+             "".join(apx("6_GOTTPOFF", s, 0x62, 0x64 | bits, 0xfc, flags, op, modRm)
+                     for s in ("t1", "local") for bits in (0, 0x10, 0x80, 0x90) for flags in (0x04, 0x10, 0x14)
+                     for op in (1, 3) for modRm in (0x05, 0x3d)) + TLS,
+             START + apx("4_GOTTPOFF", "t1", 0xd4, 0x48, 0x8b, 5) + apx("4_GOTTPOFF", "t1", 0xd5, 0x48, 0x8d, 5) +
+             apx("6_GOTTPOFF", "t1", 0x61, 0xf4, 0xfc, 0x10, 1, 5) + apx("6_GOTTPOFF", "t1", 0x62, 0xf4, 0xfc, 0, 1, 5) +
+             apx("6_GOTTPOFF", "t1", 0x62, 0xf4, 0x7c, 0x10, 1, 5) + apx("6_GOTTPOFF", "t1", 0x62, 0xf4, 0xfc, 0x10, 2, 5) +
+             apx("6_GOTTPOFF", "t1", 0x62, 0xf4, 0xfc, 0x10, 1, 6) + apx("6_GOTTPOFF", "t1", 0x62, 0xb4, 0xfc, 0x10, 1, 5) +
+             apx("4_GOTPC32_TLSDESC", "t1", 0xd5, 0x48, 0x8b, 5) + TLS, TLS + ".text\n.globl g\ng: ret\n"], [
+        f"--threads=1 {o} {f}" for o in ("-pie", "-no-pie", "-shared", "-no-pie --no-relax")
+        for f in ("1.o", "2.o", "3.o", "1.o 2.o lib2.so")]),
+    # What large code uses: relocations relative to _GLOBAL_OFFSET_TABLE_, sizes
+    "large": ([START + "".join(f"movabs ${s}{t}, %rax\n" for s in ("local", "f", "h", "w", "o", "i", "li", "a", "c") for t in (
+                   "@gotoff", "@got", "@pltoff") if s + t != "o@pltoff") + SIZES + "local: ret\n.globl h, i, c\n.hidden h\n.weak w\nh: ret\n"
+               ".type i,@gnu_indirect_function\n.type li,@gnu_indirect_function\ni: ret\nli: ret\n.type c,@object\n.size c, 7\n"
+               ".size h, 1\n.size i, 1\n.size li, 1\n.data\nc: .zero 7\n",
+               START + "movabs $_GLOBAL_OFFSET_TABLE_-_start, %rax\n.quad _GLOBAL_OFFSET_TABLE_-_start@gotpcrel\n"
+               .replace("_start@gotpcrel", "."), START + "movl f@got, %eax\n.long _GLOBAL_OFFSET_TABLE_-.\n",
+               START + ".long f@size\n.quad o@size+1\n.data\n.byte 0\n.quad f@size, o@size+4\n.long o@size+1\n",
+               START + '.section .debug_x,"",@progbits\n.quad _start@gotoff, f@gotoff, w@gotoff\n.weak w\n',
+               START + '.section .debug_x,"",@progbits\n.quad f@got, f@pltoff, _GLOBAL_OFFSET_TABLE_-.\n',
+               START + "".join(f".byte 0x48, 0x8d, 0x3d\n.long {s}-4\nmovabs $__tls_get_addr@pltoff, %rax\naddq %rbx, %rax\n"
+                               "callq *%rax\n" for s in ("t1@tlsgd", "local@tlsgd", "local@tlsld")) + TLS,
+               START + "leaq local@tlsld(%rip), %rdi\ncall *%rax\nnop\nnop\nnop\nnop\n.quad _start\n" + TLS,
+               ".globl a\na = 5\n", ".globl f, o, __tls_get_addr\n.type f,@function\n.size f, 3\nf: ret\n__tls_get_addr: ret\n.type o,@object\n"
+               ".size o, 9\n.data\no: .zero 9\n" + TLS], [
+        f"--threads=1 {o} {i}.o 9.o lib2.so" for i in range(1, 9)
+        for o in ("-pie", "-no-pie", "-shared", "-shared -Bsymbolic -z notext", "-pie --apply-dynamic-relocs --no-relax")]),
     # What sections that are kept without a reference keep: by SHF_ALLOC, SHF_GNU_RETAIN, type and group
     "roots": ([START + "".join(f'.section {n},"{f}",@{t}\n.quad .text.{i}\n.section .text.{i},"ax",@progbits\nret\n'
                                for i, (n, f, t) in enumerate((

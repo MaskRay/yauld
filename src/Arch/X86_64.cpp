@@ -118,6 +118,10 @@ static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
   case R_X86_64_TPOFF64:
   case R_X86_64_DTPOFF64:
   case R_X86_64_SIZE64:
+  case R_X86_64_GOT64:
+  case R_X86_64_GOTOFF64:
+  case R_X86_64_GOTPC64:
+  case R_X86_64_PLTOFF64:
     size = 8;
     break;
   default:
@@ -150,11 +154,17 @@ static void storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, 
   case R_X86_64_32S:
   case R_X86_64_DTPOFF32:
   case R_X86_64_SIZE32:
+  case R_X86_64_GOT32:
+  case R_X86_64_GOTPC32:
     return put(u32(), INT32_MIN, INT32_MAX);
   case R_X86_64_64:
   case R_X86_64_PC64:
   case R_X86_64_DTPOFF64:
   case R_X86_64_SIZE64:
+  case R_X86_64_GOT64:
+  case R_X86_64_GOTOFF64:
+  case R_X86_64_GOTPC64:
+  case R_X86_64_PLTOFF64:
     write<u64>(loc, v);
   }
 }
@@ -164,6 +174,38 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
   storeValue(ctx, f, s, r, loc, v);
 }
 
+// The register that was the ModRM.reg operand becomes the ModRM.rm operand.
+static void moveRToB(u8 &rex, bool isRex2) {
+  u8 r = isRex2 ? 0x44 : 4;
+  rex = (rex & ~r) | (rex & r) >> 2;
+}
+
+// foo@GOTTPOFF(%rip) -> $foo in an instruction with a REX2 or an EVEX prefix. Returns an error message.
+static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
+  if (loc[isRex2 ? -4 : -6] != (isRex2 ? 0xd5 : 0x62))
+    return string("invalid prefix with R_X86_64_CODE_") + (isRex2 ? "4" : "6") + "_GOTTPOFF!";
+  u8 &op = loc[-2];
+  if (isRex2) {
+    if (op != 0x8b && op != 3)
+      return "R_X86_64_CODE_4_GOTTPOFF must be used in MOVQ or ADDQ instructions only";
+    moveRToB(loc[-3], true);
+    op = op == 3 ? 0x81 : 0xc7;
+  } else {
+    u8 evex = loc[-5];
+    if ((evex & 0x47) != 0x44 || (loc[-4] & 0x87) != 0x84 || !(loc[-3] & 0x14) || (op != 1 && op != 3) ||
+        (loc[-1] & 0xc7) != 5)
+      return "R_X86_64_CODE_6_GOTTPOFF must be used in ADDQ instructions with NDD/NF/NDD+NF only";
+    op = 0x81;
+    // The inverted bits of the register, as lld for a register with both
+    if (!(evex & 0x80))
+      loc[-5] = (evex | 0x80) & ~0x20;
+    if (!(evex & 0x10))
+      loc[-5] = evex | 0x18;
+  }
+  loc[-1] = 0xc0 | loc[-1] >> 3;
+  return "";
+}
+
 // Everything that relocate() leaves open. Returns whether it has handled the next relocation, too.
 [[gnu::noinline]] static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 p,
                                            u64 sva) {
@@ -171,8 +213,10 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
     return false;
   Target t = targetOf(ctx, f, r.sym);
   // Has the word a relocation in .rela.dyn, which stores the addend?
-  bool hasDynRel = r.type == R_X86_64_64 && (t.preempt ? mayHaveDynRel(ctx, s) && (!t.undef || ctx.arg.pic)
-                                                       : ctx.arg.pic && t.inImage() && !usesRelr(ctx, s, r.offset));
+  const bool isSize = r.type == R_X86_64_SIZE32 || r.type == R_X86_64_SIZE64;
+  bool hasDynRel = (r.type == R_X86_64_64 || (isSize && t.preempt)) &&
+                   (t.preempt ? mayHaveDynRel(ctx, s) && (!t.undef || ctx.arg.pic)
+                              : ctx.arg.pic && t.inImage() && !usesRelr(ctx, s, r.offset));
   if (hasDynRel && !ctx.arg.applyDynamicRelocs)
     return false;
   u64 sa = targetVA(ctx, f, r, sva);
@@ -202,9 +246,26 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
   case R_X86_64_64:
     write<u64>(loc, hasDynRel && t.preempt ? r.addend : sa);
     break;
+  case R_X86_64_SIZE32:
+  case R_X86_64_SIZE64:
+    storeValue(ctx, f, s, r, loc, r.addend + (hasDynRel ? 0 : sizeOf(ctx, f, r.sym)));
+    break;
+  case R_X86_64_GOTPC32:
+  case R_X86_64_GOTPC64:
+    storeValue(ctx, f, s, r, loc, synAddr(ctx, SynGotPlt) + r.addend - p);
+    break;
+  case R_X86_64_GOT32:
+  case R_X86_64_GOT64:
+    storeValue(ctx, f, s, r, loc, gotVA(ctx, f, r.sym, t, GotAddress) + r.addend - synAddr(ctx, SynGotPlt));
+    break;
+  case R_X86_64_GOTOFF64:
+  case R_X86_64_PLTOFF64:
+    storeValue(ctx, f, s, r, loc, sa - synAddr(ctx, SynGotPlt));
+    break;
   case R_X86_64_GOTPCRELX:
   case R_X86_64_REX_GOTPCRELX:
-    if (t.inImage() && !t.ifunc && X86_64Scan::relaxesGot(ctx.arg.pic, loc, r)) {
+  case R_X86_64_CODE_4_GOTPCRELX:
+    if (t.inImage() && !t.ifunc && ctx.arg.relax && X86_64Scan::relaxesGot(ctx.arg.pic, loc, r)) {
       u8 op = loc[-2], modRm = loc[-1];
       if (op == 0x8b) { // mov foo@GOTPCREL(%rip), %reg -> lea foo(%rip), %reg
         loc[-2] = 0x8d;
@@ -220,7 +281,7 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
         u8 reg = (modRm & 0x38) >> 3;
         loc[-1] = 0xc0 | reg | (op == 0x85 ? 0 : op & 0x3c);
         loc[-2] = op == 0x85 ? 0xf7 : 0x81;
-        loc[-3] = (loc[-3] & ~4) | (loc[-3] & 4) >> 2;
+        moveRToB(loc[-3], r.type == R_X86_64_CODE_4_GOTPCRELX);
         put32(loc, sa + 4);
       }
       break;
@@ -237,9 +298,20 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
   case R_X86_64_DTPOFF64:
     write<u64>(loc, shared ? sa : tp);
     break;
-  case R_X86_64_GOTTPOFF: {
+  case R_X86_64_GOTTPOFF:
+  case R_X86_64_CODE_4_GOTTPOFF:
+  case R_X86_64_CODE_6_GOTTPOFF: {
     if (t.preempt || shared) {
       put32(loc, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p);
+      break;
+    }
+    if (r.type != R_X86_64_GOTTPOFF) {
+      bool isRex2 = r.type == R_X86_64_CODE_4_GOTTPOFF;
+      u32 before = isRex2 ? 4 : 6;
+      if (string problem = r.offset < before ? "no instruction" : relaxApxGotTpOff(loc, isRex2); !problem.empty())
+        diag(ctx, {u64(loc - ctx.out.buf)}, locationOf(ctx, f, &s, r.offset - before) + ": " + problem);
+      else
+        put32(loc, tp + 4);
       break;
     }
     u16 op = r.offset >= 3 ? read<u16>(loc - 3) : 0;
@@ -260,13 +332,14 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
     break;
   }
   case R_X86_64_GOTPC32_TLSDESC:
+  case R_X86_64_CODE_4_GOTPC32_TLSDESC:
     if (shared) {
       put32(loc, gotVA(ctx, f, r.sym, t, GotTlsDesc) + r.addend - p);
       break;
     }
     if (r.offset < 3 || (loc[-3] & 0xfb) != 0x48 || loc[-2] != 0x8d || (loc[-1] & 0xc7) != 5) {
       diag(ctx, {u64(loc - ctx.out.buf)},
-           locationOf(ctx, f, &s, r.offset - 3) +
+           locationOf(ctx, f, &s, r.offset - (r.type == R_X86_64_GOTPC32_TLSDESC ? 3 : 4)) +
                ": R_X86_64_GOTPC32_TLSDESC/R_X86_64_CODE_4_GOTPC32_TLSDESC must be " +
                "used in leaq x@tlsdesc(%rip), %REG");
       break;
@@ -275,7 +348,7 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
       loc[-2] = 0x8b;
       put32(loc, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p);
     } else { // -> mov $foo, %reg
-      loc[-3] = 0x48 | (loc[-3] >> 2 & 1);
+      moveRToB(loc[-3], r.type == R_X86_64_CODE_4_GOTPC32_TLSDESC);
       loc[-2] = 0xc7;
       loc[-1] = 0xc0 | (loc[-1] >> 3 & 7);
       write<u32>(loc, u32(tp + 4));
@@ -285,29 +358,45 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
     if (!shared)
       write<u16>(loc, 0x9066);
     break;
-  case R_X86_64_TLSGD:
+  case R_X86_64_TLSGD: {
     if (shared) {
       put32(loc, gotVA(ctx, f, r.sym, t, GotTlsGd) + r.addend - p);
       break;
     }
-    if (r.offset < 4 || r.offset + 12 > s.size)
+    // leaq x@tlsgd(%rip), %rdi; then with padding: call __tls_get_addr, or: movabsq $__tls_get_addr@pltoff, %rax;
+    // addq %reg, %rax; callq *%rax
+    if (r.offset < 4 || r.offset + 12 > s.size || (read<u16>(loc + 4) == 0xb848 && r.offset + 19 > s.size))
       unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSGD sequence");
+    u8 *field = loc;
+    if (read<u16>(loc + 4) == 0xb848)
+      memcpy(++loc + 12, "\x66\x0f\x1f\x44\0", 6);
     if (t.preempt) { // -> mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
-      put32(loc + 8, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p - 8);
+      put32(loc + 8, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - (p + (loc - field) + 8));
     } else { // -> mov %fs:0, %rax; lea foo@TPOFF(%rax), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x8d\x80", 12);
       put32(loc + 8, tp + 4);
     }
     return true;
+  }
   case R_X86_64_TLSLD:
     if (shared) {
       put32(loc, gotEntryVA(ctx, 1) + r.addend - p);
       break;
     }
     // -> mov %fs:0, %rax with padding
-    if (r.offset < 3 || r.offset + 10 > s.size || (loc[4] != 0xe8 && loc[4] != 0xff))
+    if (r.offset < 3 || r.offset + 10 > s.size || (read<u16>(loc + 4) == 0xb848 && r.offset + 19 > s.size))
       unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSLD sequence");
+    if (read<u16>(loc + 4) == 0xb848) {
+      memcpy(loc - 3, "\x66\x66\x66\x66\x2e\x0f\x1f\x84\0\0\0\0\0\x64\x48\x8b\x04\x25\0\0\0", 22);
+      return true;
+    }
+    if (loc[4] != 0xe8 && read<u16>(loc + 4) != 0x15ff) {
+      diag(ctx, {u64(loc - ctx.out.buf)},
+           locationOf(ctx, f, &s, r.offset - 3) +
+               ": expected R_X86_64_PLT32 or R_X86_64_GOTPCRELX after R_X86_64_TLSLD");
+      return true;
+    }
     if (loc[4] == 0xff)
       *(loc++ - 3) = 0x66;
     memcpy(loc - 3, "\x66\x66\x66\x64\x48\x8b\x04\x25\0\0\0", 12);
@@ -319,7 +408,7 @@ void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *
 void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at, u64 va) const {
   // The words that the loop writes: those without a relocation in .rela.dyn.
   const bool pic = ctx.arg.pic, writesWords = !pic || usesRelr(ctx, s, 0);
-  for (; r != end; ++r) {
+  for (; r < end; ++r) {
     u8 *loc = at + r->offset;
     u64 p = va + r->offset;
     u64 sva = r->sym >= f.firstGlobal ? ctx.symVA[f.symId[r->sym - f.firstGlobal]] : f.localVA[r->sym];

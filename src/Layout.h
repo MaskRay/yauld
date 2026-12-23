@@ -55,17 +55,18 @@ inline string_view nameOfIfunc(Ctx &ctx, const Ifunc &i) {
 
 // For a local symbol: the GOT slot for a use, the PLT slot for IfuncPlt or IfuncAddress, or 0
 u32 localSlot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use);
-u32 gotRelType(Ctx &ctx, const GotEntry &g); // of its dynamic relocation, or 0
+u64 sizeOf(Ctx &ctx, const ObjFile &f, u32 sym); // 0 if the address is a PLT entry
+u32 gotRelType(Ctx &ctx, const GotEntry &g);     // of its dynamic relocation, or 0
 
 // S + A for the value sva of its symbol in symVA or localVA.
 inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
   if (sva & slowVA) {
     if (r.sym >= f.firstGlobal) {
-      u32 slot = ctx.arch->classOf(r.type) == CPlt ? ctx.slots[f.symId[r.sym - f.firstGlobal]].plt : 0;
+      u32 slot = ctx.arch->usesPlt(r.type) ? ctx.slots[f.symId[r.sym - f.firstGlobal]].plt : 0;
       return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
     }
     if (f.syms[r.sym].type() == STT_GNU_IFUNC) {
-      u32 slot = ctx.arch->classOf(r.type) == CPlt ? localSlot(ctx, f, r.sym, IfuncPlt) : 0;
+      u32 slot = ctx.arch->usesPlt(r.type) ? localSlot(ctx, f, r.sym, IfuncPlt) : 0;
       return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
     }
     const Sec &s = f.secs[f.secIdx[f.syms[r.sym].shndx]];

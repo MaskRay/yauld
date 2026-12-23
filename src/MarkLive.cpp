@@ -317,7 +317,9 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
     RelClass cls = r->type < Scan::classes.size() ? Scan::classes[r->type] : CUnknown;
     if (cls == CNone)
       continue;
-    auto relaxesGot = [&] { return r->offset < s->size && Scan::relaxesGot(Pic, data + r->offset, *r); };
+    auto relaxesGot = [&] {
+      return ctx.arg.relax && r->offset < s->size && Scan::relaxesGot(Pic, data + r->offset, *r);
+    };
     auto wordFits = [&] { return s->flags & SWrite && s->p2align && !(r->offset & 1); };
     if (r->sym >= first) {
       if (unlikely(r->sym >= f.numSyms))
@@ -663,10 +665,16 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     }
     if (r.offset >= s->size)
       unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relocation past the end of the section");
+    if (cls >= CGotBasePc) {
+      ctx.needsGotBase.store(true, relaxed);
+      if (cls == CGotBasePc)
+        continue;
+      cls = cls == CGotBaseRel ? CPc : cls == CGotBaseGot ? CGot : CPlt;
+    }
     // The code of an executable may refer to a symbol of a shared library as if it were its own.
     auto needAddress = [&] {
       u32 type = typeOf(ctx, t.id);
-      if (t.undef || shared || (pic && cls != CPc))
+      if (t.undef || shared || (pic && cls != CPc && cls != CSize))
         return needPic();
       if ((elfSym(ctx, t.id).other & 3) == STV_PROTECTED) {
         diag(ctx, key, "cannot preempt symbol: " + symbolName(ctx, f, r.sym) + where());
@@ -691,7 +699,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       need(t.id, NeedPlt, IfuncPlt);
       continue;
     }
-    if (t.ifunc && (cls == CPc || cls == CAbs || cls == CWord))
+    if (t.ifunc && (cls == CPc || cls == CAbs || cls == CWord || cls == CSize))
       need(t.id, NeedAddress, IfuncAddress);
     switch (cls) {
     case CPc:
@@ -723,12 +731,12 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       if (!mayHaveDynRel(ctx, *s))
         t.preempt ? needAddress() : needPic();
       else if (t.preempt)
-        (*dynRelocs).push({t.id, s, r.offset, r.addend});
+        (*dynRelocs).push({t.id, ctx.arch->symbolicRel, s, r.offset, r.addend});
       else
         hasRelative = true;
       break;
     case CGotRelaxed:
-      if (t.inImage() && !t.ifunc && ctx.arch->relaxesGot(pic, f.data + s->off + r.offset, r)) {
+      if (t.inImage() && !t.ifunc && ctx.arg.relax && ctx.arch->relaxesGot(pic, f.data + s->off + r.offset, r)) {
         setGotRelaxed(ctx);
         break;
       }
@@ -744,7 +752,9 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         ignore();
         break;
       }
-      [[fallthrough]];
+      if (t.preempt && (pic || !t.undef))
+        needPic();
+      break;
     case CTlsOff:
       if (t.preempt && !shared)
         unsupported(ctx, ctx.arch->relocName(r.type) + " against preemptible " + name());
@@ -768,8 +778,16 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         ctx.needsTlsLd.store(true, relaxed);
       i += !shared;
       break;
+    case CSize:
+      if (t.undef) // lld reads a stale field
+        unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": the size of an undefined symbol");
+      if (t.preempt && mayHaveDynRel(ctx, *s))
+        (*dynRelocs).push({t.id, r.type, s, r.offset, r.addend});
+      else if (t.preempt)
+        needAddress();
+      break;
     default:
-      unsupported(ctx, "relocation " + ctx.arch->relocName(r.type) + " against " + name() + where());
+      break;
     }
   }
   if (hasRelative)
