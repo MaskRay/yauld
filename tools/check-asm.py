@@ -46,6 +46,25 @@ CASES = {  # the files to link
     "duplicate": [".globl _start\n_start: ret\nfoo: nop\n.globl foo\n", ".globl foo\n.data\n.quad 1\nfoo: .quad 2\n"],
 }
 PIC = "-pie", "-pie --gc-sections", "-no-pie", "-no-pie --gc-sections", "-shared", "-shared --gc-sections"
+# All ways to access a thread-local variable
+GD = ".byte 0x66\nleaq {0}@tlsgd(%rip), %rdi\n.value 0x6666\nrex64\ncall __tls_get_addr@plt\n"
+LD = "leaq {0}@tlsld(%rip), %rdi\ncall __tls_get_addr@plt\nleaq {0}@dtpoff(%rax), %rcx\n"
+LDGOT = "leaq {0}@tlsld(%rip), %rdi\ncall *__tls_get_addr@gotpcrel(%rip)\nmovl {0}@dtpoff(%rax), %ecx\n"
+DESC = "leaq {0}@tlsdesc(%rip), %rax\ncall *{0}@tlscall(%rax)\nleaq {0}@tlsdesc(%rip), %r9\n"
+IE = "movq {0}@gottpoff(%rip), %rax\naddq {0}@gottpoff(%rip), %r12\naddq {0}@gottpoff(%rip), %rcx\n"
+TLS = """.section .tdata,"awT",@progbits
+.p2align 4
+.quad 1
+.globl t1, t2, t3
+.hidden t2
+.protected t3
+t1: .quad 2
+t2: .long 3
+t3: .long 4
+local: .quad 5
+.section .tbss,"awT",@nobits
+local2: .quad 0
+"""
 # Definitions that the output may export, and all references that a shared library may have to them.
 SHARED = (""".globl func, object, protected, hidden, abs, piece
 .weak weak, weakobject, undefweak
@@ -295,6 +314,68 @@ c: .long 1f-.-4, 0
             "-pie -z nopack-relative-relocs --gc-sections", "-pie -z nopack-relative-relocs --apply-dynamic-relocs",
             "-E --no-export-dynamic -pie -z now", "-pie -z dynamic-undefined-weak", "-F x", "-f x", "-pie -soname=x",
             "-no-pie -z now lib.so", "-pie -z nodynamic-undefined-weak lib.so", "-Bsymbolic -pie -E")]),
+    # References to a shared library that need a copy relocation or a canonical PLT entry
+    "copy": ([START + """mov $f, %eax
+lea f(%rip), %rax
+call f@plt
+call g@plt
+mov g@gotpcrel(%rip), %rax
+mov object(%rip), %eax
+mov alias2@gotpcrel(%rip), %rax
+mov $readonly, %eax
+mov $relro, %eax
+mov weak(%rip), %eax
+.data
+.quad f, g, object, weak
+.section .rodata,"a"
+.quad f, object, h+1
+.section .debug_x,"",@progbits
+.quad f, object
+""", START + "lea f(%rip), %rax\nmov object(%rip), %eax\nmov last(%rip), %eax\n.bss\n.p2align 5\n.zero 3\n"
+             '.section .bss.rel.ro,"aw",@nobits\n.zero 3\n', START + "mov $f, %eax\n", START + "mov object(%rip), %eax\n",
+             START + "mov protected(%rip), %eax\nlea protectedf(%rip), %rax\nlea protectedn(%rip), %rax\n", START + "mov empty(%rip), %eax\n",
+             START + "mov notype(%rip), %eax\n", START + "mov $alias1, %eax\nmov $object, %eax\nmov $alias2, %eax\n",
+             """.globl f, g, h, object, alias1, last, readonly, relro, protected, protectedf, empty, notype
+.weak weak, alias2
+.protected protected, protectedf, protectedn
+protectedn = notype
+.globl protectedn
+.type f,@function
+.type g,@function
+.type h,@function
+.type protectedf,@function
+f: ret
+g: ret
+h: ret
+protectedf: ret
+.data
+.p2align 4
+notype:
+.quad 0
+""" + "".join(f".type {s},@object\n.size {s},{n}\n{s}:{d}\n" for s, n, d in (
+                 ("object", 8, ""), ("alias1", 4, ""), ("alias2", 8, ".quad 1"), ("last", 3, ".zero 3"),
+                 ("weak", 4, ".long 1"), ("protected", 4, ".long 1"), ("empty", 0, ".long 1"))) +
+             '.section .rodata,"a"\n.type readonly,@object\n.size readonly,4\nreadonly: .long 1\n'
+             '.section .data.rel.ro,"aw"\n.p2align 6\n.type relro,@object\n.size relro,4\nrelro: .long 1\n'], [
+        f"--threads=1 {o} {i}.o lib2.so" for i in range(1, 9)
+        for o in ("-no-pie", "-pie", "-no-pie --gc-sections", "-no-pie -z nocopyreloc", "-no-pie --hash-style=both -z now",
+                  "-no-pie --apply-dynamic-relocs", "-no-pie -z notext", "-no-pie --noinhibit-exec") if (i, o) != (6, "-no-pie -z nocopyreloc")]),
+    "tls": ([START + "".join(seq.format(v) for v in ("t1", "t2", "t3", "local", "local2", "undef")
+                             for seq in (GD, DESC, IE)) + LD.format("local") + TLS + '.section .debug_x,"",@progbits\n'
+             ".long t1@dtpoff, 0, local2@dtpoff, 0\n",
+             START + LD.format("local") + LDGOT.format("local2") + LDGOT.format("t1") + TLS,
+             START + IE.format("local2") + IE.format("t1") + TLS, START + GD.format("t1") + DESC.format("local2") + TLS,
+             START + DESC.format("_TLS_MODULE_BASE_") + "leaq local@dtpoff(%rax), %rcx\n" + TLS,
+             START + ".weak w\n.hidden h\n.weak h\n" + "".join(
+                 seq.format(v) for v in "wh" for seq in (GD, DESC, IE)),
+             TLS.replace("t1", "undef").replace("t2", "a2").replace("t3", "a3")], [
+        f"{o} {i}.o{lib}" for i, lib in ((1, ""), (2, ""), (3, ""), (4, ""), (5, ""), (6, ""), (1, " lib2.so"),
+                                         (6, " lib2.so"))
+        for o in ("-shared", "-shared --gc-sections", "-shared -Bsymbolic -z nopack-relative-relocs",
+                  "-shared --apply-dynamic-relocs", "-pie", "-no-pie --gc-sections", "-pie --hash-style=sysv")]),
+    "tls-error": ([START + "movl $t1@tpoff, %eax\nleaq local@tpoff(%rax), %rcx\n.quad t2@tpoff\n" + TLS,
+                   START + "leal t1@tlsdesc(%rip), %eax\nmovq t1@tlsdesc(%rip), %rax\n" + TLS, ""], [
+        f"--threads=1 {o} {i}.o" for i in (1, 2) for o in ("-shared", "-shared --noinhibit-exec", "-pie")]),
     # -z notext allows dynamic relocations in sections without SHF_WRITE.
     "notext": ([START + ".quad _start, func, local, data\nlocal: ret\n.byte 0\n.quad _start, local\n"
                 ".globl data, func\n.data\ndata: .quad 0\n.type func,@function\nfunc: ret\n", ""], [

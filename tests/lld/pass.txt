@@ -39,7 +39,12 @@ ELF/conflict-debug-variable-file-index.s
 ELF/conflict-debug-variable2.s
 ELF/conflict-variable-linkage-name.s
 ELF/conflict.s
+ELF/copy-errors.s
 ELF/copy-in-shared.s
+ELF/copy-rel-abs.s
+ELF/copy-rel-alias.s
+ELF/copy-rel-corrupted.s
+ELF/copy-rel-tls.s
 ELF/debug-dead-reloc-tls.s
 ELF/debug-gc.s
 ELF/debug-line-obj.s
@@ -56,6 +61,9 @@ ELF/dso-undef-size.s
 ELF/dso_handle.s
 ELF/dt_flags.s
 ELF/dt_tags.s
+ELF/dynamic-reloc-index.s
+ELF/dynamic-reloc-weak.s
+ELF/dynamic-reloc.s
 ELF/dynamic.s
 ELF/dynsym-pie.s
 ELF/edata-no-bss.s
@@ -68,6 +76,7 @@ ELF/eh-frame-hdr.s
 ELF/eh-frame-invalid-cie.s
 ELF/eh-frame-invalid-fde-encoding.s
 ELF/eh-frame-marker.s
+ELF/eh-frame-plt.s
 ELF/eh-frame-relocation.s
 ELF/ehframe-relocation.s
 ELF/empty-archive.s
@@ -106,6 +115,7 @@ ELF/global-offset-table-position.s
 ELF/global_offset_table.s
 ELF/global_offset_table_shared.s
 ELF/gnu-build-attributes.s
+ELF/gnu-hash-table-copy.s
 ELF/gnu-hash-table-many.s
 ELF/gnu-ifunc-empty.s
 ELF/gnu-property-align.s
@@ -152,6 +162,7 @@ ELF/invalid/symtab-symbols.test
 ELF/invalid/tls-symbol.s
 ELF/invalid/undefined-local-symbol-in-dso.test
 ELF/invalid/verdef-no-symtab.test
+ELF/invalid/x86-64-tlsdesc-gd.s
 ELF/lazy-arch-conflict.s
 ELF/linkerscript/huge-temporary-file.s
 ELF/linkerscript/input-relative.s
@@ -201,7 +212,11 @@ ELF/relative-dynamic-reloc-pie.s
 ELF/relative-dynamic-reloc.s
 ELF/relocation-absolute.s
 ELF/relocation-common.s
+ELF/relocation-copy-align-common.s
+ELF/relocation-copy-align.s
+ELF/relocation-copy-flags.s
 ELF/relocation-in-merge.s
+ELF/relocation-nocopy.s
 ELF/relocation-non-alloc.s
 ELF/relocation-relative-absolute.s
 ELF/relocation-relative-synthetic.s
@@ -232,6 +247,7 @@ ELF/symbols.s
 ELF/sysroot.s
 ELF/threads.s
 ELF/tls-got-entry.s
+ELF/tls-two-relocs.s
 ELF/tls.s
 ELF/trace-ar.s
 ELF/trace-symbols.s
@@ -245,6 +261,7 @@ ELF/undef-spell-corrector.s
 ELF/undef-start.s
 ELF/undef-suggest-extern-c.s
 ELF/undef-suggest-extern-c2.s
+ELF/undef-with-plt-addr.s
 ELF/undef.s
 ELF/user_def_init_array_start.s
 ELF/version.test
@@ -283,6 +300,8 @@ ELF/wrap-shlib-undefined.s
 ELF/wrap-weak.s
 ELF/wrap-with-archive.s
 ELF/wrap.s
+ELF/writable-sec-plt-reloc.s
+ELF/x86-64-dyn-rel-error.s
 ELF/x86-64-dyn-rel-error3.s
 ELF/x86-64-dyn-rel-error5.s
 ELF/x86-64-got-plt-header.s
@@ -296,13 +315,22 @@ ELF/x86-64-reloc-debug-overflow.s
 ELF/x86-64-reloc-error-reporting.s
 ELF/x86-64-reloc-error.s
 ELF/x86-64-reloc-range-debug-loc.s
+ELF/x86-64-static-tls-model.s
+ELF/x86-64-tls-dynamic.s
 ELF/x86-64-tls-gd-got.s
+ELF/x86-64-tls-gd-local.s
 ELF/x86-64-tls-ie-opt-local.s
 ELF/x86-64-tls-ie.s
+ELF/x86-64-tls-ld-local.s
+ELF/x86-64-tls-ld-preemptable.s
 ELF/x86-64-tls-le-align.s
 ELF/x86-64-tls-le-undef.s
 ELF/x86-64-tls-opt-noplt.s
 ELF/x86-64-tls-pie.s
+ELF/x86-64-tlsdesc-gd-mixed.s
 ELF/zdefs.s
+ELF/znotext-copy-relocation.s
+ELF/znotext-plt-relocations-protected.s
+ELF/znotext-plt-relocations.s
 ELF/znotext-weak-undef.s
 ELF/ztext.s

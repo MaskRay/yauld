@@ -194,15 +194,18 @@ struct SymDef {
 };
 constexpr u32 dsoBit = 1u << 31;
 
+// What a GOT entry is for, in the order of the entries of one symbol. All but GotAddress and GotTlsIe take two entries.
+enum GotUse : u8 { GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe, GotTlsLd /* needs no symbol */ };
+
 // symFlags
 enum : u16 {
   Marked = 1, // referenced by a live section
   Plain = 2,  // defined in a section of an object, no TLS, no ifunc, not preemptible
   Preempt = 4,
-  NeedGot = 8,
-  NeedPlt = 16,
-  NeedTlsIe = 32,
-  NeedMask = NeedGot | NeedPlt | NeedTlsIe,
+  NeedPlt = 8,
+  NeedGot = 16,                   // << GotUse
+  NeedCopy = NeedGot << GotTlsLd, // of an object; of a function, its PLT entry has to be its address
+  NeedMask = NeedPlt | (NeedCopy - NeedGot) | NeedCopy,
 };
 
 // Flag bits of symVA and localVA.
@@ -244,6 +247,7 @@ struct DynReloc {
 // A local symbol that needs a GOT slot.
 struct LocalNeed {
   u32 file, sym; // file: position in liveObjs
+  GotUse use;
   auto operator<=>(const LocalNeed &) const = default;
 };
 
@@ -321,12 +325,19 @@ struct Merged {
 };
 
 struct Slots {
-  u32 got, plt, tlsIe, dynsym; // index + 1
+  u32 got[GotTlsLd], plt, dynsym; // index + 1
 };
 struct GotEntry {
   u32 id;          // or
   LocalNeed local; // if id is 0
-  bool tpOff;
+  GotUse use;
+  bool second; // of the two entries
+};
+// A symbol of a shared library that the output defines, in .bss or .bss.rel.ro.
+struct CopiedSym {
+  u32 id, cls;
+  u64 off;
+  bool alias; // of the previous one, which has the relocation
 };
 struct DynSym {
   u32 id, name;
@@ -339,14 +350,14 @@ struct SymChunk {
 };
 struct LinkerSym {
   u32 id;
-  enum Base { Header, GotPlt, Bss, End, Etext, Edata, Dynamic, ClassStart, ClassEnd } base;
+  enum Base { Header, GotPlt, Bss, End, Etext, Edata, Dynamic, ClassStart, ClassEnd, TlsBase } base;
   u32 cls;
   int out;
 };
 
 // The words of one section that the dynamic loader adds the load base to.
 struct RelativeWords {
-  int cls; // -1: .got
+  int cls;   // -1: .got
   u64 start; // offset of the section in the output section
   const Sec *sec;
   Vec<u64> relr; // offsets in the output section, for .relr.dyn
@@ -379,14 +390,15 @@ struct Config {
   bool lastInLib = false, dependentLibraries = true;
   string errorHandlingScript;
   bool pie = false, shared = false, pic = false /* either */, exportDynamic = false, warnMissingEntry = true,
-       newDtags = true, gnuUnique = true, applyDynamicRelocs = false, zNow = false, zText = true, zCombreloc = true;
+       newDtags = true, gnuUnique = true, applyDynamicRelocs = false, zNow = false, zText = true, zCombreloc = true,
+       zCopyreloc = true;
   // The definitions of a shared library that its own references bind to.
   enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
-  bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false,
-       relrPack = false, tagAll = false, time = false, printGcSections = false, demangle = true,
-       allowMultipleDefinition = false, warnCommon = false;
+  bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
+       tagAll = false, time = false, printGcSections = false, demangle = true, allowMultipleDefinition = false,
+       warnCommon = false;
   Unresolved unresolved, unresolvedInShlib;
   int threads = 0;
 };
@@ -478,7 +490,9 @@ struct Ctx {
   Vec<Sec *> relativeSections;       // sections with relocations that become relative, unordered
   Vec<DynReloc> dynRelocs;           // unordered
   std::vector<LocalNeed> localNeeds; // sorted
-  atomic<bool> gotRelaxed{false};    // some CGotRelaxed relocation does not use its GOT slot
+  Vec<u32> localSlots;               // of localNeeds: index of the GOT entry + 1
+  atomic<bool> needsTlsLd{false}, needsCopy{false};
+  atomic<bool> gotRelaxed{false}; // some CGotRelaxed relocation does not use its GOT slot
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 
@@ -495,7 +509,8 @@ struct Ctx {
 
   // Contents of synthetic sections
   Slots *slots = nullptr;
-  Vec<GotEntry> gotEntries; // ends with those of localNeeds
+  Vec<GotEntry> gotEntries;
+  Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;
   Vec<DynSym> dynSyms;
   StringTable dynstr, shstrtab;
@@ -523,6 +538,7 @@ struct Ctx {
   OutputFile out;
 };
 
+inline bool mayHaveDynRel(Ctx &ctx, const Sec &s) { return s.flags & SWrite || !(ctx.arg.zText || s.flags & SEh); }
 // Whether .relr.dyn, instead of .rela.dyn, has the relative relocation at the offset in a section.
 inline bool usesRelr(Ctx &ctx, const Sec &s, u64 off) { return ctx.arg.relrPack && s.p2align && !(off & 1); }
 
@@ -575,7 +591,9 @@ inline void traceSymbol(Ctx &ctx, u32 id, u32 st, u32 file, const char *what) {
     printTraced(ctx, id, file, what);
 }
 
-inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; } // of a KShared symbol
+// The symbol is KShared or, if the output has a copy or a canonical PLT entry of it, KDefined.
+inline bool isOfDso(Ctx &ctx, u32 id) { return kindOf(ctx, id) >= KShared && ctx.symDef[id].file & dsoBit; }
+inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; }
 
 // The file, symbol table entry and type of a symbol that an object or a shared library defines or references.
 const ElfSym &elfSym(Ctx &ctx, u32 id);

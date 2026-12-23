@@ -39,14 +39,7 @@ inline u64 fileOffset(Ctx &ctx, const Merged &m) {
   return ctx.outs[ctx.outOfClass[m.leader->osec]].off + offsetOf(ctx, *m.leader);
 }
 
-inline bool isRelative(Ctx &ctx, const GotEntry &g) {
-  if (!ctx.arg.pic || g.tpOff)
-    return false;
-  if (!g.id)
-    return targetOf(ctx, *ctx.liveObjs[g.local.file], g.local.sym).inImage();
-  return !(ctx.symFlags[g.id].load(relaxed) & Preempt) && kindOf(ctx, g.id) == KDefined &&
-         (!ctx.symDef[g.id].file || ctx.symSec[g.id]);
-}
+u32 gotRelType(Ctx &ctx, const GotEntry &g); // of its dynamic relocation, or 0
 
 // S + A for the value sva of its symbol in symVA or localVA.
 inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
@@ -67,7 +60,10 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
   return addressOf(sva) + r.addend;
 }
 // The index of the GOT entry of a local symbol.
-u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym);
+u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use);
+inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, const Target &t, GotUse use) {
+  return gotEntryVA(ctx, t.id ? ctx.slots[t.id].got[use] : localGot(ctx, f, sym, use));
+}
 // loc: the place of the relocation in the output
 [[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,
                               u64 max);

@@ -51,11 +51,12 @@ void writeDependencyFile(Ctx &ctx) {
 
 // Relocations
 
-u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym) {
-  auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), LocalNeed{f.pos, sym});
-  if (it == ctx.localNeeds.end() || *it != LocalNeed{f.pos, sym})
+u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
+  LocalNeed need{f.pos, sym, use};
+  auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), need);
+  if (it == ctx.localNeeds.end() || *it != need)
     fatal(ctx, f.name() + ": no GOT entry for a local symbol");
-  return ctx.gotEntries.n - (ctx.localNeeds.end() - it) + 1;
+  return ctx.localSlots[it - ctx.localNeeds.begin()];
 }
 
 void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min, u64 max) {
@@ -338,14 +339,17 @@ static void writeLocals(Ctx &ctx, const ObjFile &f) {
 }
 
 static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
-  u32 st = ctx.symState[id], bind = local         ? STB_LOCAL
-                                    : st & Weak   ? STB_WEAK
+  u32 st = ctx.symState[id], bind = local                              ? STB_LOCAL
+                                    : st & Weak                        ? STB_WEAK
                                     : st & Unique && ctx.arg.gnuUnique ? STB_GNU_UNIQUE
-                                                  : STB_GLOBAL;
+                                                                       : STB_GLOBAL;
   bool defined = (st & KindMask) == KDefined;
   ElfSym s{name, u8(bind << 4), u8(visOf(ctx, id)), 0, 0, 0};
   if (!ctx.symDef[id].file) {
-    if (defined) {
+    if (defined && ctx.linkerSyms[ctx.symDef[id].sym].base == LinkerSym::TlsBase) {
+      s.info |= STT_TLS;
+      s.shndx = SHN_ABS;
+    } else if (defined) {
       s.shndx = ctx.linkerSyms[ctx.symDef[id].sym].out < 0 ? 1 : ctx.linkerSyms[ctx.symDef[id].sym].out + 1;
       s.value = addressOf(ctx.symVA[id]);
     } else
@@ -357,7 +361,15 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   s.info |= ctx.symDef[id].file & dsoBit && def.type() == STT_GNU_IFUNC ? STT_FUNC : def.type();
   if (!(ctx.symDef[id].file & dsoBit))
     s.other |= def.other & ~3;
-  if (defined) {
+  if (defined && isOfDso(ctx, id)) {
+    // The dynamic linker takes an undefined function with a value for the address of the function.
+    s.value = addressOf(ctx.symVA[id]);
+    for (const CopiedSym &c : ctx.copiedSyms)
+      if (c.id == id) {
+        s.shndx = ctx.outOfClass[c.cls] + 1;
+        s.size = def.size;
+      }
+  } else if (defined) {
     const Sec *sec = ctx.symSec[id];
     s.shndx = sec ? shndxOf(ctx, *ctx.objs[sec->file], *sec) : u16(SHN_ABS);
     s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
@@ -450,11 +462,23 @@ static bool isSmall(const OutSec &o) {
          o.syn != SynStrtab && o.syn != SynRelaDyn;
 }
 
+// The addend of its dynamic relocation or, if it has none, its contents.
 static u64 gotValue(Ctx &ctx, const GotEntry &g) {
-  if (g.id)
-    return addressOf(ctx.symVA[g.id]);
-  const ObjFile &f = *ctx.liveObjs[g.local.file];
-  return targetVA(ctx, f, {0, 0, g.local.sym, 0}, f.localVA[g.local.sym]);
+  if (g.use == GotTlsLd || (g.use == GotTlsGd && !g.second) || (g.id && ctx.symFlags[g.id].load(relaxed) & Preempt))
+    return 0;
+  u64 va;
+  bool undef;
+  if (g.id) {
+    va = addressOf(ctx.symVA[g.id]);
+    undef = kindOf(ctx, g.id) != KDefined;
+  } else {
+    const ObjFile &f = *ctx.liveObjs[g.local.file];
+    va = targetVA(ctx, f, {0, 0, g.local.sym, 0}, f.localVA[g.local.sym]);
+    undef = targetOf(ctx, f, g.local.sym).undef;
+  }
+  if (g.use == GotAddress || undef)
+    return va;
+  return va - (g.use == GotTlsIe && !ctx.arg.shared ? ctx.threadPointer : ctx.tlsBase);
 }
 
 // The R_*_RELATIVE relocations in .rela.dyn for the words of one section.
@@ -523,7 +547,7 @@ static void writeSmall(Ctx &ctx) {
   for (u32 i = 0; i < ctx.dynSyms.n; ++i) {
     u32 id = ctx.dynSyms[i].id, ver = VER_NDX_GLOBAL;
     ((ElfSym *)at(SynDynsym))[i + 1] = symbolEntry(ctx, id, ctx.dynSyms[i].name, false);
-    if (kindOf(ctx, id) == KShared) {
+    if (isOfDso(ctx, id)) {
       const DsoFile &d = dsoOf(ctx, id);
       u32 v = d.versionOf(ctx.symDef[id].sym);
       ver = v == VER_NDX_GLOBAL ? v : d.vernaux[v];
@@ -537,13 +561,21 @@ static void writeSmall(Ctx &ctx) {
   for (const DynReloc &r : ctx.dynRelocs)
     rela.push({ctx.outs[ctx.outOfClass[r.sec->osec]].addr + offsetOf(ctx, *r.sec) + r.off, ctx.arch->symbolicRel,
                ctx.slots[r.sym].dynsym, r.addend});
+  for (const CopiedSym &c : ctx.copiedSyms)
+    if (!c.alias)
+      rela.push({addressOf(ctx.symVA[c.id]), ctx.arch->copyRel, ctx.slots[c.id].dynsym, 0});
   u8 *got = at(SynGot);
   for (u32 i = 0; i < ctx.gotEntries.n; ++i) {
     const GotEntry &g = ctx.gotEntries[i];
-    if (g.id && ctx.symFlags[g.id].load(relaxed) & Preempt)
-      rela.push({gotEntryVA(ctx, i + 1), g.tpOff ? ctx.arch->tlsGotRel : ctx.arch->gotRel, ctx.slots[g.id].dynsym, 0});
-    else if (ctx.arg.relrPack || ctx.arg.applyDynamicRelocs || !isRelative(ctx, g))
-      write<u64>(got + 8 * i, gotValue(ctx, g));
+    u32 type = gotRelType(ctx, g);
+    u64 v = gotValue(ctx, g);
+    bool relative = type == ctx.arch->relativeRel, preempt = ctx.symFlags[g.id].load(relaxed) & Preempt;
+    if (type && !relative)
+      rela.push({gotEntryVA(ctx, i + 1), type, g.id && preempt ? ctx.slots[g.id].dynsym : 0, i64(v)});
+    // The second entry of a TLS descriptor stores the addend.
+    if (g.use == GotTlsDesc ? g.second && ctx.arg.applyDynamicRelocs
+                            : !type || ctx.arg.applyDynamicRelocs || (relative && ctx.arg.relrPack))
+      write<u64>(got + 8 * i, v);
   }
   std::sort(rela.begin(), rela.end(),
             [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });

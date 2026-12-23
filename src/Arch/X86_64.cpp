@@ -16,6 +16,10 @@ struct X86_64 final : Arch {
     gotRel = R_X86_64_GLOB_DAT;
     pltRel = R_X86_64_JUMP_SLOT;
     tlsGotRel = R_X86_64_TPOFF64;
+    tlsModuleRel = R_X86_64_DTPMOD64;
+    tlsOffsetRel = R_X86_64_DTPOFF64;
+    tlsDescRel = R_X86_64_TLSDESC;
+    copyRel = R_X86_64_COPY;
     abs32Rel = R_X86_64_32;
     maxPageSize = commonPageSize = 4096;
     pltHeaderSize = pltEntrySize = 16;
@@ -105,6 +109,7 @@ static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
     break;
   case R_X86_64_16:
   case R_X86_64_PC16:
+  case R_X86_64_TLSDESC_CALL:
     size = 2;
     break;
   case R_X86_64_64:
@@ -164,8 +169,9 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     return false;
   Target t = targetOf(ctx, f, r.sym);
   // Has the word a relocation in .rela.dyn, which stores the addend?
-  if (r.type == R_X86_64_64 && !ctx.arg.applyDynamicRelocs &&
-      (t.preempt ? !t.undef || ctx.arg.pic : ctx.arg.pic && t.inImage() && !usesRelr(ctx, s, r.offset)))
+  bool hasDynRel = r.type == R_X86_64_64 && (t.preempt ? mayHaveDynRel(ctx, s) && (!t.undef || ctx.arg.pic)
+                                                       : ctx.arg.pic && t.inImage() && !usesRelr(ctx, s, r.offset));
+  if (hasDynRel && !ctx.arg.applyDynamicRelocs)
     return false;
   u64 sa = targetVA(ctx, f, r, sva);
   auto put32 = [&](u8 *at, i64 v) {
@@ -173,6 +179,7 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
       rangeError(ctx, f, s, r, loc, v, INT32_MIN, INT32_MAX);
     write<u32>(at, u32(v));
   };
+  const bool shared = ctx.arg.shared;
   u64 tp = t.undef ? r.addend : sa - ctx.threadPointer;
   if (t.tls && !t.undef)
     sa -= ctx.tlsBase; // for relocation types that are not for TLS
@@ -191,7 +198,7 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     storeValue(ctx, f, s, r, loc, sa);
     break;
   case R_X86_64_64:
-    write<u64>(loc, t.preempt ? r.addend : sa);
+    write<u64>(loc, hasDynRel && t.preempt ? r.addend : sa);
     break;
   case R_X86_64_GOTPCRELX:
   case R_X86_64_REX_GOTPCRELX:
@@ -218,19 +225,19 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     }
     [[fallthrough]];
   case R_X86_64_GOTPCREL:
-    put32(loc, gotEntryVA(ctx, t.id ? ctx.slots[t.id].got : localGot(ctx, f, r.sym)) + r.addend - p);
+    put32(loc, gotVA(ctx, f, r.sym, t, GotAddress) + r.addend - p);
     break;
   case R_X86_64_TPOFF32:
   case R_X86_64_DTPOFF32:
-    put32(loc, tp);
+    put32(loc, shared ? sa : tp);
     break;
   case R_X86_64_TPOFF64:
   case R_X86_64_DTPOFF64:
-    write<u64>(loc, tp);
+    write<u64>(loc, shared ? sa : tp);
     break;
   case R_X86_64_GOTTPOFF: {
-    if (t.preempt) {
-      put32(loc, gotEntryVA(ctx, ctx.slots[t.id].tlsIe) + r.addend - p);
+    if (t.preempt || shared) {
+      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p);
       break;
     }
     u16 op = r.offset >= 3 ? read<u16>(loc - 3) : 0;
@@ -250,18 +257,53 @@ static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r
     put32(loc, tp + 4);
     break;
   }
+  case R_X86_64_GOTPC32_TLSDESC:
+    if (shared) {
+      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsDesc) + r.addend - p);
+      break;
+    }
+    if (r.offset < 3 || (loc[-3] & 0xfb) != 0x48 || loc[-2] != 0x8d || (loc[-1] & 0xc7) != 5) {
+      diag(ctx, {u64(loc - ctx.out.buf)},
+           locationOf(ctx, f, &s, r.offset - 3) +
+               ": R_X86_64_GOTPC32_TLSDESC/R_X86_64_CODE_4_GOTPC32_TLSDESC must be " +
+               "used in leaq x@tlsdesc(%rip), %REG");
+      break;
+    }
+    if (t.preempt) { // lea foo@TLSDESC(%rip), %reg -> mov foo@GOTTPOFF(%rip), %reg
+      loc[-2] = 0x8b;
+      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p);
+    } else { // -> mov $foo, %reg
+      loc[-3] = 0x48 | (loc[-3] >> 2 & 1);
+      loc[-2] = 0xc7;
+      loc[-1] = 0xc0 | (loc[-1] >> 3 & 7);
+      write<u32>(loc, u32(tp + 4));
+    }
+    break;
+  case R_X86_64_TLSDESC_CALL: // call *(%rax) -> xchg %ax, %ax
+    if (!shared)
+      write<u16>(loc, 0x9066);
+    break;
   case R_X86_64_TLSGD:
+    if (shared) {
+      put32(loc, gotVA(ctx, f, r.sym, t, GotTlsGd) + r.addend - p);
+      break;
+    }
     if (r.offset < 4 || r.offset + 12 > s.size)
       unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSGD sequence");
     if (t.preempt) { // -> mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
-      put32(loc + 8, gotEntryVA(ctx, ctx.slots[t.id].tlsIe) + r.addend - p - 8);
+      put32(loc + 8, gotVA(ctx, f, r.sym, t, GotTlsIe) + r.addend - p - 8);
     } else { // -> mov %fs:0, %rax; lea foo@TPOFF(%rax), %rax
       memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x8d\x80", 12);
       put32(loc + 8, tp + 4);
     }
     return true;
-  case R_X86_64_TLSLD: // -> mov %fs:0, %rax with padding
+  case R_X86_64_TLSLD:
+    if (shared) {
+      put32(loc, gotEntryVA(ctx, 1) + r.addend - p);
+      break;
+    }
+    // -> mov %fs:0, %rax with padding
     if (r.offset < 3 || r.offset + 10 > s.size || (loc[4] != 0xe8 && loc[4] != 0xff))
       unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSLD sequence");
     if (loc[4] == 0xff)
@@ -284,7 +326,8 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, c
       if (unlikely(v != i32(v)))
         rangeError(ctx, f, s, *r, loc, v, INT32_MIN, INT32_MAX);
       write<u32>(loc, u32(v));
-    } else if (r->type == R_X86_64_64 && likely(!(sva >> 62) && r->offset + 8 <= s.size && writesWords && !(pic && r->offset & 1))) {
+    } else if (r->type == R_X86_64_64 &&
+               likely(!(sva >> 62) && r->offset + 8 <= s.size && writesWords && !(pic && r->offset & 1))) {
       write<u64>(loc, sva + r->addend);
     } else {
       checkEnd(ctx, f, s, *r);

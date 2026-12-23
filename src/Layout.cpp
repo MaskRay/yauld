@@ -2,6 +2,7 @@
 #include "Layout.h"
 #include <algorithm>
 #include <charconv>
+#include <span>
 #include <unordered_map>
 
 // Symbols that the linker defines
@@ -68,8 +69,9 @@ static void addSymbolsOfSections(Ctx &ctx) {
   for (const char *s : {"__rela_iplt_start", "__rela_iplt_end"})
     if (!ctx.arg.pic)
       define(ctx, s, STV_HIDDEN, LinkerSym::Header);
-  if (u32 id = findSymbol(ctx, "_TLS_MODULE_BASE_"); id && ctx.symState[id] & UsedInObj && kindOf(ctx, id) != KDefined)
-    unsupported(ctx, "symbol _TLS_MODULE_BASE_");
+  if (u32 id = findSymbol(ctx, "_TLS_MODULE_BASE_"); id && ctx.symState[id] & UsedInObj && kindOf(ctx, id) == KUndef)
+    if (define(ctx, "_TLS_MODULE_BASE_", STV_HIDDEN, LinkerSym::TlsBase))
+      ctx.symState[id] = withType(ctx.symState[id], STT_TLS);
 }
 
 // Merge sections
@@ -440,7 +442,79 @@ static u32 hashSysV(string_view s) {
   return h & 0x0fffffff;
 }
 
+// lld: addCopyRelSymbol. Whether the symbol of the shared library is read-only at run time
+static bool isReadOnly(const DsoFile &d, u64 va) {
+  const Ehdr &eh = *(const Ehdr *)d.data;
+  for (const Phdr &p : std::span((const Phdr *)(d.data + eh.phoff), eh.phnum))
+    if ((p.type == PT_LOAD || p.type == PT_GNU_RELRO) && !(p.flags & PF_W) && va - p.vaddr < p.memsz)
+      return true;
+  return false;
+}
+
+static void copySymbol(Ctx &ctx, u32 id) {
+  const DsoFile &d = dsoOf(ctx, id);
+  const ElfSym &sym = elfSym(ctx, id);
+  const Ehdr &eh = *(const Ehdr *)d.data;
+  u64 align = sym.value ? sym.value & -sym.value : 1ull << 63;
+  if (sym.shndx && sym.shndx < eh.shnum)
+    align = std::min<u64>(align, ((const Shdr *)(d.data + eh.shoff))[sym.shndx].addralign);
+  if (!sym.size || !align || align > UINT32_MAX) {
+    string msg = "cannot create a copy relocation for symbol " + demangle(ctx, symName(ctx, id));
+    if (sym.size)
+      fatal(ctx, withoutRecovery(ctx, msg));
+    diag(ctx, {ctx.copiedSyms.n}, msg);
+  }
+  u32 cls = isReadOnly(d, sym.value) ? OBssRelRo : OBss;
+  int &out = ctx.outOfClass[cls];
+  if (out < 0) {
+    out = ctx.outs.size();
+    OutSec &o = ctx.outs.emplace_back();
+    o.name = className(ctx, cls);
+    o.cls = cls;
+    o.type = SHT_NOBITS;
+    o.align = 1;
+    o.flags = SHF_ALLOC | SHF_WRITE;
+  }
+  OutSec &o = ctx.outs[out];
+  u64 off = alignTo(o.size, align);
+  o.size = off + sym.size;
+  o.align = std::max<u32>(o.align, align);
+  auto define = [&](u32 id, bool alias) {
+    ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined | UsedInObj;
+    u16 flags = ctx.symFlags[id].load(relaxed);
+    if (flags & NeedPlt)
+      unsupported(ctx, "a call to " + str(symName(ctx, id)) + ", which has a copy relocation");
+    ctx.symFlags[id].store(flags & ~NeedCopy, relaxed);
+    ctx.copiedSyms.push({id, cls, off, alias});
+  };
+  define(id, false);
+  // The aliases move, too.
+  for (u32 i = d.firstGlobal; i < d.numSyms; ++i) {
+    const ElfSym &s = d.syms[i];
+    if (s.shndx == SHN_UNDEF || s.shndx == SHN_ABS || s.type() == STT_TLS || s.value != sym.value)
+      continue;
+    u32 alias = d.symId[i - d.firstGlobal];
+    if (!alias)
+      alias = findSymbol(ctx, d.strtab + s.name);
+    if (alias && kindOf(ctx, alias) == KShared)
+      define(alias, true);
+  }
+}
+
+// Defines the symbols of shared libraries that the code of an executable refers to as if it had them.
+static void defineSharedSymbols(Ctx &ctx) {
+  for (u32 id : ctx.symVector)
+    if (ctx.symFlags[id].load(relaxed) & NeedCopy && kindOf(ctx, id) == KShared) {
+      if (typeOf(ctx, id) == STT_OBJECT)
+        copySymbol(ctx, id);
+      else
+        ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined;
+    }
+}
+
 static void countSymbols(Ctx &ctx) {
+  if (ctx.needsCopy)
+    defineSharedSymbols(ctx);
   ctx.symChunks.reserve(divCeil(ctx.symVector.n, symChunkSize));
   ctx.symChunks.n = divCeil(ctx.symVector.n, symChunkSize);
   std::vector<Vec<u32>> dyn(ctx.symChunks.n), needs(ctx.symChunks.n);
@@ -476,25 +550,29 @@ static void countSymbols(Ctx &ctx) {
     ctx.symChunks[c] = s;
   });
 
+  auto addGot = [&](u32 id, LocalNeed local, GotUse use) {
+    ctx.gotEntries.push({id, local, use, false});
+    u32 slot = ctx.gotEntries.n;
+    if (use != GotAddress && use != GotTlsIe)
+      ctx.gotEntries.push({id, local, use, true});
+    return slot;
+  };
+  if (ctx.needsTlsLd)
+    addGot(0, {}, GotTlsLd); // the first entry
   ctx.slots = allocBound<Slots>(ctx.symBound);
   for (auto &v : needs)
     for (u32 id : v) {
       u16 fl = ctx.symFlags[id].load(relaxed);
-      if (fl & NeedGot) {
-        ctx.gotEntries.push({id, {}, false});
-        ctx.slots[id].got = ctx.gotEntries.n;
-      }
+      for (GotUse use : {GotAddress, GotTlsDesc, GotTlsGd, GotTlsIe})
+        if (fl & NeedGot << use)
+          ctx.slots[id].got[use] = addGot(id, {}, use);
       if (fl & NeedPlt) {
         ctx.pltSyms.push(id);
         ctx.slots[id].plt = ctx.pltSyms.n;
       }
-      if (fl & NeedTlsIe) {
-        ctx.gotEntries.push({id, {}, true});
-        ctx.slots[id].tlsIe = ctx.gotEntries.n;
-      }
     }
   for (LocalNeed n : ctx.localNeeds)
-    ctx.gotEntries.push({0, n, false});
+    ctx.localSlots.push(addGot(0, n, n.use));
 
   // Indices in .symtab and offsets in .strtab: locals, localized globals, globals.
   u32 index = 1, localized = 0;
@@ -534,7 +612,7 @@ static void countSymbols(Ctx &ctx) {
       ctx.dynSyms.push({id, u32(ctx.dynstr.data.size())});
       ctx.dynstr.data.append(symName(ctx, id));
       ctx.dynstr.data += '\0';
-      if (kindOf(ctx, id) != KShared)
+      if (!isOfDso(ctx, id))
         continue;
       DsoFile &d = dsoOf(ctx, id);
       u32 ver = d.versionOf(ctx.symDef[id].sym);
@@ -821,8 +899,7 @@ static bool isRelro(Ctx &ctx, const OutSec &o) {
   if (o.flags & SHF_TLS || o.type == SHT_INIT_ARRAY || o.type == SHT_FINI_ARRAY || o.type == SHT_PREINIT_ARRAY)
     return true;
   if (o.syn != SynNone)
-    return o.syn == SynGot || o.syn == SynDynamic || o.syn == SynRelroPadding ||
-           (o.syn == SynGotPlt && ctx.arg.zNow);
+    return o.syn == SynGot || o.syn == SynDynamic || o.syn == SynRelroPadding || (o.syn == SynGotPlt && ctx.arg.zNow);
   for (const char *s :
        {".data.rel.ro", ".bss.rel.ro", ".jcr", ".eh_frame", ".fini_array", ".init_array", ".preinit_array", ".toc"})
     if (o.name == s)
@@ -1034,6 +1111,29 @@ static bool isRelative(Ctx &ctx, const ObjFile &f, const Rela &r) {
   return targetOf(ctx, f, r.sym).inImage();
 }
 
+u32 gotRelType(Ctx &ctx, const GotEntry &g) {
+  const Arch &arch = *ctx.arch;
+  const bool shared = ctx.arg.shared, preempt = g.id && ctx.symFlags[g.id].load(relaxed) & Preempt;
+  if (g.second)
+    return g.use == GotTlsGd && preempt ? arch.tlsOffsetRel : 0;
+  switch (g.use) {
+  case GotAddress:
+    if (preempt)
+      return arch.gotRel;
+    return ctx.arg.pic && (g.id ? kindOf(ctx, g.id) == KDefined && (!ctx.symDef[g.id].file || ctx.symSec[g.id])
+                                : targetOf(ctx, *ctx.liveObjs[g.local.file], g.local.sym).inImage())
+               ? arch.relativeRel
+               : 0;
+  case GotTlsDesc:
+    return arch.tlsDescRel;
+  case GotTlsIe:
+    return preempt || shared ? arch.tlsGotRel : 0;
+  case GotTlsGd:
+  case GotTlsLd:
+    return shared ? arch.tlsModuleRel : 0;
+  }
+}
+
 static void collectRelative(Ctx &ctx) {
   std::vector<RelativeWords> &all = ctx.relativeWords;
   parallelFor(
@@ -1058,7 +1158,7 @@ static void collectRelative(Ctx &ctx) {
       16);
   RelativeWords got{-1, 0, nullptr, {}, {}, 0};
   for (u32 i = 0; i < ctx.gotEntries.n; ++i)
-    if (isRelative(ctx, ctx.gotEntries[i])) {
+    if (gotRelType(ctx, ctx.gotEntries[i]) == ctx.arch->relativeRel) {
       if (ctx.arg.relrPack)
         got.relr.push(8 * i);
       else
@@ -1290,13 +1390,16 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
     else if (kind != KDefined)
       ctx.symVA[id] = pcOnlyVA | slowVA;
     else if (ctx.symFlags[id].load(relaxed) & Preempt)
-      ctx.symVA[id] |= slowVA;
+      ctx.symVA[id] = slowVA | (isOfDso(ctx, id) ? pltEntryVA(ctx, ctx.slots[id].plt) : ctx.symVA[id]);
   });
 
+  for (const CopiedSym &c : ctx.copiedSyms)
+    ctx.symVA[c.id] = slowVA | (classAddr[c.cls] + c.off);
   for (LinkerSym &s : ctx.linkerSyms) {
     bool end = false;
     switch (s.base) {
     case LinkerSym::Header:
+    case LinkerSym::TlsBase:
       s.out = -1;
       break;
     case LinkerSym::GotPlt:
@@ -1331,7 +1434,7 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
     }
     u64 flag = ctx.symFlags[s.id].load(relaxed) & Preempt ? slowVA : 0;
     ctx.symVA[s.id] = flag | (s.out < 0 ? ctx.imageBase + (s.base == LinkerSym::End ? ctx.headerSize : 0)
-                                : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
+                                        : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
   }
   for (OutPhdr &p : ctx.phdrs)
     if (p.type == PT_TLS) {
@@ -1339,7 +1442,11 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       u64 size = b.addr + b.size - a.addr;
       ctx.tlsBase = a.addr;
       ctx.threadPointer = ctx.arch->threadPointer(a.addr, size, p.align);
+      break;
     }
+  for (LinkerSym &s : ctx.linkerSyms)
+    if (s.base == LinkerSym::TlsBase)
+      ctx.symVA[s.id] = ctx.arg.shared ? ctx.tlsBase : ctx.threadPointer;
   if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
     ctx.entryVA = kindOf(ctx, id) == KDefined ? addressOf(ctx.symVA[id]) : 0;
   else if (u64 v; toInteger(ctx.arg.entry, v))
@@ -1380,14 +1487,20 @@ void layoutOutput(Ctx &ctx) {
   for (LinkerSym &s : ctx.linkerSyms)
     usesGotSym |= s.base == LinkerSym::GotPlt;
   bool anyEh = std::any_of(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return f->ehs.n; });
-  u64 numGlobDat = 0;
-  for (GotEntry &g : ctx.gotEntries)
-    numGlobDat += g.id && ctx.symFlags[g.id].load(relaxed) & Preempt;
+  u64 numGotRels = 0; // not relative
+  for (GotEntry &g : ctx.gotEntries) {
+    u32 type = gotRelType(ctx, g);
+    numGotRels += type && type != ctx.arch->relativeRel;
+    if (g.use == GotTlsIe && ctx.arg.shared)
+      ctx.arg.dtFlags |= DF_STATIC_TLS;
+  }
   u32 numPlt = ctx.pltSyms.n;
   const Arch &arch = *ctx.arch;
   if (ctx.arg.pic)
     collectRelative(ctx);
-  u64 numRela = ctx.numRelative + ctx.dynRelocs.n + numGlobDat;
+  u64 numRela = ctx.numRelative + ctx.dynRelocs.n + numGotRels;
+  for (const CopiedSym &c : ctx.copiedSyms)
+    numRela += !c.alias;
   auto add = [&](Synthetic s, string_view name, u32 type, u64 flags, u32 align, u32 entsize, u64 size, bool needed) {
     if (!needed)
       return;

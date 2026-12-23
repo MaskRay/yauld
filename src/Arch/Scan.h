@@ -21,6 +21,8 @@ struct X86_64Scan {
     c[R_X86_64_DTPOFF32] = c[R_X86_64_DTPOFF64] = CTlsOff;
     c[R_X86_64_SIZE32] = c[R_X86_64_SIZE64] = CSize;
     c[R_X86_64_GOTTPOFF] = CTlsIe;
+    c[R_X86_64_GOTPC32_TLSDESC] = CTlsDesc;
+    c[R_X86_64_TLSDESC_CALL] = CTlsDescCall;
     c[R_X86_64_TLSGD] = CTlsGd;
     c[R_X86_64_TLSLD] = CTlsLd;
     return c;

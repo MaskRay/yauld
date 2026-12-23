@@ -591,7 +591,7 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   t.undef = kind != KDefined && kind != KShared;
   t.tls = typeOf(ctx, t.id) == STT_TLS;
   // Symbols that the linker defines all have a section.
-  t.absolute = t.undef || (kind == KDefined && ctx.symDef[t.id].file && !ctx.symSec[t.id]);
+  t.absolute = t.undef || (kind == KDefined && ctx.symDef[t.id].file && !ctx.symSec[t.id] && !isOfDso(ctx, t.id));
   return t;
 }
 
@@ -653,24 +653,33 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     }
     if (r.offset >= s->size)
       unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relocation past the end of the section");
-    // Requires a copy relocation or a canonical PLT entry.
-    auto fromExecutable = [&] {
-      if (t.undef || shared)
-        needPic();
-      else
-        unsupported(ctx, ctx.arch->relocName(r.type) + " against " + name() + ", which " + str(dsoOf(ctx, t.id).path) +
-                             " defines," + where());
+    // The code of an executable may refer to a symbol of a shared library as if it were its own.
+    auto needAddress = [&] {
+      u32 type = typeOf(ctx, t.id);
+      if (t.undef || shared || (pic && cls != CPc))
+        return needPic();
+      if ((elfSym(ctx, t.id).other & 3) == STV_PROTECTED) {
+        diag(ctx, key, "cannot preempt symbol: " + symbolName(ctx, f, r.sym) + where());
+        ignore();
+        return;
+      }
+      if (type != STT_OBJECT && type != STT_FUNC && type != STT_GNU_IFUNC)
+        return needPic();
+      if (type == STT_OBJECT && !ctx.arg.zCopyreloc)
+        diag(ctx, key,
+             "unresolvable relocation " + ctx.arch->relocName(r.type) + " against symbol '" +
+                 symbolName(ctx, f, r.sym) + "'; recompile with -fPIC or remove '-z nocopyreloc'" + where());
+      ctx.symFlags[t.id].fetch_or(type == STT_OBJECT ? NeedCopy : NeedCopy | NeedPlt, relaxed);
+      ctx.needsCopy.store(true, relaxed);
     };
-    auto needGot = [&] {
-      if (t.tls)
-        unsupported(ctx, ctx.arch->relocName(r.type) + " against TLS " + name());
+    auto needGot = [&](GotUse use) {
+      if (use == GotAddress ? t.tls : !t.tls && !t.undef)
+        unsupported(ctx, ctx.arch->relocName(r.type) + " against " + (t.tls ? "TLS " : "") + name());
       if (t.id)
-        ctx.symFlags[t.id].fetch_or(NeedGot, relaxed);
+        ctx.symFlags[t.id].fetch_or(NeedGot << use, relaxed);
       else
-        (*localNeeds).push({f.pos, r.sym});
+        (*localNeeds).push({f.pos, r.sym, use});
     };
-    if (shared && cls >= CTlsOff && cls <= CTlsLd)
-      unsupported(ctx, ctx.arch->relocName(r.type) + " with -shared");
     switch (cls) {
     case CPc:
     case CPlt:
@@ -680,7 +689,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         if (cls == CPlt)
           ctx.symFlags[t.id].fetch_or(NeedPlt, relaxed);
         else if (pic || !t.undef)
-          fromExecutable();
+          needAddress();
       } else if (pic && (t.absolute || t.tls) && !t.undef)
         diag(ctx, key,
              "relocation " + ctx.arch->relocName(r.type) +
@@ -689,7 +698,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     case CAbs:
       if (t.preempt) {
         if (pic || !t.undef)
-          fromExecutable();
+          needAddress();
       } else if (pic && !t.absolute && !t.tls)
         needPic();
       break;
@@ -698,8 +707,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
         break;
       if (s->flags & SEh && s->flags & SWrite)
         unsupported(ctx, "a dynamic relocation in .eh_frame" + where());
-      if (!(s->flags & SWrite) && (ctx.arg.zText || s->flags & SEh))
-        t.preempt ? fromExecutable() : needPic();
+      if (!mayHaveDynRel(ctx, *s))
+        t.preempt ? needAddress() : needPic();
       else if (t.preempt)
         (*dynRelocs).push({t.id, s, r.offset, r.addend});
       else
@@ -712,29 +721,39 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       }
       [[fallthrough]];
     case CGot:
-      needGot();
+      needGot(GotAddress);
       break;
     case CTlsLe:
       if (shared) {
         diag(ctx, key,
              "relocation " + ctx.arch->relocName(r.type) + " against " + symbolName(ctx, f, r.sym) +
                  " cannot be used with -shared" + where());
+        ignore();
         break;
       }
       [[fallthrough]];
     case CTlsOff:
-      if (t.preempt)
+      if (t.preempt && !shared)
         unsupported(ctx, ctx.arch->relocName(r.type) + " against preemptible " + name());
       break;
     case CTlsIe:
-      if (t.preempt)
-        ctx.symFlags[t.id].fetch_or(NeedTlsIe, relaxed);
+      if (t.preempt || shared)
+        needGot(GotTlsIe);
       break;
+    case CTlsDescCall:
+      break;
+    case CTlsDesc:
     case CTlsGd:
+      if (shared)
+        needGot(cls == CTlsGd ? GotTlsGd : GotTlsDesc);
+      else if (t.preempt)
+        needGot(GotTlsIe);
+      i += cls == CTlsGd && !shared; // the call to __tls_get_addr
+      break;
     case CTlsLd:
-      if (cls == CTlsGd && t.preempt)
-        ctx.symFlags[t.id].fetch_or(NeedTlsIe, relaxed);
-      ++i; // the call to __tls_get_addr
+      if (shared && !ctx.needsTlsLd.load(relaxed))
+        ctx.needsTlsLd.store(true, relaxed);
+      i += !shared;
       break;
     default:
       unsupported(ctx, "relocation " + ctx.arch->relocName(r.type) + " against " + name() + where());

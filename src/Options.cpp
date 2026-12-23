@@ -234,7 +234,6 @@ static constexpr const char *unsupportedZOr[][2] = {
     {"norelro", "relro"},
     {"execstack", "noexecstack"},
     {"nognustack", "noexecstack"},
-    {"nocopyreloc", "copyreloc"},
     {"keep-data-section-prefix", "nokeep-data-section-prefix"},
     {"keep-text-section-prefix", "nokeep-text-section-prefix"},
     {"nolrodata-after-bss", "lrodata-after-bss"},
@@ -247,7 +246,8 @@ static constexpr const char *unsupportedZOr[][2] = {
     {"pac-plt", "nopac-plt"},
 };
 static constexpr string_view unsupportedZ =
-    " force-bti force-ibt hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi retpolineplt rodynamic shstk wxneeded max-page-size common-page-size stack-size start-stop-visibility dead-reloc-in-nonalloc "
+    " force-bti force-ibt hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi retpolineplt rodynamic shstk wxneeded "
+    "max-page-size common-page-size stack-size start-stop-visibility dead-reloc-in-nonalloc "
     "zicfilp zicfiss gcs memtag-mode bti-report cet-report execute-only-report gcs-report gcs-report-dynamic "
     "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
@@ -255,7 +255,7 @@ static constexpr struct {
   const char *name;
   u32 flags, flags1;
 } dynamicFlags[] = {
-    {"global", 0, DF_1_GLOBAL},       {"initfirst", 0, DF_1_INITFIRST}, {"interpose", 0, DF_1_INTERPOSE},
+    {"global", 0, DF_1_GLOBAL},         {"initfirst", 0, DF_1_INITFIRST}, {"interpose", 0, DF_1_INTERPOSE},
     {"nodefaultlib", 0, DF_1_NODEFLIB}, {"nodelete", 0, DF_1_NODELETE},   {"nodlopen", 0, DF_1_NOOPEN},
     {"origin", DF_ORIGIN, DF_1_ORIGIN},
 };
@@ -344,10 +344,9 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   c.demangle = flag(OPT_demangle, OPT_no_demangle, true);
   if (OptArg *a = last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
     c.interp = a->value;
-  for (auto [id, value] :
-       {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),
-        std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init), std::pair(OPT_soname, &c.soname),
-        std::pair(OPT_sysroot, &c.sysroot)})
+  for (auto [id, value] : {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),
+                           std::pair(OPT_fini, &c.fini), std::pair(OPT_init, &c.init), std::pair(OPT_soname, &c.soname),
+                           std::pair(OPT_sysroot, &c.sysroot)})
     if (OptArg *a = last({id}))
       *value = a->value;
   if (OptArg *a = last({OPT_o}); a && !a->value.empty())
@@ -370,6 +369,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
                                                              : Config::None;
   c.zNow = zFlag("now", "lazy", false);
   c.zText = zFlag("text", "notext", true);
+  c.zCopyreloc = zFlag("copyreloc", "nocopyreloc", true);
   c.zCombreloc = zFlag("combreloc", "nocombreloc", true);
   if (OptArg *a = lastZ({"dynamic-undefined-weak", "nodynamic-undefined-weak"}))
     c.zDynamicUndefined = a->value[0] == 'd';
