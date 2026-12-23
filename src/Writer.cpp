@@ -3,6 +3,7 @@
 #include "OutputFile.h"
 #include <algorithm>
 #include <cerrno>
+#include <span>
 #include <unordered_map>
 
 void writeDependencyFile(Ctx &ctx) {
@@ -63,23 +64,107 @@ void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u64 p, 
   string msg =
       (eh ? "<internal>:(.eh_frame+" + hex(p - synAddr(ctx, SynEhFrame)) + ")" : locationOf(ctx, f, &s, r.offset)) +
       ": relocation " + ctx.arch->relocName(r.type) + " out of range: " + std::to_string(v) + " is not in [" +
-      std::to_string(min) + ", " + std::to_string(max) + "]; references ";
+      std::to_string(min) + ", " + std::to_string(max) + "]" + (s.flags & SAlloc ? "; references " : "");
   const ElfSym &sym = f.syms[r.sym];
-  if (sym.type() == STT_SECTION)
+  if (!(s.flags & SAlloc))
+    ;
+  else if (sym.type() == STT_SECTION)
     msg += "section '" + f.secName(&f.secs[f.secOf(sym)]) + "'";
   else
     msg += "'" + symbolName(ctx, f, r.sym) + "'";
-  if (string source = sourceOf(f); !eh && !source.empty())
+  if (string source = eh ? "" : sourceOf(ctx, f, &s, r.offset, ""); !source.empty())
     msg += "\n>>> referenced by " + source;
-  if (sym.type() != STT_SECTION)
+  if (sym.type() != STT_SECTION && s.flags & SAlloc)
     msg += "\n>>> defined in " + (r.sym < f.firstGlobal ? f.name() : fileOf(ctx, f.symId[r.sym - f.firstGlobal]));
+  if (f.secName(&s).starts_with(".debug"))
+    msg += "; consider recompiling with -fdebug-types-section to reduce size of debug sections";
   diag(ctx, {p}, msg);
 }
 
 // Input sections
 
+// lld: Symbol::getVA. S + A for a relocation of a section without SHF_ALLOC. `defined` is false if the symbol is
+// undefined or in a section that is not in the output.
+static u64 nonAllocTarget(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva, bool &defined) {
+  const ElfSym *sym = &f.syms[r.sym];
+  const Sec *s;
+  defined = false;
+  if (r.sym >= f.firstGlobal) {
+    u32 id = f.symId[r.sym - f.firstGlobal];
+    if (kindOf(ctx, id) != KDefined)
+      return r.addend;
+    s = ctx.symSec[id];
+    if (ctx.symDef[id].file)
+      sym = &elfSym(ctx, id);
+  } else {
+    if (sym->shndx == SHN_UNDEF)
+      return r.addend;
+    u32 i = f.secOf(*sym);
+    s = i == noSec ? nullptr : &f.secs[i];
+  }
+  if (s && !(ctx.objs[s->file]->stateOf(s) & Live))
+    return r.addend;
+  defined = true;
+  return targetVA(ctx, f, r, sva) - (s && sym->type() == STT_TLS ? ctx.tlsBase : 0);
+}
+
+// lld: InputSection::relocateNonAlloc
+static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
+  const Arch &arch = *ctx.arch;
+  string name = f.secName(&s);
+  bool isDebug = name.starts_with(".debug");
+  // The address of what is not in the output
+  u64 tombstone = name == ".debug_loc" || name == ".debug_ranges" ? 1 : name == ".debug_names" ? ~0ull : 0;
+  for (const Rela &r : std::span(f.rels(&s), s.numRel)) {
+    u8 *loc = at + r.offset;
+    if (unlikely(r.sym >= f.numSyms))
+      fatal(ctx, f.name() + ": invalid symbol index");
+    u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym], v = sva + r.addend;
+    if (likely(!(sva >> 62) && r.offset + 8 <= s.size)) {
+      if (r.type == arch.symbolicRel) {
+        write<u64>(loc, v);
+        continue;
+      }
+      if (r.type == arch.abs32Rel && v <= UINT32_MAX) {
+        write<u32>(loc, u32(v));
+        continue;
+      }
+    }
+    RelClass cls = arch.classOf(r.type);
+    if (cls == CNone)
+      continue;
+    bool defined, isAbs = cls == CAbs || cls == CWord || cls == CTlsOff;
+    DiagKey key{nonAllocKey | (loc - ctx.out.buf)};
+    v = nonAllocTarget(ctx, f, r, sva, defined);
+    if (isAbs && isDebug && !defined)
+      v = r.type == arch.abs32Rel ? u32(tombstone) : tombstone;
+    else if (cls == CSize) {
+      u32 id = r.sym < f.firstGlobal ? 0 : f.symId[r.sym - f.firstGlobal];
+      bool hasSize = id ? ctx.symDef[id].file && kindOf(ctx, id) >= KShared : defined;
+      v = r.addend + (hasSize ? (id ? elfSym(ctx, id) : f.syms[r.sym]).size : 0);
+    } else if (cls == CPc) {
+      v -= offsetOf(ctx, s) + r.offset;
+      diag(ctx, key,
+           locationOf(ctx, f, &s, r.offset) + ": has non-ABS relocation " + arch.relocName(r.type) +
+               " against symbol '" + symbolName(ctx, f, r.sym) + "'",
+           true);
+    } else if (cls == CUnsupported)
+      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": relocation " + arch.relocName(r.type) +
+                           " in a section without SHF_ALLOC");
+    else if (!isAbs) {
+      diag(ctx, key,
+           locationOf(ctx, f, &s, r.offset) + ": unknown relocation (" + std::to_string(r.type) + ") against symbol " +
+               symbolName(ctx, f, r.sym));
+      continue;
+    }
+    arch.store(ctx, f, s, r, loc, v);
+  }
+}
+
 static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
   memcpy(at, f.data + s.off, s.size);
+  if (!(s.flags & SAlloc))
+    return relocateNonAlloc(ctx, f, s, at);
   const Rela *r = f.rels(&s);
   ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
 }
@@ -388,7 +473,7 @@ static void writeSmall(Ctx &ctx) {
   writeHeaders(ctx);
   auto at = [&](Synthetic s) { return synAt(ctx, s); };
   auto copy = [&](Synthetic s, const void *p, size_t n) {
-    if (synOut(ctx, s))
+    if (n && synOut(ctx, s))
       memcpy(at(s), p, n);
   };
   copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);

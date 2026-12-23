@@ -284,6 +284,8 @@ static constexpr std::pair<OptId, const char *> defaultValues[] = {
 
 std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
   std::vector<string> av, active, errors;
+  if (argc)
+    ctx.e.program = string(argv[0]).substr(string(argv[0]).rfind('/') + 1);
   for (int i = 1; i < argc; ++i)
     expand(ctx, argv[i], av, active);
   for (size_t i = 0; i + 1 < av.size(); ++i)

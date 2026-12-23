@@ -58,7 +58,7 @@ struct Merge {
   u32 numPieces, parent; // parent: index into mergedSecs
   u32 *off;              // input offsets of the pieces
   atomic<u32> *hash;     // hash of a piece; the lowest bit tells whether it is live
-  u32 *out;              // offsets in the merged section
+  u32 *out;              // offsets in the merged section, 0 for dropped pieces
   u64 key;               // sections with equal keys are merged
   u8 p2align;
 };
@@ -79,6 +79,10 @@ struct EhSec {
 // ObjFile::symInfo
 enum : u8 { IVis = 3, IWeak = 4, IUnique = 8, IDefined = 16, IAbs = 32, ITls = 64, ICommon = 128 };
 
+namespace dwarf {
+class DWARFCache;
+}
+
 struct ObjFile {
   const u8 *data;
   u64 size;
@@ -88,6 +92,7 @@ struct ObjFile {
   bool thin;              // a member of a thin archive; digest() maps it
   bool typedUndef;        // has an undefined symbol with a type other than STT_NOTYPE and STT_TLS
   bool definesTls;        // a global STT_TLS symbol
+  bool invalidBinding;    // of a global symbol
   atomic<u8> digestState; // 0: free, 1: claimed, 2: done, 3: for another target
   const char *problem;    // what makes the file unsupported
   u32 features;           // Arch::featureAnd
@@ -128,6 +133,7 @@ struct ObjFile {
   u32 indexOf(const Sec *s) const { return u32(s - secs); }
   u8 stateOf(const Sec *s) const { return state[indexOf(s)].load(relaxed); }
   u32 secOf(const ElfSym &s) const { return s.shndx < SHN_LORESERVE ? secIdx[s.shndx] : noSec; }
+  u32 headerOf(const Sec *s) const; // section header index
   string secName(const Sec *s) const;
 };
 constexpr u16 noName = 0xffff;
@@ -400,6 +406,8 @@ struct Ctx {
   Config arg;
   const Arch *arch = nullptr; // from -m or the first file
   double lastPhase = 0;
+
+  std::unordered_map<const ObjFile *, dwarf::DWARFCache *> dwarfCaches; // for messages; guarded by e.mutex
 
   // Input files
   std::vector<InputItem> items;

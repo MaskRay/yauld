@@ -38,12 +38,88 @@ CASES = {  # the files to link
         f".long 16\n.long .-c{i}\n.long _start-.\n.long 1\n.long 0\n" for i in range(N))],
     "init-array": [START + "".join(
         f'.section .init_array.{i * 7919 % N},"aw",@init_array\n.p2align 3\n.quad _start+{i}\n' for i in range(N))],
+    "eh-frame-terminator": [START + '.section .eh_frame,"a",@unwind\n.quad _start\n', ".globl a\na: ret\n"],
     # Without STT_FILE, localized symbols are next to the other local symbols of their file.
     "localized": [".globl _start\n_start: ret\n" + HIDDEN.format("a"), "local1: nop\n" + HIDDEN.format("b"),
                   "local2: nop\n" + HIDDEN.format("c")],
     "duplicate": [".globl _start\n_start: ret\nfoo: nop\n.globl foo\n", ".globl foo\n.data\n.quad 1\nfoo: .quad 2\n"],
 }
 PIC = "-pie", "-pie --gc-sections", "-no-pie", "-no-pie --gc-sections"
+# References to live, dropped, discarded, undefined and shared symbols, a piece that nothing keeps, and TLS ones.
+NONALLOC = """.section .text.dead,"ax",@progbits
+dead: call _start
+.globl deadg
+deadg:
+.section .text.w,"axG",@progbits,g,comdat
+.weak w
+w: ret
+wlocal: ret
+.section .rodata.str,"aMS",@progbits,1
+.asciz "ab"
+string: .asciz "dead"
+.section .tbss,"awT",@nobits
+.zero 8
+tls: .zero 4
+.weak undef
+""" + "".join(f"""
+.section {name},"",@progbits
+.quad _start+1, .text+1, dead+2, .text.dead+3, deadg+4, wlocal+5, w+6, undef+7, a+8, string, .rodata.str+4, abs+9, 0
+.long _start+1, dead+2, wlocal+5, undef+7, a+8, string, .rodata.str+4, abs+9, tls@dtpoff
+.quad tls@dtpoff, tls
+.long undef@size, a@size
+.quad _start@size
+""" for name in (".debug_info", ".debug_loc", ".debug_ranges", ".debug_names", ".debugx", "other"))
+# The source lines of messages: undefined and duplicate symbols, in code and data, for a version of DWARF.
+LINES = """.file "a.c"
+.text
+.globl _start, dup
+.file 1 "dir" "b.c"
+.file 2 "/abs/c.c"
+.loc 1 7
+_start: call none
+.loc 2 9
+dup: call _Z1fi
+.section .text.cold,"ax",@progbits
+.loc 1 {1}
+call none
+.data
+.globl var, abs1, abs2, abs3
+.type var, @object
+.size var, 8
+var: .quad none
+other: .quad _Z1fi
+abs1 = 1
+abs2 = {1}
+abs3 = 0
+.section .debug_abbrev,"",@progbits
+.byte 1,17,1,16,23,37,8,0,0
+.byte 2,52,0,3,8,58,11,59,11,63,25,0,0
+.byte 3,52,0,3,8,110,8,58,11,59,5,63,25,0,0
+.byte 0
+.section .debug_info,"",@progbits
+.long 2f-1f
+1: .short {0}
+.if {0} >= 5
+.byte 1, 8
+.long .debug_abbrev
+.else
+.long .debug_abbrev
+.byte 8
+.endif
+.byte 1
+.long .debug_line
+.asciz "producer"
+.byte 2
+.asciz "var"
+.byte 1, 33
+.byte 3
+.asciz "f"
+.asciz "_Z1fi"
+.byte 1
+.short 300
+.byte 0
+2:
+"""
 DEFINE = ".globl {0}\n.section .text.{0},\"ax\",@progbits\n{0}: call {1}\n"
 WEAK = ".weak {0}\n.section .text.{0},\"axG\",@progbits,g,comdat\n{0}: ret\n"
 OPTIONS = {  # the files, and the command lines that link them
@@ -90,6 +166,7 @@ OPTIONS = {  # the files, and the command lines that link them
             "-z undefs --no-undefined", "--allow-shlib-undefined --warn-unresolved-symbols")),
         "--unresolved-symbols=x 1.o", "--threads=1 --noinhibit-exec 1.o 4.o 4.o 1.o",
         "--noinhibit-exec --fatal-warnings 1.o"]),
+    "text-relocation": ([START + ".quad _start\n", ""], ["-pie 1.o", "-pie --noinhibit-exec 1.o"]),
     "common": ([START + ".comm c1,4,4\n.comm c2,8,32\n.bss\n.quad 0\n.data\n.p2align 3\n.quad c1,d,w,h\n",
                 ".data\n.p2align 3\n.quad c2\n.comm c1,400,16\n.comm c2,1,1\n.comm d,8,8\n"
                 ".hidden h\n.comm h,1,1\n.comm unused,64,64\n",
@@ -109,6 +186,9 @@ OPTIONS = {  # the files, and the command lines that link them
         "--threads=1 1.o 4.o 3.o lib2.so --wrap foo --wrap bar -pie",
         "1.o 2.o 4.o lib3.so --wrap foo --wrap _start -pie", "1.o 2.o 3.o 5.o --wrap foo --wrap __wrap_foo --wrap c",
         "1.o 2.o 3.o 4.o --wrap __wrap_foo --wrap foo --gc-sections --print-gc-sections"]),
+    "tls-mismatch": ([START + ".type t,@object\nmov t, %rax\n",
+                      ".globl t\n.section .tbss,\"awT\",@nobits\nt: .long 0\n", START + "mov t@gottpoff(%rip), %rax\n", ".globl t\n.data\nt: .long 0\n"], [
+        "1.o 2.o", "2.o 1.o", "2.o 3.o", "4.o 3.o", "3.o 4.o", "1.o --start-lib 2.o", "2.o 4.o"]),
     "script": ([START + "call _Z1fv\n"], [f"{o} --error-limit=2 1.o -lnone 1.o" for o in (
         "--error-handling-script=./exit0", "--error-handling-script ./exit1", "--error-handling-script=./crash",
         "--error-handling-script=./format", "--error-handling-script=./none")] + [
@@ -119,6 +199,48 @@ OPTIONS = {  # the files, and the command lines that link them
         "-t 1.o -Lroot/lib", "-t 1.o 2.o -Lroot/lib", "-t 1.o 2.o -Lroot/lib --no-dependent-libraries",
         "-t 1.o 3.o -Lroot/lib -L.", "-t 4.o --start-lib 1.o -Lroot/lib -e _start",
         "-t 1.o 3.o -Lroot/lib --noinhibit-exec"]),
+    "nonalloc": ([START + "mov a@gotpcrel(%rip), %rax\nabs = 0x1234\n.type _start,@function\n.size _start,1\n" +
+                  NONALLOC, NONALLOC.replace("deadg", "g"),
+                  ".globl a\n.type a,@object\n.size a,6\n.data\na: .zero 6\n"], [
+        f"{pic} {o} 1.o {files}" for pic in ("-pie", "-no-pie") for o in ("", "--gc-sections", "--threads=1")
+        for files in ("2.o 3.o", "2.o lib2.so")]),
+    # The debug section of a live group keeps sections.
+    "nonalloc-group": ([START + """call g
+.section .text.g,"axG",@progbits,g,comdat
+.globl g
+g: ret
+.section .debug_g,"G",@progbits,g,comdat
+.quad .text.a, b, string
+.section .text.a,"ax",@progbits
+ret
+.section .text.b,"ax",@progbits
+.globl b
+b: call c
+.section .text.c,"ax",@progbits
+c: ret
+.section .rodata.str,"aMS",@progbits,1
+.asciz "x"
+string: .asciz "string"
+"""], [f"{o} --print-gc-sections 1.o" for o in ("--gc-sections", "--gc-sections -pie", "-e 0")]),
+    "nonalloc-error": ([
+        START + ".section .debug_x,\"\",@progbits\n.quad 0\n.long _start-.\n.byte big, big+0x100\n.short big+0xffff\n"
+        ".long big+0xffffffff\n.quad u-.\n.section other,\"\",@progbits\n.byte 0,_start-.,u-.\n.short _start-.\n",
+        START + ".section .debug_x,\"\",@progbits\n" + "".join(
+            f".reloc .,R_X86_64_{t},_start\n.quad 0\n" for t in ("PLT32", "GOTPCREL", "GOTTPOFF", "TPOFF32", "TLSGD",
+                                                                 "RELATIVE", "NONE")),
+        ".globl big\nbig = 1\n"], [
+        *(f"--threads=1 {o} 1.o 3.o" for o in ("", "--noinhibit-exec", "-w", "--fatal-warnings")),
+        "--threads=1 2.o", "--threads=1 2.o --noinhibit-exec"]),
+    "lines": ([LINES.format(4, 11), LINES.format(5, 12), ".globl dup\n.text\ndup: ret\n"], [
+        f"--threads=1 {o} {files}" for o in ("", "--vs-diagnostics", "--noinhibit-exec --gc-sections", "-z muldefs")
+        for files in ("1.o", "2.o", "1.o 2.o", "2.o 3.o", "3.o 1.o")]),
+    "merge-errors": ([START + '.section .a,"MS",@progbits,2\n.short 1\n',
+                      START + '.data\n.quad .a+2,.a+1\n.section .a,"aMS",@progbits,2\n.short 1,2\n',
+                      '.section .b,"aM",@progbits,4\n.short 1\n',
+                      START + '.section .c,"awM",@progbits,4\n.long 7,7,8\n.data\n.quad .c+8\n'
+                      '.section .c,"aM",@progbits,4,unique,1\n.long 7,8\n', ""], [
+        f"{o} {files}" for o in ("", "--noinhibit-exec", "--gc-sections --noinhibit-exec", "--threads=1")
+        for files in ("1.o", "2.o", "1.o 3.o", "4.o")]),
     "sysroot": ([START + "call a\n", ".globl a\na: ret\n"], [
         "1.o --sysroot=root -L=/lib -la", "1.o --sysroot root/ -L =lib -la", "1.o --sysroot=root -L/lib -la",
         "1.o -L=root/lib -la", "1.o --sysroot=root root/lib/s1", "1.o --sysroot=root root/lib/s2", "1.o root/lib/s2",
@@ -161,11 +283,12 @@ def check(a, name, files, lines):
                     with open(d + "/out", "rb") as f:
                         output = f.read()
                     os.unlink(d + "/out")
-                messages = r.stderr.replace("ld.lld: ", "").replace("bold: ", "")
+                messages = r.stderr.replace(os.path.basename(ld) + ": ", "")
                 results.append((r.returncode, r.stdout, messages, output))
             same = results[0] == results[1]
             allSame &= same
-            report.append(f"{name:17} {line:40} " + ("same" if same else f"DIFFERENT: {[r[:3] for r in results]}"))
+            report.append(f"{name:17} {line:40} " + (
+                f"same, exit status {results[0][0]}" if same else f"DIFFERENT: {[r[:3] for r in results]}"))
     return allSame, "\n".join(report)
 
 

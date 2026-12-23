@@ -28,6 +28,7 @@ using u16 = uint16_t;
 using u32 = uint32_t;
 using u64 = uint64_t;
 using i32 = int32_t;
+using i8 = int8_t;
 using i64 = int64_t;
 using std::atomic;
 using std::string;
@@ -212,6 +213,7 @@ struct ErrorHandler {
   bool noinhibitExec = false; // errorOrWarn() and diag() warn
   bool separate = false;      // the last message had several lines: a blank line follows it
   u64 count = 0, limit = 20;  // of errors; limit 0: none
+  string program = "bold";    // the name in messages
   string tempFile;            // removed if the link fails
   Mutex mutex;
   struct Diag {
@@ -242,5 +244,6 @@ template <class T> void overwrite(const void *at, T v) {
   memcpy((void *)at, &v, sizeof(T));
 }
 string hex(u64 v);
+std::vector<string_view> splitLines(string_view s);
 bool toInteger(const string &s, u64 &v, int base = 0); // all of s, which starts with a digit
 inline string str(string_view s) { return string(s); }

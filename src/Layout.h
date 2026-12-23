@@ -57,5 +57,6 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
 }
 // The index of the GOT entry of a local symbol.
 u32 localGot(Ctx &ctx, const ObjFile &f, u32 sym);
-// p: the address of the relocation
+constexpr u64 nonAllocKey = 1ull << 63; // plus the file offset: orders messages about sections without SHF_ALLOC
+// p: the address of the relocation, or the key
 [[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u64 p, i64 v, i64 min, u64 max);

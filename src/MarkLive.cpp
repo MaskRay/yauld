@@ -3,12 +3,19 @@
 #include "MarkLive.h"
 #include "Arch/Scan.h"
 #include <algorithm>
+#include <span>
 #include <xxhash.h>
 
 // Pieces of merge sections
 
 static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &hash) {
   Sec &s = *m.sec;
+  auto where = [&] { return f.name() + ":(" + f.secName(&s) + "): "; };
+  if (s.size % s.entsize)
+    fatal(ctx, where() + "SHF_MERGE section size (" + std::to_string(s.size) + ") must be a multiple of sh_entsize (" +
+                   std::to_string(s.entsize) + ")");
+  if (s.flags & SWrite)
+    diag(ctx, {f.pos, f.indexOf(&s)}, where() + "writable SHF_MERGE section is not supported");
   const u8 *p = f.data + s.off;
   u32 live = !(s.flags & SAlloc) || !ctx.arg.gcSections, ent = s.entsize;
   off.n = hash.n = 0;
@@ -21,9 +28,13 @@ static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
       add(o, ent);
   } else {
     auto isNull = [&](u32 o) { return std::all_of(p + o, p + o + ent, [](u8 c) { return !c; }); };
-    if (!isNull(s.size - ent))
-      fatal(ctx, withoutRecovery(ctx, f.name() + ":(" + f.secName(&s) + "): string is not null terminated"));
-    for (u32 o = 0; o < s.size;) {
+    bool terminated = isNull(s.size - ent);
+    if (!terminated) { // as lld, one piece that nothing keeps
+      diag(ctx, {1ull << 32 | f.pos, f.indexOf(&s)}, where() + "string is not null terminated");
+      off.push(ent);
+      hash.push(0);
+    }
+    for (u32 o = 0; terminated && o < s.size;) {
       u32 e = o;
       if (ent == 1)
         e += strlen((const char *)p + o);
@@ -42,8 +53,8 @@ static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
   memcpy((void *)m.hash, hash.p, off.n * 4);
   m.out = alloc<u32>(off.n);
   m.p2align = s.p2align;
-  m.key = u64(s.osec) << 48 | u64(s.entsize) << 32 | (s.flags & (SAlloc | SExec | STls | SStrings | SRetain)) << 8 |
-          (s.flags & SStrings ? s.p2align : 0);
+  m.key = u64(s.osec) << 48 | u64(s.entsize) << 32 |
+          (s.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain)) << 8 | (s.flags & SStrings ? s.p2align : 0);
 }
 
 u32 pieceAt(const Merge &m, u64 off) {
@@ -139,10 +150,22 @@ void Binder::bindFile(u32 pos) {
          "TLS attribute mismatch: " + demangle(ctx, symName(ctx, id)) + "\n>>> in " + fileOf(ctx, id) + "\n>>> in " +
              f.name());
   };
+  auto checkBinding = [&](u32 i) {
+    u32 bind = f.syms[first + i].binding();
+    if (bind == STB_GLOBAL || bind == STB_WEAK || bind == STB_GNU_UNIQUE)
+      return;
+    string msg = f.name() + ": symbol (" + std::to_string(first + i) + ") has invalid binding: " + std::to_string(bind);
+    if (ctx.e.noinhibitExec)
+      fatal(ctx, withoutRecovery(ctx, msg));
+    diag(ctx, {pos, i}, msg);
+  };
+  const bool isUnusual = f.typedUndef || f.invalidBinding;
   for (u32 i = 0; i < n; ++i) {
     u8 info = f.symInfo[i];
-    if (unlikely(info & ITls || f.typedUndef))
+    if (unlikely(info & ITls || isUnusual)) {
       checkTls(i);
+      checkBinding(i);
+    }
     if ((info & (IDefined | ICommon)) != IDefined)
       continue;
     u32 id = f.symId[i], s = info & IAbs ? noSec : f.secIdx[f.syms[first + i].shndx];
@@ -166,13 +189,22 @@ void Binder::bindFile(u32 pos) {
   }
 }
 
+// Whether two definitions of the symbol are no error: absolute ones with the same value, and in crti.o of glibc before
+// 2.32, .gnu.linkonce.t.__x86.get_pc_thunk.bx.
+static bool mayRepeat(Ctx &ctx, u32 id, const ElfSym &sym) {
+  const ElfSym &first = elfSym(ctx, id);
+  return symName(ctx, id) == "__x86.get_pc_thunk.bx" ||
+         (first.shndx == SHN_ABS && sym.shndx == SHN_ABS && sym.value && first.value == sym.value);
+}
+
 void bindSymbols(Ctx &ctx) {
   Binder b{ctx, {}, {}, {}, {}};
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { b.bindFile(i); });
   // The messages need the sections of all symbols.
   b.duplicates.each([&](Vec<Binder::Duplicate> &v) {
     for (auto &d : v)
-      if (DiagKey key{d.file->pos, d.sym - d.file->firstGlobal}; isWanted(ctx, key))
+      if (DiagKey key{d.file->pos, d.sym - d.file->firstGlobal};
+          !mayRepeat(ctx, d.file->symId[key.minor], d.file->syms[d.sym]) && isWanted(ctx, key))
         diag(ctx, key, duplicateSymbol(ctx, *d.file, d.sym));
   });
   checkErrors(ctx);
@@ -228,10 +260,25 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
     ctx.symFlags[id].fetch_or(flag, relaxed);
 }
 
+// The references of a group member without SHF_ALLOC keep sections. They need no GOT or PLT entries.
+[[gnu::noinline]] static void followNonAlloc(Ctx &ctx, ObjFile &f, const Sec *s, Vec<Sec *> &stack) {
+  for (const Rela &r : std::span(f.rels(s), s->numRel)) {
+    if (r.sym >= f.numSyms)
+      fatal(ctx, f.name() + ": invalid symbol index");
+    if (r.sym >= f.firstGlobal)
+      firstReference(ctx, f.symId[r.sym - f.firstGlobal], stack);
+    else if (const ElfSym &sym = f.syms[r.sym]; f.secOf(sym) >= firstSec)
+      markTarget(f, f.secOf(sym), sym.value + (sym.type() == STT_SECTION ? r.addend : 0), sym.type() == STT_SECTION,
+                 stack);
+  }
+}
+
 template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<Sec *> &stack) {
   ObjFile &f = *ctx.objs[s->file];
   if (Gc && s->group)
     markSection(f, s->group, stack);
+  if (unlikely(Gc && !(s->flags & SAlloc)))
+    return followNonAlloc(ctx, f, s, stack);
   const Rela *r = f.rels(s), *end = r + s->numRel;
   const u8 *data = f.data + s->off;
   const u32 first = f.firstGlobal;
@@ -317,7 +364,10 @@ static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
     if (fl & SRoot || (!(fl & SAlloc) && !f.secs[s].group) || fl & SEh) {
       if (fl & SPieces && fl & SRoot)
         markTarget(f, s, 0, false, stack);
-      markSection(f, s, stack);
+      if (fl & (SAlloc | SRoot))
+        markSection(f, s, stack);
+      else
+        f.state[s].store(Live, relaxed);
     }
   }
   for (EhSec &eh : f.ehs) {
@@ -422,7 +472,7 @@ template <class Scan, bool Pic> static void markAll(Ctx &ctx) {
         continue;
       f.state[s].store(Live, relaxed);
       Sec &sec = f.secs[s];
-      if (sec.numRel && !(sec.flags & SEh))
+      if (sec.numRel && (sec.flags & (SAlloc | SEh)) == SAlloc)
         scan<Scan, false, Pic>(ctx, &sec, stack);
     }
   });
@@ -554,7 +604,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       return s.empty() ? "local symbol" : "symbol '" + s + "'";
     };
     auto where = [&] {
-      return "\n>>> defined in " + (t.id ? fileOf(ctx, t.id) : f.name()) + referencedBy(ctx, f, s, r.offset);
+      return "\n>>> defined in " + (t.id ? fileOf(ctx, t.id) : f.name()) +
+             referencedBy(ctx, f, s, r.offset, t.id ? symName(ctx, t.id) : f.strtab + f.syms[r.sym].name);
     };
     auto needPic = [&] {
       if (!isWanted(ctx, key))
@@ -622,7 +673,8 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
           needPic();
         else if (!s->p2align || r.offset & 1)
           unsupported(ctx, locationOf(ctx, f, s, r.offset) + ": a relative relocation at an odd address");
-        hasRelative = true;
+        else
+          hasRelative = true;
       }
       break;
     case CGotRelaxed:
@@ -635,6 +687,7 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
       needGot();
       break;
     case CTlsLe:
+    case CTlsOff:
       if (t.preempt)
         unsupported(ctx, ctx.arch->relocName(r.type) + " against preemptible " + name());
       break;
@@ -672,6 +725,13 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
     if (!(f.stateOf(eh.sec) & Live))
       continue;
     const Rela *rels = f.rels(eh.sec);
+    u64 end = 0; // of the pieces; a terminator may follow
+    for (const Vec<EhPiece> *v : {&eh.cies, &eh.fdes})
+      if (v->n)
+        end = std::max(end, u64((*v)[v->n - 1].off) + (*v)[v->n - 1].size);
+    for (u32 i = eh.sec->numRel; i && rels[i - 1].offset >= end; --i)
+      if (ctx.arch->classOf(rels[i - 1].type) != CNone)
+        diag(ctx, scanKey(f, eh.sec, i - 1), ".eh_frame: relocation is not in any piece");
     // Most relocations: PC-relative to a local symbol of a live section, for which scanRange() has nothing to do.
     auto isTrivial = [&](const Rela &r) {
       if (ctx.arch->classOf(r.type) != CPc || r.sym >= f.firstGlobal || f.syms[r.sym].type() == STT_TLS)

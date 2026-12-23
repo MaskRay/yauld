@@ -166,7 +166,7 @@ static string sourceLine(string_view s, bool inParens) {
   return "";
 }
 
-static std::vector<string_view> splitLines(string_view s) {
+std::vector<string_view> splitLines(string_view s) {
   std::vector<string_view> lines;
   for (size_t p = 0, end; p <= s.size(); p = end + 1) {
     end = std::min(s.find('\n', p), s.size());
@@ -179,7 +179,7 @@ static std::vector<string_view> splitLines(string_view s) {
 static string locationOf(Ctx &ctx, const string &msg) {
   constexpr string_view referenced = ">>> referenced by ", definedAt = ">>> defined at ", definedIn = ">>> defined in ";
   if (!ctx.e.vsDiagnostics)
-    return "bold";
+    return ctx.e.program;
   std::vector<string_view> lines = splitLines(msg);
   string_view first = lines[0];
   auto place = [&](size_t i, string_view prefix) -> string {
@@ -203,7 +203,7 @@ static string locationOf(Ctx &ctx, const string &msg) {
   for (size_t i = 1; s.empty() && i < lines.size(); ++i)
     if (lines[i].starts_with(definedIn))
       s = place(i + 1, referenced);
-  return s.empty() ? "bold" : s;
+  return s.empty() ? ctx.e.program : s;
 }
 
 static void print(Ctx &ctx, const char *color, const char *kind, const string &msg) {

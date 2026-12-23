@@ -196,14 +196,19 @@ static void internBatch(Ctx &ctx, Name *b, u32 n) {
   }
 }
 
+// lld: llvm::demangle, without Rust and D names
 string demangle(string_view name) {
+  if (name == "_Dmain")
+    return "D main";
   string s(name);
-  if (s.starts_with("_Z")) {
-    int status;
-    if (char *d = abi::__cxa_demangle(s.c_str(), nullptr, nullptr, &status)) {
-      s = d;
-      free(d);
-    }
+  size_t start = s.starts_with('.');
+  start += s.compare(start, 3, "__Z") == 0;
+  int status;
+  if (s.compare(start, 2, "_Z"))
+    return s;
+  if (char *d = abi::__cxa_demangle(s.c_str() + start, nullptr, nullptr, &status)) {
+    s = (s[0] == '.' ? "." : "") + string(d);
+    free(d);
   }
   return s;
 }
@@ -261,10 +266,8 @@ static void mapThin(Ctx &ctx, ObjFile &f) {
 
 // Digest
 
-string ObjFile::secName(const Sec *s) const {
-  u32 i = std::find(secIdx, secIdx + numShdrs, indexOf(s)) - secIdx;
-  return shstrtab + shdrs[i].name;
-}
+u32 ObjFile::headerOf(const Sec *s) const { return std::find(secIdx, secIdx + numShdrs, indexOf(s)) - secIdx; }
+string ObjFile::secName(const Sec *s) const { return shstrtab + shdrs[headerOf(s)].name; }
 
 static bool inFile(u64 off, u64 size, u64 fileSize) { return off <= fileSize && size <= fileSize - off; }
 
@@ -397,8 +400,8 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     } else if (flags & SMerge && sh.size && sh.entsize) {
       flags |= SPieces;
       ++numMerges;
-      if (sh.size % sh.entsize || flags & (SWrite | SNobits))
-        fail(f, "a SHF_MERGE section that is writable or has a partial entry");
+      if (flags & SNobits)
+        fail(f, "a SHF_MERGE section without contents");
     }
     if (type >= SHT_INIT_ARRAY && type <= SHT_PREINIT_ARRAY)
       flags |= SRoot;
@@ -439,8 +442,6 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         return save(string(":(") + (names + f.shdrs[sh.info].name) +
                     "): multiple relocation sections to one section are not supported")
             .data();
-      if (!(s.flags & SAlloc) && sh.size)
-        fail(f, "a relocation in a section without SHF_ALLOC");
       if (s.flags & SPieces) {
         s.flags &= ~SPieces;
         --numMerges;
@@ -511,11 +512,13 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
       fatalOrWarn(ctx, f.name() + ": invalid section index: " + std::to_string(shndx < SHN_LORESERVE ? shndx : 0));
       overwrite(&sym.shndx, u16(SHN_ABS));
     }
-    if (sym.binding() != STB_LOCAL)
-      fatal(ctx, f.name() + ": non-local symbol (" + std::to_string(i) + ") found at index < .symtab's sh_info (" +
-                     std::to_string(first) + ")");
-    if (sym.type() == STT_GNU_IFUNC)
-      fail(f, "STT_GNU_IFUNC");
+    if (unlikely(sym.info >= STT_GNU_IFUNC)) {
+      if (sym.binding() != STB_LOCAL)
+        fatal(ctx, f.name() + ": non-local symbol (" + std::to_string(i) + ") found at index < .symtab's sh_info (" +
+                       std::to_string(first) + ")");
+      if (sym.type() == STT_GNU_IFUNC)
+        fail(f, "STT_GNU_IFUNC");
+    }
     f.localLen[i] = noName;
     if (sym.type() == STT_SECTION || shndx == SHN_UNDEF)
       continue;
@@ -539,8 +542,7 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
       invalid(ctx, f, "symbol name offset");
     u32 shndx = sym.shndx, bind = sym.binding(), type = sym.type();
     if (bind != STB_GLOBAL && bind != STB_WEAK && bind != STB_GNU_UNIQUE)
-      fatal(ctx, withoutRecovery(ctx, f.name() + ": symbol (" + std::to_string(first + i) +
-                                          ") has invalid binding: " + std::to_string(bind)));
+      f.invalidBinding = true;
     f.symInfo[i] = (sym.other & 3) |
                    (bind == STB_WEAK         ? IWeak
                     : bind == STB_GNU_UNIQUE ? IUnique

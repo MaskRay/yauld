@@ -11,8 +11,10 @@ enum RelClass : u8 {
   CWord,       // S + A in a word: may be dynamic
   CGotRelaxed, // a GOT load that Arch::relaxesGot() may do without
   CGot,
-  CTlsLe, // offset from the thread pointer
-  CTlsIe, // the GOT entry with that offset
+  CTlsLe,  // offset from the thread pointer
+  CTlsOff, // offset in the TLS segment; in code, as CTlsLe after the relaxation of CTlsLd
+  CSize,   // the size of the symbol plus A, for sections without SHF_ALLOC only
+  CTlsIe,  // the GOT entry with that offset
   CTlsGd,
   CTlsLd,       // the relocation of the call to __tls_get_addr follows
   CUnsupported, // not implemented
@@ -28,6 +30,7 @@ struct Arch {
   u32 numClasses;
   // Relocation types for the dynamic loader
   u32 symbolicRel, gotRel, pltRel, tlsGotRel;
+  u32 abs32Rel; // stores an unsigned 32-bit address
   u32 maxPageSize, commonPageSize;
   u32 pltHeaderSize, pltEntrySize;
   u32 featureAnd;    // the type of the GNU property that is the AND of all files
@@ -45,6 +48,8 @@ struct Arch {
   // Applies relocations of s to the contents at `at`, whose address is va.
   virtual void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at,
                         u64 va) const = 0;
+  // Stores the value of a relocation in a section without SHF_ALLOC.
+  virtual void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const = 0;
   virtual void writePlt(Ctx &ctx) const = 0; // and .plt.sec, .got.plt
 };
 

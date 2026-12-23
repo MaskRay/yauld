@@ -17,7 +17,9 @@ struct X86_64Scan {
     c[R_X86_64_64] = CWord;
     c[R_X86_64_GOTPCRELX] = c[R_X86_64_REX_GOTPCRELX] = CGotRelaxed;
     c[R_X86_64_GOTPCREL] = CGot;
-    c[R_X86_64_TPOFF32] = c[R_X86_64_TPOFF64] = c[R_X86_64_DTPOFF32] = c[R_X86_64_DTPOFF64] = CTlsLe;
+    c[R_X86_64_TPOFF32] = c[R_X86_64_TPOFF64] = CTlsLe;
+    c[R_X86_64_DTPOFF32] = c[R_X86_64_DTPOFF64] = CTlsOff;
+    c[R_X86_64_SIZE32] = c[R_X86_64_SIZE64] = CSize;
     c[R_X86_64_GOTTPOFF] = CTlsIe;
     c[R_X86_64_TLSGD] = CTlsGd;
     c[R_X86_64_TLSLD] = CTlsLd;

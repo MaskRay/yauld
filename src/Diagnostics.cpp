@@ -1,6 +1,8 @@
 // Messages about symbols and relocations.
+#include "DWARF.h"
 #include "MarkLive.h"
 #include <algorithm>
+#include <span>
 #include <spawn.h>
 #include <strings.h>
 #include <sys/wait.h>
@@ -24,7 +26,7 @@ string symbolName(Ctx &ctx, const ObjFile &f, u32 sym) {
 }
 
 // The name of the symbol whose range contains the offset, or an empty string.
-static string enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, int type) {
+static string enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, int type, bool demangled = true) {
   for (u32 i = 0; i < f.numSyms; ++i) {
     const ElfSym *sym = &f.syms[i];
     if (i >= f.firstGlobal) {
@@ -35,7 +37,9 @@ static string enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off,
     } else if (f.secOf(*sym) != f.indexOf(s))
       continue;
     if (sym->value <= off && off - sym->value < sym->size && (type == STT_NOTYPE || type == sym->type()))
-      return symbolName(ctx, f, i);
+      return demangled           ? symbolName(ctx, f, i)
+             : i < f.firstGlobal ? f.strtab + sym->name
+                                 : str(symName(ctx, f.symId[i - f.firstGlobal]));
   }
   return "";
 }
@@ -46,12 +50,32 @@ string locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
          ")";
 }
 
-string sourceOf(const ObjFile &f) {
-  string name;
+string sourceOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name) {
+  ctx.e.mutex.lock();
+  dwarf::DWARFCache *&cache = ctx.dwarfCaches[&f];
+  if (!cache) {
+    dwarf::Diags diags;
+    cache = new dwarf::DWARFCache(ctx, f, diags);
+    for (const dwarf::Diag &d : diags)
+      if (d.kind == dwarf::Diag::Report)
+        for (string_view line : splitLines(d.msg))
+          warn(ctx, str(line));
+      else
+        warn(ctx, f.name() + ": " + d.msg);
+  }
+  std::optional<dwarf::DILineInfo> line = cache->getDILineInfo(off, f.headerOf(s));
+  if (!line)
+    line = cache->getVariableLoc(name);
+  ctx.e.mutex.unlock();
+  if (line) {
+    string number = ":" + std::to_string(line->Line), file = line->FileName.substr(line->FileName.rfind('/') + 1);
+    return file + number + (file == line->FileName ? "" : " (" + line->FileName + number + ")");
+  }
+  string source;
   for (u32 i = 0; i < f.firstGlobal; ++i)
     if (f.syms[i].type() == STT_FILE)
-      name = f.strtab + f.syms[i].name;
-  return name;
+      source = f.strtab + f.syms[i].name;
+  return source;
 }
 
 string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
@@ -61,14 +85,16 @@ string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
 }
 
 // `verb` with the source location, if there is one, above the location in the object file.
-static string at(Ctx &ctx, const char *verb, const ObjFile &f, const Sec *s, u64 off) {
-  string source = sourceOf(f), head = string("\n>>> ") + verb + " ";
+static string at(Ctx &ctx, const char *verb, const ObjFile &f, const Sec *s, u64 off, string_view name) {
+  string source = sourceOf(ctx, f, s, off, name), head = string("\n>>> ") + verb + " ";
   if (!source.empty())
     head += source + "\n>>>" + string(strlen(verb) + 2, ' ');
   return head + placeOf(ctx, f, s, off);
 }
 
-string referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) { return at(ctx, "referenced by", f, s, off); }
+string referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name) {
+  return at(ctx, "referenced by", f, s, off, name);
+}
 
 string duplicateSymbol(Ctx &ctx, const ObjFile &f, u32 sym) {
   u32 id = f.symId[sym - f.firstGlobal];
@@ -77,8 +103,8 @@ string duplicateSymbol(Ctx &ctx, const ObjFile &f, u32 sym) {
   u32 second = f.secOf(f.syms[sym]);
   if (!first || second < firstSec)
     return msg + "\n>>> defined in " + fileOf(ctx, id) + "\n>>> defined in " + f.name();
-  return msg + at(ctx, "defined at", *ctx.objs[ctx.symDef[id].file], first, elfSym(ctx, id).value) +
-         at(ctx, "defined at", f, &f.secs[second], f.syms[sym].value);
+  return msg + at(ctx, "defined at", *ctx.objs[ctx.symDef[id].file], first, elfSym(ctx, id).value, symName(ctx, id)) +
+         at(ctx, "defined at", f, &f.secs[second], f.syms[sym].value, symName(ctx, id));
 }
 
 // Undefined symbols
@@ -255,8 +281,11 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
       msg = string("undefined ") + visibility[id ? visOf(ctx, id) : 0] + "symbol: " + demangle(ctx, name);
     }
     size_t shown = std::min<size_t>(uses.size(), 3);
-    for (size_t i = 0; i < shown; ++i)
-      msg += referencedBy(ctx, *uses[i]->file, uses[i]->sec, uses[i]->off);
+    for (const UndefRef *use : std::span(uses).first(shown)) {
+      // Without line numbers, the variable that contains the reference may have a declaration.
+      string variable = enclosingSymbol(ctx, *use->file, use->sec, use->off, STT_NOTYPE, false);
+      msg += referencedBy(ctx, *use->file, use->sec, use->off, variable.empty() ? name : variable);
+    }
     if (uses.size() > shown)
       msg += "\n>>> referenced " + std::to_string(uses.size() - shown) + " more times";
     if (suggest)
