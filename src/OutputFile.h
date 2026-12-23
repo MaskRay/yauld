@@ -1,6 +1,7 @@
 #pragma once
 #include "Base.h"
 
+namespace yauld {
 constexpr u64 blockSize = 2 << 20;
 
 // The mapping of the output file.
@@ -33,3 +34,4 @@ private:
   atomic<bool> stopCollapsing{false};
 };
 [[noreturn]] void exitFast();
+} // namespace yauld

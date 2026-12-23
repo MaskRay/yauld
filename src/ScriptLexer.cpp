@@ -1,6 +1,8 @@
 #include "ScriptLexer.h"
 #include <algorithm>
 
+using namespace yauld;
+
 size_t ScriptLexer::lineOf(const char *p) const { return 1 + std::count(all.data(), p, '\n'); }
 
 void ScriptLexer::setError(const string &msg, bool showLine) {

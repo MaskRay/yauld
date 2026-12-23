@@ -27,8 +27,8 @@ static const string_view knownClasses[] = {".text",       ".rodata",        ".da
                                            ".init",       ".fini",          ".ctors",
                                            ".dtors"};
 
-u32 numClasses(Ctx &ctx) { return ctx.classNames.size(); }
-string_view className(Ctx &ctx, u32 c) { return ctx.classNames[c]; }
+u32 yauld::numClasses(Ctx &ctx) { return ctx.classNames.size(); }
+string_view yauld::className(Ctx &ctx, u32 c) { return ctx.classNames[c]; }
 
 static bool isSectionPrefix(string_view prefix, string_view name) {
   return name.starts_with(prefix) && (name.size() == prefix.size() || name[prefix.size()] == '.');
@@ -153,7 +153,7 @@ static u32 lookup(Ctx &ctx, const char *p, u32 len, u32 tag, u32 id, u32 end) {
   return 0;
 }
 
-static u32 intern(Ctx &ctx, const char *p, u32 len, u64 hash) {
+static u32 internHashed(Ctx &ctx, const char *p, u32 len, u64 hash) {
   atomic<u32> &bucket = ctx.symBuckets[hash & ctx.symBucketMask];
   u32 tag = hash >> 48, end = 0, mine = 0;
   u32 head = bucket.load(acquire);
@@ -175,20 +175,24 @@ static u32 intern(Ctx &ctx, const char *p, u32 len, u64 hash) {
   }
 }
 
-u32 intern(Ctx &ctx, string_view s) { return intern(ctx, s.data(), s.size(), XXH3_64bits(s.data(), s.size())); }
-u32 findSymbol(Ctx &ctx, string_view s) {
+u32 yauld::intern(Ctx &ctx, string_view s) {
+  return internHashed(ctx, s.data(), s.size(), XXH3_64bits(s.data(), s.size()));
+}
+u32 yauld::findSymbol(Ctx &ctx, string_view s) {
   u64 hash = XXH3_64bits(s.data(), s.size());
   u32 id = lookup(ctx, s.data(), s.size(), hash >> 48, ctx.symBuckets[hash & ctx.symBucketMask].load(acquire), 0);
   auto it = ctx.redirected.find(id);
   return it == ctx.redirected.end() ? id : it->second;
 }
 
+namespace {
 struct Name {
   const char *p;
   u32 len;
   u64 hash;
   u32 *out;
 };
+} // namespace
 constexpr u32 nameBatch = 32;
 
 // Interleaves the cache misses of up to nameBatch lookups.
@@ -205,7 +209,7 @@ static void internBatch(Ctx &ctx, Name *b, u32 n) {
       prefetch((char *)(ctx.symKeys[id].name << 16 >> 16));
   }
   for (u32 i = 0; i < n; ++i)
-    *b[i].out = intern(ctx, b[i].p, b[i].len, b[i].hash);
+    *b[i].out = internHashed(ctx, b[i].p, b[i].len, b[i].hash);
 }
 
 // The length of a name, and whether it contains '@'. Reads whole aligned blocks.
@@ -227,14 +231,14 @@ static void internBatch(Ctx &ctx, Name *b, u32 n) {
   }
 }
 
-string demangle(string_view name) { return llvm::demangle(name); }
-string demangle(Ctx &ctx, string_view name) { return ctx.arg.demangle ? llvm::demangle(name) : str(name); }
+string yauld::demangle(string_view name) { return llvm::demangle(name); }
+string yauld::demangle(Ctx &ctx, string_view name) { return ctx.arg.demangle ? llvm::demangle(name) : str(name); }
 
 // Files
 
 constexpr string_view bitcodeMagic = "BC\xC0\xDE";
 
-void mapFile(Mapped &m) {
+void yauld::mapFile(Mapped &m) {
   int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
   struct stat st;
   if (fd < 0 || fstat(fd, &st)) {
@@ -248,7 +252,7 @@ void mapFile(Mapped &m) {
     // mmap contends on a lock of the process.
     u8 *p = alloc<u8>(m.size + 16);
     u64 n = 0;
-    for (ssize_t r; n < m.size && (r = read(fd, p + n, m.size - n)) > 0;)
+    for (ssize_t r; n < m.size && (r = ::read(fd, p + n, m.size - n)) > 0;)
       n += r;
     m.data = p;
     m.size = n;
@@ -261,7 +265,7 @@ void mapFile(Mapped &m) {
   close(fd);
 }
 
-void makeWritable(const void *p, size_t size) {
+void yauld::makeWritable(const void *p, size_t size) {
   u64 begin = (u64)p & -4096ull;
   mprotect((void *)begin, (u64)p + size - begin, PROT_READ | PROT_WRITE);
 }
@@ -860,7 +864,7 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
 
 // Digest order: shared libraries first, one of them would otherwise be the last to finish.
 
-bool digestNext(Ctx &ctx) {
+bool yauld::digestNext(Ctx &ctx) {
   for (u32 i; (i = ctx.nextDigest.fetch_add(1, relaxed)) < ctx.dsos.size() + ctx.objs.size() - 1;) {
     if (i < ctx.dsos.size() ? digestNow(ctx, *ctx.dsos[i]) : digestNow(ctx, *ctx.objs[i - ctx.dsos.size() + 1]))
       return true;
@@ -868,7 +872,7 @@ bool digestNext(Ctx &ctx) {
   return false;
 }
 
-template <class T> bool digestNow(Ctx &ctx, T &f) {
+template <class T> bool yauld::digestNow(Ctx &ctx, T &f) {
   u8 free = 0;
   if (f.digestState.load(relaxed) || !f.digestState.compare_exchange_strong(free, 1, relaxed))
     return false;
@@ -880,11 +884,11 @@ template <class T> bool digestNow(Ctx &ctx, T &f) {
   f.digestState.store(compatible ? 2 : 3, release);
   return true;
 }
-template bool digestNow(Ctx &ctx, ObjFile &);
-template bool digestNow(Ctx &ctx, DsoFile &);
+template bool yauld::digestNow(Ctx &ctx, ObjFile &);
+template bool yauld::digestNow(Ctx &ctx, DsoFile &);
 
 static bool exists(const string &p) { return !access(p.c_str(), F_OK); }
-string joinPath(const string &dir, string_view name) {
+string yauld::joinPath(const string &dir, string_view name) {
   if (dir.empty())
     return str(name);
   while (dir.ends_with('/') && name.starts_with('/'))
@@ -982,7 +986,7 @@ static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
   }
 }
 
-string findScript(Ctx &ctx, const string &name) {
+string yauld::findScript(Ctx &ctx, const string &name) {
   if (exists(name))
     return name;
   for (const string &dir : ctx.arg.searchPaths)
@@ -1270,7 +1274,7 @@ static void allocSymbols(Ctx &ctx) {
   grow(ctx.symVA);
 }
 
-void findDependentLibraries(Ctx &ctx, const ObjFile &f) {
+void yauld::findDependentLibraries(Ctx &ctx, const ObjFile &f) {
   for (u32 i = 1; i < f.numShdrs; ++i) {
     const Shdr &sh = f.shdrs[i];
     const char *p = (const char *)f.data + sh.offset, *end = p + sh.size;
@@ -1302,7 +1306,7 @@ void findDependentLibraries(Ctx &ctx, const ObjFile &f) {
   }
 }
 
-void addDependentLibraries(Ctx &ctx) {
+void yauld::addDependentLibraries(Ctx &ctx) {
   if (ctx.dependentLibraries.empty())
     return;
   for (Arg &a : std::exchange(ctx.dependentLibraries, {}))
@@ -1310,7 +1314,7 @@ void addDependentLibraries(Ctx &ctx) {
   allocSymbols(ctx);
 }
 
-void readFiles(Ctx &ctx, std::vector<Arg> &args) {
+void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   for (string_view s : knownClasses) {
     if (!s.empty())
       ctx.classOf[s] = ctx.classNames.size();

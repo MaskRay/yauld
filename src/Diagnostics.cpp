@@ -14,30 +14,30 @@
 
 using namespace yauld;
 
-string fileName(Ctx &ctx, u32 file) {
+string yauld::fileName(Ctx &ctx, u32 file) {
   return !file ? "<internal>" : file & dsoBit ? ctx.dsos[file & ~dsoBit]->name() : ctx.objs[file]->name();
 }
 
-string fileOf(Ctx &ctx, u32 id) { return fileName(ctx, ctx.symDef[id].file); }
+string yauld::fileOf(Ctx &ctx, u32 id) { return fileName(ctx, ctx.symDef[id].file); }
 
-void printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
+void yauld::printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
   puts((fileName(ctx, file) + ": " + what + " " + str(fullName(ctx, id))).c_str());
 }
 
-string_view rawName(Ctx &ctx, const ObjFile &f, u32 sym) {
+string_view yauld::rawName(Ctx &ctx, const ObjFile &f, u32 sym) {
   return sym < f.firstGlobal ? string_view(f.strtab + f.syms[sym].name) : symName(ctx, f.symId[sym - f.firstGlobal]);
 }
-string_view fullName(Ctx &ctx, u32 id) {
+string_view yauld::fullName(Ctx &ctx, u32 id) {
   if (ctx.symState[id] & Versioned)
     if (auto it = ctx.versionedNames.find(id); it != ctx.versionedNames.end())
       return it->second;
   return {(const char *)(ctx.symKeys[id].name << 16 >> 16), ctx.symKeys[id].len};
 }
-string demangleId(Ctx &ctx, u32 id) {
+string yauld::demangleId(Ctx &ctx, u32 id) {
   string_view name = symName(ctx, id);
   return demangle(ctx, name) + str(fullName(ctx, id).substr(name.size()));
 }
-string symbolName(Ctx &ctx, const ObjFile &f, u32 sym) {
+string yauld::symbolName(Ctx &ctx, const ObjFile &f, u32 sym) {
   return sym < f.firstGlobal ? demangle(ctx, rawName(ctx, f, sym)) : demangleId(ctx, f.symId[sym - f.firstGlobal]);
 }
 
@@ -58,13 +58,13 @@ static string_view enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64
   return "";
 }
 
-string locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
+string yauld::locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
   string function = demangle(ctx, enclosingSymbol(ctx, f, s, off, STT_FUNC));
   return f.name() + ":(" + (function.empty() ? "" : "function " + function + ": ") + f.secName(s) + "+" + hex(off) +
          ")";
 }
 
-string sourceOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name) {
+string yauld::sourceOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name) {
   ctx.e.mutex.lock();
   dwarf::DWARFCache *&cache = ctx.dwarfCaches[&f];
   if (!cache) {
@@ -92,7 +92,7 @@ string sourceOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view n
   return source;
 }
 
-string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
+string yauld::placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off) {
   string symbol = demangle(ctx, enclosingSymbol(ctx, f, s, off, STT_NOTYPE));
   return str(f.member.empty() ? f.path : f.member) + ":(" + (symbol.empty() ? f.secName(s) + "+" + hex(off) : symbol) +
          ")" + (f.member.empty() ? "" : " in archive " + str(f.path));
@@ -106,11 +106,11 @@ static string at(Ctx &ctx, const char *verb, const ObjFile &f, const Sec *s, u64
   return head + placeOf(ctx, f, s, off);
 }
 
-string referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name) {
+string yauld::referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name) {
   return at(ctx, "referenced by", f, s, off, name);
 }
 
-string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym) {
+string yauld::duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym) {
   string msg = "duplicate symbol: " + demangle(ctx, fullName(ctx, id));
   const Sec *first = ctx.symSec[id];
   u32 second = f.secOf(f.syms[sym]);
@@ -242,7 +242,7 @@ static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
   return "";
 }
 
-Unresolved policyFor(Ctx &ctx, u32 id) {
+Unresolved yauld::policyFor(Ctx &ctx, u32 id) {
   if (ctx.symState[id] & Versioned) // The file for a Verneed is not known.
     return Unresolved::Error;
   if (id && ctx.symState[id] & Weak)
@@ -251,7 +251,7 @@ Unresolved policyFor(Ctx &ctx, u32 id) {
   return r == Unresolved::Error && ctx.e.noinhibitExec ? Unresolved::Warn : r;
 }
 
-void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name) {
+void yauld::errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name) {
   const string &script = ctx.arg.errorHandlingScript;
   pid_t pid;
   int status = 0;
@@ -275,7 +275,7 @@ void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string 
                                         : "exited with code " + std::to_string(code)));
 }
 
-void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
+void yauld::reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
   std::sort(refs.begin(), refs.end(), [](const UndefRef &a, const UndefRef &b) { return a.key < b.key; });
   std::unordered_map<u64, u32> indexOf;
   std::vector<std::vector<const UndefRef *>> symbols; // the references by symbol

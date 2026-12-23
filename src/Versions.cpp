@@ -4,6 +4,8 @@
 #include "ScriptLexer.h"
 #include <algorithm>
 
+using namespace yauld;
+
 namespace {
 struct VersionParser : ScriptLexer {
   using ScriptLexer::ScriptLexer;
@@ -91,7 +93,7 @@ void VersionParser::readVersionScript() {
     setError("EOF expected, but got " + str(tok));
 }
 
-void readVersionScripts(Ctx &ctx) {
+void yauld::readVersionScripts(Ctx &ctx) {
   auto read = [&](const string &path, void (VersionParser::*parse)()) {
     ctx.dependencies.push_back(path);
     Mapped m{path};
@@ -319,7 +321,7 @@ static void localizeLibs(Ctx &ctx) {
     });
 }
 
-void assignVersions(Ctx &ctx) {
+void yauld::assignVersions(Ctx &ctx) {
   ctx.symVersion = allocBound<u16>(ctx.symBound);
   Versioner v{ctx, {}, {}};
   v.scanVersions();

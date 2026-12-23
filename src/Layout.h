@@ -1,6 +1,7 @@
 #pragma once
 #include "MarkLive.h"
 
+namespace yauld {
 inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? nullptr : &ctx.outs[ctx.outOfSyn[s]]; }
 inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.outOfSyn[s] < 0 ? 0 : ctx.outs[ctx.outOfSyn[s]].addr; }
 constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
@@ -111,7 +112,6 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
   return isLocalized(st) ? Localized : Global;
 }
 
-namespace yauld {
 bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym); // the address of an ifunc is its PLT entry
 inline u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {
   return s.flags & SPieces ? mergedOf(ctx, f, s).p2align : s.p2align;

@@ -27,7 +27,7 @@ static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u3
   return true;
 }
 
-void addSymbolsOfLinker(Ctx &ctx) {
+void yauld::addSymbolsOfLinker(Ctx &ctx) {
   if (u32 id = findSymbol(ctx, "_GLOBAL_OFFSET_TABLE_"); id && ctx.symState[id] & Inserted) {
     if (kindOf(ctx, id) == KDefined)
       fatal(ctx,
@@ -310,7 +310,7 @@ static void mergeSections(Ctx &ctx) {
       std::copy_n(merged[i], 32, ctx.mergedSecs[i]->shards);
 }
 
-u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off) {
+u64 yauld::mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off) {
   const Merge &m = f.merges[s.relOff];
   u32 k = pieceAt(m, off);
   return offsetOf(ctx, *ctx.mergedSecs[m.parent]->leader) + m.out[k] + (off - m.off[k]);
@@ -318,6 +318,7 @@ u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off) {
 
 // Output sections from input sections
 
+namespace {
 struct ClassInfo {
   u64 first = ~0ull; // position of its first section
   u32 type = 0;
@@ -330,6 +331,7 @@ struct ClassInfos {
   std::vector<ClassInfo> v;
   Vec<std::tuple<u32, i64, u32, u32, u32>> ordered; // class, priority, position in liveObjs, RunRef::first, linkedTo
 };
+} // namespace
 
 static void commit(ClassInfo &c, const ClassInfo &d) {
   if (c.entsize < 0) {
@@ -554,7 +556,7 @@ static void demoteSymbols(Ctx &ctx) {
   });
 }
 
-bool localInSymtab(const ObjFile &f, u32 i) {
+bool yauld::localInSymtab(const ObjFile &f, u32 i) {
   if (f.localLen[i] == noName)
     return false;
   const ElfSym &sym = f.syms[i];
@@ -569,10 +571,12 @@ bool localInSymtab(const ObjFile &f, u32 i) {
   return m.hash[pieceAt(m, sym.value)].load(relaxed) & 1;
 }
 
+namespace {
 struct Vernaux {
   u32 id = 0;
   bool weak = true;
 };
+} // namespace
 
 constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux);
 
@@ -1054,6 +1058,7 @@ static u64 ehOffset(const ObjFile &f, const Sec &s, u64 off) {
 
 // Section order, segments, addresses
 
+namespace {
 enum : u32 {
   RankNoStart = 1 << 27,
   RankNotAlloc = 1 << 26,
@@ -1069,6 +1074,7 @@ enum : u32 {
   RankNotTls = 1 << 7,
   RankBss = 1 << 6
 };
+} // namespace
 
 static const u64 *startOf(Ctx &ctx, string_view name) {
   const u64 *start = nullptr; // the last one wins
@@ -1419,7 +1425,7 @@ static bool isRelative(Ctx &ctx, const ObjFile &f, const Rela &r) {
   return targetOf(ctx, f, r.sym).inImage();
 }
 
-u32 gotRelType(Ctx &ctx, const GotEntry &g) {
+u32 yauld::gotRelType(Ctx &ctx, const GotEntry &g) {
   const Arch &arch = *ctx.arch;
   const bool preempt = ctx.symFlags[g.id].load(relaxed) & Preempt;
   if (g.second)
@@ -1658,10 +1664,12 @@ static void computeDynamic(Ctx &ctx) {
 
 // Values of symbols
 
+namespace {
 // The output sections that _end, _etext and _edata are at the end of.
 struct LastSections {
   int load = -1, readOnly = -1, data = -1; // as LinkerSym::out
 };
+} // namespace
 
 // As in lld, segments that turn out to be empty count.
 static LastSections findLastSections(Ctx &ctx) {
@@ -1821,7 +1829,7 @@ static void assignEntry(Ctx &ctx) {
     warn(ctx, "cannot find entry symbol " + ctx.arg.entry + "; not setting start address");
 }
 
-void layoutOutput(Ctx &ctx) {
+void yauld::layoutOutput(Ctx &ctx) {
   mergeSections(ctx);
   phase(ctx, "merge");
   layoutInputs(ctx);

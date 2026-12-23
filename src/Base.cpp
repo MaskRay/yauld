@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <utility>
 
+using namespace yauld;
+
 // Arena
 
 #if defined(YAULD_ASAN) || defined(YAULD_TSAN)
@@ -17,11 +19,11 @@ static constexpr size_t arenaSize = size_t(1) << 40;
 static constexpr size_t chunkSize = 2 << 20; // a huge page: two threads that touch the same new one both clear it
 static char *arenaBase;
 static atomic<size_t> arenaUsed;
-thread_local ArenaChunk arenaChunk;
+thread_local ArenaChunk yauld::arenaChunk;
 
 // The number of free 2 MB blocks on the NUMA node of this thread. Without enough of them the kernel would compact
 // memory.
-u64 freeHugeBlocks() {
+u64 yauld::freeHugeBlocks() {
   unsigned cpu, node = 0;
   syscall(SYS_getcpu, &cpu, &node, nullptr);
   u64 sum = 0;
@@ -53,7 +55,7 @@ u64 freeHugeBlocks() {
   _exit(1);
 }
 
-void arenaInit() {
+void yauld::arenaInit() {
   arenaBase =
       (char *)mmap(nullptr, arenaSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (arenaBase == MAP_FAILED)
@@ -73,7 +75,7 @@ static char *carve(size_t size) {
   return arenaBase + off;
 }
 
-void *arenaSlow(size_t size) {
+void *yauld::arenaSlow(size_t size) {
   if (size > chunkSize / 4) {
     char *p = carve(alignTo(size + 64, chunkSize));
 #ifdef YAULD_ASAN
@@ -88,12 +90,14 @@ void *arenaSlow(size_t size) {
 
 // Pool
 
-thread_local int threadId;
+thread_local int yauld::threadId;
 
+namespace {
 struct WorkerArg {
   ThreadPool *pool;
   int id;
 };
+} // namespace
 
 void *ThreadPool::work(void *p) {
   ThreadPool &pool = *((WorkerArg *)p)->pool;
@@ -166,7 +170,7 @@ static string sourceLine(string_view s, bool inParens) {
   return "";
 }
 
-std::vector<string_view> splitLines(string_view s) {
+std::vector<string_view> yauld::splitLines(string_view s) {
   std::vector<string_view> lines;
   for (size_t p = 0, end; p <= s.size(); p = end + 1) {
     end = std::min(s.find('\n', p), s.size());
@@ -221,7 +225,7 @@ static void print(Ctx &ctx, const char *color, const char *kind, const string &m
   _exit(1);
 }
 
-void error(Ctx &ctx, const string &msg) {
+void yauld::error(Ctx &ctx, const string &msg) {
   if (ctx.e.vsDiagnostics) {
     // One message for each of two locations with source lines.
     std::vector<string_view> l = splitLines(msg);
@@ -242,25 +246,25 @@ void error(Ctx &ctx, const string &msg) {
     quit(ctx);
 }
 
-void warn(Ctx &ctx, const string &msg) {
+void yauld::warn(Ctx &ctx, const string &msg) {
   if (ctx.e.fatalWarnings)
     error(ctx, msg);
   else if (!ctx.e.suppressWarnings)
     print(ctx, "\033[0;35m", "warning", msg);
 }
 
-void fatal(Ctx &ctx, const string &msg) {
+void yauld::fatal(Ctx &ctx, const string &msg) {
   if (ctx.e.dying.exchange(true))
     for (;;)
       pause();
   error(ctx, msg);
   quit(ctx);
 }
-void unsupported(Ctx &ctx, const string &what) { fatal(ctx, what + " is not supported yet"); }
+void yauld::unsupported(Ctx &ctx, const string &what) { fatal(ctx, what + " is not supported yet"); }
 
-void errorOrWarn(Ctx &ctx, const string &msg) { (ctx.e.noinhibitExec ? warn : error)(ctx, msg); }
+void yauld::errorOrWarn(Ctx &ctx, const string &msg) { (ctx.e.noinhibitExec ? warn : error)(ctx, msg); }
 
-void fatalOrWarn(Ctx &ctx, const string &msg) {
+void yauld::fatalOrWarn(Ctx &ctx, const string &msg) {
   if (!ctx.e.noinhibitExec)
     fatal(ctx, msg);
   ctx.e.mutex.lock();
@@ -268,11 +272,11 @@ void fatalOrWarn(Ctx &ctx, const string &msg) {
   ctx.e.mutex.unlock();
 }
 
-string withoutRecovery(Ctx &ctx, const string &msg) {
+string yauld::withoutRecovery(Ctx &ctx, const string &msg) {
   return ctx.e.noinhibitExec ? "--noinhibit-exec after the error '" + msg + "' is not supported yet" : msg;
 }
 
-bool isWanted(Ctx &ctx, DiagKey key) {
+bool yauld::isWanted(Ctx &ctx, DiagKey key) {
   if (ctx.e.noinhibitExec || !ctx.e.limit)
     return true;
   ctx.e.mutex.lock();
@@ -281,7 +285,7 @@ bool isWanted(Ctx &ctx, DiagKey key) {
   return r;
 }
 
-void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning, bool always) {
+void yauld::diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning, bool always) {
   auto &diags = ctx.e.diags;
   ctx.e.mutex.lock();
   isWarning |= ctx.e.noinhibitExec && !always;
@@ -294,24 +298,24 @@ void diag(Ctx &ctx, DiagKey key, const string &msg, bool isWarning, bool always)
   ctx.e.mutex.unlock();
 }
 
-void reportDiags(Ctx &ctx) {
+void yauld::reportDiags(Ctx &ctx) {
   std::sort(ctx.e.diags.begin(), ctx.e.diags.end());
   for (const ErrorHandler::Diag &d : ctx.e.diags)
     (d.isWarning ? warn : error)(ctx, d.msg);
   ctx.e.diags.clear();
 }
 
-void checkErrors(Ctx &ctx) {
+void yauld::checkErrors(Ctx &ctx) {
   reportDiags(ctx);
   if (ctx.e.count)
     quit(ctx);
 }
 
-bool isCIdentifier(string_view s) {
+bool yauld::isCIdentifier(string_view s) {
   return !s.empty() && !isdigit((unsigned char)s[0]) &&
          std::all_of(s.begin(), s.end(), [](unsigned char c) { return isalnum(c) || c == '_'; });
 }
-string hex(u64 v) {
+string yauld::hex(u64 v) {
   char buf[20];
   snprintf(buf, sizeof buf, "0x%lx", v);
   return buf;

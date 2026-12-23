@@ -1,6 +1,7 @@
 #pragma once
 #include "Arch.h"
 
+namespace yauld {
 // What a relocation refers to.
 struct Target {
   u32 id; // global symbol, or 0
@@ -36,3 +37,4 @@ string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off); // a.o:(symbo
 string sourceOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name);
 string locationOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off); // a.o:(.text+0x1), or with its function
 string referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_view name); // the lines of a message
+} // namespace yauld

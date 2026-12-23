@@ -1,6 +1,7 @@
 #pragma once
 #include "Link.h"
 
+namespace yauld {
 struct Mapped {
   string path;
   const u8 *data = nullptr;
@@ -32,3 +33,4 @@ void addDependentLibraries(Ctx &ctx);
 
 template <class T> bool digestNow(Ctx &ctx, T &f); // false if another thread has claimed the file
 bool digestNext(Ctx &ctx);                         // digests some file; false if none is left
+} // namespace yauld

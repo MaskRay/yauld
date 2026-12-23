@@ -2,7 +2,9 @@
 #include "InputFiles.h"
 #include <ctime>
 
-void phase(Ctx &ctx, const char *name) {
+using namespace yauld;
+
+void yauld::phase(Ctx &ctx, const char *name) {
   if (!ctx.arg.time)
     return;
   timespec t;

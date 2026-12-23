@@ -23,6 +23,7 @@
 #endif
 #endif
 
+namespace yauld {
 using u8 = uint8_t;
 using u16 = uint16_t;
 using u32 = uint32_t;
@@ -253,3 +254,4 @@ bool isCIdentifier(string_view s);
 std::vector<string_view> splitLines(string_view s);
 bool toInteger(const string &s, u64 &v, int base = 0); // all of s, which starts with a digit
 inline string str(string_view s) { return string(s); }
+} // namespace yauld

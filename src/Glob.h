@@ -2,6 +2,7 @@
 #include "Base.h"
 #include <bitset>
 
+namespace yauld {
 // A pattern with ?, *, [chars], [^chars] and \ escapes.
 class GlobPattern {
 public:
@@ -18,3 +19,4 @@ private:
   std::vector<Bracket> brackets;
   bool matchSub(string_view s) const;
 };
+} // namespace yauld

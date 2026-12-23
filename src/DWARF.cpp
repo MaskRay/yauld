@@ -6,9 +6,9 @@
 #include <tuple>
 
 using namespace yauld;
+using namespace yauld::dwarf;
 
-namespace dwarf {
-string format(const char *fmt, ...) {
+string dwarf::format(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   int n = vsnprintf(nullptr, 0, fmt, ap);
@@ -143,7 +143,7 @@ std::pair<u64, DwarfFormat> DWARFDataExtractor::getInitialLength(u64 *off, DataE
 
 // DWARFFormValue
 
-std::optional<u8> getFixedFormByteSize(Form form, FormParams params) {
+std::optional<u8> dwarf::getFixedFormByteSize(Form form, FormParams params) {
   switch (form) {
   case DW_FORM_addr:
     if (params)
@@ -395,7 +395,7 @@ const char *DWARFFormValue::getAsCString() const {
   return strData.getCStr(&offset);
 }
 
-const char *toString(const std::optional<DWARFFormValue> &v, const char *dflt) {
+const char *dwarf::toString(const std::optional<DWARFFormValue> &v, const char *dflt) {
   if (v)
     if (const char *s = v->getAsCString())
       return s;
@@ -1335,4 +1335,3 @@ std::optional<DILineInfo> DWARFCache::getDILineInfo(u64 offset, u64 sectionIndex
         return info;
   return std::nullopt;
 }
-} // namespace dwarf

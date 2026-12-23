@@ -1,6 +1,8 @@
 // Adapted from LLVM's GlobPattern.
 #include "Glob.h"
 
+using namespace yauld;
+
 static constexpr char prefixMetacharacters[] = "?*[{\\";
 static constexpr char suffixMetacharacters[] = "?*[]{}\\";
 

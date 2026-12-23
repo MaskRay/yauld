@@ -11,6 +11,8 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+using namespace yauld;
+
 void OutputFile::prepareBlock(u64 b) {
   u8 s = 0;
   if (!blockState[b].compare_exchange_strong(s, 1, acquire)) {
@@ -88,7 +90,7 @@ void OutputFile::close(Ctx &ctx) {
     if (out < 0)
       failed();
     for (u64 off = 0; off < size;) {
-      ssize_t n = write(out, buf + off, size - off);
+      ssize_t n = ::write(out, buf + off, size - off);
       if (n < 0 && errno != EINTR)
         failed();
       off += std::max<ssize_t>(n, 0);
@@ -110,7 +112,7 @@ void OutputFile::close(Ctx &ctx) {
 }
 
 // Exits without waiting until the kernel has freed the memory: a helper process shares it and frees it later.
-void exitFast() {
+void yauld::exitFast() {
   fflush(stdout);
 #if !defined(YAULD_ASAN) && !defined(YAULD_TSAN)
   int *pipeFds = alloc<int>(2);
@@ -122,7 +124,7 @@ void exitFast() {
       dup2(*(int *)arg, 0);
       syscall(SYS_close_range, 1, ~0u, 0);
       char c;
-      while (read(0, &c, 1) < 0 && errno == EINTR)
+      while (::read(0, &c, 1) < 0 && errno == EINTR)
         ;
       syscall(SYS_exit_group, 0);
       return 0;

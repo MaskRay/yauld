@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace yauld {
 // Section flags. Everything later phases ask about an input section.
 enum : u16 {
   SAlloc = 1 << 0,
@@ -778,7 +779,6 @@ void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
 
-namespace yauld {
 void combineFeatures(Ctx &ctx);
 void redirectBranches(Ctx &ctx);
 void relocateRedirected(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va);
@@ -794,6 +794,6 @@ inline void checkErrorsBeforeMap(Ctx &ctx) {
   if (ctx.arg.mapFile.empty() && !ctx.arg.cref)
     checkErrors(ctx);
 }
-} // namespace yauld
 
 void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call
+} // namespace yauld

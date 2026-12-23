@@ -1,6 +1,7 @@
 #pragma once
 #include "Link.h"
 
+namespace yauld {
 // What a relocation asks of the linker. The scans decide by this class only.
 enum RelClass : u8 {
   CNone,
@@ -78,3 +79,4 @@ const Arch *getX86_64();
 const Arch *findArch(const Ehdr &eh); // null if it is not supported
 const Arch *findArch(string_view emulation);
 const Arch *findArchOfFormat(string_view outputFormat);
+} // namespace yauld

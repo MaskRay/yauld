@@ -2,6 +2,8 @@
 #include "../Layout.h"
 #include "Scan.h"
 
+using namespace yauld;
+
 namespace {
 struct X86_64 final : Arch {
   // Retpolines are indirect jumps by means of a return, which is not predicted. With -z now they never bind lazily.
@@ -58,7 +60,7 @@ struct X86_64 final : Arch {
 };
 } // namespace
 
-const Arch *getX86_64() {
+const Arch *yauld::getX86_64() {
   static const X86_64 arch(X86_64::Jump, false);
   return &arch;
 }

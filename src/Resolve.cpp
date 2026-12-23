@@ -9,7 +9,7 @@ using namespace yauld;
 static const ElfSym &symOf(Ctx &ctx, SymDef d) {
   return d.file & dsoBit ? ctx.dsos[d.file & ~dsoBit]->syms[d.sym] : ctx.objs[d.file]->syms[d.sym];
 }
-const ElfSym &elfSym(Ctx &ctx, u32 id) { return symOf(ctx, ctx.symDef[id]); }
+const ElfSym &yauld::elfSym(Ctx &ctx, u32 id) { return symOf(ctx, ctx.symDef[id]); }
 
 static u32 insertId(Ctx &ctx, u32 id) {
   if (!(ctx.symState[id] & Inserted)) {
@@ -18,7 +18,7 @@ static u32 insertId(Ctx &ctx, u32 id) {
   }
   return id;
 }
-u32 insertSymbol(Ctx &ctx, string_view name) {
+u32 yauld::insertSymbol(Ctx &ctx, string_view name) {
   size_t at = name.find('@');
   if (likely(at == string_view::npos))
     return insertId(ctx, intern(ctx, name));
@@ -322,7 +322,7 @@ static void addVersionString(Ctx &ctx) {
 }
 
 // lld: replaceCommonSymbols. Gives the common symbols sections of a file that precedes all others.
-void addCommonSections(Ctx &ctx) {
+void yauld::addCommonSections(Ctx &ctx) {
   for (ObjFile *f : ctx.liveObjs) {
     u32 n = f->numSyms - f->firstGlobal;
     if (std::any_of(f->symInfo, f->symInfo + n, [](u8 info) { return info & ICommon; }))
@@ -450,7 +450,7 @@ static void combineVersions(Ctx &ctx, std::unordered_map<u32, u32> &map) {
 }
 
 // lld: redirectSymbols
-void redirectSymbols(Ctx &ctx) {
+void yauld::redirectSymbols(Ctx &ctx) {
   std::unordered_map<u32, u32> map, redirected;
   for (auto [sym, real, wrap] : ctx.wrapped) {
     redirected[sym] = wrap;
@@ -484,7 +484,7 @@ void redirectSymbols(Ctx &ctx) {
   }
 }
 
-void resolveSymbols(Ctx &ctx) {
+void yauld::resolveSymbols(Ctx &ctx) {
   ctx.symVector = {allocBound<u32>(ctx.symBound), 0, ctx.symBound};
   for (const string &s : ctx.arg.tracedSymbols)
     ctx.symState[insertSymbol(ctx, s)] |= Traced;
@@ -535,7 +535,7 @@ void resolveSymbols(Ctx &ctx) {
 }
 
 // lld: the check for --no-allow-shlib-undefined
-void checkSharedReferences(Ctx &ctx) {
+void yauld::checkSharedReferences(Ctx &ctx) {
   if (ctx.arg.unresolvedInShlib == Unresolved::Ignore)
     return;
   bool isWarning = ctx.arg.unresolvedInShlib == Unresolved::Warn;

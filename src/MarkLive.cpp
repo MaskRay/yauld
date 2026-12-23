@@ -72,7 +72,7 @@ static bool splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
   return terminated;
 }
 
-u32 pieceAt(const Merge &m, u64 off) {
+u32 yauld::pieceAt(const Merge &m, u64 off) {
   if (!(m.sec->flags & SStrings))
     return std::min<u64>(off / m.sec->entsize, m.numPieces - 1);
   u32 *p = m.off;
@@ -211,7 +211,7 @@ static bool mayRepeat(Ctx &ctx, u32 id, const ElfSym &sym) {
   return first.shndx == SHN_ABS && sym.shndx == SHN_ABS && sym.value && first.value == sym.value;
 }
 
-void bindSymbols(Ctx &ctx) {
+void yauld::bindSymbols(Ctx &ctx) {
   Binder b{ctx, {}, {}, {}, {}, {}};
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { b.bindFile(i); });
   // The messages need the sections of all symbols. They come after those of bindFile().
@@ -552,7 +552,7 @@ static bool isInterposable(Ctx &ctx, u32 id) {
   }
 }
 
-void markLive(Ctx &ctx) {
+void yauld::markLive(Ctx &ctx) {
   ctx.hasDynsym = ctx.liveDsos.n || ctx.arg.pic;
   ctx.arg.exportDynamic &= ctx.hasDynsym;
   ctx.dynamicUndefined =
@@ -611,7 +611,7 @@ void markLive(Ctx &ctx) {
   gather(ctx.relative, ctx.relativeSections);
 }
 
-void printGcSections(Ctx &ctx) {
+void yauld::printGcSections(Ctx &ctx) {
   FILE *out = openReport(ctx, ctx.arg.printGcSections, "cannot open --print-gc-sections= file ");
   if (!out)
     return;
@@ -627,7 +627,7 @@ void printGcSections(Ctx &ctx) {
 
 // Exact scan
 
-Target targetOf(Ctx &ctx, u32 id) {
+Target yauld::targetOf(Ctx &ctx, u32 id) {
   Target t{};
   t.id = id;
   u16 fl = ctx.symFlags[id].load(relaxed);
@@ -643,7 +643,7 @@ Target targetOf(Ctx &ctx, u32 id) {
   return t;
 }
 
-Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
+Target yauld::targetOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   if (sym >= f.firstGlobal)
     return targetOf(ctx, f.symId[sym - f.firstGlobal]);
   Target t{};
@@ -893,7 +893,7 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
   }
 }
 
-void scanExact(Ctx &ctx) {
+void yauld::scanExact(Ctx &ctx) {
   if (ctx.arg.tagAll) {
     // Checks the fast loop against this one: forget what it found.
     for (u32 id : ctx.symVector)

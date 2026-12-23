@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 
+namespace yauld {
 namespace dwarf {
 // Decodes at p without reading at or past end. *n receives the bytes read and, on failure only, *error a static
 // message; the result is then 0.
@@ -529,3 +530,4 @@ public:
   std::optional<DILineInfo> getVariableLoc(string_view name);
 };
 } // namespace dwarf
+} // namespace yauld

@@ -10,7 +10,7 @@
 
 using namespace yauld;
 
-void writeDependencyFile(Ctx &ctx) {
+void yauld::writeDependencyFile(Ctx &ctx) {
   FILE *f = openReport(ctx, ctx.arg.dependencyFile);
   if (!f)
     return;
@@ -55,7 +55,7 @@ void writeDependencyFile(Ctx &ctx) {
 
 // Relocations
 
-LocalNeed *findLocalNeed(Ctx &ctx, LocalSym local) {
+LocalNeed *yauld::findLocalNeed(Ctx &ctx, LocalSym local) {
   auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), local,
                              [](const LocalNeed &a, LocalSym b) { return a.local < b; });
   return it != ctx.localNeeds.end() && it->local == local ? &*it : nullptr;
@@ -70,14 +70,15 @@ bool yauld::isCanonical(Ctx &ctx, const ObjFile &f, u32 sym) {
   return need && need->flags & NeedAddress;
 }
 
-u64 sizeOf(Ctx &ctx, const ObjFile &f, u32 sym) {
+u64 yauld::sizeOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   if (sym < f.firstGlobal)
     return isCanonical(ctx, f, sym) ? 0 : f.syms[sym].size;
   u32 id = f.symId[sym - f.firstGlobal];
   return ctx.symFlags[id].load(relaxed) & NeedAddress ? 0 : elfSym(ctx, id).size;
 }
 
-void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min, u64 max) {
+void yauld::rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,
+                       u64 max) {
   // lld: getErrorPlace, for which .eh_frame is one section
   bool eh = s.flags & SEh;
   string msg =
@@ -723,12 +724,14 @@ static void writeSmall(Ctx &ctx) {
 
 // Tasks
 
+namespace {
 struct Task {
   u64 off; // in the file
   enum Kind { Range, ShardOf, Compressed, Eh, Locals, Globals, Relative } kind;
   u32 a;
   u64 begin, end;
 };
+} // namespace
 
 // The contents of one or all sections with input sections
 static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
@@ -882,7 +885,7 @@ void yauld::compressSections(Ctx &ctx) {
   phase(ctx, "compress");
 }
 
-void writeOutput(Ctx &ctx) {
+void yauld::writeOutput(Ctx &ctx) {
   ctx.out.open(ctx, ctx.fileSize);
   Vec<Task> tasks = makeTasks(ctx);
   ctx.fdeEntries = alloc<FdeEntry>(ctx.numFdes);

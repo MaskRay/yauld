@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <utility>
 
+using namespace yauld;
+
 namespace {
 enum OptId : u16 {
 #define OPTION_ID(id) OPT_##id,
@@ -201,7 +203,7 @@ static void printHelp(const char *program) {
   printf("\n%s: supported targets: elf\n", program);
 }
 
-bool toInteger(const string &s, u64 &v, int base) {
+bool yauld::toInteger(const string &s, u64 &v, int base) {
   char *end;
   errno = 0;
   v = strtoull(s.c_str(), &end, base);
@@ -350,7 +352,7 @@ static void parseBuildId(Ctx &ctx, string_view v) {
     error(ctx, "unknown --build-id style: " + string(v));
 }
 
-std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
+std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   std::vector<string> av, active, errors;
   if (argc)
     ctx.e.program = string(argv[0]).substr(string(argv[0]).rfind('/') + 1);
@@ -776,7 +778,7 @@ void yauld::combineFeatures(Ctx &ctx) {
 }
 
 // Options that depend on the target
-void setPageSizes(Ctx &ctx) {
+void yauld::setPageSizes(Ctx &ctx) {
   const Config &c = ctx.arg;
   auto pageSize = [&](const char *name, std::optional<u64> value, u64 byDefault) {
     u64 v = value.value_or(byDefault);
@@ -800,7 +802,7 @@ void setPageSizes(Ctx &ctx) {
     warn(ctx, "--image-base: address isn't multiple of page size: " + *c.imageBase);
 }
 
-void checkOptions(Ctx &ctx) {
+void yauld::checkOptions(Ctx &ctx) {
   const Config &c = ctx.arg;
   if (c.pie && c.shared)
     error(ctx, "-shared and -pie may not be used together");

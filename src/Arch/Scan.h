@@ -3,6 +3,7 @@
 #include "../Arch.h"
 #include <array>
 
+namespace yauld {
 #ifndef R_X86_64_CODE_4_GOTPCRELX // glibc before 2.41
 enum { R_X86_64_CODE_4_GOTPCRELX = 43, R_X86_64_CODE_4_GOTTPOFF, R_X86_64_CODE_4_GOTPC32_TLSDESC };
 constexpr int R_X86_64_CODE_6_GOTTPOFF = 50;
@@ -45,3 +46,4 @@ struct X86_64Scan {
 
 // Calls f with the Scan struct of the target.
 template <class F> void withScan(const Arch &arch, F f) { f(X86_64Scan()); }
+} // namespace yauld

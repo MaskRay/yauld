@@ -1,6 +1,7 @@
 #pragma once
 #include "Link.h"
 
+namespace yauld {
 // Splits a version script or a dynamic list into tokens. After an error, all of them are empty.
 class ScriptLexer {
 public:
@@ -25,3 +26,4 @@ private:
 inline string_view unquote(string_view s) {
   return s.size() > 1 && s[0] == '"' && s.back() == '"' ? s.substr(1, s.size() - 2) : s;
 }
+} // namespace yauld
