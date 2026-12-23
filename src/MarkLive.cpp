@@ -30,7 +30,7 @@ static void splitMerge(Ctx &ctx, ObjFile &f, Merge &m, Vec<u32> &off, Vec<u32> &
     auto isNull = [&](u32 o) { return std::all_of(p + o, p + o + ent, [](u8 c) { return !c; }); };
     bool terminated = isNull(s.size - ent);
     if (!terminated) { // as lld, one piece that nothing keeps
-      diag(ctx, {1ull << 32 | f.pos, f.indexOf(&s)}, where() + "string is not null terminated");
+      diag(ctx, {2ull << 32 | f.pos, f.indexOf(&s)}, where() + "string is not null terminated");
       off.push(ent);
       hash.push(0);
     }
@@ -200,10 +200,10 @@ static bool mayRepeat(Ctx &ctx, u32 id, const ElfSym &sym) {
 void bindSymbols(Ctx &ctx) {
   Binder b{ctx, {}, {}, {}, {}};
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { b.bindFile(i); });
-  // The messages need the sections of all symbols.
+  // The messages need the sections of all symbols. They come after those of bindFile().
   b.duplicates.each([&](Vec<Binder::Duplicate> &v) {
     for (auto &d : v)
-      if (DiagKey key{d.file->pos, d.sym - d.file->firstGlobal};
+      if (DiagKey key{1ull << 32 | d.file->pos, d.sym - d.file->firstGlobal};
           !mayRepeat(ctx, d.file->symId[key.minor], d.file->syms[d.sym]) && isWanted(ctx, key))
         diag(ctx, key, duplicateSymbol(ctx, *d.file, d.sym));
   });

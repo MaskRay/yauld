@@ -187,8 +187,10 @@ OPTIONS = {  # the files, and the command lines that link them
         "1.o 2.o 4.o lib3.so --wrap foo --wrap _start -pie", "1.o 2.o 3.o 5.o --wrap foo --wrap __wrap_foo --wrap c",
         "1.o 2.o 3.o 4.o --wrap __wrap_foo --wrap foo --gc-sections --print-gc-sections"]),
     "tls-mismatch": ([START + ".type t,@object\nmov t, %rax\n",
-                      ".globl t\n.section .tbss,\"awT\",@nobits\nt: .long 0\n", START + "mov t@gottpoff(%rip), %rax\n", ".globl t\n.data\nt: .long 0\n"], [
-        "1.o 2.o", "2.o 1.o", "2.o 3.o", "4.o 3.o", "3.o 4.o", "1.o --start-lib 2.o", "2.o 4.o"]),
+                      ".globl t\n.section .tbss,\"awT\",@nobits\nt: .long 0\n",
+                      START + "mov t@gottpoff(%rip), %rax\n", ".globl t\n.data\nt: .long 0\n"], [
+        "1.o 2.o", "2.o 1.o", "2.o 3.o", "4.o 3.o", "3.o 4.o", "1.o --start-lib 2.o", "2.o 4.o",
+        "2.o 2.o 1.o 4.o"]),
     "script": ([START + "call _Z1fv\n"], [f"{o} --error-limit=2 1.o -lnone 1.o" for o in (
         "--error-handling-script=./exit0", "--error-handling-script ./exit1", "--error-handling-script=./crash",
         "--error-handling-script=./format", "--error-handling-script=./none")] + [
