@@ -22,6 +22,8 @@ string joinPath(const string &dir, string_view name);
 std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv); // does not return for --help, --version, and -v
 void checkOptions(Ctx &ctx);                                        // against each other
 void mapFile(Mapped &m);
+string findScript(Ctx &ctx, const string &name); // empty if it does not exist
+void readVersionScripts(Ctx &ctx);
 void readFiles(Ctx &ctx, std::vector<Arg> &args);
 void findDependentLibraries(Ctx &ctx, const ObjFile &f); // appends to ctx.dependentLibraries
 void addDependentLibraries(Ctx &ctx);

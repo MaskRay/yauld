@@ -31,8 +31,8 @@ struct UndefRef {
 };
 Unresolved policyFor(Ctx &ctx, u32 id); // for references to an undefined symbol; id 0: to a local one
 void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs);
-string duplicateSymbol(Ctx &ctx, const ObjFile &f, u32 sym); // f has the second definition
-string_view rawName(Ctx &ctx, const ObjFile &f, u32 sym);    // as in the file
+string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym); // f has the second definition
+string_view rawName(Ctx &ctx, const ObjFile &f, u32 sym);            // as in the file
 string symbolName(Ctx &ctx, const ObjFile &f, u32 sym);
 string placeOf(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off); // a.o:(symbol), or a.o:(.text+0x1)
 // The source line of the offset or of the variable `name`, else the source file, or an empty string.

@@ -18,13 +18,25 @@ string fileName(Ctx &ctx, u32 file) {
 string fileOf(Ctx &ctx, u32 id) { return fileName(ctx, ctx.symDef[id].file); }
 
 void printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
-  puts((fileName(ctx, file) + ": " + what + " " + str(symName(ctx, id))).c_str());
+  puts((fileName(ctx, file) + ": " + what + " " + str(fullName(ctx, id))).c_str());
 }
 
 string_view rawName(Ctx &ctx, const ObjFile &f, u32 sym) {
   return sym < f.firstGlobal ? string_view(f.strtab + f.syms[sym].name) : symName(ctx, f.symId[sym - f.firstGlobal]);
 }
-string symbolName(Ctx &ctx, const ObjFile &f, u32 sym) { return demangle(ctx, rawName(ctx, f, sym)); }
+string_view fullName(Ctx &ctx, u32 id) {
+  if (ctx.symState[id] & Versioned)
+    if (auto it = ctx.versionedNames.find(id); it != ctx.versionedNames.end())
+      return it->second;
+  return {(const char *)(ctx.symKeys[id].name << 16 >> 16), ctx.symKeys[id].len};
+}
+string demangleId(Ctx &ctx, u32 id) {
+  string_view name = symName(ctx, id);
+  return demangle(ctx, name) + str(fullName(ctx, id).substr(name.size()));
+}
+string symbolName(Ctx &ctx, const ObjFile &f, u32 sym) {
+  return sym < f.firstGlobal ? demangle(ctx, rawName(ctx, f, sym)) : demangleId(ctx, f.symId[sym - f.firstGlobal]);
+}
 
 // The name of the symbol whose range contains the offset, or an empty string.
 static string_view enclosingSymbol(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, int type) {
@@ -95,9 +107,8 @@ string referencedBy(Ctx &ctx, const ObjFile &f, const Sec *s, u64 off, string_vi
   return at(ctx, "referenced by", f, s, off, name);
 }
 
-string duplicateSymbol(Ctx &ctx, const ObjFile &f, u32 sym) {
-  u32 id = f.symId[sym - f.firstGlobal];
-  string msg = "duplicate symbol: " + demangle(ctx, symName(ctx, id));
+string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &f, u32 sym) {
+  string msg = "duplicate symbol: " + demangle(ctx, fullName(ctx, id));
   const Sec *first = ctx.symSec[id];
   u32 second = f.secOf(f.syms[sym]);
   if (!first || second < firstSec)
@@ -163,7 +174,7 @@ static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
     return kind != KNone && kind != KUndef;
   };
   auto global = [&](u32 id, const char *before = ": ", const char *after = "") {
-    return describe(demangle(ctx, symName(ctx, id)), fileOf(ctx, id), before, after);
+    return describe(demangleId(ctx, id), fileOf(ctx, id), before, after);
   };
   auto local = [&](u32 sym, const char *before = ": ", const char *after = "") {
     return describe(symbolName(ctx, f, sym), f.name(), before, after);
@@ -227,6 +238,8 @@ static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
 }
 
 Unresolved policyFor(Ctx &ctx, u32 id) {
+  if (ctx.symState[id] & Versioned) // The file for a Verneed is not known.
+    return Unresolved::Error;
   if (id && ctx.symState[id] & Weak)
     return Unresolved::Ignore;
   Unresolved r = id && !visOf(ctx, id) ? ctx.arg.unresolved : Unresolved::Error;
@@ -282,7 +295,7 @@ void reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
       suggest = false;
     else {
       const char *visibility[] = {"", "internal ", "hidden ", "protected "};
-      msg = string("undefined ") + visibility[id ? visOf(ctx, id) : 0] + "symbol: " + demangle(ctx, name);
+      msg = string("undefined ") + visibility[id ? visOf(ctx, id) : 0] + "symbol: " + symbolName(ctx, *r.file, r.sym);
     }
     size_t shown = std::min<size_t>(uses.size(), 3);
     for (const UndefRef *use : std::span(uses).first(shown)) {

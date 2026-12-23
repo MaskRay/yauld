@@ -13,7 +13,7 @@ static bool define(Ctx &ctx, string_view name, u32 vis, LinkerSym::Base base, u3
     return false;
   ctx.symState[id] =
       (mergeVisibility(ctx.symState[id], vis) & ~(KindMask | BindingMask | TypeMask)) | KDefined | UsedInObj;
-  if (ctx.arg.exportDynamic && !isHidden(ctx.symState[id]))
+  if (ctx.arg.exportDynamic && !isLocalized(ctx.symState[id]))
     ctx.symState[id] |= Exported;
   ctx.symDef[id] = {0, u32(ctx.linkerSyms.size())};
   ctx.symFlags[id].store(ctx.symFlags[id].load(relaxed) & ~Preempt, relaxed);
@@ -379,7 +379,7 @@ static void demoteSymbols(Ctx &ctx) {
         ctx.symFlags[id].store(ctx.symFlags[id].load(relaxed) & ~Plain, relaxed);
       }
     } else if (kind == KLazy) {
-      st = (st & ~KindMask) | KUndef;
+      st = (st & ~(KindMask | VersionLocal)) | KUndef;
       ctx.symDef[id] = {};
     } else if (kind == KShared && !dsoOf(ctx, id).needed.load(relaxed)) {
       // The dynamic linker resolves an ifunc of a shared library; here it is a function.
@@ -395,22 +395,6 @@ static void demoteSymbols(Ctx &ctx) {
         !(ctx.symFlags[id].load(relaxed) & Preempt))
       ctx.symFlags[id].fetch_or(Preempt, relaxed);
   });
-}
-
-SymtabPart symtabPart(Ctx &ctx, u32 id) {
-  u32 st = ctx.symState[id];
-  if (!(st & UsedInObj))
-    return NotInSymtab;
-  if ((st & KindMask) == KDefined) {
-    if (Sec *s = ctx.symSec[id]; s && s->flags & SPieces) {
-      const ObjFile &f = *ctx.objs[s->file];
-      const Merge &m = f.merges[s->relOff];
-      if (!(m.hash[pieceAt(m, elfSym(ctx, id).value)].load(relaxed) & 1))
-        return NotInSymtab;
-    }
-  } else if (ctx.arg.gcSections && !(ctx.symFlags[id].load(relaxed) & Marked))
-    return NotInSymtab;
-  return isHidden(st) ? Localized : Global;
 }
 
 bool localInSymtab(const ObjFile &f, u32 i) {
@@ -432,6 +416,8 @@ struct Vernaux {
   u32 id = 0;
   bool weak = true;
 };
+
+constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux);
 
 static u32 hashSysV(string_view s) {
   u32 h = 0;
@@ -459,7 +445,7 @@ static void copySymbol(Ctx &ctx, u32 id) {
   if (sym.shndx && sym.shndx < eh.shnum)
     align = std::min<u64>(align, ((const Shdr *)(d.data + eh.shoff))[sym.shndx].addralign);
   if (!sym.size || !align || align > UINT32_MAX) {
-    string msg = "cannot create a copy relocation for symbol " + demangle(ctx, symName(ctx, id));
+    string msg = "cannot create a copy relocation for symbol " + demangleId(ctx, id);
     if (sym.size)
       fatal(ctx, withoutRecovery(ctx, msg));
     diag(ctx, {ctx.copiedSyms.n}, msg);
@@ -542,7 +528,7 @@ static void countSymbols(Ctx &ctx) {
       if (part == NotInSymtab)
         continue;
       ++(part == Global ? s.global : s.localized);
-      u32 len = ctx.symKeys[id].len;
+      u32 len = symName(ctx, id).size();
       s.name += len ? len + 1 : 0;
       if (part == Global && (ctx.symState[id] & Exported || fl & Preempt))
         dyn[c].push(id);
@@ -605,7 +591,7 @@ static void countSymbols(Ctx &ctx) {
     unsupported(ctx, "a string table of 4 GiB or more");
   ctx.strtabSize = name;
 
-  u32 verneedCount = 0;
+  u32 lastVersion = ctx.arg.versions.size() - 1;
   std::vector<std::vector<Vernaux>> vernauxs(ctx.dsos.size());
   for (auto &v : dyn)
     for (u32 id : v) {
@@ -615,18 +601,28 @@ static void countSymbols(Ctx &ctx) {
       if (!isOfDso(ctx, id))
         continue;
       DsoFile &d = dsoOf(ctx, id);
-      u32 ver = d.versionOf(ctx.symDef[id].sym);
+      u32 ver = d.versionOf(ctx.symDef[id].sym) & 0x7fff;
       if (ver == VER_NDX_GLOBAL)
         continue;
       auto &x = vernauxs[d.id];
-      if (ver >= d.verdefs.n || !d.verdefs[ver])
-        fatal(ctx, str(d.path) + ": invalid version index of symbol " + str(symName(ctx, id)));
       x.resize(d.verdefs.n);
       if (!x[ver].id)
-        x[ver].id = ++verneedCount + 1;
+        x[ver].id = ++lastVersion;
       x[ver].weak &= bool(ctx.symState[id] & Weak);
     }
 
+  // .gnu.version_d: the file, then the named versions
+  if (u32 n = ctx.arg.versions.size() - 1; n > 1 && ctx.hasDynsym) {
+    ctx.verdef.reserve(verdefSize * n);
+    ctx.verdef.n = verdefSize * n;
+    for (u32 i = 1; i <= n; ++i) {
+      string_view name = i > 1 ? ctx.arg.versions[i].name : ctx.arg.soname.empty() ? ctx.arg.output : ctx.arg.soname;
+      u8 *p = ctx.verdef.p + verdefSize * (i - 1);
+      write<Elf64_Verdef>(p,
+                          {1, u16(i == 1 ? VER_FLG_BASE : 0), u16(i), 1, hashSysV(name), 20, i < n ? verdefSize : 0});
+      write<Elf64_Verdaux>(p + 20, {ctx.dynstr.add(str(name)), 0});
+    }
+  }
   struct Aux {
     u32 hash;
     u16 flags, id;
@@ -651,7 +647,7 @@ static void countSymbols(Ctx &ctx) {
     }
     if (glibc2 && ctx.arg.relrPack) {
       const char *v = "GLIBC_ABI_DT_RELR";
-      auxs.push_back({hashSysV(v), 0, u16(++verneedCount + 1), ctx.dynstr.add(v)});
+      auxs.push_back({hashSysV(v), 0, u16(++lastVersion), ctx.dynstr.add(v)});
     }
   }
   u32 total = 0, k = 0;
@@ -1302,8 +1298,13 @@ static void computeDynamic(Ctx &ctx) {
   for (auto [name, tag] : {std::pair(ctx.arg.init, DT_INIT), std::pair(ctx.arg.fini, DT_FINI)})
     if (u32 id = findSymbol(ctx, name); id && kindOf(ctx, id) == KDefined)
       add(tag, addressOf(ctx.symVA[id]));
+  if (OutSec *o = synOut(ctx, SynVersym))
+    add(DT_VERSYM, o->addr);
+  if (OutSec *o = synOut(ctx, SynVerdef)) {
+    add(DT_VERDEF, o->addr);
+    add(DT_VERDEFNUM, o->info);
+  }
   if (OutSec *o = synOut(ctx, SynVerneed)) {
-    add(DT_VERSYM, synAddr(ctx, SynVersym));
     add(DT_VERNEED, o->addr);
     add(DT_VERNEEDNUM, o->info);
   }
@@ -1410,8 +1411,6 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       break;
     case LinkerSym::Bss:
       s.out = ctx.outOfClass[OBss];
-      if (s.out < 0)
-        unsupported(ctx, "__bss_start without .bss");
       break;
     case LinkerSym::End:
       s.out = last.load;
@@ -1433,8 +1432,9 @@ static void assignValues(Ctx &ctx, const LastSections &last) {
       break;
     }
     u64 flag = ctx.symFlags[s.id].load(relaxed) & Preempt ? slowVA : 0;
-    ctx.symVA[s.id] = flag | (s.out < 0 ? ctx.imageBase + (s.base == LinkerSym::End ? ctx.headerSize : 0)
-                                        : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
+    ctx.symVA[s.id] = flag | (s.out < 0 && s.base == LinkerSym::Bss ? 0
+                              : s.out < 0 ? ctx.imageBase + (s.base == LinkerSym::End ? ctx.headerSize : 0)
+                                          : ctx.outs[s.out].addr + (end ? ctx.outs[s.out].size : 0));
   }
   for (OutPhdr &p : ctx.phdrs)
     if (p.type == PT_TLS) {
@@ -1518,7 +1518,8 @@ void layoutOutput(Ctx &ctx) {
   add(SynInterp, ".interp", SHT_PROGBITS, A, 1, 0, ctx.arg.interp.size() + 1,
       !ctx.arg.shared && !ctx.arg.interp.empty());
   add(SynDynsym, ".dynsym", SHT_DYNSYM, A, 8, 24, 24 * (ctx.dynSyms.n + 1), ctx.hasDynsym);
-  add(SynVersym, ".gnu.version", SHT_GNU_versym, A, 2, 2, 2 * (ctx.dynSyms.n + 1), ctx.verneed.n);
+  add(SynVersym, ".gnu.version", SHT_GNU_versym, A, 2, 2, 2 * (ctx.dynSyms.n + 1), ctx.verdef.n || ctx.verneed.n);
+  add(SynVerdef, ".gnu.version_d", SHT_GNU_verdef, A, 4, 0, ctx.verdef.n, ctx.verdef.n);
   add(SynVerneed, ".gnu.version_r", SHT_GNU_verneed, A, 4, 0, ctx.verneed.n, ctx.verneed.n);
   add(SynGnuHash, ".gnu.hash", SHT_GNU_HASH, A, 8, 0, 4 * ctx.gnuHash.n, ctx.gnuHash.n);
   add(SynHash, ".hash", SHT_HASH, A, 4, 4, 4 * ctx.sysvHash.n, ctx.sysvHash.n);
@@ -1559,6 +1560,7 @@ void layoutOutput(Ctx &ctx) {
   };
   link(SynDynsym, SynDynstr);
   link(SynVersym, SynDynsym);
+  link(SynVerdef, SynDynstr);
   link(SynVerneed, SynDynstr);
   link(SynGnuHash, SynDynsym);
   link(SynHash, SynDynsym);
@@ -1569,6 +1571,8 @@ void layoutOutput(Ctx &ctx) {
   link(SynSymtab, SynStrtab);
   if (OutSec *o = synOut(ctx, SynDynsym))
     o->info = 1;
+  if (OutSec *o = synOut(ctx, SynVerdef))
+    o->info = ctx.verdef.n / verdefSize;
   if (OutSec *o = synOut(ctx, SynVerneed))
     o->info = ctx.numVerneed;
   synOut(ctx, SynSymtab)->info = ctx.numLocalSyms;

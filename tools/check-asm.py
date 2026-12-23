@@ -5,6 +5,10 @@ usage: check-asm.py [--linker build/bold] [--reference LD.LLD] [--cc CLANG] [--e
 import argparse, concurrent.futures, os, shlex, subprocess, tempfile
 
 
+def functions(*names):
+    return "".join(f".globl {n}\n.type {n},@function\n{n}: ret\n" for n in names)
+
+
 def deplibs(*names):
     return '.section .deplibs,"MS",@0x6fff4c04,1\n' + "".join(f'.asciz "{n}"\n' for n in names)
 
@@ -28,6 +32,8 @@ G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
 FORMAT = 'OUTPUT_FORMAT("elf64-x86-64-freebsd", elf64-big, elf64-little) OUTPUT_FORMAT(elf64-x86-64)'
 N = 5000  # enough to notice quadratic time in the sanitizer builds
+
+REFER = ".symver r1,foo@v1\ncall r1\n.symver r2,x@v1\ncall r2\n.symver r3,foo@v2\ncall r3\n.data\n.quad r1, r2\n"
 CASES = {  # the files to link
     # Symbols and offsets at the end of a merge section and past it.
     "merge-end-section": [MERGE + ".quad .rodata.str1.1+7\n.quad .rodata.cst8+16\n"],
@@ -402,7 +408,7 @@ l: ret
         "--threads=1 -shared -z notext 1.o", "--threads=1 -shared -z defs 1.o"]),
     # Lambdas, nested templates, Rust and D names
     "demangle": ([START + "".join(f"call {s}\n" for s in (
-        "_ZZ4mainENKUlvE_clEv", "_Z1fSt6vectorIS_IiEE", "_RNvC1a4main", "_D8demangle4testFZv", "__Z1gv", "._Z1gv")),
+        '"?f@@YAXXZ"', "_ZZ4mainENKUlvE_clEv", "_Z1fSt6vectorIS_IiEE", "_RNvC1a4main", "_D8demangle4testFZv", "__Z1gv", "._Z1gv")),
                   "nop\n"], ["1.o", "1.o --no-demangle"]),
     # A definition or a reference lacks extern "C". Only the first two messages have a suggestion.
     "extern-c": ([START + 'call _ZN1n2cfEi\ncall h\n.globl _Z1hv, "n::cf"\n_Z1hv:\n"n::cf":\n',
@@ -444,6 +450,50 @@ string: .asciz "string"
                       '.section .c,"aM",@progbits,4,unique,1\n.long 7,8\n', ""], [
         f"--threads=1 {o} {files}" for o in ("", "--noinhibit-exec", "--gc-sections --noinhibit-exec")
         for files in ("1.o", "2.o", "1.o 3.o", "4.o", "4.o 3.o 2.o")]),
+    "versions": ([START + functions(*"foo1 foo2 foo3 a ab abc _Z1fv _Z1gi _ZN2ns1hEv dyn1 dyn2 plain".split()) + """
+.symver foo1,foo@v1
+.symver foo2,foo@@v2
+.symver foo3,ab3@v1
+.hidden hidden
+.globl hidden, common, c1
+.weak weak, undef
+hidden: weak: ret
+.comm common,4,4
+.symver c1,plain@v1
+c1: ret
+call undef
+call foo
+call x
+call __bss_start
+.data
+.quad foo, foo1, a, x, common, plain
+""", START + REFER, functions(*"ar1 ar2 arv".split()) + ".symver arv,ar3@@v1\n",
+                  START + "call ar1\n.globl e, e2\ne:\ne2: ret\n.symver e2,e@@none\n", START + "call x@plt\n.weak n\ncall n\nmov ydata@gotpcrel(%rip), %rax\n"
+                  "mov $ydata, %eax\nmov $y, %eax\n.symver xo,x@v1\ncall xo\n.symver zo,z@v1\ncall zo\n",
+                  functions(*"x1 x2 y z1".split()) + ".symver x1,x@v1\n.symver x2,x@@v2\n.symver z1,z@v1\n.data\n.globl ydata\n"
+                  ".type ydata,@object\n.size ydata,4\nydata: .long 1\n"], [
+        *(f"--threads=1 {o} --version-script={v}.ver {f}" for v in range(1, 9) for f in ("1.o lib2.so", "1.o 2.o lib2.so")
+          for o in ("-shared", "-pie --export-dynamic")),
+        *(f"--threads=1 -shared {o} 1.o 4.o root/lib/liba.a lib2.so" for o in (
+            "", "--dynamic-list=dyn", "--dynamic-list=dyn -Bsymbolic", "--export-dynamic-symbol=dyn1",
+            "--export-dynamic-symbol='d*' -Bsymbolic", "--export-dynamic-symbol-list=dyn -Bsymbolic-functions",
+            "--dynamic-list=dyn --version-script=1.ver", "--exclude-libs=ALL", "--version-script=2.ver --undefined-version",
+            "--trace-symbol=foo@v1 --trace-symbol=foo --trace-symbol=x@v1")),
+        *(f"--threads=1 {o} --dynamic-list=dyn 1.o lib2.so" for o in ("-pie", "-no-pie", "-pie --gc-sections", "-no-pie --gc-sections -u foo@v1")),
+        *(f"--threads=1 {o} 5.o lib2.so" for o in ("-no-pie", "-pie", "-shared --version-script=1.ver --undefined-version",
+                                                   "-no-pie --gc-sections", "-no-pie --hash-style=both", "-shared -soname=v1")),
+        *(f"--threads=1 -shared --version-script={v}.ver 1.o" for v in ("no", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8")),
+        *(f"--threads=1 -shared --dynamic-list={v} 1.o" for v in ("no", "e1.ver", "e9.ver", "3.ver"))], {
+        "lib2.ver": "v1 { y*; }; v2 {};",
+        "1.ver": 'v1 { foo; a; extern "C++" { ns::*; "g(int)" }; global: ab*; local: *; };\n# c\nv2 { dyn2; } v1;',
+        "2.ver": "{ global: a*; extern \"C\" { \"foo\"; }; /* */ local: *; };", "3.ver": "v1 {}; v2 {};",
+        "4.ver": "v1 { local: foo*; a; }; v2 { global: *; a; none; local: *; };", "5.ver": "v1 { *; }; v2 { *; };",
+        "6.ver": "v1 { local: *; }; v2 { local: foo; }; v3 { extern \"C++\" { *; }; plain; };", "7.ver": "{ local: foo; };",
+        "8.ver": "v2 { [a-c]*; ?oo; }; v1 { a?; }; v0 { hidden; common; weak; };",
+        "dyn": '{ dyn1; a*; "foo"; extern "C++" { "f()"; ns*; }; none; };',
+        "e1.ver": "v1 { a; ", "e2.ver": "v1 { a; } v0 x;", "e3.ver": "{ a; }; v1 { b; };", "e4.ver": "v1 { b; }; { a; };",
+        "e5.ver": 'v1 { extern "D" { a; }; };', "e6.ver": "/* v1", "e7.ver": '\n v1 { "a; };', "e8.ver": "v1 { a[; };\n",
+        "e9.ver": "{ a; local: b; };"}),
     "sysroot": ([START + "call a\n", ".globl a\na: ret\n"], [
         "1.o --sysroot=root -L=/lib -la", "1.o --sysroot root/ -L =lib -la", "1.o --sysroot=root -L/lib -la",
         "1.o -L=root/lib -la", "1.o --sysroot=root root/lib/s1", "1.o --sysroot=root root/lib/s2", "1.o root/lib/s2",
@@ -457,24 +507,27 @@ SCRIPTS = {"root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", 
            "crash": "#!/bin/sh\nkill -9 $$\n"}
 
 
-def check(a, name, files, lines):
-    """Links the files as each line says with both linkers. Returns whether all results are the same, and a report."""
+def check(a, name, files, lines, scripts={}):
+    """Links the files as each line says with both linkers. Returns whether all results are the same, and a report.
+
+    lib2.so has the last file, linked with the version script lib2.ver if there is one."""
     allSame, report = True, []
     with tempfile.TemporaryDirectory() as d:
         for i, text in enumerate(["", *files]):
             subprocess.run([a.cc, "-m32" if text.startswith(M32) else "-m64", "-c", "-x", "assembler", "-", "-o",
                             f"{d}/{i}.o"], input=text, text=True, check=True)
-        # A link with -no-pie and no shared library would be static.
-        for so, obj in ("lib.so", "0.o"), ("lib2.so", f"{len(files)}.o"):
-            if so == "lib.so" or name in OPTIONS:
-                subprocess.run([a.reference, "-shared", "--no-dependent-libraries", "-soname=" + so, obj, "-o", so],
-                               cwd=d, check=True)
-        os.makedirs(d + "/root/lib")
-        subprocess.run(["ar", "rc", "root/lib/liba.a", f"{len(files)}.o"], cwd=d, check=True)
-        for script, text in SCRIPTS.items():
+        for script, text in {**SCRIPTS, **scripts}.items():
+            os.makedirs(os.path.dirname(f"{d}/{script}"), exist_ok=True)
             with open(f"{d}/{script}", "w") as f:
                 f.write(text)
             os.chmod(f"{d}/{script}", 0o755)
+        # A link with -no-pie and no shared library would be static.
+        for so, obj in ("lib.so", "0.o"), ("lib2.so", f"{len(files)}.o"):
+            if so == "lib.so" or name in OPTIONS:
+                subprocess.run([a.reference, "-shared", "--no-dependent-libraries", "-soname=" + so, obj, "-o", so,
+                                *(["--version-script=lib2.ver"] if so == "lib2.so" and "lib2.ver" in scripts else [])],
+                               cwd=d, check=True)
+        subprocess.run(["ar", "rc", "root/lib/liba.a", f"{len(files)}.o"], cwd=d, check=True)
         for line in lines:
             results = []
             for ld in a.reference, os.path.abspath(a.linker):

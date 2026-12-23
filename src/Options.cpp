@@ -224,7 +224,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_print_icf_sections, OPT_no_print_icf_sections},
     {OPT_relax_gp, OPT_no_relax_gp},
-    {OPT_undefined_version, OPT_no_undefined_version},
     {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
     {OPT_warn_backrefs, OPT_no_warn_backrefs},
     {OPT_xosegment, OPT_no_xosegment},
@@ -367,6 +366,7 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
                  : a->id == OPT_Bsymbolic_functions          ? Config::Functions
                  : a->id == OPT_Bsymbolic_non_weak_functions ? Config::NonWeakFunctions
                                                              : Config::None;
+  c.undefinedVersion = flag(OPT_undefined_version, OPT_no_undefined_version, false);
   c.zNow = zFlag("now", "lazy", false);
   c.zText = zFlag("text", "notext", true);
   c.zCopyreloc = zFlag("copyreloc", "nocopyreloc", true);
@@ -433,12 +433,21 @@ std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv) {
       c.filters.push_back(a->value);
     else if (a->id == OPT_auxiliary)
       c.auxiliaries.push_back(a->value);
+    else if (a->id == OPT_version_script)
+      c.versionScripts.push_back(a->value);
+    else if (a->id == OPT_dynamic_list || a->id == OPT_export_dynamic_symbol_list)
+      c.dynamicLists.push_back(a->value);
+    else if (a->id == OPT_export_dynamic_symbol)
+      c.dynamicList.emplace_back(save(a->value), false, true);
+    else if (a->id == OPT_exclude_libs)
+      for (size_t i = 0, e = 0; e != string::npos; i = e + 1) {
+        e = a->value.find_first_of(",:", i);
+        c.excludeLibs.push_back(a->value.substr(i, e - i));
+      }
   last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol, OPT_wrap, OPT_filter,
-        OPT_auxiliary});
-  for (auto *names : {&c.undefined, &c.tracedSymbols})
-    for (const string &s : *names)
-      if (s.find('@') != string::npos)
-        unsupported(ctx, "the versioned symbol " + s + " in an option");
+        OPT_auxiliary, OPT_version_script, OPT_export_dynamic_symbol_list, OPT_export_dynamic_symbol,
+        OPT_exclude_libs});
+  c.symbolicList = last({OPT_dynamic_list});
   for (OptArg *a : named)
     if (a->id == OPT_plugin_opt_eq) {
       a->handled = true;

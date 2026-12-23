@@ -155,7 +155,7 @@ void Binder::bindFile(u32 pos) {
         (elfSym(ctx, id).type() == STT_TLS) == bool(f.symInfo[i] & ITls))
       return;
     diag(ctx, {pos, i},
-         "TLS attribute mismatch: " + demangle(ctx, symName(ctx, id)) + "\n>>> in " + fileOf(ctx, id) + "\n>>> in " +
+         "TLS attribute mismatch: " + demangle(ctx, fullName(ctx, id)) + "\n>>> in " + fileOf(ctx, id) + "\n>>> in " +
              f.name());
   };
   auto checkBinding = [&](u32 i) {
@@ -177,7 +177,7 @@ void Binder::bindFile(u32 pos) {
       continue;
     u32 id = f.symId[i], s = info & IAbs ? noSec : f.secIdx[f.syms[first + i].shndx];
     SymDef d = ctx.symDef[id];
-    bool wins = d.file == f.id && d.sym == first + i;
+    bool wins = d.file == f.id; // also for a second name of the symbol, foo@@v
     if (!wins && d.file && (d.file & dsoBit || ctx.objs[d.file]->definesTls))
       checkTls(i);
     if (f.state[s].load(relaxed) & Discarded) {
@@ -210,7 +210,7 @@ void bindSymbols(Ctx &ctx) {
     for (auto &d : v)
       if (DiagKey key{1ull << 32 | d.file->pos, d.sym - d.file->firstGlobal};
           !mayRepeat(ctx, d.file->symId[key.minor], d.file->syms[d.sym]) && isWanted(ctx, key))
-        diag(ctx, key, duplicateSymbol(ctx, *d.file, d.sym));
+        diag(ctx, key, duplicateSymbol(ctx, d.file->symId[key.minor], *d.file, d.sym));
   });
   checkErrors(ctx);
   b.unterminated.each([&](Vec<const Merge *> &v) {
@@ -226,8 +226,8 @@ void bindSymbols(Ctx &ctx) {
       traceSymbol(ctx, id, ctx.symState[id], ctx.symDef[id].file, "reference to");
     }
   });
-  if (ctx.wrapped.n)
-    redirectSymbols(ctx);
+  assignVersions(ctx);
+  redirectSymbols(ctx);
   if (!ctx.commons.empty())
     addCommonSections(ctx);
 }
@@ -497,7 +497,9 @@ template <class T> static void gather(PerThread<Vec<T>> &from, Vec<T> &to) {
 static bool isInterposable(Ctx &ctx, u32 id) {
   bool weak = ctx.symState[id] & Weak;
   auto isFunc = [&] { return typeOf(ctx, id) == STT_FUNC || typeOf(ctx, id) == STT_GNU_IFUNC; };
-  switch (ctx.arg.symbolic) {
+  if (ctx.symState[id] & InDynamicList)
+    return true;
+  switch (ctx.arg.symbolicList ? Config::All : ctx.arg.symbolic) {
   case Config::None:
     return true;
   case Config::NonWeakFunctions:
@@ -519,7 +521,7 @@ void markLive(Ctx &ctx) {
   PerThread<Vec<u32>> exported;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 st = ctx.symState[id], kind = st & KindMask;
-    if (isHidden(st))
+    if (isLocalized(st))
       ctx.symState[id] = st &= ~Exported;
     else if (kind == KDefined && ctx.arg.exportDynamic && st & UsedInObj)
       ctx.symState[id] = st |= Exported;
@@ -530,9 +532,10 @@ void markLive(Ctx &ctx) {
         (*exported).push(id);
       if (ctx.arg.shared && !(st & VisMask) && isInterposable(ctx, id))
         ctx.symFlags[id].store(Preempt, relaxed);
-    } else if (!(st & VisMask) &&
-               (kind == KShared || (ctx.dynamicUndefined && (st & Weak || ctx.arg.unresolved == Unresolved::Ignore) &&
-                                    !symName(ctx, id).starts_with("__")))) // addSymbolsOfSections() may define it
+    } else if (!(st & VisMask) && (kind == KShared || // An undefined foo@v is an error.
+                                   (!(st & Versioned) &&
+                                    (ctx.dynamicUndefined && (st & Weak || ctx.arg.unresolved == Unresolved::Ignore) &&
+                                     !symName(ctx, id).starts_with("__"))))) // addSymbolsOfSections() may define it
       ctx.symFlags[id].store(Preempt, relaxed);
   });
   if (ctx.arg.gcSections) {

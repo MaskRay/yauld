@@ -2,6 +2,7 @@
 #define XXH_INLINE_ALL
 #include "InputFiles.h"
 #include "Arch.h"
+#include "ScriptLexer.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fcntl.h>
@@ -196,6 +197,7 @@ static void internBatch(Ctx &ctx, Name *b, u32 n) {
   }
 }
 
+string demangle(string_view name) { return llvm::demangle(name); }
 string demangle(Ctx &ctx, string_view name) { return ctx.arg.demangle ? llvm::demangle(name) : str(name); }
 
 // Files
@@ -546,12 +548,11 @@ static const char *digestSymbols(Ctx &ctx, ObjFile &f) {
       invalid(ctx, f, "section index: " + std::to_string(shndx));
     if (type == STT_GNU_IFUNC || (shndx == SHN_COMMON && type == STT_TLS))
       fail(f, type == STT_TLS ? "a common STT_TLS symbol" : "STT_GNU_IFUNC");
-    Name &nm = batch[k++];
-    nm.p = f.strtab + sym.name;
-    nm.len = scanName(nm.p, at);
-    nm.out = &f.symId[i];
-    if (at)
-      unsupported(ctx, f.name() + ": a versioned symbol");
+    const char *name = f.strtab + sym.name;
+    u32 len = scanName(name, at);
+    if (unlikely(at)) // insertGlobal() interns it
+      continue;
+    batch[k++] = {name, len, 0, &f.symId[i]};
     if (k == nameBatch) {
       internBatch(ctx, batch, k);
       k = 0;
@@ -671,6 +672,7 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
   }
 
   f.symId = alloc<u32>(f.numSyms - f.firstGlobal);
+  f.versionedId = alloc<u32>(f.numSyms - f.firstGlobal);
   Name batch[nameBatch];
   u32 k = 0;
   bool at;
@@ -678,15 +680,26 @@ static const char *digest(Ctx &ctx, DsoFile &f) {
     const ElfSym &sym = f.syms[i];
     if (sym.binding() == STB_LOCAL)
       invalid(ctx, f, string("local symbol '") + (f.strtab + sym.name) + "' in global part of symbol table");
-    u16 ver = f.versionOf(i);
-    // foo@VERSION: objects cannot refer to it, they have no versioned symbols.
-    if (sym.shndx == SHN_UNDEF ? ver > VER_NDX_GLOBAL : ver & 0x8000)
-      continue;
     const char *name = f.strtab + sym.name;
     if (sym.name >= strtabSize)
       invalid(ctx, f, "symbol name offset");
-    batch[k++] = {name, scanName(name, at), 0, &f.symId[i - f.firstGlobal]};
-    if (k == nameBatch) {
+    u32 len = scanName(name, at), g = i - f.firstGlobal;
+    u16 ver = f.versionOf(i), idx = ver & 0x7fff;
+    bool isUndef = sym.shndx == SHN_UNDEF, hasVersion = isUndef ? ver > VER_NDX_GLOBAL : ver != VER_NDX_GLOBAL;
+    const Vec<const char *> &versions = isUndef ? f.verneeds : f.verdefs;
+    if (hasVersion && (!idx || idx >= versions.n || !versions[idx]))
+      continue; // addShared() reports it
+    if (hasVersion) {
+      u32 verLen = strlen(versions[idx]);
+      char *full = alloc<char>(len + verLen + 2);
+      memcpy(full, name, len);
+      full[len] = '@';
+      memcpy(full + len + 1, versions[idx], verLen);
+      batch[k++] = {full, len + verLen + 1, 0, isUndef ? &f.symId[g] : &f.versionedId[g]};
+    }
+    if (isUndef ? !hasVersion : ver == idx)
+      batch[k++] = {name, len, 0, &f.symId[g]};
+    if (k + 2 > nameBatch) {
       internBatch(ctx, batch, k);
       k = 0;
     }
@@ -816,6 +829,15 @@ static void readMembers(Ctx &ctx, Mapped &m, bool wholeArchive) {
   }
 }
 
+string findScript(Ctx &ctx, const string &name) {
+  if (exists(name))
+    return name;
+  for (const string &dir : ctx.arg.searchPaths)
+    if (string path = joinPath(dir, name); exists(path))
+      return path;
+  return "";
+}
+
 static void openArg(Ctx &ctx, Arg &a) {
   if (!a.error.empty())
     return;
@@ -867,8 +889,6 @@ static bool isUnder(string path, const string &dir) {
     path.resize(slash);
   }
 }
-
-static string_view unquote(string_view s) { return s.starts_with('"') ? s.substr(1, s.size() - 2) : s; }
 
 static void setOutputFormat(Ctx &ctx, string_view name) {
   ctx.arg.bfdName = name;

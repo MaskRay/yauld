@@ -199,7 +199,8 @@ static string locationOf(Ctx &ctx, const string &msg) {
       s = lines[1].substr(definedIn.size());
     else
       s = place(1, definedAt);
-  }
+  } else if (first.ends_with(": unclosed quote"))
+    s = sourceLine(first, false);
   for (size_t i = 1; s.empty() && i < lines.size(); ++i)
     if (lines[i].starts_with(definedIn))
       s = place(i + 1, referenced);

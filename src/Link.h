@@ -149,7 +149,8 @@ struct DsoFile {
   const ElfSym *syms;
   const char *strtab;
   u32 numSyms, firstGlobal;
-  u32 *symId; // per global; 0 if only versioned references can see it
+  u32 *symId;       // per global; 0 if only versioned references can see it
+  u32 *versionedId; // per global: the id of name@version, or 0
   const u16 *versym;
   Vec<const char *> verdefs, verneeds, dtNeeded; // version names by index
   // Output
@@ -177,6 +178,10 @@ enum : u32 {
   DsoDefined = 1 << 13, // in some shared library
   TypeShift = 14,       // STT_* of the last weak reference to a KLazy symbol, or of an undefined one without a file
   TypeMask = 15 << TypeShift,
+  Versioned = 1 << 22,       // inserted with a name that contains '@'
+  VersionLocal = 1 << 19,    // VER_NDX_LOCAL, by a version script or --exclude-libs
+  VersionAssigned = 1 << 20, // by a pattern of a version script that is no glob
+  InDynamicList = 1 << 21,
   IsCommon = 1 << 18, // KDefined, by a common symbol; until addCommonSections()
 };
 struct Common {
@@ -255,6 +260,7 @@ enum Synthetic {
   SynInterp,
   SynDynsym,
   SynVersym,
+  SynVerdef,
   SynVerneed,
   SynGnuHash,
   SynHash,
@@ -381,19 +387,33 @@ struct InputState {
 struct Arg;
 
 enum class Unresolved : u8 { Error, Warn, Ignore };
+// Matches the names of symbols, in a version script or a dynamic list.
+struct SymbolPattern {
+  string_view name;
+  bool isCpp, isGlob; // isCpp: matches demangled names
+  SymbolPattern(string_view s, bool isCpp, bool mayBeGlob);
+};
+struct VersionDef {
+  string_view name;
+  std::vector<SymbolPattern> globals, locals;
+};
 struct Config {
   string emulation, bfdName; // from -m and OUTPUT_FORMAT
   string output = "a.out", chroot, interp, rpath, dependencyFile, sysroot, entry = "_start", init = "_init",
          fini = "_fini", soname;
-  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols, wrap, filters, auxiliaries;
+  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols, wrap, filters, auxiliaries, excludeLibs,
+      versionScripts, dynamicLists;
+  std::vector<VersionDef> versions = {{"local", {}, {}}, {"global", {}, {}}}; // by version index
+  std::vector<SymbolPattern> dynamicList;
   InputState lastState; // at the end of the command line, for dependent libraries
   bool lastInLib = false, dependentLibraries = true;
   string errorHandlingScript;
   bool pie = false, shared = false, pic = false /* either */, exportDynamic = false, warnMissingEntry = true,
-       newDtags = true, gnuUnique = true, applyDynamicRelocs = false, zNow = false, zText = true, zCombreloc = true,
-       zCopyreloc = true;
+       undefinedVersion = false, newDtags = true, gnuUnique = true, applyDynamicRelocs = false, zNow = false,
+       zText = true, zCombreloc = true, zCopyreloc = true;
   // The definitions of a shared library that its own references bind to.
   enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
+  bool symbolicList = false;  // --dynamic-list: as All for symbols that are not in the list
   int zDynamicUndefined = -1; // -1: for dynamic linking only
   u32 dtFlags = 0, dtFlags1 = 0;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
@@ -470,6 +490,9 @@ struct Ctx {
   Sec **symSec = nullptr;
   u64 *symVA = nullptr;
 
+  u16 *symVersion = nullptr; // index into Config::versions with the hidden bit, 0 for VER_NDX_GLOBAL
+  std::unordered_map<u32, string_view> versionedNames; // in objects, by symbol id. foo@@v has the key foo
+
   // Resolution, on the main thread while others digest files
   alignas(64) Vec<ResolveFrame> resolveStack;
   Vec<u32> symVector;
@@ -515,7 +538,7 @@ struct Ctx {
   Vec<DynSym> dynSyms;
   StringTable dynstr, shstrtab;
   Vec<std::pair<i64, u64>> dynamicEntries;
-  Vec<u8> verneed;
+  Vec<u8> verdef, verneed;
   Vec<u32> gnuHash, sysvHash;
   u32 numVerneed = 0, features = 0;
   // .relr.dyn, and R_*_RELATIVE relocations in .rela.dyn
@@ -542,13 +565,18 @@ inline bool mayHaveDynRel(Ctx &ctx, const Sec &s) { return s.flags & SWrite || !
 // Whether .relr.dyn, instead of .rela.dyn, has the relative relocation at the offset in a section.
 inline bool usesRelr(Ctx &ctx, const Sec &s, u64 off) { return ctx.arg.relrPack && s.p2align && !(off & 1); }
 
+// Without the version
 inline string_view symName(Ctx &ctx, u32 id) {
-  return {(const char *)(ctx.symKeys[id].name << 16 >> 16), ctx.symKeys[id].len};
+  string_view s{(const char *)(ctx.symKeys[id].name << 16 >> 16), ctx.symKeys[id].len};
+  return unlikely(ctx.symState[id] & Versioned) ? s.substr(0, s.find('@')) : s;
 }
+string_view fullName(Ctx &ctx, u32 id); // with the version
+string demangleId(Ctx &ctx, u32 id);    // of a symbol, with the version
 inline Kind kindOf(Ctx &ctx, u32 id) { return Kind(ctx.symState[id] & KindMask); }
 inline u32 visOf(Ctx &ctx, u32 id) { return (ctx.symState[id] & VisMask) >> VisShift; }
-inline bool isHidden(u32 st) {
-  return (st & VisMask) == STV_HIDDEN << VisShift || (st & VisMask) == STV_INTERNAL << VisShift;
+// lld: computeBinding() == STB_LOCAL
+inline bool isLocalized(u32 st) {
+  return st & VersionLocal || (st & VisMask) == STV_HIDDEN << VisShift || (st & VisMask) == STV_INTERNAL << VisShift;
 }
 inline u32 mergeVisibility(u32 st, u32 vis) {
   u32 old = (st & VisMask) >> VisShift;
@@ -582,7 +610,8 @@ template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &f, const char *
 string fileName(Ctx &ctx, u32 file); // of SymDef
 string fileOf(Ctx &ctx, u32 id);     // that defines the symbol, or the first one that refers to it
 void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name); // for --error-handling-script
-string demangle(Ctx &ctx, string_view name);                                            // as it is with --no-demangle
+string demangle(string_view name);
+string demangle(Ctx &ctx, string_view name); // as it is with --no-demangle
 
 // For --trace-symbol. st: the state of the symbol; file: as in SymDef.
 [[gnu::cold]] void printTraced(Ctx &ctx, u32 id, u32 file, const char *what);
@@ -613,6 +642,7 @@ void resolveSymbols(Ctx &ctx);
 void addSymbolsOfLinker(Ctx &ctx);
 void redirectSymbols(Ctx &ctx);
 void addCommonSections(Ctx &ctx);
+void assignVersions(Ctx &ctx);
 void writeDependencyFile(Ctx &ctx);
 void bindSymbols(Ctx &ctx);
 void markLive(Ctx &ctx);

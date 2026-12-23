@@ -346,12 +346,12 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   bool defined = (st & KindMask) == KDefined;
   ElfSym s{name, u8(bind << 4), u8(visOf(ctx, id)), 0, 0, 0};
   if (!ctx.symDef[id].file) {
-    if (defined && ctx.linkerSyms[ctx.symDef[id].sym].base == LinkerSym::TlsBase) {
-      s.info |= STT_TLS;
-      s.shndx = SHN_ABS;
-    } else if (defined) {
-      s.shndx = ctx.linkerSyms[ctx.symDef[id].sym].out < 0 ? 1 : ctx.linkerSyms[ctx.symDef[id].sym].out + 1;
-      s.value = addressOf(ctx.symVA[id]);
+    if (defined) {
+      const LinkerSym &l = ctx.linkerSyms[ctx.symDef[id].sym];
+      bool isTls = l.base == LinkerSym::TlsBase;
+      s.info |= isTls ? STT_TLS : STT_NOTYPE;
+      s.shndx = isTls || (l.base == LinkerSym::Bss && l.out < 0) ? u16(SHN_ABS) : l.out < 0 ? 1 : l.out + 1;
+      s.value = isTls ? 0 : addressOf(ctx.symVA[id]);
     } else
       s.info |= typeOf(ctx, id);
     return s;
@@ -528,6 +528,7 @@ static void writeSmall(Ctx &ctx) {
   copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);
   copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
   copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
+  copy(SynVerdef, ctx.verdef.p, ctx.verdef.n);
   copy(SynVerneed, ctx.verneed.p, ctx.verneed.n);
   copy(SynGnuHash, ctx.gnuHash.p, 4 * ctx.gnuHash.n);
   copy(SynHash, ctx.sysvHash.p, 4 * ctx.sysvHash.n);
@@ -545,11 +546,11 @@ static void writeSmall(Ctx &ctx) {
 
   u8 *versym = at(SynVersym);
   for (u32 i = 0; i < ctx.dynSyms.n; ++i) {
-    u32 id = ctx.dynSyms[i].id, ver = VER_NDX_GLOBAL;
+    u32 id = ctx.dynSyms[i].id, ver = std::max<u32>(ctx.symVersion[id], VER_NDX_GLOBAL);
     ((ElfSym *)at(SynDynsym))[i + 1] = symbolEntry(ctx, id, ctx.dynSyms[i].name, false);
     if (isOfDso(ctx, id)) {
       const DsoFile &d = dsoOf(ctx, id);
-      u32 v = d.versionOf(ctx.symDef[id].sym);
+      u32 v = d.versionOf(ctx.symDef[id].sym) & 0x7fff;
       ver = v == VER_NDX_GLOBAL ? v : d.vernaux[v];
     } else if (kindOf(ctx, id) != KDefined)
       ver = 0;

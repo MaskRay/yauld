@@ -12,7 +12,6 @@ inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
 inline u64 gotEntryVA(Ctx &ctx, u32 slot) { return synAddr(ctx, SynGot) + 8 * u64(slot - 1); }
 inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) { return synAddr(ctx, SynGotPlt) + 8 * (2 + u64(slot)); }
 enum SymtabPart { NotInSymtab, Localized, Global };
-SymtabPart symtabPart(Ctx &ctx, u32 id);
 u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // in the output section
 bool localInSymtab(const ObjFile &f, u32 i);
 // The size of a pointer with a DW_EH_PE_* encoding, 0 if it is unknown.
@@ -67,3 +66,18 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, const Target &t, GotUse us
 // loc: the place of the relocation in the output
 [[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,
                               u64 max);
+[[gnu::always_inline]] inline SymtabPart symtabPart(Ctx &ctx, u32 id) {
+  u32 st = ctx.symState[id];
+  if (!(st & UsedInObj))
+    return NotInSymtab;
+  if ((st & KindMask) == KDefined) {
+    if (Sec *s = ctx.symSec[id]; s && s->flags & SPieces) {
+      const ObjFile &f = *ctx.objs[s->file];
+      const Merge &m = f.merges[s->relOff];
+      if (!(m.hash[pieceAt(m, elfSym(ctx, id).value)].load(relaxed) & 1))
+        return NotInSymtab;
+    }
+  } else if (ctx.arg.gcSections && !(ctx.symFlags[id].load(relaxed) & Marked))
+    return NotInSymtab;
+  return isLocalized(st) ? Localized : Global;
+}

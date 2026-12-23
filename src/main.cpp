@@ -18,6 +18,7 @@ int main(int argc, char **argv) {
   ctx.arg.time = getenv("BOLD_TIME");
   phase(ctx, "");
   std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
+  readVersionScripts(ctx);
   readFiles(ctx, args);
   checkOptions(ctx);
   phase(ctx, "open");
