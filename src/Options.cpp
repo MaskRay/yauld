@@ -860,6 +860,7 @@ static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
   config.nmagic = args.flag(OPT_nmagic, OPT_no_nmagic, false);
   config.omagic = args.flag(OPT_omagic, OPT_no_omagic, false);
   config.roSegment = args.flag(OPT_rosegment, OPT_no_rosegment, true);
+  config.picVeneer = args.last({OPT_pic_veneer});
   config.xoSegment = args.flag(OPT_xosegment, OPT_no_xosegment, false);
   config.checkSections = args.flag(OPT_check_sections, OPT_no_check_sections, true);
   config.zRelro = args.zFlag("relro", "norelro", true) && !config.nmagic && !config.omagic;

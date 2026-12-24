@@ -1191,7 +1191,7 @@ void AddressAssigner::updateLmaOffset(OutSec &out, bool isSameRegion) {
 void AddressAssigner::placeInputs(OutSec &out, const InputDesc &in) {
   // Without descriptions, Layout.cpp has computed the offsets.
   if (!script.hasDescriptions) {
-    const u64 size = ctx.classRuns[out.cls].back().end;
+    const u64 size = out.hasThunks ? placeWithThunks(ctx, out) : ctx.classRuns[out.cls].back().end;
     dot += size;
     addSize(out, size);
     return;

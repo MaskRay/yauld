@@ -8,6 +8,7 @@
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "OutputFile.h"
+#include "Thunks.h"
 #include <algorithm>
 #include <cerrno>
 #include <span>
@@ -736,6 +737,11 @@ static void writeGlobals(Ctx &ctx, u32 chunkIndex) {
   char *strtab = (char *)synAt(ctx, SynStrtab);
   SymChunk pos = ctx.symChunks[chunkIndex];
   SymChunk end{ctx.numLocalSyms, ctx.numSymtab, synSec(ctx, SynStrtab).size};
+  // The symbols of thunks come last among the local ones, and their names after all others.
+  if (ctx.thunkFile) {
+    end.localized = ctx.thunkFile->localStart;
+    end.name = ctx.thunkFile->localName;
+  }
   if (chunkIndex + 1 < ctx.symChunks.size)
     end = ctx.symChunks[chunkIndex + 1];
   ctx.out.prepare((u8 *)(symtab + pos.localized) - ctx.out.buf, (end.localized - pos.localized) * sizeof(ElfSym));
@@ -1392,6 +1398,8 @@ static void reorderLocals(Ctx &ctx) {
 void yauld::writeOutput(Ctx &ctx) {
   checkFileSize(ctx);
   ctx.out.open(ctx, ctx.fileSize);
+  if (ctx.thunkFile)
+    ctx.thunks->writeContents();
   const Vec<Task> tasks = makeTasks(ctx);
   ctx.fdeEntries = alloc<FdeEntry>(ctx.numFdes);
 

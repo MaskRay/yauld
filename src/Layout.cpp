@@ -5,6 +5,7 @@
 #include "Layout.h"
 #include "Compress.h"
 #include "LinkerScript.h"
+#include "Thunks.h"
 #include <algorithm>
 #include <utility>
 
@@ -212,21 +213,33 @@ static void finalizeRelocatable(Ctx &ctx) {
   placeSynthetics(ctx);
 }
 
-// Assigns addresses until neither they nor the values of symbols nor the size of .relr.dyn change.
-static void iterateAddresses(Ctx &ctx) {
+// Creates thunks and assigns addresses until neither they nor the values of symbols nor the size of .relr.dyn change.
+static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
   constexpr int maxPasses = 5;
+  constexpr int maxThunkPasses = 30;
   const bool hasDescriptions = ctx.script->hasDescriptions;
   if (!hasDescriptions)
     orderRelative(ctx);
   // After resolveLinkOrder() with descriptions, sections have no new offsets yet.
   bool needsPass = hasDescriptions && ctx.hasLinkOrder;
   int numPasses = 0;
+  int numThunkPasses = 0;
   do {
+    bool isResized = false;
+    if (ctx.arch->thunkSpacing) {
+      assignValues(ctx);
+      isResized = thunks.run();
+      if (++numThunkPasses >= maxThunkPasses && isResized) {
+        errorOrWarn(ctx, "address assignment did not converge");
+        return;
+      }
+    }
     if (hasDescriptions)
       orderRelative(ctx);
-    const bool isResized = synOut(ctx, SynRelrDyn) && encodeRelr(ctx);
-    if (isResized)
+    if (synOut(ctx, SynRelrDyn) && encodeRelr(ctx)) {
+      isResized = true;
       resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.size);
+    }
     const auto [section, symbol] = assignAddresses(ctx);
     if (isResized)
       continue;
@@ -256,7 +269,9 @@ static void finalizeAddresses(Ctx &ctx) {
     finalizeRelocatable(ctx);
     return;
   }
-  iterateAddresses(ctx);
+  ctx.thunks = new ThunkCreator(ctx);
+  iterateAddresses(ctx, *ctx.thunks);
+  ctx.thunks->finish();
   for (const OutSec &out : ctx.outs) {
     if (out.addr % out.align)
       warn(ctx, "address (" + hex(out.addr) + ") of section " + str(out.name) + " is not a multiple of alignment (" +
@@ -400,7 +415,7 @@ static void assignLinkerValues(Ctx &ctx, const std::vector<u64> &classAddr) {
 }
 
 // Sets symVA and localVA of all symbols, once output sections have their addresses.
-static void assignValues(Ctx &ctx) {
+void yauld::assignValues(Ctx &ctx) {
   for (const auto &[sec, kept] : ctx.folded) {
     ObjFile &file = *ctx.objs[sec->file];
     file.secOff[file.indexOf(sec)] = offsetOf(ctx, *kept);

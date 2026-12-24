@@ -117,6 +117,24 @@ static u64 placeOrdered(Ctx &ctx, u32 cls) {
   return pos;
 }
 
+// The sections of thunks can have a larger alignment than the output section, which then counts from its address.
+u64 yauld::placeWithThunks(Ctx &ctx, const OutSec &out) {
+  u64 dot = out.addr;
+  for (RunRef &run : ctx.classRuns[out.cls]) {
+    ObjFile &file = *run.file;
+    for (u32 i = run.first; i <= run.last; ++i) {
+      const Sec &sec = file.secs[i];
+      if (sec.osec != out.cls || !hasPlace(ctx, file, i))
+        continue;
+      dot = alignTo(dot, 1ull << placedAlign(ctx, file, sec));
+      file.secOff[i] = dot - out.addr;
+      dot += placedSize(ctx, file, sec);
+    }
+    run.end = dot - out.addr;
+  }
+  return dot - out.addr;
+}
+
 [[noreturn]] static void failTypes(Ctx &ctx, u32 cls) {
   fatal(ctx, withoutRecovery(ctx, "incompatible types or flags of input sections for " + str(className(ctx, cls))));
 }

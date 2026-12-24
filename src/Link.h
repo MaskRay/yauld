@@ -24,7 +24,7 @@ enum : u16 {
   SMachine = 1 << 11, // see Arch::machineFlag
   SLinkOrder = 1 << 12,
   SHasDependents = 1 << 13, // see Dependent
-  SRedirected = 1 << 15,    // has relocations in Ctx::redirects
+  SRedirected = 1 << 15,    // has relocations in ObjFile::redirects
   SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
@@ -149,6 +149,14 @@ namespace dwarf {
 class DWARFCache;
 }
 
+// A relocation that replaces one of the input: for --branch-to-branch, or because the branch goes to a thunk
+struct Redirect {
+  u32 sec;   // index in ObjFile::secs
+  u32 index; // of the relocation in the section
+  u32 file;  // the object whose symbols rela refers to
+  Rela rela;
+};
+
 // A SHF_LINK_ORDER section and the section its sh_link refers to, or a section with relocations for the output and
 // the section that they apply to. Indices in ObjFile::secs
 struct Dependent {
@@ -211,6 +219,7 @@ struct ObjFile {
   Vec<Merge> merges;
   Vec<EhSec> ehs;
   Vec<Dependent> dependents; // sorted
+  Vec<Redirect> redirects;   // sorted
   Vec<u32> startStop;        // sections that __start_ and __stop_ symbols keep
   // Of the live FDEs
   u32 ehSize;
@@ -454,14 +463,8 @@ struct SynPlace {
   u8 *discarded = nullptr; // what to write to if SECTIONS discards it
 };
 
-// For --branch-to-branch: the relocation that replaces the one with this index
-struct Redirect {
-  u32 index;
-  u32 file; // the object whose symbols rela refers to
-  Rela rela;
-};
-
 struct OutputDesc;
+class ThunkCreator;
 
 struct OutSec {
   string_view name;
@@ -479,6 +482,7 @@ struct OutSec {
   u64 size = 0;
   int load = -1;                       // the index of its PT_LOAD in Ctx::phdrs
   bool relro = false;                  // see isRelro()
+  bool hasThunks = false;              // Ctx::classRuns has sections of Ctx::thunkFile
   OutputDesc *desc = nullptr;          // from orderOutputs() or describeOutputs() on
   const u64 *startVA = nullptr;        // from --section-start
   std::vector<string_view> compressed; // the contents, if it has SHF_COMPRESSED
@@ -800,6 +804,8 @@ struct Ctx {
   ObjFile *commonFile = nullptr; // of the sections of commonSyms
   ObjFile *synFile = nullptr;    // has the synthetic sections
   ObjFile *copyFile = nullptr;   // has the sections for copy relocations
+  ObjFile *thunkFile = nullptr;  // has the range extension thunks
+  ThunkCreator *thunks = nullptr;
   SynPlace syn[numSynthetics];
   std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
   Vec<Merged *> mergedSecs;
@@ -837,8 +843,7 @@ struct Ctx {
   u32 numVerneed = 0;
   u32 features = 0; // for .note.gnu.property
   // .relr.dyn, and R_*_RELATIVE relocations in .rela.dyn
-  std::unordered_map<const Sec *, std::vector<Redirect>> redirects; // sorted
-  Vec<RelativeWords> relativeWords;                                 // by class and start
+  Vec<RelativeWords> relativeWords; // by class and start
   std::vector<RelativePart> relativeParts;
   atomic<bool> hasRelr{false};
   atomic<u32> numRelative{0}; // in .rela.dyn

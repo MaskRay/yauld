@@ -2,6 +2,8 @@
 
 #pragma once
 #include "MarkLive.h"
+#include <algorithm>
+#include <span>
 
 namespace yauld {
 // Output sections
@@ -142,6 +144,13 @@ inline Sec *keptOf(Ctx &ctx, Sec *sec) {
   return unlikely(isFolded) ? ctx.folded[sec->relOff].kept : sec;
 }
 
+// Returns the relocations that replace some of a section.
+inline std::span<const Redirect> redirectsOf(const ObjFile &file, u32 secIndex) {
+  const auto isBefore = [](const Redirect &redirect, u32 sec) { return redirect.sec < sec; };
+  Redirect *first = std::lower_bound(file.redirects.begin(), file.redirects.end(), secIndex, isBefore);
+  return {first, std::lower_bound(first, file.redirects.end(), secIndex + 1, isBefore)};
+}
+
 // Offsets in the output section
 
 inline u64 offsetOf(Ctx &ctx, const Sec &sec) {
@@ -254,7 +263,15 @@ std::vector<Merge *> mergesInOrder(Ctx &ctx);
 // MergeSections.cpp
 void mergeSections(Ctx &ctx);
 
+// Layout.cpp
+
+// Sets symVA and localVA of all symbols, once output sections have their addresses.
+void assignValues(Ctx &ctx);
+
 // OutputSections.cpp
+
+// Gives the sections of an output section with thunks offsets, and returns its size. Not with descriptions
+u64 placeWithThunks(Ctx &ctx, const OutSec &out);
 
 // Finds the output sections, and gives the input sections offsets. Not with descriptions
 void layoutInputs(Ctx &ctx);

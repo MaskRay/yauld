@@ -1,7 +1,7 @@
 //===- BranchToBranch.cpp - calls of functions that only jump -------------===//
 
 // --branch-to-branch: a call or jump to a jump goes to the target of the latter. The relocations of the input stay as
-// they are; Ctx::redirects has the ones that replace them. (lld: applyBranchToBranchOptImpl)
+// they are; ObjFile::redirects has the ones that replace them. (lld: applyBranchToBranchOptImpl)
 
 #include "Arch.h"
 #include "Layout.h"
@@ -23,14 +23,13 @@ struct Jump {
 
 // Returns what a relocation refers to at present.
 static Redirect currentTarget(Ctx &ctx, const Sec *sec, u32 rel) {
-  if (sec->flags & SRedirected) {
-    std::vector<Redirect> &redirects = ctx.redirects.find(sec)->second;
-    auto it = std::lower_bound(redirects.begin(), redirects.end(), rel,
-                               [](const Redirect &redirect, u32 rel) { return redirect.index < rel; });
-    if (it != redirects.end() && it->index == rel)
-      return *it;
-  }
-  return {rel, sec->file, ctx.objs[sec->file]->rels(sec)[rel]};
+  const ObjFile &file = *ctx.objs[sec->file];
+  const u32 secIndex = file.indexOf(sec);
+  if (sec->flags & SRedirected)
+    for (const Redirect &redirect : redirectsOf(file, secIndex))
+      if (redirect.index == rel)
+        return redirect;
+  return {secIndex, rel, file.id, file.rels(sec)[rel]};
 }
 
 static bool addendIsOffset(Ctx &ctx, const Redirect &redirect) {
@@ -90,11 +89,12 @@ static void redirect(Ctx &ctx, Sec *sec, u32 rel) {
   i64 addend = last.rela.addend;
   if (!addendIsOffset(ctx, original))
     addend += original.rela.addend - ctx.arch->branchAddend;
+  last.sec = original.sec;
   last.index = rel;
   const u32 type = ctx.arch->keepsBranchType ? original.rela.type : last.rela.type;
   last.rela = {original.rela.offset, type, last.rela.sym, addend};
   sec->flags |= SRedirected;
-  ctx.redirects[sec].push_back(last);
+  ctx.objs[sec->file]->redirects.push(last);
 }
 
 // Finds the branches to a jump, and gives them the relocation of the jump. (lld: applyBranchToBranchOptImpl)
@@ -115,7 +115,7 @@ void yauld::redirectBranches(Ctx &ctx) {
       for (u32 rel = 0; rel < sec.numRel; ++rel) {
         if (!ctx.arch->isBranch(rels, rel))
           continue;
-        const Redirect current{rel, file.id, rels[rel]};
+        const Redirect current{i, rel, file.id, rels[rel]};
         if (jumpAt(ctx, current, targetAddend(ctx, current)).sec)
           candidates[pos].push_back({&sec, rel});
       }
@@ -131,7 +131,7 @@ void yauld::redirectBranches(Ctx &ctx) {
 void Arch::relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) const {
   const Rela *rels = file.rels(&sec);
   const Rela *next = rels;
-  for (const Redirect &redirect : ctx.redirects.find(&sec)->second) {
+  for (const Redirect &redirect : redirectsOf(file, file.indexOf(&sec))) {
     relocate(ctx, file, sec, next, rels + redirect.index, at, va);
     // The symbol is one of another file.
     relocate(ctx, *ctx.objs[redirect.file], sec, &redirect.rela, &redirect.rela + 1, at, va);

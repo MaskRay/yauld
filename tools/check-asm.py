@@ -375,6 +375,9 @@ local2: .quad 0
 """
 A64_PIC = "-no-pie", "-pie", "-shared", "-shared -Bsymbolic", "-static"
 KEEP_GOING = "--noinhibit-exec --unresolved-symbols=ignore-all"  # Compares the output in spite of errors.
+# The read-only section makes the code two segments, and the file short.
+A64_FAR = A64 + '.section .rodata,"a"\n.quad 1\n.text\n'  # for THUNK_SCRIPT
+THUNK_SCRIPT = "SECTIONS {{ . = 0x10000; .text : {{ *(.text) *(.text.a) }} .rodata : {{ KEEP(*(.rodata .rodata.*)) }} .far {} : {{ *(.text.far .text.far.*) *(.text.*) }} }}\n"
 PROPERTY = '.section .note.gnu.property,"a",@note\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,3,0\n'
 
 # Definitions that the output may export, and all references that a shared library may have to them.
@@ -560,6 +563,34 @@ OPTIONS = {  # the files, and the command lines that link them
     # All loads of x from the GOT are relaxed, also those after a branch that goes elsewhere than its relocation says
     "aarch64-redirected-got": ([A64 + ".globl _start, x\n.hidden x\n_start:\n" + "adrp x0, :got:x\nldr x0, [x0, :got_lo12:x]\nbl j\n" * 3 +
                                 '.section .text.j,"ax"\nj: b k\n.section .text.k,"ax"\nk: ret\n.data\nx: .quad 0\n'], ["-pie --branch-to-branch 1.o", "-pie 1.o"]),
+    # Range extension thunks. Scripts put the code far apart, so that the files stay small.
+    "aarch64-thunk": ([
+        A64_DEFS + "".join(f"bl {to}\nb {to}\n.word %pltpcrel({to})\n" for to in (
+        "far", "far+4", "far2", ".text.far", ".text.far+4", "far_alias", "sofn", "ifn", "weakund", "folded1", "folded2", "jump")) +
+        '.section .rodata,"a"\n.quad 1\n.section .text.far,"ax"\nfar_local: nop\nbl far_local\nbl glob\nbl _start\nbl sofn\n', A64 +
+        '.section .text.far2,"ax"\n.globl far, far2, far_alias, folded1, folded2, jump\n.hidden far, far_alias, folded1, folded2, jump\nfar: far_alias: nop\nbl _start\nfar2: bl far\nbl glob\n'
+        '.section .text.f1,"ax"\nfolded1: mov x0, 1\nret\n.section .text.f2,"ax"\nfolded2: mov x0, 1\nret\n.section .text.jump,"ax"\njump: b _start\n', A64_SO], [
+        f"{pic} {o} -T t 1.o 2.o lib2.so" for pic in A64_PIC[:4] for o in ("", "--pic-veneer", "-s", "--branch-to-branch", "--icf=all -Map=-", "--gc-sections")] + [
+        "--emit-relocs -T t 1.o 2.o lib2.so", "-pie --emit-relocs -T t 1.o 2.o lib2.so", "-T t 1.o 2.o -Map=-", "-T sizes 1.o 2.o lib2.so"],
+        {"t": THUNK_SCRIPT.format("0x10000000"), "sizes": THUNK_SCRIPT.format("0x10000000") + "syms = SIZEOF(.symtab) + SIZEOF(.strtab);\n"}),
+    # Distances near the limit: some thunks become long, and some branches need one, because of others.
+    "aarch64-thunk-limit": ([A64_FAR + ".globl _start\n_start:\n" + "".join(f"bl f{i}\nbl g{i}\n" for i in range(8)) + "".join(
+        f'.section .text.far,"ax"\nf{i}: bl _start\nbl _start+{4 * i}\nbl a{i}\ng{i}: nop\n.section .text.a,"ax"\na{i}: bl g{i}\nbl f{7 - i}\n' for i in range(8))],
+        [f"{o} -T t{n} 1.o" for o in ("", "-pie") for n in range(12)],
+        {f"t{n}": THUNK_SCRIPT.format(hex(0x8010000 + offset)) for n, offset in enumerate((-256, -160, -128, -96, -64, -32, 0, 4, 32, 64, 128, 256))}),
+    # Long thunks need a BTI instruction at their destination, and get one right before it if there is none.
+    "aarch64-thunk-bti": ([A64_FAR + ".globl _start\n_start:\n" + "".join(f"bl f{i}\nbl f{i}+4\nb f{i}\n" for i in range(5)) + "bl ifn\nbl end\n" + "".join(
+        f'.section .text.far.{i},"ax"\nf{i}: {code}\nnop\nret\n' for i, code in enumerate(("bti c", "nop", "paciasp", "bti j", "ret"))) +
+        '.section .text.far.end,"ax"\nend:\n.type ifn,%gnu_indirect_function\nifn: ret\n' + PROPERTY.replace("0xc0000002,4,3", "0xc0000000,4,1")],
+        [f"{o} -T t{n} 1.o" for o in ("", "-pie", "--pic-veneer --icf=all", "-Map=-") for n in range(3)],
+        {f"t{n}": THUNK_SCRIPT.format(to) for n, to in enumerate(("0x8010000", "0x800ffd0", "0x10000000"))}),
+    "aarch64-thunk-overlay": ([A64_FAR + ".globl _start\n_start: bl far\n" + "".join(f'.section .text.o{i},"ax"\nbl far\nbl _start\n' for i in range(3)) + '.section .text.far,"ax"\nfar: bl _start\n'],
+        ["-T t 1.o", "-pie -T t 1.o"], {"t": "SECTIONS { .text 0x10000 : { *(.text) } OVERLAY 0x20000 : { .o0 { *(.text.o0) } .o1 { *(.text.o1) } .o2 { *(.text.o2) } } .rodata : { *(.rodata) } .far 0x10000000 : { *(.text.far) } }"}),
+    "aarch64-thunk-xo": ([A64_FAR + '.section .text.xo,"axy"\n.globl _start\n_start: bl far\nb far\n.section .text.far,"axy"\nfar: bl _start\n'],
+        [f"{o} -T t 1.o" for o in ("", "-pie", "--pic-veneer")], {"t": "SECTIONS { .text 0x10000 : { *(.text.xo) } .rodata : { *(.rodata) } .far 0x10000000 : { *(.text.far) } }"}),
+    # Not even a thunk reaches these.
+    "aarch64-thunk-range": ([A64_FAR + ".globl _start\n_start: bl far\nb far+4\n.word %pltpcrel(far)\n" + '.section .text.far,"ax"\nfar: bl _start\n.data\n.word %pltpcrel(far)\n'],
+        [f"--threads=1 {o} -T t 1.o" for o in ("", "-pie")], {"t": THUNK_SCRIPT.format("0x200000000")}),
     "aarch64-emulation": ([A64 + ".globl _start\n_start: ret\n"], [
         "1.o -m aarch64linux", "1.o -m aarch64elf", "1.o -m elf_x86_64", "-m aarch64linux -EL 1.o",
         "1.o -M", "1.o --image-base=0x100000", "1.o -z max-page-size=4096", "1.o -z max-page-size=16384 -z relro"]),

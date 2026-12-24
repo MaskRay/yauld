@@ -70,6 +70,10 @@ struct Arch {
   bool machineFlagIsCommon;
   // The section type that .eh_frame can have in addition to SHT_PROGBITS, or 0
   u32 unwindType;
+  // The distance between the sections for range extension thunks, or 0 if there are no thunks
+  u32 thunkSpacing;
+  // Returns how far a branch with the relocation type goes back, or 0 if it cannot go to a thunk.
+  virtual u64 branchRange(u32 type) const { return 0; }
   // The type of the GNU property that is the AND of all files
   u32 featureAnd;
 
@@ -114,7 +118,7 @@ struct Arch {
   // Applies relocations of a section to the contents at `at`, whose address is va.
   virtual void relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *rel, const Rela *end, u8 *at,
                         u64 va) const = 0;
-  // Applies all relocations of a section, some of which Ctx::redirects replaces.
+  // Applies all relocations of a section, some of which ObjFile::redirects replaces.
   virtual void relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) const;
   // Whether sections without SHF_ALLOC can have the relocation type
   virtual bool isDebugRel(u32 type) const { return true; }

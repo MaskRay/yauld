@@ -148,6 +148,7 @@ struct Config {
   bool omagic = false;
   bool roSegment = true;
   bool xoSegment = false; // for code that is not readable
+  bool picVeneer = false; // position-independent thunks also in an executable
   bool zRelro = true;
   bool zLrodataAfterBss = true;
   enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;

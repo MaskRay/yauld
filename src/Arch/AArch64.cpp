@@ -40,14 +40,17 @@ struct AArch64 final : Arch {
     imageBase = 0x200000;
     pltHeaderSize = 32;
     pltEntrySize = hasBti ? 24 : 16;
+    thunkSpacing = (128 << 20) - 0x30000; // with some room for the thunks
     featureAnd = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
     keepsBranchType = true;
   }
 
-  bool isBranch(const Rela *rels, u32 i) const override {
-    const u32 type = rels[i].type;
-    return type == R_AARCH64_CALL26 || type == R_AARCH64_JUMP26 || type == R_AARCH64_PLT32;
+  u64 branchRange(u32 type) const override {
+    if (type == R_AARCH64_CALL26 || type == R_AARCH64_JUMP26)
+      return 128 << 20;
+    return type == R_AARCH64_PLT32 ? 1ull << 31 : 0;
   }
+  bool isBranch(const Rela *rels, u32 i) const override { return branchRange(rels[i].type); }
   bool isJump(const u8 *loc) const override { return true; } // isJumpRel() tells.
   bool isJumpRel(u32 type) const override { return type == R_AARCH64_JUMP26; }
   // R_AARCH64_PLT32 is for data that has the address of a function plus the addend.
@@ -250,10 +253,6 @@ struct Place {
     if (value & (align - 1))
       alignmentError(ctx, file, sec, rel, loc, value, align, numErrors++);
   }
-  void checkBranch(i64 distance, u32 bits) const {
-    if (!fitsSigned(distance, bits))
-      unsupported(ctx, locationOf(ctx, file, &sec, rel.offset) + ": a branch that needs a range extension thunk");
-  }
   // Stores the lowest 12 bits of an address in a load or store of `size` bytes, which counts in units of this size.
   void storeOffset(u64 value, u32 size) const {
     checkAlign(value, size);
@@ -283,7 +282,7 @@ void Place::store(u32 type, u64 value) const {
     checkSigned(value, 32);
     return write<u32>(loc, value);
   case R_AARCH64_PLT32:
-    checkBranch(value, 32);
+    checkSigned(value, 32);
     return write<u32>(loc, value);
   case R_AARCH64_PREL16:
     checkSigned(value, 16);
@@ -291,11 +290,11 @@ void Place::store(u32 type, u64 value) const {
 
   // Branches
   case R_AARCH64_JUMP26:
-    checkBranch(value, 28);
+    checkSigned(value, 28);
     write<u32>(loc, 0x14000000);
     return setImm26(loc, value);
   case R_AARCH64_CALL26:
-    checkBranch(value, 28);
+    checkSigned(value, 28);
     return setImm26(loc, value);
   case R_AARCH64_TSTBR14:
     checkSigned(value, 16);
@@ -694,7 +693,7 @@ void Relocator::run(const Rela *rel, const Rela *runEnd) {
     const bool isSimple = likely(!(symVA & slowVA) && symbol && rel->offset + 4 <= sec.size);
     if (rel->type == R_AARCH64_CALL26 && isSimple) {
       const u64 distance = symbol + rel->addend - pc;
-      Place{ctx, file, sec, *rel, loc}.checkBranch(distance, 28);
+      Place{ctx, file, sec, *rel, loc}.checkSigned(distance, 28);
       setImm26(loc, distance);
     } else if (rel->type == R_AARCH64_ADD_ABS_LO12_NC && isSimple) {
       setImm12(loc, symbol + rel->addend);
@@ -725,7 +724,7 @@ void AArch64::relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, 
   Relocator relocator(ctx, *this, file, sec, at, va);
   const Rela *rels = file.rels(&sec);
   const Rela *next = rels;
-  for (const Redirect &redirect : ctx.redirects.find(&sec)->second) {
+  for (const Redirect &redirect : redirectsOf(file, file.indexOf(&sec))) {
     relocator.run(next, rels + redirect.index);
     relocate(ctx, *ctx.objs[redirect.file], sec, &redirect.rela, &redirect.rela + 1, at, va);
     next = rels + redirect.index + 1;
