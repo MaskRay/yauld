@@ -381,6 +381,8 @@ bool ThunkCreator::assignOffsets(ThunkSection &section) {
   }
   isChanged |= offset != section.size;
   section.size = offset;
+  if (isChanged)
+    section.out->placedSize.reset();
   return isChanged;
 }
 
@@ -500,7 +502,9 @@ void ThunkCreator::insertSections(const std::vector<std::vector<ThunkSection *>>
         ranges[i].in->num = runs.size - firstRun;
       }
       ctx.classRuns[out->cls] = runs;
-      ctx.outs[ctx.outOfClass[out->cls]].hasThunks = true;
+      OutSec &changed = ctx.outs[ctx.outOfClass[out->cls]];
+      changed.hasThunks = true;
+      changed.placedSize.reset();
     }
   }
 

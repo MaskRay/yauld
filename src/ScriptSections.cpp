@@ -1246,7 +1246,11 @@ void AddressAssigner::placeInputs(OutSec &out, const InputDesc &in) {
   if (!script.hasDescriptions) {
     const Vec<RunRef> &runs = ctx.classRuns[out.cls];
     const u64 inputsEnd = runs.size ? runs.back().end : 0;
-    const u64 size = out.hasThunks ? placeWithThunks(ctx, out) : inputsEnd;
+    if (out.hasThunks && (!out.placedSize || out.addr != out.placedAddr)) {
+      out.placedSize = placeWithThunks(ctx, out);
+      out.placedAddr = out.addr;
+    }
+    const u64 size = out.hasThunks ? *out.placedSize : inputsEnd;
     dot += size;
     addSize(out, size);
     return;

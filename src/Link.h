@@ -506,9 +506,12 @@ struct OutSec {
   u64 addr = 0;
   u64 off = 0;
   u64 size = 0;
-  int load = -1;                    // the index of its PT_LOAD in Ctx::phdrs
-  bool relro = false;               // see isRelro()
-  bool hasThunks = false;           // Ctx::classRuns has sections of Ctx::thunkFile
+  int load = -1;          // the index of its PT_LOAD in Ctx::phdrs
+  bool relro = false;     // see isRelro()
+  bool hasThunks = false; // Ctx::classRuns has sections of Ctx::thunkFile
+  // hasThunks: the size of all input sections and the address for which it is right, unless a thunk has changed
+  std::optional<u64> placedSize;
+  u64 placedAddr = 0;
   OutputDesc *desc = nullptr;       // from orderOutputs() or describeOutputs() on
   const u64 *startVA = nullptr;     // from --section-start
   std::vector<string_view> encoded; // the contents, if it has SHF_COMPRESSED or is an SHT_CREL section
