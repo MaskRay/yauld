@@ -244,6 +244,7 @@ ELF/eh-frame-hdr-icf-fde.s
 ELF/eh-frame-hdr-icf.s
 ELF/eh-frame-hdr-no-out2.s
 ELF/eh-frame-hdr-oscillation.s
+ELF/eh-frame-hdr-sdata8.s
 ELF/eh-frame-hdr-zero-range.s
 ELF/eh-frame-hdr.s
 ELF/eh-frame-invalid-cie.s

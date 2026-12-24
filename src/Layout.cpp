@@ -263,6 +263,7 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
       isResized = true;
       resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.size);
     }
+    isResized |= updateEhFrameHdr(ctx);
     const auto [section, symbol] = assignAddresses(ctx);
     if (isResized)
       continue;

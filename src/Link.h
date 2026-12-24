@@ -881,6 +881,7 @@ struct Ctx {
   u32 numFdes = 0;
   Vec<u32> firstFde; // by position in liveObjs
   FdeEntry *fdeEntries = nullptr;
+  bool isEhFrameHdrWide = false;            // Its fields have 64 bits.
   std::unordered_map<u32, u8> fdeEncodings; // DW_EH_PE_* by the output offset of the CIE
   // .symtab
   Vec<SymChunk> symChunks;

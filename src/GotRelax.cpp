@@ -13,8 +13,7 @@
 
 using namespace yauld;
 
-// Whether all addresses are so close that every relaxed instruction reaches its symbol
-static bool isSmallImage(Ctx &ctx) {
+bool yauld::isSmallImage(Ctx &ctx) {
   u64 start = UINT64_MAX;
   u64 end = 0;
   for (const OutSec &out : ctx.outs) {

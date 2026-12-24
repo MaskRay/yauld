@@ -718,6 +718,11 @@ lc: .short 5
 li: .long 3
 """], [f"1.o --discard-none{o}" for o in ("", " -S", " -S -O0", " -T t -Map=-", " -T t -S -shared", " -T t --emit-relocs")] + ["1.o -T t --gc-sections -shared"],
         {"t": "SECTIONS { .text : { *(.text) } /DISCARD/ : { *(.eh_frame*) } }"}),
+    # .eh_frame_hdr with 64-bit fields
+    "far-eh-frame": ([START + ".cfi_startproc\nnop\n.cfi_endproc\n" + "".join(
+        f'.section .text.{i},"ax"\n.cfi_startproc\n{code}\n.cfi_endproc\n' for i, code in enumerate(("", "nop", "ret")))], [f"1.o --section-start=.text{o}" for o in (
+            "=0x200000000", "=0x200000000 -pie", ".1=0x200000000", ".1=0x200000000 --section-start=.text.0=0x10000 -shared",
+            "=0xffffffff80300000 --image-base=0xffffffff80200000")]),
     # Files without headers
     "oformat-binary": ([START + """.type ifn,@gnu_indirect_function
 mov $ifn, %eax

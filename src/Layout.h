@@ -319,6 +319,8 @@ constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux); // of a
 // Adds GOT entries for relaxed relocations whose symbols are too far away. Returns whether there are new ones.
 // (lld: X86_64::relaxOnce)
 bool restoreGotLoads(Ctx &ctx);
+// Whether all addresses are within 2 GiB, from 0 if the output is not position-independent
+bool isSmallImage(Ctx &ctx);
 
 // EhFrame.cpp
 
@@ -363,6 +365,9 @@ bool encodeRelr(Ctx &ctx);
 void computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out);
 // Returns the other relocations of .rela.dyn, but not those of ifuncs. They have no order.
 Vec<Rela> computeOtherDynRelocs(Ctx &ctx);
+// Widens the fields of .eh_frame_hdr if an address is too far away. Returns whether its size has changed.
+// (lld: EhFrameHeader::updateAllocSize)
+bool updateEhFrameHdr(Ctx &ctx);
 
 // AndroidRelocs.cpp
 
