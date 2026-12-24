@@ -118,6 +118,10 @@ struct Config {
   bool zCombreloc = true;
   bool zCopyreloc = true;
   bool zRodynamic = false;
+  int memtagMode = 0; // NT_MEMTAG_LEVEL_*
+  bool memtagHeap = false;
+  bool memtagStack = false;
+  bool androidMemtagNote = false;
   bool relrPack = false;
   bool androidPack = false;
   bool androidRelrTags = false;

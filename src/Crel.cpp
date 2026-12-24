@@ -68,6 +68,22 @@ bool yauld::decodeCrel(std::span<const u8> contents, Rela *out) {
   return true;
 }
 
+std::vector<Rela> yauld::readRelocs(Ctx &ctx, const ObjFile &file, const Shdr &shdr) {
+  if (shdr.offset > file.size || shdr.size > file.size - shdr.offset)
+    failFile(ctx, file, "a section extends past the end of the file");
+  const std::span contents(file.data + shdr.offset, shdr.size);
+  if (shdr.type == SHT_RELA) {
+    std::vector<Rela> rels(shdr.size / sizeof(Rela));
+    memcpy(rels.data(), contents.data(), rels.size() * sizeof(Rela));
+    return rels;
+  }
+  const u64 count = countCrel(contents);
+  std::vector<Rela> rels(count == malformedCrel ? 0 : count);
+  if (count == malformedCrel || !decodeCrel(contents, rels.data()))
+    failFile(ctx, file, "malformed SHT_CREL section");
+  return rels;
+}
+
 string yauld::crelHeader(u64 count) {
   string header;
   dwarf::appendULEB(header, count * 8 + 4);

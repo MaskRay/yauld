@@ -298,20 +298,14 @@ static std::vector<u32> getProfileSymbols(Ctx &ctx, const ObjFile &file) {
     const Shdr &shdr = file.shdrs[h];
     if (shdr.info != file.callGraph || (shdr.type != SHT_REL && !isRelocType(shdr.type)))
       continue;
-    if (shdr.offset > file.size || shdr.size > file.size - shdr.offset)
-      failFile(ctx, file, "a section extends past the end of the file");
-    if (shdr.type == SHT_CREL) {
-      const std::span contents(file.data + shdr.offset, shdr.size);
-      const u64 count = countCrel(contents);
-      std::vector<Rela> rels(count == malformedCrel ? 0 : count);
-      if (count == malformedCrel || !decodeCrel(contents, rels.data()))
-        failFile(ctx, file, "malformed SHT_CREL section");
-      for (const Rela &rel : rels)
+    if (shdr.type != SHT_REL) {
+      for (const Rela &rel : readRelocs(ctx, file, shdr))
         symIndices.push_back(rel.sym);
       continue;
     }
-    // Both kinds of relocations start with r_offset and r_info.
-    const u32 relSize = shdr.type == SHT_REL ? 16 : sizeof(Rela);
+    if (shdr.offset > file.size || shdr.size > file.size - shdr.offset)
+      failFile(ctx, file, "a section extends past the end of the file");
+    constexpr u32 relSize = 16; // r_offset and r_info
     for (u64 off = 0; off + relSize <= shdr.size; off += relSize) {
       const u64 info = read<u64>(file.data + shdr.offset + off + 8);
       symIndices.push_back(info >> 32);

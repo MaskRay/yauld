@@ -1311,6 +1311,17 @@ static void writeNote(Ctx &ctx, Synthetic synthetic, u32 type, u32 name, string_
 }
 
 static void writeNotes(Ctx &ctx) {
+  if (u8 *at = synAt(ctx, SynMemtagNote)) {
+    const Config &config = ctx.arg;
+    const u32 value =
+        config.memtagMode | (config.memtagHeap ? NT_MEMTAG_HEAP : 0) | (config.memtagStack ? NT_MEMTAG_STACK : 0);
+    constexpr char name[] = "Android";
+    const u32 header[] = {sizeof name, sizeof value, NT_ANDROID_TYPE_MEMTAG};
+    static_assert(sizeof header + sizeof name + sizeof value == memtagNoteSize);
+    memcpy(at, header, sizeof header);
+    memcpy(at + sizeof header, name, sizeof name);
+    write<u32>(at + sizeof header + sizeof name, value);
+  }
   // Names, as little-endian words
   constexpr u32 gnu = 0x554e47;
   constexpr u32 fdo = 0x4f4446;
@@ -1778,6 +1789,7 @@ void yauld::writeOutput(Ctx &ctx) {
 
   for (const OutSec &out : ctx.outs)
     writeData(ctx, out);
+  writeTaggedGlobals(ctx);
   checkErrors(ctx);
   reorderLocals(ctx);
   if (!ctx.symtabShndx.empty())

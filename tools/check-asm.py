@@ -724,6 +724,37 @@ li: .long 3
                     '.data\n.quad .foo+9\n.section .foo,"aM",@progbits,8\n.quad 0\n', ""],
                    [f"{i}.o {o}" for i in (1, 2) for o in ("", "-r", "--emit-relocs -shared", "-r --noinhibit-exec")]),
     # The dynamic linker resolves references to ifuncs in place
+    # Tags for global variables: loc is smaller than 8 granules, far is not; mixed has no tag in the second file.
+    "memtag": ([A64 + "".join(f".memtag {n}\n.type {n},@object\n" for n in ("loc", "far", "hid", "mixed", "gone")) + """.globl _start, far, hid, mixed
+.hidden hid
+_start: ret
+.irp s, far, hid, loc, mixed
+adrp x0, :got:\\s
+ldr x0, [x0, :got_lo12:\\s]
+.endr
+.data
+.p2align 4
+loc: .zero 16
+.size loc, 16
+far: .zero 128
+.size far, 128
+mixed: .zero 16
+.size mixed, 16
+.quad loc, loc-1, loc+16, hid+255, hid+256, mixed, plain
+plain: .quad plain+100
+.section .data.gone,"aw"
+.p2align 4
+gone: .zero 16
+.size gone, 16
+.bss
+.p2align 4
+.zero 160
+hid: .zero 256
+.size hid, 256
+""", ".data\n.quad mixed, hid, far\n.memtag hid\n.type hid,@object\n.memtag far\n.type far,@object\n", ""], [
+        f"{o} {z} 1.o 2.o" for z in ("-z memtag-mode=sync", "-z memtag-mode=async -z memtag-heap -z memtag-stack --android-memtag-note")
+        for o in ("-shared -z rela", "-shared --pack-dyn-relocs=none", "-pie --dynamic-linker=/x --gc-sections", "-static", "-shared --apply-dynamic-relocs")] + [
+        "-shared --android-memtag-note -z memtag-heap -z memtag-stack 1.o", "-shared -z memtag-mode=x 1.o", "-r 1.o"]),
     "ifunc-noplt": ([START + """.type ifn,@gnu_indirect_function
 .type hid,@gnu_indirect_function
 .type loc,@gnu_indirect_function
@@ -2777,6 +2808,8 @@ for name, *lines in [
         ("aarch64-got", "-shared 1.o -z retpolineplt"),
         ("aarch64-thunk", "1.o 2.o lib2.so -z nosectionheader -T insert.t"),
         ("copy-version", "1.o lib2.so --emit-relocs --retain-symbols-file=/dev/null"),
+        ("memtag", "-z memtag-mode=sync 1.o --dynamic-linker=/x"),
+        ("aarch64-execute-only", "-r 2.o -z memtag-mode=async --android-memtag-note"),
         ("phdrs-memory", "phdrs.t 2.o -z stack-size=4096", "phdrs.t 2.o -N --gc-sections"),
         ("defsym", "-pie --version-script=v.ver --defsym f=abs --defsym a1=0x10 --defsym high=0 --defsym t2=t --defsym r1=var --defsym r2=r1 1.o 3.o -x",
          "-pie --version-script=v.ver --defsym f=abs --defsym a1=0 --defsym high=0 --defsym t2=t --defsym r1=1 --defsym r2=2 1.o 3.o --compress-sections=.*tab=zlib"),

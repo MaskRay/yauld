@@ -325,9 +325,10 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
     }
     break;
   case SHT_REL:
-    // readCallGraphSections() reads these.
-    if (!relocatable && shdr.info < file.numShdrs && file.shdrs[shdr.info].type == SHT_LLVM_CALL_GRAPH_PROFILE &&
-        isInFile(shdr))
+    // readCallGraphSections() and findTaggedSymbols() read these.
+    if (!relocatable && shdr.info < file.numShdrs && isInFile(shdr) &&
+        (file.shdrs[shdr.info].type == SHT_LLVM_CALL_GRAPH_PROFILE ||
+         file.shdrs[shdr.info].type == SHT_AARCH64_MEMTAG_GLOBALS_STATIC))
       discard(header);
     else
       setUnsupported(file, "SHT_REL");

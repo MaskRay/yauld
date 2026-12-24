@@ -102,7 +102,7 @@ static void collectWords(Ctx &ctx, RelativeWords &words) {
   for (u32 i = 0; i < sec.numRel; ++i) {
     if (!isRelative(ctx, file, rels[i]))
       continue;
-    if (usesRelr(ctx, sec, rels[i].offset))
+    if (usesRelr(ctx, sec, rels[i].offset) && !isTagged(ctx, file, rels[i].sym))
       words.relr.push(u64(rels[i].offset)); // a copy, as the field may be misaligned
     else
       words.rela.push(i);
@@ -138,7 +138,7 @@ void yauld::addRelativeGot(Ctx &ctx, u32 first) {
   for (u32 i = first; i < ctx.gotEntries.size; ++i) {
     if (gotRelType(ctx, ctx.gotEntries[i]) != ctx.arch->relativeRel)
       continue;
-    if (ctx.arg.relrPack)
+    if (ctx.arg.relrPack && !isTagged(ctx, ctx.gotEntries[i]))
       got.relr.push(8 * i);
     else
       got.rela.push(i);

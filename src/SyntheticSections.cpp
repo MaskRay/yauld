@@ -43,6 +43,10 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   create(true, SynBss, ".bss", SHT_NOBITS, AW, 0, 0);
   create(true, SynBssRelRo, ".bss.rel.ro", SHT_NOBITS, AW, 0, 0);
   create(config.buildId.has_value(), SynBuildId, ".note.gnu.build-id", SHT_NOTE, A, 2, 0);
+  create(hasMemtag(ctx) && config.androidMemtagNote && !config.relocatable, SynMemtagNote, ".note.android.memtag",
+         SHT_NOTE, A, 2, 0);
+  create(hasMemtag(ctx), SynMemtagGlobals, ".memtag.globals.dynamic", secTypeCode(SHT_AARCH64_MEMTAG_GLOBALS_DYNAMIC),
+         A, 2, 0);
   create(isDynamic, SynDynsym, ".dynsym", SHT_DYNSYM, A, 3, symSize);
   create(isDynamic, SynVersym, ".gnu.version", SHT_GNU_versym, A, 1, 2);
   create(isDynamic && config.versions.size() > 2, SynVerdef, ".gnu.version_d", SHT_GNU_verdef, A, 2, 0);
@@ -168,6 +172,8 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynBss, 0, /*needed=*/false);
   add(SynBssRelRo, 0, /*needed=*/false);
   add(SynBuildId, config.buildId ? buildIdOffset + config.buildId->size() : 0);
+  add(SynMemtagNote, memtagNoteSize);
+  add(SynMemtagGlobals, 0, !ctx.taggedGlobals.empty());
   add(SynDynsym, symSize * numDynsym);
   add(SynVersym, 2 * numDynsym, ctx.verdef.size || ctx.verneed.size);
   add(SynVerdef, ctx.verdef.size);
@@ -319,6 +325,12 @@ void yauld::computeDynamic(Ctx &ctx) {
     add(DT_AARCH64_BTI_PLT, 0);
   if (config.zPacPlt)
     add(DT_AARCH64_PAC_PLT, 0);
+  if (hasMemtag(ctx)) {
+    add(DT_AARCH64_MEMTAG_MODE, config.memtagMode == NT_MEMTAG_LEVEL_ASYNC);
+    add(DT_AARCH64_MEMTAG_HEAP, config.memtagHeap);
+    add(DT_AARCH64_MEMTAG_STACK, config.memtagStack);
+    addRange(SynMemtagGlobals, DT_AARCH64_MEMTAG_GLOBALS, DT_AARCH64_MEMTAG_GLOBALSSZ, 0);
+  }
 
   add(DT_SYMTAB, synAddr(ctx, SynDynsym));
   add(DT_SYMENT, symSize);

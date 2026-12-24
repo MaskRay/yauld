@@ -362,8 +362,8 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_relax_gp, OPT_no_relax_gp},
 };
 static constexpr string_view unsupportedZ =
-    " hazardplt memtag-heap memtag-stack nobtcfi wxneeded "
-    "zicfilp zicfiss memtag-mode zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
+    " hazardplt nobtcfi wxneeded "
+    "zicfilp zicfiss zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
 static constexpr struct {
   const char *name;
@@ -384,6 +384,7 @@ static constexpr OptId noEffect[] = {
     OPT_no_merge_exidx_entries,
     OPT_mmap_output_file,
     OPT_no_mmap_output_file,
+    OPT_no_android_memtag_note,
     OPT_warn_ifunc_textrel,
     OPT_no_warn_ifunc_textrel,
 };
@@ -712,6 +713,38 @@ static void readOutputOptions(Ctx &ctx, const OptArgList &args) {
   }
 }
 
+// Reads `-z key=name`, where the last one wins. (lld: getZEnum)
+template <class T>
+static void readZEnum(Ctx &ctx, const OptArgList &args, const string &key, T &value,
+                      std::initializer_list<std::pair<string_view, int>> names) {
+  args.eachZ(key, [&](const string &text) {
+    for (const auto &[name, number] : names)
+      if (text == name) {
+        value = T(number);
+        return;
+      }
+    errorOrWarn(ctx, "unknown -z " + key + "= value '" + text + "'");
+  });
+}
+
+// lld: getMemtagMode
+static void readMemtag(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  config.memtagHeap = args.hasZ("memtag-heap");
+  config.memtagStack = args.hasZ("memtag-stack");
+  config.androidMemtagNote = args.has(OPT_android_memtag_note);
+  readZEnum(ctx, args, "memtag-mode", config.memtagMode,
+            {{"none", NT_MEMTAG_LEVEL_NONE}, {"sync", NT_MEMTAG_LEVEL_SYNC}, {"async", NT_MEMTAG_LEVEL_ASYNC}});
+  if (config.memtagMode)
+    return;
+  const std::pair<bool, const char *> uses[] = {{config.memtagStack, "-z memtag-stack"},
+                                                {config.memtagHeap, "-z memtag-heap"},
+                                                {config.androidMemtagNote, "--android-memtag-note"}};
+  for (const auto &[isUsed, option] : uses)
+    if (isUsed)
+      warn(ctx, string("-z memtag-mode is none, leaving ") + option + " a no-op");
+}
+
 // What to print and which problems to report
 static void readReportOptions(Ctx &ctx, const OptArgList &args) {
   Config &config = ctx.arg;
@@ -724,6 +757,7 @@ static void readReportOptions(Ctx &ctx, const OptArgList &args) {
   config.allowMultipleDefinition = args.flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
   if (args.hasZ("muldefs"))
     config.allowMultipleDefinition = true;
+  readMemtag(ctx, args);
   config.warnBackrefs = args.flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
   config.warnCommon = args.flag(OPT_warn_common, OPT_no_warn_common, false);
   readUnresolvedPolicy(ctx, args);
@@ -1043,20 +1077,6 @@ static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
 }
 
 // The contents of sections, and options of the target
-// Reads `-z key=name`, where the last one wins. (lld: getZEnum)
-template <class T>
-static void readZEnum(Ctx &ctx, const OptArgList &args, const string &key, T &value,
-                      std::initializer_list<std::pair<string_view, int>> names) {
-  args.eachZ(key, [&](const string &text) {
-    for (const auto &[name, number] : names)
-      if (text == name) {
-        value = T(number);
-        return;
-      }
-    errorOrWarn(ctx, "unknown -z " + key + "= value '" + text + "'");
-  });
-}
-
 // Reads what to do about files without a feature. (lld: readConfigs)
 static void readReports(Ctx &ctx, const OptArgList &args) {
   Config &config = ctx.arg;

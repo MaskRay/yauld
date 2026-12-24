@@ -444,6 +444,8 @@ enum Synthetic {
   SynBss, // SynBss and SynBssRelRo tell where copy relocations go, and are never needed
   SynBssRelRo,
   SynBuildId,
+  SynMemtagNote,
+  SynMemtagGlobals,
   SynDynsym,
   SynVersym,
   SynVerdef,
@@ -574,6 +576,13 @@ struct GotEntry {
   LocalSym local; // if id is 0
   GotUse use;
   bool second; // of the two entries
+};
+
+// A definition whose memory gets a tag
+struct TaggedGlobal {
+  const u64 *va; // in Ctx::symVA or ObjFile::localVA
+  string_view name;
+  u64 size;
 };
 
 // An ifunc that is not preemptible. It has a PLT entry in .iplt, whose .got.plt entry the resolver fills.
@@ -850,6 +859,8 @@ struct Ctx {
   u32 *slotsOfSym = nullptr; // by symbol id: index into slots
   Vec<Slots> slots;          // the first element is for symbols that have none
   Vec<GotEntry> gotEntries;
+  std::unordered_set<u64> taggedSyms; // see findTaggedSymbols()
+  std::vector<TaggedGlobal> taggedGlobals;
   std::unordered_set<const Rela *> usesGot; // the CGotRelaxed relocations that restoreGotLoads() has found
   Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;

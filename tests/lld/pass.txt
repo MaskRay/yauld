@@ -57,6 +57,9 @@ ELF/aarch64-lo21-error.s
 ELF/aarch64-load-alignment.s
 ELF/aarch64-long-thunk-converge.s
 ELF/aarch64-mapsyms-implicit.s
+ELF/aarch64-memtag-abi.s
+ELF/aarch64-memtag-android-abi.s
+ELF/aarch64-memtag-globals.s
 ELF/aarch64-nopic-plt.s
 ELF/aarch64-plt.s
 ELF/aarch64-property-relocatable.s

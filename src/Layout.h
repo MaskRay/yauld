@@ -350,6 +350,20 @@ void checkSupported(Ctx &ctx);
 
 // RelativeRelocs.cpp
 
+// Memtag.cpp
+
+constexpr u32 memtagNoteSize = 24;
+// Whether the program tags memory
+bool hasMemtag(Ctx &ctx);
+// Fills in Ctx::taggedSyms and taggedGlobals.
+void findTaggedSymbols(Ctx &ctx);
+// Whether all accesses to the symbol of a file expect that its memory has a tag
+bool isTagged(Ctx &ctx, const ObjFile &file, u32 symIndex);
+bool isTagged(Ctx &ctx, const GotEntry &entry);
+// Finds the size of .memtag.globals.dynamic. Returns whether it has changed.
+bool layoutTaggedGlobals(Ctx &ctx);
+void writeTaggedGlobals(Ctx &ctx);
+
 // Finds all relative relocations.
 void collectRelative(Ctx &ctx);
 // Finds those of the GOT entries from an index on.
@@ -381,4 +395,6 @@ void addSyntheticSections(Ctx &ctx, u64 ehFrameSize);
 // Sets sh_link and sh_info.
 void linkSyntheticSections(Ctx &ctx);
 void computeDynamic(Ctx &ctx);
+// Computes .dynamic and sets its size.
+void layoutDynamic(Ctx &ctx);
 } // namespace yauld

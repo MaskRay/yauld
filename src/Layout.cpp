@@ -223,7 +223,7 @@ static void finalizeRelocatable(Ctx &ctx) {
   placeSynthetics(ctx);
 }
 
-static void layoutDynamic(Ctx &ctx) {
+void yauld::layoutDynamic(Ctx &ctx) {
   computeDynamic(ctx);
   resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
 }
@@ -272,6 +272,7 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
       isResized = true;
       resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.size);
     }
+    isResized |= layoutTaggedGlobals(ctx);
     isResized |= updateEhFrameHdr(ctx);
     const auto [section, symbol] = assignAddresses(ctx);
     if (isResized)
@@ -577,6 +578,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   phase(ctx, "demote");
   if (!ctx.arg.relocatable)
     layoutCies(ctx);
+  findTaggedSymbols(ctx);
   scanExact(ctx);
   phase(ctx, "exact scan");
   layoutSymbolTables(ctx);

@@ -498,6 +498,9 @@ bool Relocator::canRelaxGot(const Rela &adrp, const Rela &ldr) const {
     return false;
   if (target.id && kindOf(ctx, target.id) != KDefined)
     return false;
+  // Only the dynamic loader knows the tag.
+  if (isTagged(ctx, file, adrp.sym))
+    return false;
 
   const u32 adrpInsn = read<u32>(at + adrp.offset);
   const u32 ldrInsn = read<u32>(at + ldr.offset);
