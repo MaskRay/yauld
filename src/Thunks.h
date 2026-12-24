@@ -90,22 +90,13 @@ public:
   void writeContents();
 
 private:
-  // The input sections of a description, of an output section with code
-  struct Range {
-    OutSec *out;
-    InputDesc *in;
-    std::vector<ThunkSection *> sections;
-  };
   // A branch that has a thunk, or that may need one in this pass or a later one
   struct Branch {
     u32 sec;
     u32 rel;
     u32 type;
-    u32 key = 0;            // that of its destination, if it needs a thunk: an index in Part::keys
-    u64 src = 0;            // its address
-    Thunk *thunk = nullptr; // the last one, whose destination is that of the branch
     bool goesToThunk = false;
-    bool isSettled = false; // Nothing changes in this pass unless a thunk moves far.
+    Thunk *thunk = nullptr; // the last one, whose destination is that of the branch
   };
   // What thunks can be shared for: a place in a section, or a symbol if it has none. The pointer tells them apart.
   struct Key {
@@ -118,11 +109,46 @@ private:
     size_t operator()(const Key &key) const;
   };
   // The sections of a file in a range
+  struct Range;
   struct Part {
     Range *range;
     RunRef run;
     std::vector<Branch> branches; // in the order of the relocations
-    std::vector<Key> keys;
+  };
+  // A thunk that a branch needs in this pass
+  struct Need {
+    Branch *branch;
+    const Part *part;
+    u64 src; // the address of the branch
+    Key key;
+    Thunk *thunk = nullptr;
+  };
+  // Parts for one task
+  struct Batch {
+    std::span<Part> parts;
+    std::vector<Need> needs; // in the order of the branches
+    // The other branches that need a thunk, and the index in `needs` of one that gets the same
+    std::vector<std::pair<Branch *, u32>> users;
+    bool mayAddSection = false; // A branch reaches no section of its range.
+  };
+  // The input sections of a description, of an output section with code
+  struct Range {
+    OutSec *out;
+    InputDesc *in;
+    std::vector<ThunkSection *> sections;
+    std::vector<Batch> batches;
+  };
+  // Addresses of a section of thunks
+  struct Extent {
+    u64 start;
+    u64 end;
+  };
+  // The sections of thunks that a branch reaches
+  static constexpr size_t maxExtents = 64;
+  struct Reached {
+    u64 sections = 0;    // a bit for each
+    bool isExact = true; // It reaches all or nothing of each section.
+    bool hasOwn = false; // one of the range of the branch
   };
   // A symbol of a thunk
   struct ThunkSym {
@@ -153,9 +179,12 @@ private:
   Destination destinationOf(const Redirect &redirect) const;
   Destination destinationOf(const ObjFile &file, const Branch &branch) const;
   bool needsScan();
+  void createBatches(Range &range, std::span<Part> partsOfRange);
   void findBranches(Part &part);
-  void checkBranches(Part &part);
-  void redirectBranches(Part &part);
+  std::vector<Extent> extentsFor(const Range &range) const;
+  static Reached sectionsInReach(std::span<const Extent> extents, size_t numOwn, u64 reach, u64 src);
+  void findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool canShare);
+  void redirectBranches(Range &range);
   void setRedirects();
   bool addLandingPads();
 
@@ -163,7 +192,7 @@ private:
   Thunk *createThunk(const OutSec &out, const Destination &destination);
   void addThunk(ThunkSection &section, Thunk &thunk);
   ThunkSection *createSection(Range &range, u64 offset);
-  ThunkSection *sectionInReach(const Part &part, const Branch &branch, i64 addend);
+  ThunkSection *sectionInReach(const Need &need, i64 addend);
   ThunkSection *sectionBefore(const Sec &sec);
   bool assignOffsets(ThunkSection &section);
   void sortByDestination(ThunkSection &section);
@@ -197,7 +226,6 @@ private:
   // As of the last scan: the addresses of the output sections, and the bytes that thunks take
   std::vector<u64> scannedAddrs;
   u64 scannedGrowth = 0;
-  u64 maxMove = 0;                                                  // of the thunks in this pass, within their sections
   std::unordered_map<const OutSec *, std::pair<u32, u32>> rangesOf; // the first and the end
   std::vector<std::unique_ptr<Thunk>> thunks;                       // without landing pads
   std::vector<std::unique_ptr<Thunk>> landingPads;

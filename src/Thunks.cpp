@@ -301,11 +301,12 @@ void ThunkCreator::createInitialSections(Range &range) {
 }
 
 // Returns a section that the branch reaches. addend: that of its destination (lld: getISDThunkSec)
-ThunkSection *ThunkCreator::sectionInReach(const Part &part, const Branch &branch, i64 addend) {
-  Range &range = *part.range;
-  const ObjFile &file = *part.run.file;
+ThunkSection *ThunkCreator::sectionInReach(const Need &need, i64 addend) {
+  Range &range = *need.part->range;
+  const ObjFile &file = *need.part->run.file;
+  const Branch &branch = *need.branch;
   const Sec &sec = file.secs[branch.sec];
-  const u64 src = branch.src;
+  const u64 src = need.src;
   const u64 reach = ctx.arch->branchRange(branch.type);
   for (ThunkSection *section : range.sections) {
     const u64 start = startOf(*section);
@@ -374,7 +375,6 @@ bool ThunkCreator::assignOffsets(ThunkSection &section) {
       isChanged = true;
     }
     offset = alignTo(offset, 1ull << thunk->p2align);
-    maxMove = std::max(maxMove, offset > thunk->offset ? offset - thunk->offset : thunk->offset - offset);
     thunk->offset = offset;
     thunk->size = sizeOf(*thunk);
     offset += thunk->size;
@@ -523,7 +523,7 @@ void ThunkCreator::findRanges() {
     if (!(out.flags & SHF_ALLOC) || !(out.flags & SHF_EXECINSTR))
       continue;
     const u32 first = ranges.size();
-    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) { ranges.push_back({&out, &in, {}}); });
+    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) { ranges.push_back({&out, &in, {}, {}}); });
     rangesOf[&out] = {first, ranges.size()};
   }
 }
@@ -608,64 +608,148 @@ void ThunkCreator::findBranches(Part &part) {
   });
 }
 
-// Does what can be done without the order of the branches: finds out which ones need a thunk, and the keys for it.
-void ThunkCreator::checkBranches(Part &part) {
-  const ObjFile &file = *part.run.file;
-  std::unordered_map<Key, u32, KeyHash> indexOf;
-  part.keys.clear();
-  for (Branch &branch : part.branches) {
-    branch.src = part.range->out->addr + file.secOff[branch.sec] + file.rels(&file.secs[branch.sec])[branch.rel].offset;
-    const u64 reach = ctx.arch->branchRange(branch.type);
-    if (branch.goesToThunk) {
-      branch.isSettled = isInRange(reach - margin, branch.src, addressOfThunk(*branch.thunk));
+// Divides the parts of a range into batches of about the same size.
+void ThunkCreator::createBatches(Range &range, std::span<Part> partsOfRange) {
+  constexpr u64 maxBatches = 64;
+  constexpr u64 minSize = 64 << 10;
+  if (partsOfRange.empty())
+    return;
+  const RunRef &first = partsOfRange[0].run;
+  u64 start = first.file->secOff[first.first];
+  const u64 batchSize = std::max((partsOfRange.back().run.end - start) / maxBatches, minSize);
+  size_t begin = 0;
+  for (size_t i = 0; i < partsOfRange.size(); ++i) {
+    const u64 end = partsOfRange[i].run.end;
+    if (end - start < batchSize && i + 1 != partsOfRange.size())
       continue;
+    range.batches.push_back({partsOfRange.subspan(begin, i + 1 - begin), {}, {}});
+    begin = i + 1;
+    start = end;
+  }
+}
+
+// Returns where the sections of thunks are, first those of the range, then those that have thunks of other ranges.
+std::vector<ThunkCreator::Extent> ThunkCreator::extentsFor(const Range &range) const {
+  std::vector<Extent> extents;
+  auto add = [&](const ThunkSection &section) {
+    const u64 start = startOf(section);
+    extents.push_back({start, start + section.sizeInOutput()});
+  };
+  for (const ThunkSection *section : range.sections)
+    add(*section);
+  for (const std::unique_ptr<ThunkSection> &section : sections) {
+    if (extents.size() > maxExtents)
+      break;
+    const auto end = range.sections.end();
+    if (!section->thunks.empty() && std::find(range.sections.begin(), end, section.get()) == end)
+      add(*section);
+  }
+  return extents;
+}
+
+// numOwn: how many of the sections are those of the range of the branch
+ThunkCreator::Reached ThunkCreator::sectionsInReach(std::span<const Extent> extents, size_t numOwn, u64 reach,
+                                                    u64 src) {
+  Reached reached;
+  for (size_t i = 0; i < extents.size(); ++i) {
+    const bool reachesStart = isInRange(reach, src, extents[i].start);
+    const bool reachesEnd = isInRange(reach, src, extents[i].end);
+    if (reachesStart && reachesEnd) {
+      reached.sections |= 1ull << i;
+      reached.hasOwn |= i < numOwn;
+    } else if (reachesStart || reachesEnd) {
+      reached.isExact = false;
     }
-    const Destination destination = destinationOf(file, branch);
-    branch.isSettled = !needsThunk(ctx, reach, branch.src, destination);
-    if (branch.isSettled)
-      continue;
-    const Key key = keyOf(destination);
-    const auto [it, isNew] = indexOf.try_emplace(key, part.keys.size());
-    if (isNew)
-      part.keys.push_back(key);
-    branch.key = it->second;
+  }
+  return reached;
+}
+
+// Finds out which branches need a thunk. Branches with the same destination that reach the same sections of thunks get
+// the same thunk as the first of them, unless there are new sections by then. canShare: assume that there are none
+void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool canShare) {
+  struct Entry {
+    const void *symbol;
+    i64 addend;
+    u64 sections;
+    u32 need;
+  };
+  constexpr size_t numEntries = 1024;
+  std::vector<Entry> table; // by hash; a new entry replaces the old one
+
+  batch.needs.clear();
+  batch.users.clear();
+  batch.mayAddSection = false;
+  for (Part &part : batch.parts) {
+    const ObjFile &file = *part.run.file;
+    for (Branch &branch : part.branches) {
+      const u64 src =
+          part.range->out->addr + file.secOff[branch.sec] + file.rels(&file.secs[branch.sec])[branch.rel].offset;
+      const u64 reach = ctx.arch->branchRange(branch.type);
+      // lld: normalizeExistingThunk
+      if (branch.goesToThunk && isInRange(reach, src, addressOfThunk(*branch.thunk)))
+        continue;
+      branch.goesToThunk = false;
+      const Destination destination = destinationOf(file, branch);
+      if (!needsThunk(ctx, reach, src, destination))
+        continue;
+
+      const Reached reached = canShare ? sectionsInReach(extents, numOwn, reach, src) : Reached{};
+      batch.mayAddSection |= !reached.hasOwn;
+      if (canShare && reached.isExact) {
+        table.resize(numEntries);
+        const ObjFile &user = *destination.file;
+        const bool isLocal = destination.sym < user.firstGlobal;
+        const void *symbol = isLocal ? (const void *)&user.syms[destination.sym]
+                                     : &ctx.symDef[user.symId[destination.sym - user.firstGlobal]];
+        const size_t hash = KeyHash()({symbol, reached.sections, destination.addend});
+        Entry &entry = table[hash % numEntries];
+        if (entry.symbol == symbol && entry.addend == destination.addend && entry.sections == reached.sections) {
+          batch.users.push_back({&branch, entry.need});
+          continue;
+        }
+        entry = {symbol, destination.addend, reached.sections, u32(batch.needs.size())};
+      }
+      batch.needs.push_back({&branch, &part, src, keyOf(destination)});
+    }
   }
 }
 
 // Makes the branches go to a thunk that have to, or away from one that is out of range by now.
-void ThunkCreator::redirectBranches(Part &part) {
-  const OutSec &out = *part.range->out;
-  std::vector<std::vector<Thunk *> *> candidatesOf(part.keys.size());
-  for (Branch &branch : part.branches) {
-    if (branch.isSettled && (!branch.goesToThunk || maxMove <= margin))
-      continue;
-    const u64 reach = ctx.arch->branchRange(branch.type);
-    std::vector<Thunk *> *candidates;
-    if (branch.goesToThunk) {
-      // lld: normalizeExistingThunk
-      if (isInRange(reach, branch.src, addressOfThunk(*branch.thunk)))
+void ThunkCreator::redirectBranches(Range &range) {
+  std::vector<Batch> &batches = range.batches;
+  const std::vector<Extent> extents = extentsFor(range);
+  auto findAllNeeds = [&](bool canShare) {
+    parallelFor(ctx, batches.size(),
+                [&](size_t i) { findNeeds(batches[i], extents, range.sections.size(), canShare); });
+  };
+  const bool canShare = extents.size() <= maxExtents;
+  findAllNeeds(canShare);
+  if (canShare && std::any_of(batches.begin(), batches.end(), [](const Batch &batch) { return batch.mayAddSection; }))
+    findAllNeeds(/*canShare=*/false);
+
+  // One after another, because a branch can use the thunks of the ones before.
+  for (Batch &batch : batches)
+    for (Need &need : batch.needs) {
+      std::vector<Thunk *> &candidates = thunksOf[need.key];
+      need.thunk = findThunk(candidates, *range.out, ctx.arch->branchRange(need.branch->type), need.src);
+      if (need.thunk)
         continue;
-      branch.goesToThunk = false;
-      if (!needsThunk(ctx, reach, branch.src, branch.thunk->destination))
-        continue;
-      candidates = &thunksOf[keyOf(branch.thunk->destination)];
-    } else {
-      std::vector<Thunk *> *&cached = candidatesOf[branch.key];
-      if (!cached)
-        cached = &thunksOf[part.keys[branch.key]];
-      candidates = cached;
+      const Destination destination = destinationOf(*need.part->run.file, *need.branch);
+      need.thunk = createThunk(*range.out, destination);
+      candidates.push_back(need.thunk);
+      addThunk(*sectionInReach(need, destination.addend), *need.thunk);
     }
 
-    Thunk *thunk = findThunk(*candidates, out, reach, branch.src);
-    if (!thunk) {
-      const Destination destination = destinationOf(*part.run.file, branch);
-      thunk = createThunk(out, destination);
-      candidates->push_back(thunk);
-      addThunk(*sectionInReach(part, branch, destination.addend), *thunk);
-    }
-    branch.thunk = thunk;
-    branch.goesToThunk = true;
-  }
+  parallelFor(ctx, batches.size(), [&](size_t i) {
+    auto redirect = [](Branch &branch, Thunk *thunk) {
+      branch.thunk = thunk;
+      branch.goesToThunk = true;
+    };
+    for (const Need &need : batches[i].needs)
+      redirect(*need.branch, need.thunk);
+    for (const auto &[branch, need] : batches[i].users)
+      redirect(*branch, batches[i].needs[need].thunk);
+  });
 }
 
 // lld: ThunkCreator::createThunks
@@ -675,23 +759,20 @@ bool ThunkCreator::run() {
     for (Range &range : ranges) {
       createInitialSections(range);
       for (const RunRef &run : std::span(ctx.classRuns[range.out->cls].begin() + range.in->first, range.in->num))
-        parts.push_back({&range, run, {}, {}});
+        parts.push_back({&range, run, {}});
+    }
+    auto part = parts.begin();
+    for (Range &range : ranges) {
+      createBatches(range, {part, part + range.in->num});
+      part += range.in->num;
     }
   }
   bool isChanged = addLandingPads();
-  const bool isScan = needsScan();
-  parallelFor(ctx, parts.size(), [&](size_t i) {
-    if (isScan)
-      findBranches(parts[i]);
-    checkBranches(parts[i]);
-  });
+  if (needsScan())
+    parallelFor(ctx, parts.size(), [&](size_t i) { findBranches(parts[i]); });
 
-  // One after another, because a branch can use the thunks of the ones before.
-  maxMove = 0;
-  auto part = parts.begin();
   for (Range &range : ranges) {
-    for (; part != parts.end() && part->range == &range; ++part)
-      redirectBranches(*part);
+    redirectBranches(range);
     for (ThunkSection *section : range.sections) {
       if (pass == 0)
         sortByDestination(*section);
