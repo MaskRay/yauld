@@ -727,6 +727,15 @@ void ThunkCreator::write(Thunk &thunk, u8 *at) {
     const Rela rel{thunk.offset + offset, type, 0, 0};
     ctx.arch->store(ctx, file, sec, rel, at + offset, value);
   };
+  auto isInLimits = [&](i64 distance, i64 min, i64 max, const char *type) {
+    if (min <= distance && distance <= max)
+      return true;
+    const OutSec &out = *thunk.section->out;
+    diag(ctx, {out.off + (addressOfThunk(thunk) - out.addr)},
+         string("relocation ") + type + " out of range: " + std::to_string(distance) + " is not in [" +
+             std::to_string(min) + ", " + std::to_string(max) + "]");
+    return false;
+  };
   constexpr u32 branch = 0x14000000;           // b S
   constexpr u32 branchToRegister = 0xd61f0200; // br x16
   constexpr u32 landing = 0xd503245f;          // bti c
@@ -736,8 +745,10 @@ void ThunkCreator::write(Thunk &thunk, u8 *at) {
 
   if (thunk.kind == Thunk::LandingPad) {
     yauld::write<u32>(at, landing);
-    if (!isShort(thunk))
-      store(4, branch, R_AARCH64_CALL26, destination - (start + 4));
+    // Not even this branch reaches a function with a very large alignment.
+    const u64 distance = destination - (start + 4);
+    if (!isShort(thunk) && isInLimits(distance, -(1ll << 27), (1ll << 27) - 1, "R_AARCH64_CALL26"))
+      store(4, branch, R_AARCH64_CALL26, distance);
     return;
   }
   if (isShort(thunk)) {
@@ -762,13 +773,7 @@ void ThunkCreator::write(Thunk &thunk, u8 *at) {
     return;
   case Thunk::Adrp: {
     const i64 distance = (destination & pageMask) - (start & pageMask);
-    constexpr i64 maxDistance = 1ll << 32;
-    if (distance < -maxDistance || distance >= maxDistance) {
-      const OutSec &out = *thunk.section->out;
-      diag(ctx, {out.off + (start - out.addr)},
-           "relocation R_AARCH64_ADR_PREL_PG_HI21 out of range: " + std::to_string(distance) + " is not in [" +
-               std::to_string(-maxDistance) + ", " + std::to_string(maxDistance - 1) + "]");
-    }
+    isInLimits(distance, -(1ll << 32), (1ll << 32) - 1, "R_AARCH64_ADR_PREL_PG_HI21");
     store(0, 0x90000010, R_AARCH64_ADR_PREL_PG_HI21_NC, distance); // adrp x16, S
     store(4, 0x91000210, R_AARCH64_ADD_ABS_LO12_NC, destination);  // add x16, x16, S
     yauld::write<u32>(at + 8, branchToRegister);
@@ -914,7 +919,9 @@ void ThunkCreator::finish() {
 void ThunkCreator::writeContents() {
   ObjFile &file = *ctx.thunkFile;
   u8 *contents = alloc<u8>(file.size);
-  for (const std::unique_ptr<ThunkSection> &section : sections)
+  for (const std::unique_ptr<ThunkSection> &section : sections) {
+    if (section->out->type == SHT_NOBITS)
+      continue;
     for (Thunk *thunk : section->thunks) {
       u8 *at = contents + file.secs[section->index].off + thunk->offset;
       if (thunk->patch)
@@ -922,5 +929,6 @@ void ThunkCreator::writeContents() {
       else
         write(*thunk, at);
     }
+  }
   file.data = contents;
 }
