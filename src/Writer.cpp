@@ -1432,8 +1432,8 @@ struct Task {
   enum Kind {
     // Input sections of ctx.outs[index] in [begin, end)
     Range,
-    // Shard `begin` of ctx.mergedSecs[index]
-    ShardOf,
+    // The shards [begin, end) of ctx.mergedSecs[index]
+    Shards,
     // Part `begin` of OutSec::encoded of ctx.outs[index]
     Encoded,
     // .eh_frame of the files [begin, end) of ctx.liveObjs
@@ -1497,9 +1497,16 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
     const OutSec &out = ctx.outs[ctx.outOfClass[merged.leader->osec]];
     if (isSkipped(out) || !out.encoded.empty())
       continue;
-    for (u32 shard = 0; shard < std::size(merged.shards); ++shard)
-      if (merged.shards[shard].size)
-        tasks.push({fileOffset(ctx, merged) + merged.shards[shard].off, Task::ShardOf, i, shard, 0});
+    // Threads wait for each other if they write to the same block for the first time.
+    const u32 numShards = std::size(merged.shards);
+    u32 end;
+    for (u32 begin = 0; begin < numShards; begin = end) {
+      u64 size = 0;
+      for (end = begin; end < numShards && (end == begin || size + merged.shards[end].size <= blockSize); ++end)
+        size += merged.shards[end].size;
+      if (size)
+        tasks.push({fileOffset(ctx, merged) + merged.shards[begin].off, Task::Shards, i, begin, end});
+    }
   }
 
   // SECTIONS may have placed an index among other sections.
@@ -1595,9 +1602,11 @@ static void writeContents(Ctx &ctx, const Task &task) {
   case Task::Range:
     writeRange(ctx, ctx.outs[task.index], task.begin, task.end);
     break;
-  case Task::ShardOf: {
+  case Task::Shards: {
     const Merged &merged = *ctx.mergedSecs[task.index];
-    writeShard(ctx, merged, merged.shards[task.begin]);
+    for (u64 shard = task.begin; shard < task.end; ++shard)
+      if (merged.shards[shard].size)
+        writeShard(ctx, merged, merged.shards[shard]);
     break;
   }
   case Task::GdbIndex:
@@ -1774,7 +1783,7 @@ void yauld::writeOutput(Ctx &ctx) {
     const Task &task = tasks[i - 1];
     switch (task.kind) {
     case Task::Range:
-    case Task::ShardOf:
+    case Task::Shards:
     case Task::GdbIndex:
     case Task::DebugNames:
     case Task::Locals:
