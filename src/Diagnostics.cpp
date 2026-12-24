@@ -173,18 +173,24 @@ string yauld::duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &file, u32 symInde
 
 // Undefined symbols
 
-// Returns the file that has the group with this signature in the output, or null.
-static const ObjFile *findPrevailingGroup(Ctx &ctx, u32 signature) {
-  for (const ObjFile *file : ctx.liveObjs)
-    for (const Group &group : file->groups)
-      if (group.signature == signature && group.kept)
-        return file;
+// Returns the file that keeps the COMDAT group with the signature of this one, or null. header: the section header
+// index of the group (lld: ObjFile::findComdatOwner)
+static const ObjFile *findComdatOwner(Ctx &ctx, const ObjFile &file, u32 header) {
+  const u32 membersOff = file.shdrs[header].offset + sizeof(u32);
+  const Group *lost =
+      std::find_if(file.groups.begin(), file.groups.end(), [&](const Group &group) { return group.off == membersOff; });
+  if (lost == file.groups.end() || !lost->signature)
+    return nullptr;
+  for (const ObjFile *other : ctx.liveObjs)
+    for (const Group &group : other->groups)
+      if (group.kept && group.signature == lost->signature)
+        return other;
   return nullptr;
 }
 
 // Returns the message if the symbol is defined in a section that has been discarded, otherwise an empty string.
-// (lld: maybeReportDiscarded)
-static string discardedMessage(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+// findsOwner: whether to look for the file that has the section instead (lld: maybeReportDiscarded)
+static string discardedMessage(Ctx &ctx, const ObjFile &file, u32 symIndex, bool findsOwner) {
   const ElfSym &sym = file.syms[symIndex];
   const u32 shndx = file.headerOf(sym);
   if (!shndx)
@@ -198,25 +204,17 @@ static string discardedMessage(Ctx &ctx, const ObjFile &file, u32 symIndex) {
   msg += "\n>>> defined in " + file.name();
 
   // As in lld, only the first member of a group gets an explanation.
-  if (file.shdrs[shndx - 1].type != SHT_GROUP)
+  const Shdr &previous = file.shdrs[shndx - 1];
+  if (previous.type != SHT_GROUP)
     return msg;
-  for (const Group &group : file.groups) {
-    bool isMember = false;
-    for (u32 i = 0; i < group.numMembers; ++i)
-      isMember |= read<u32>(file.data + group.off + 4 * i) == shndx;
-    if (!group.signature || !isMember)
-      continue;
-    const ObjFile *prevailing = findPrevailingGroup(ctx, group.signature);
-    if (!prevailing)
-      continue;
-    msg += "\n>>> section group signature: " + str(symName(ctx, group.signature)) +
-           "\n>>> prevailing definition is in " + prevailing->name();
-    if (symIndex >= file.firstGlobal)
-      msg += "\n>>> or the symbol in the prevailing group had STB_WEAK binding and the symbol in a "
-             "non-prevailing group had STB_GLOBAL binding. Mixing groups with STB_WEAK and STB_GLOBAL binding "
-             "signature is not supported";
+  msg += string("\n>>> section group signature: ") + (file.strtab + file.syms[previous.info].name);
+  const ObjFile *owner = findsOwner ? findComdatOwner(ctx, file, shndx - 1) : nullptr;
+  if (!owner)
     return msg;
-  }
+  msg += "\n>>> prevailing definition is in " + owner->name();
+  if (symIndex >= file.firstGlobal)
+    msg += "\n>>> or the symbol in the prevailing group had STB_WEAK binding and the symbol in a non-prevailing group "
+           "had STB_GLOBAL binding. Mixing groups with STB_WEAK and STB_GLOBAL binding signature is not supported";
   return msg;
 }
 
@@ -427,8 +425,9 @@ void yauld::errorWithScript(Ctx &ctx, const string &msg, const char *tag, const 
   error(ctx, "error handling script '" + script + "' " + problem);
 }
 
-// Reports one symbol. isSuggested: whether to look for a similar name, which is slow. (lld: reportUndefinedSymbol)
-static void reportUndefinedSymbol(Ctx &ctx, const std::vector<const UndefRef *> &uses, bool isSuggested) {
+// Reports one symbol. slowHints: whether to look for a similar name, or for the owner of a COMDAT group. (lld:
+// reportUndefinedSymbol)
+static void reportUndefinedSymbol(Ctx &ctx, const std::vector<const UndefRef *> &uses, bool slowHints) {
   constexpr size_t maxUses = 3;
   const UndefRef &first = *uses[0];
   const u32 id = first.sym < first.file->firstGlobal ? 0 : first.file->symId[first.sym - first.file->firstGlobal];
@@ -439,7 +438,8 @@ static void reportUndefinedSymbol(Ctx &ctx, const std::vector<const UndefRef *> 
   const bool isInObject = def.file && !(def.file & dsoBit);
   const ObjFile &file = isInObject ? *ctx.objs[def.file] : *first.file;
 
-  string msg = isInObject ? discardedMessage(ctx, file, def.sym) : "";
+  bool isSuggested = slowHints;
+  string msg = isInObject ? discardedMessage(ctx, file, def.sym, slowHints) : "";
   if (msg.empty()) {
     const char *visibility[] = {"", "internal ", "hidden ", "protected "};
     msg = string("undefined ") + visibility[id ? visOf(ctx, id) : 0] +
@@ -490,10 +490,9 @@ void yauld::reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
     usesOfSymbols[it->second].push_back(&ref);
   }
 
-  // As in lld, there are suggestions for the first two references. A second one to the same symbol counts.
-  constexpr int maxSuggestions = 2;
-  for (const std::vector<const UndefRef *> &uses : usesOfSymbols)
-    reportUndefinedSymbol(ctx, uses, uses[0] - refs.begin() < maxSuggestions);
+  constexpr size_t maxSlowHints = 2;
+  for (size_t i = 0; i < usesOfSymbols.size(); ++i)
+    reportUndefinedSymbol(ctx, usesOfSymbols[i], i < maxSlowHints);
 }
 
 // Report files
