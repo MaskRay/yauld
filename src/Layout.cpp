@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <numeric>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -733,6 +734,83 @@ static void defineSharedSymbols(Ctx &ctx) {
     ctx.symSec[c.id] = &f.secs[c.sec];
 }
 
+// lld: addSectionSymbols. Returns the id of the file of the symbol: 0, the linker, for .interp and merged sections. An
+// output section with other synthetic sections only has no symbol.
+static std::optional<u32> fileOfSectionSym(Ctx &ctx, const OutSec &o) {
+  std::optional<u32> file;
+  forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
+    for (const RunRef &r : in.sections) {
+      const Sec &s = r.file->secs[r.first];
+      if (file)
+        continue;
+      if (&s == &synSec(ctx, SynInterp)) // not live yet, but it will be
+        file = 0;
+      else if (s.type != SHT_RELA && hasPlace(ctx, *r.file, r.first) && (r.file->shdrs || s.flags & SPieces))
+        file = s.flags & SPieces ? 0 : r.file->id;
+    }
+  });
+  return file;
+}
+
+// lld: sortSymTabSymbols. The symbols of sections and resolvers follow the other local symbols of their file, as do
+// localized ones without an STT_FILE symbol.
+static void orderLocals(Ctx &ctx, const std::vector<u32> &sectionFiles) {
+  std::vector<std::vector<u32>> groups; // of indices
+  std::unordered_map<u32, u32> groupOf; // by the id of the file
+  u32 next = 1;
+  auto add = [&](u32 file, u32 n = 1) {
+    auto [it, inserted] = groupOf.try_emplace(file, groups.size());
+    if (inserted)
+      groups.emplace_back();
+    for (; n; --n)
+      groups[it->second].push_back(next++);
+  };
+  for (ObjFile *f : ctx.liveObjs)
+    if (f->numLocals)
+      add(f->id, f->numLocals);
+  if (next == ctx.numLocalSyms)
+    return;
+  for (u32 file : sectionFiles)
+    add(file);
+  for (const Ifunc &f : ctx.ifuncs)
+    if (f.isCanonical)
+      add(fileOfIfunc(ctx, f).id);
+  for (u32 id : ctx.symVector)
+    if (!ctx.hasFileSym && symtabPart(ctx, id) == Localized)
+      add(ctx.symDef[id].file);
+  ctx.localOrder.resize(ctx.numLocalSyms);
+  std::iota(ctx.localOrder.begin(), ctx.localOrder.end(), 0);
+  u32 to = 1;
+  for (auto &g : groups)
+    for (u32 from : g)
+      ctx.localOrder[from] = to++;
+}
+
+// For relocations in the output
+static void indexSymbols(Ctx &ctx) {
+  auto final = [&](u32 i) { return i < ctx.localOrder.size() ? ctx.localOrder[i] : i; };
+  ctx.symIndex = allocBound<u32>(ctx.symBound);
+  parallelFor(ctx, ctx.symChunks.n, [&](size_t c) {
+    SymChunk s = ctx.symChunks[c];
+    for (size_t i = c * symChunkSize, e = std::min<size_t>(ctx.symVector.n, i + symChunkSize); i < e; ++i)
+      if (u32 id = ctx.symVector[i]; SymtabPart part = symtabPart(ctx, id))
+        ctx.symIndex[id] = final(part == Global ? s.global++ : s.localized++);
+  });
+  std::vector<u32> ofClass(numClasses(ctx));
+  for (u32 i = 0; i < ctx.sectionSyms.size(); ++i)
+    ofClass[ctx.sectionSyms[i]] = final(ctx.firstSectionSym + i);
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+    ObjFile &f = *ctx.liveObjs[pos];
+    f.localIndex = alloc<u32>(f.firstGlobal);
+    u32 next = f.localStart;
+    for (u32 i = 1; i < f.firstGlobal; ++i)
+      if (localInSymtab(f, i))
+        f.localIndex[i] = final(next++);
+      else if (u32 s = f.secOf(f.syms[i]); f.syms[i].type() == STT_SECTION && f.state[s].load(relaxed) & Live)
+        f.localIndex[i] = ofClass[f.secs[s].osec];
+  });
+}
+
 static void countSymbols(Ctx &ctx) {
   if (ctx.definesShared)
     defineSharedSymbols(ctx);
@@ -824,6 +902,14 @@ static void countSymbols(Ctx &ctx) {
     name += f->localNameSize;
     anyFile |= f->hasFile;
   }
+  ctx.firstSectionSym = index;
+  std::vector<u32> sectionFiles;
+  for (u32 i = 0; ctx.arg.emitRelocs && i < ctx.outs.size(); ++i)
+    if (auto file = fileOfSectionSym(ctx, ctx.outs[i])) {
+      ctx.sectionSyms.push_back(ctx.outs[i].cls);
+      sectionFiles.push_back(*file);
+    }
+  index += ctx.sectionSyms.size();
   ctx.firstResolver = index;
   ctx.resolverNames = name;
   index += ctx.numResolvers;
@@ -846,6 +932,10 @@ static void countSymbols(Ctx &ctx) {
   if (name > UINT32_MAX)
     unsupported(ctx, "a string table of 4 GiB or more");
   ctx.strtabSize = name;
+  if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers || ctx.arg.emitRelocs))
+    orderLocals(ctx, sectionFiles);
+  if (ctx.arg.emitRelocs)
+    indexSymbols(ctx);
 
   u32 lastVersion = ctx.arg.versions.size() - 1;
   std::vector<std::vector<Vernaux>> vernauxs(ctx.dsos.size());
@@ -2159,9 +2249,16 @@ void yauld::layoutOutput(Ctx &ctx) {
     link(SynRelaDyn, SynDynsym);
   link(SynRelaPlt, SynDynsym);
   link(SynSymtab, SynStrtab);
-  for (OutSec &o : ctx.outs)
-    if (o.type == SHT_GROUP) // TYPE=SHT_GROUP
+  for (OutSec &o : ctx.outs) {
+    const RunRef *first = ctx.arg.emitRelocs && ctx.classRuns[o.cls].n ? &ctx.classRuns[o.cls][0] : nullptr;
+    if (o.type == SHT_RELA && first && first->file->shdrs) {
+      const ObjFile &f = *first->file;
       o.link = ctx.syn[SynSymtab].out + 1;
+      o.info = ctx.outOfClass[f.secs[f.secs[first->first].relOff].osec] + 1;
+      o.flags |= SHF_INFO_LINK;
+    } else if (o.type == SHT_GROUP) // TYPE=SHT_GROUP
+      o.link = ctx.syn[SynSymtab].out + 1;
+  }
   if (OutSec *o = synOut(ctx, SynDynsym))
     o->info = 1;
   if (OutSec *o = synOut(ctx, SynVerdef))

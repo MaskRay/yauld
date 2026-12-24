@@ -30,7 +30,8 @@ static bool matchesFlags(const InputDesc &in, u64 flags) {
 
 void yauld::collectPatterns(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
-  script.hasDescriptions = script.hasSections || !script.phdrs.empty() || !script.regions.empty() || ctx.arg.unique;
+  script.hasDescriptions =
+      script.hasSections || !script.phdrs.empty() || !script.regions.empty() || ctx.arg.unique || ctx.arg.emitRelocs;
   auto collect = [&](OutputDesc &o) {
     script.hasDescriptions = true;
     forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
@@ -84,7 +85,7 @@ bool yauld::isKept(Ctx &ctx, const ObjFile &f, string_view name, u64 flags) {
 
 namespace {
 struct Match {
-  u64 pos; // among all input sections
+  u64 pos; // among all input sections, an even number
   ObjFile *file;
   u32 sec;
   string_view name;
@@ -169,6 +170,9 @@ static void discard(Ctx &ctx, ObjFile &f, u32 i) {
     discard(ctx, f, d.sec);
 }
 
+// Whether it is there for --emit-relocs.
+static bool isRelocs(const ObjFile &f, const Sec &s) { return s.type == SHT_RELA && f.shdrs; }
+
 // Calls fn(index, name) for the live sections that descriptions may match.
 template <class F> static void forEachSection(ObjFile &f, F fn) {
   auto visit = [&](u32 i, string_view name) {
@@ -181,6 +185,23 @@ template <class F> static void forEachSection(ObjFile &f, F fn) {
   for (u32 h = 1; f.shdrs && h < f.numShdrs; ++h)
     if (u32 i = f.secIdx[h]; i >= firstSec)
       visit(i, f.shstrtab + f.shdrs[h].name);
+}
+
+// As in lld, a section is an orphan no later than its relocations.
+static void placeBeforeRelocs(Ctx &ctx, std::vector<Match> &orphans) {
+  for (Match &m : orphans) {
+    auto precede = [&](ObjFile &f, u32 i) {
+      for (Dependent d : dependentsOf(f, i))
+        if (isRelocs(f, f.secs[d.sec]) && !(f.state[d.sec].load(relaxed) & Discarded))
+          m.pos = std::min(m.pos, (u64(f.pos) << 32 | 2 * d.sec) - 1);
+    };
+    if (m.file != ctx.synFile)
+      precede(*m.file, m.sec);
+    else if (m.sec == firstSec + SynEhFrame)
+      for (ObjFile *f : ctx.liveObjs)
+        for (const EhSec &eh : f->ehs)
+          precede(*f, f->indexOf(eh.sec));
+  }
 }
 
 static void addToLast(OutputDesc &o, const RunRef &r) {
@@ -212,7 +233,8 @@ void yauld::matchSections(Ctx &ctx) {
       const ObjFile &of = !pos && i - firstSec < ctx.commonSyms.n
                               ? *ctx.objs[ctx.symDef[ctx.commonSyms[i - firstSec]].file]
                               : f; // whose name counts
-      found[pos].push_back({u64(pos) << 32 | i, &f, i, name, firstMatch(ctx, of, name, outFlags(s.flags), 0)});
+      found[pos].push_back({u64(pos) << 32 | 2 * i, &f, i, name,
+                            isRelocs(f, s) ? noPattern : firstMatch(ctx, of, name, outFlags(s.flags), 0)});
     });
   });
   std::vector<std::vector<Match>> of(script.patterns.size());
@@ -293,22 +315,43 @@ void yauld::matchSections(Ctx &ctx) {
   // The others
   std::unordered_map<int, OutputDesc *> descOf;
   forEachOf<OutputDesc>(script.commands, [&](OutputDesc &o) { descOf.try_emplace(o.cls, &o); });
+  if (ctx.arg.emitRelocs)
+    placeBeforeRelocs(ctx, orphans);
   std::sort(orphans.begin(), orphans.end(), [](const Match &a, const Match &b) { return a.pos < b.pos; });
   std::vector<Command> added;
+  auto add = [&](string_view name, int cls) {
+    auto *o = new OutputDesc{name, "<internal>", cls, {}, {}, {}, {}, {}, {}, {}};
+    added.push_back(o);
+    return o;
+  };
+  const auto described = ctx.arg.emitRelocs ? descOf : decltype(descOf){};
+  std::unordered_map<int, OutputDesc *> relocsOf; // by the class that they apply to
+  const u32 ehClass = synSec(ctx, SynEhFrame).osec;
   for (const Match &m : orphans) {
     if (!m.file->state[m.sec].load(relaxed))
       continue;
     u16 &cls = m.section().osec;
+    if (isRelocs(*m.file, m.section())) {
+      const Sec &to = m.file->secs[m.section().relOff];
+      const u32 on = to.flags & SEh ? ehClass : to.osec;
+      OutputDesc *&o = relocsOf[on];
+      if (!o || ctx.arg.unique) {
+        const string_view name = save(".rela" + str(className(ctx, on)));
+        auto it = described.find(internClass(ctx, name));
+        o = it != described.end() && !ctx.arg.unique ? it->second : add(name, newClass(ctx, name));
+      }
+      cls = o->cls;
+      addToLast(*o, {m.file, 0, m.sec, m.sec});
+      continue;
+    }
     if (script.hasSections) // Otherwise the class is that of the default layout.
       cls = internClass(ctx, m.name == "COMMON" ? ".bss" : m.name);
     const string_view name = className(ctx, cls);
     if (ctx.arg.unique && descOf.contains(cls))
       cls = newClass(ctx, name);
     OutputDesc *&o = descOf[cls];
-    if (!o) {
-      o = new OutputDesc{name, "<internal>", cls, {}, {}, {}, {}, {}, {}, {}};
-      added.push_back(o);
-    }
+    if (!o)
+      o = add(name, cls);
     addToLast(*o, {m.file, 0, m.sec, m.sec});
     if (ctx.arg.orphanHandling != Config::PlaceOrphans && script.hasSections)
       script.orphans.push_back(
@@ -318,7 +361,6 @@ void yauld::matchSections(Ctx &ctx) {
   script.commands.insert(script.hasSections ? script.commands.end() : script.commands.begin(), added.begin(),
                          added.end());
 
-  const u32 ehClass = synSec(ctx, SynEhFrame).osec;
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
     for (EhSec &eh : ctx.liveObjs[i]->ehs)
       eh.sec->osec = ehClass;

@@ -245,6 +245,7 @@ static constexpr struct {
 };
 // Options without any effect on the links that are supported.
 static constexpr OptId noEffect[] = {
+    OPT_force_group_allocation, // without -r
     OPT_ignored,
     OPT_plugin,
     OPT_merge_exidx_entries,
@@ -483,6 +484,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
   c.warnBackrefs = flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
   c.unique = last({OPT_unique});
+  c.emitRelocs = last({OPT_emit_relocs});
   c.printMemoryUsage = last({OPT_print_memory_usage});
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
@@ -836,7 +838,11 @@ void yauld::checkOptions(Ctx &ctx) {
     error(ctx, "-F may not be used without -shared");
   if (!c.shared && !c.auxiliaries.empty())
     error(ctx, "-f may not be used without -shared");
+  if (c.stripAll && c.emitRelocs)
+    error(ctx, "--strip-all and --emit-relocs may not be used together");
   if (c.zRetpolineplt && c.zForceIbt)
     error(ctx, "-z force-ibt may not be used with -z retpolineplt");
   checkErrors(ctx);
+  if (c.emitRelocs && c.branchToBranch) // ld.lld loses relocations
+    unsupported(ctx, "--emit-relocs with --branch-to-branch, which -O2 implies,");
 }

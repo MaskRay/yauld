@@ -1295,6 +1295,112 @@ _start: call nosuch
         f"{o} 1.o --just-symbols{s}2.o" for o in ("-no-pie", "-pie -z notext", "-shared -z notext --cref", "--gc-sections -Map=-") for s in ("=", " ")] + [
         "1.o 2.o --just-symbols=2.o", "1.o --just-symbols=1.o", "--just-symbols=2.o", "1.o --just-symbols=nosuch", "1.o --just-symbols=t",
         "-b binary t -b elf --no-pie 1.o -b binary --just-symbols=2.o", "1.o --start-lib --just-symbols=2.o --end-lib"], {"t": "f = 1;"}),
+    "emit-relocs": (["""
+.globl _start, f, tls, ifunc
+.hidden hidden
+.globl hidden
+.section .text.a,"ax",@progbits
+_start: .cfi_startproc
+call f
+call weak
+lea .Lstr(%rip), %rax
+lea lstr+1(%rip), %rax
+lea .rodata.str1.1+5(%rip), %rax
+mov .data@gotpcrel(%rip), %rax
+mov f@gotpcrel(%rip), %rax
+mov tls@gottpoff(%rip), %rax
+leaq tls@tlsgd(%rip), %rdi
+call __tls_get_addr@plt
+lea ifunc(%rip), %rax
+call ifunc
+nop
+.reloc .-1, R_X86_64_NONE, f
+.cfi_endproc
+local: call local
+hidden: ret
+.type ifunc,@gnu_indirect_function
+.set ifunc, hidden
+.section .rodata.str1.1,"aMS",@progbits,1
+.asciz "unused"
+.Lunused: .asciz "abc"
+.Lstr: lstr: .asciz "abc"
+.data
+.Ldata: .quad local, .Lstr, .rodata.str1.1+7, .bss+4, tls@size
+.section .debug_info,"",@progbits
+.quad .text.a, local, .Lstr, tls@dtpoff, .debug_str+1, dead2
+.section .debug_str,"MS",@progbits,1
+.asciz "ab"
+.section .tdata,"awT",@progbits
+tls: .quad 1
+.bss
+.space 8
+.comm common, 16, 8
+.weak weak
+""", """.globl f
+.section .text.f,"ax",@progbits
+.p2align 4
+f: .cfi_startproc
+.cfi_personality 0x1b, person
+.cfi_lsda 0x1b, .Lexc
+call .text.f+4
+call hidden
+lea common(%rip), %rax
+.cfi_endproc
+.section .gcc_except_table,"a",@progbits
+.Lexc: .long .text.dead-., 0
+.section .text.dead,"ax",@progbits
+.globl dead2
+dead2: .cfi_startproc
+.cfi_personality 0x1b, person
+call dead2
+.cfi_endproc
+.text
+person: ret
+.section .rodata.str1.1,"aMS",@progbits,1
+.asciz "abc"
+.Lxyz: .asciz "xyz"
+.data
+.quad .Lxyz
+.section custom,"aw"
+.quad custom, f
+.section .debug_info,"",@progbits
+.quad .text.dead, .Lxyz, custom
+.section nonalloc
+.quad 0, f
+.comm common, 8, 16
+""", """.section .text.g,"axG",@progbits,g,comdat
+.weak g
+g: .cfi_startproc
+call .Lg
+.Lg: ret
+.cfi_endproc
+.section .rodata.g,"aG",@progbits,g,comdat
+.quad g
+.section .meta,"ao",@progbits,.text.g
+.quad .text.g
+.section .gcc_except_table,"a",@progbits
+.quad .text.g
+.section .debug_x
+.quad .text.g, .rodata.g
+.section .init_array.5,"aw",@init_array
+.quad g
+.section .init_array.3,"aw",@init_array
+.quad .Li
+.section .init,"ax"
+.Li: call g
+""", ".globl ext\next: ret\n"], [f"--emit-relocs {o} 1.o 2.o" for o in ("", "-q --hash-style=sysv", "--gc-sections", "--gc-sections --print-gc-sections", "--discard-all", "--discard-locals",
+        "--discard-none", "--strip-debug", "--strip-debug --gc-sections", "-O0", "--unique", "--unique --gc-sections", "-pie", "-Map=- --cref", "--no-relax", "--image-base=0x1000000 -z separate-code",
+        "--compress-debug-sections=zlib", "--compress-sections=.rela.data=zlib", "--compress-sections=nonalloc=zlib", "-z keep-text-section-prefix",
+        "--defsym weak=f --wrap f --defsym __wrap_f=0", "-z dead-reloc-in-nonalloc=nonalloc=5", "--build-id=sha1 --eh-frame-hdr", "--no-gnu-unique --orphan-handling=warn",
+        "-z nosectionheader", "--strip-all", "-T default.t", "-T default.t --gc-sections --orphan-handling=warn", "-T discard.t", "-T relocs.t", "-T relocs.t --unique", "-T eh.t", "insert.t", "-T default.t -Map=-",
+        "-dynamic-linker=/ld.so lib.so", "-dynamic-linker=/ld.so lib.so -T default.t", "-O2 --no-branch-to-branch", "-O1 --icf=none")] + [
+        f"--emit-relocs {o}" for o in ("1.o 2.o 3.o 3.o", "3.o 1.o 2.o 3.o", "3.o 3.o 1.o 2.o --gc-sections", "3.o 3.o 1.o 2.o -T default.t", "-shared 2.o", "-shared -z notext 1.o 2.o 3.o -Bsymbolic",
+        "3.o -e 0 lib.so", "2.o 1.o -b binary default.t", "3.o -e g --gc-sections -u g", "2.o 1.o --start-lib 3.o --end-lib", "2.o 1.o 3.o --force-group-allocation -z nognustack")],
+        {"default.t": "SECTIONS { . = 0x10000; .text : { *(.text .text.*) } .data : { *(.data) } .rodata : { *(.rodata .rodata.*) } .bss : { *(.bss COMMON) } }",
+         "discard.t": "SECTIONS { /DISCARD/ : { *(.debug_info) *(custom) *(.comment) } .data : { *(.data) *(.tdata) } .text : { *(.text*) } }",
+         "relocs.t": "SECTIONS { .rela.text : { *(.rela.text*) BYTE(1) } .rela.dyn : { *(.rela*) } .text : { *(.text*) } .rela.data : { *(.rela.dyn) } .data : { *(.data) } }",
+         "eh.t": "SECTIONS { .text : { *(.text*) } .eh : { *(custom) *(.eh_frame) } . = 0x400000; .data : { *(.data) } }",
+         "insert.t": "SECTIONS { .foo : { *(custom) } } INSERT AFTER .rela.text; SECTIONS { .foo2 : { *(nonalloc) } } INSERT BEFORE .debug_info;"}),
     "insert": ([START + """call f
 call ext@plt
 mov c@gotpcrel(%rip), %rax

@@ -23,14 +23,16 @@ enum : u16 {
   SRetain = 1 << 10, // SHF_GNU_RETAIN
   SLarge = 1 << 11,  // SHF_X86_64_LARGE
   SLinkOrder = 1 << 12,
-  SHasDependents = 1 << 13, // the sh_link of a SHF_LINK_ORDER section refers to it
+  SHasDependents = 1 << 13, // see Dependent
   SRedirected = 1 << 15,    // has relocations in Ctx::redirects
   SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
 struct Sec {
-  u32 off, size;      // in the file
-  u32 relOff, numRel; // relocations; for SPieces relOff is the index in ObjFile::merges
+  u32 off, size; // in the file
+  // Relocations. For SPieces relOff is the index in ObjFile::merges, for SHT_RELA the one in ObjFile::secs that they
+  // apply to
+  u32 relOff, numRel;
   u32 file;
   u32 group; // next section of the section group, a cycle; 0: none
   u16 osec, entsize, flags;
@@ -93,7 +95,8 @@ namespace dwarf {
 class DWARFCache;
 }
 
-// A SHF_LINK_ORDER section and the section its sh_link refers to, as indices in ObjFile::secs.
+// A SHF_LINK_ORDER section and the section its sh_link refers to, or a section with relocations for --emit-relocs and
+// the section that they apply to. Indices in ObjFile::secs
 struct Dependent {
   u32 on, sec;
 };
@@ -130,10 +133,11 @@ struct ObjFile {
   const char *strtab;
   u64 strtabSize;
   u32 numSyms, firstGlobal;
-  u32 *symId;    // per global: symbol id
-  u8 *symInfo;   // per global
-  u16 *localLen; // per local: name length, or noName if it never goes to .symtab
-  u64 *localVA;  // per local: address with the flag bits of symVA
+  u32 *symId;      // per global: symbol id
+  u8 *symInfo;     // per global
+  u16 *localLen;   // per local: name length, or noName if it never goes to .symtab
+  u64 *localVA;    // per local: address with the flag bits of symVA
+  u32 *localIndex; // with --emit-relocs, per local: index in .symtab, or 0
 
   Vec<Group> groups;
   Vec<Merge> merges;
@@ -534,7 +538,7 @@ struct Config {
   bool ignoreFunctionAddress = false, ignoreDataAddress = false;
   bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
   bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
-  bool branchToBranch = false;
+  bool branchToBranch = false, emitRelocs = false;
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
        relrGlibc = false, tagAll = false, time = false, demangle = true, allowMultipleDefinition = false,
        warnCommon = false, warnBackrefs = false;
@@ -706,6 +710,10 @@ struct Ctx {
   std::unordered_map<u32, u8> fdeEncodings; // DW_EH_PE_* by the output offset of the CIE
   // .symtab
   Vec<SymChunk> symChunks;
+  std::vector<u32> sectionSyms; // with --emit-relocs: the classes of the output sections that have a symbol
+  u32 firstSectionSym = 0;      // the index of the first one, before it takes its place in localOrder
+  std::vector<u32> localOrder;  // the final indices of the local symbols, if they differ
+  u32 *symIndex = nullptr;      // with --emit-relocs, by symbol id: index, or 0
   u32 numLocalSyms = 0, numSymtab = 0;
   u64 strtabSize = 0;
   bool hasFileSym = false;

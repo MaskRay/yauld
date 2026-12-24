@@ -146,6 +146,10 @@ void Binder::splitFile(ObjFile &f) {
       for (u32 i = 0; i < g.n; ++i)
         if (u32 s = f.secIdx[read<u32>(f.data + g.off + 4 * i)]; s >= firstSec)
           f.state[s].store(Discarded, relaxed);
+  if (ctx.arg.emitRelocs)
+    for (Dependent d : f.dependents)
+      if (f.secs[d.sec].type == SHT_RELA && f.state[d.on].load(relaxed) & Discarded)
+        f.state[d.sec].store(Discarded, relaxed);
   for (Merge &m : f.merges)
     if (!(f.stateOf(m.sec) & Discarded) && !splitMerge(ctx, f, m, *offs, *hashes))
       (*unterminated).push(&m);
@@ -426,7 +430,7 @@ static void markRoots(Ctx &ctx, ObjFile &f, Vec<Sec *> &stack) {
   for (u32 s = firstSec; s < f.numSecs; ++s) {
     u16 fl = f.secs[s].flags;
     if (!(fl & (SAlloc | SRetain | SLinkOrder)) && !f.secs[s].group) {
-      if (unlikely(f.state[s].load(relaxed) & Discarded))
+      if (unlikely(f.state[s].load(relaxed) & Discarded) || f.secs[s].type == SHT_RELA)
         continue;
       f.state[s].store(Live, relaxed); // keeps nothing that it refers to, not even as a root
       if (unlikely(fl & SHasDependents) && f.secs[s].osec != OStripped)
@@ -554,6 +558,20 @@ static bool isInterposable(Ctx &ctx, u32 id) {
   }
 }
 
+// lld: markUsedSymbols. Relocations in the output keep the local symbols that --discard-* and others would remove.
+static void keepUsedLocals(Ctx &ctx) {
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
+    ObjFile &f = *ctx.liveObjs[i];
+    for (u32 s = firstSec; s < f.numSecs; ++s)
+      if (f.state[s].load(relaxed) & Live && !(f.secs[s].flags & SPieces))
+        for (const Rela &r : std::span(f.rels(&f.secs[s]), f.secs[s].numRel))
+          if (r.sym < f.firstGlobal && f.localLen[r.sym] == noName)
+            if (const ElfSym &sym = f.syms[r.sym]; sym.type() != STT_SECTION && sym.shndx != SHN_UNDEF)
+              if ((f.localLen[r.sym] = std::min<size_t>(strlen(f.strtab + sym.name), noName)) == noName)
+                unsupported(ctx, f.name() + ": a symbol name longer than 65534 bytes");
+  });
+}
+
 void yauld::markLive(Ctx &ctx) {
   ctx.hasDynsym = ctx.liveDsos.n || ctx.arg.pic;
   ctx.arg.exportDynamic &= ctx.hasDynsym;
@@ -613,6 +631,8 @@ void yauld::markLive(Ctx &ctx) {
     withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
   }
   gather(ctx.relative, ctx.relativeSections);
+  if (ctx.arg.emitRelocs)
+    keepUsedLocals(ctx);
 }
 
 void yauld::printGcSections(Ctx &ctx) {

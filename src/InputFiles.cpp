@@ -33,6 +33,11 @@ static bool isSectionPrefix(string_view prefix, string_view name) {
   return name.starts_with(prefix) && (name.size() == prefix.size() || name[prefix.size()] == '.');
 }
 
+static void checkNumClasses(Ctx &ctx) {
+  if (ctx.classNames.size() >= SHN_LORESERVE - 64) // The linker adds less than 64 output sections.
+    unsupported(ctx, "an output file with about 65280 or more sections");
+}
+
 u32 yauld::internClass(Ctx &ctx, string_view name) {
   auto [cached, isNew] = (*ctx.classCache).try_emplace(name);
   if (isNew) {
@@ -40,8 +45,7 @@ u32 yauld::internClass(Ctx &ctx, string_view name) {
     auto [it, inserted] = ctx.classOf.try_emplace(name, ctx.classNames.size());
     if (inserted)
       ctx.classNames.push_back(name);
-    if (ctx.classNames.size() >= SHN_LORESERVE - 64) // The linker adds less than 64 output sections.
-      unsupported(ctx, "an output file with about 65280 or more sections");
+    checkNumClasses(ctx);
     cached->second = it->second;
     ctx.classMutex.unlock();
   }
@@ -50,6 +54,7 @@ u32 yauld::internClass(Ctx &ctx, string_view name) {
 
 u32 yauld::newClass(Ctx &ctx, string_view name) {
   ctx.classNames.push_back(name);
+  checkNumClasses(ctx);
   return ctx.classNames.size() - 1;
 }
 
@@ -389,7 +394,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
   for (u32 i = 1; i < n; ++i) {
     const Shdr &sh = f.shdrs[i];
     u32 type = sh.type;
-    if (type == SHT_RELA || type == SHT_NULL || type == SHT_STRTAB ||
+    if ((type == SHT_RELA && !ctx.arg.emitRelocs) || type == SHT_NULL || type == SHT_STRTAB ||
         (f.justSymbols && type != SHT_SYMTAB && type != SHT_SYMTAB_SHNDX))
       continue;
     if (type == SHT_GROUP) {
@@ -464,11 +469,11 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     s.off = sh.offset;
     s.size = sh.size;
     s.file = f.id;
-    s.osec = classify(ctx, name);
+    s.osec = type == SHT_RELA ? OText : classify(ctx, name); // matchSections replaces the former
     s.entsize = sh.entsize;
     s.p2align = sh.addralign ? __builtin_ctzll(sh.addralign) : 0;
     s.type = u8(type);
-    if (type != shtSframe && !mergesToProgbits(type))
+    if (type != shtSframe && !mergesToProgbits(type) && type != SHT_RELA)
       fail(f, "section type " + hex(type) + " of " + name);
     if (sh.size >= UINT32_MAX || sh.entsize > UINT16_MAX || (sh.addralign & (sh.addralign - 1)) ||
         sh.addralign > UINT32_MAX)
@@ -543,12 +548,16 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (sh.type == SHT_RELA) {
       if (sh.flags & SHF_EXCLUDE)
         continue;
+      const u32 own = f.secIdx[i]; // with --emit-relocs
       if (sh.info >= n || !f.secIdx[sh.info])
         return save("relocation section (index " + std::to_string(i) + ") has invalid sh_info (" +
                     std::to_string(sh.info) + ")")
             .data();
-      if (f.secIdx[sh.info] == discardedSec)
+      if (f.secIdx[sh.info] == discardedSec) {
+        if (own)
+          f.state[own].store(Discarded, relaxed);
         continue;
+      }
       Sec &s = f.secs[f.secIdx[sh.info]];
       if (!inFile(sh.offset, sh.size, f.size))
         return "a section extends past the end of the file";
@@ -562,6 +571,15 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
       }
       s.relOff = sh.offset;
       s.numRel = sh.size / sizeof(Rela);
+      if (own) {
+        if (f.secs[own].flags)
+          fail(f, "a flag of a section with relocations");
+        f.secs[own].relOff = f.secIdx[sh.info];
+        if (s.osec == OStripped)
+          f.secs[own].osec = OStripped;
+        s.flags |= SHasDependents;
+        f.dependents.push({f.secIdx[sh.info], own});
+      }
     } else if (sh.type == SHT_GROUP) {
       if (!inFile(sh.offset, sh.size, f.size))
         return "a section extends past the end of the file";
@@ -603,7 +621,8 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     f.dependents.push({on, f.secIdx[i]});
     setFlag(ctx.hasLinkOrder);
   }
-  std::sort(f.dependents.begin(), f.dependents.end(), [](Dependent a, Dependent b) { return a.on < b.on; });
+  std::sort(f.dependents.begin(), f.dependents.end(),
+            [](Dependent a, Dependent b) { return std::tie(a.on, a.sec) < std::tie(b.on, b.sec); });
 
   f.merges.reserve(numMerges);
   for (Sec *s = f.secs + firstSec, *e = f.secs + num; s != e; ++s) {

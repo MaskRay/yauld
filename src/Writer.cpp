@@ -187,11 +187,47 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   }
 }
 
+// lld: InputSection::copyRelocations
+static void copyRelocs(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
+  const Sec &to = f.secs[s.relOff];
+  const u64 addr = ctx.outs[ctx.outOfClass[to.osec]].addr;
+  Rela *out = (Rela *)at;
+  for (Rela r : std::span(f.rels(&to), to.numRel)) {
+    r.offset = addr + offsetInOutput(ctx, f, to, r.offset);
+    if (unlikely(r.sym >= f.numSyms))
+      failFile(ctx, f, "invalid symbol index");
+    if (r.sym >= f.firstGlobal)
+      r.sym = ctx.symIndex[f.symId[r.sym - f.firstGlobal]];
+    else {
+      const ElfSym &sym = f.syms[r.sym];
+      if (sym.type() == STT_SECTION) {
+        const u32 i = f.secOf(sym);
+        const Sec &t = f.secs[i];
+        if (f.state[i].load(relaxed) & Live)
+          r.addend = offsetInOutput(ctx, f, t, sym.value + r.addend);
+        else {
+          const string name = f.secName(&to);
+          if (!(!(to.flags & SAlloc) && name.starts_with(".debug")) && !(to.flags & SEh) && name != ".gcc_except_table")
+            diag(ctx, {u64((u8 *)out - ctx.out.buf)},
+                 "relocation refers to a discarded section: " + str(f.shstrtab + f.shdrs[f.headerOf(sym)].name) +
+                     "\n>>> referenced by " + placeOf(ctx, f, &s, r.offset),
+                 true);
+          r.type = 0;
+        }
+      }
+      r.sym = f.localIndex[r.sym];
+    }
+    *out++ = r;
+  }
+}
+
 [[gnu::noinline]] static void writeUnusual(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
   if (s.flags & SNobits) {
     memset(at, 0, s.size);
     return;
   }
+  if (s.type == SHT_RELA)
+    return copyRelocs(ctx, f, s, at);
   if (!(s.flags & SCompressed))
     memcpy(at, f.data + s.off, s.size);
   else if (const char *e = decompress(f, f.headerOf(&s), at)) {
@@ -689,6 +725,11 @@ static void writeSmall(Ctx &ctx) {
   copy(SynHash, ctx.sysvHash.p, 4 * ctx.sysvHash.n);
   copy(SynRelrDyn, ctx.relr.p, 8 * ctx.relr.n);
   copy(SynDynamic, ctx.dynamicEntries.p, 16 * ctx.dynamicEntries.n);
+  ctx.out.prepare(ctx.syn[SynSymtab].off + ctx.firstSectionSym * sizeof(ElfSym),
+                  ctx.sectionSyms.size() * sizeof(ElfSym));
+  for (u32 i = ctx.firstSectionSym; u32 cls : ctx.sectionSyms)
+    ((ElfSym *)at(SynSymtab))[i++] = {0, STT_SECTION, 0, u16(ctx.shndxOfClass[cls]), ctx.outs[ctx.outOfClass[cls]].addr,
+                                      0};
   if (ctx.hasFileSym) {
     u32 i = ctx.symChunks[0].localized - 1;
     ctx.out.prepare(ctx.syn[SynSymtab].off + i * sizeof(ElfSym), sizeof(ElfSym));
@@ -836,37 +877,6 @@ static Vec<Task> makeTasks(Ctx &ctx) {
   return v;
 }
 
-// The symbols of resolvers follow the other local symbols of their file, as do localized ones without an STT_FILE
-// symbol.
-static void groupLocals(Ctx &ctx) {
-  ElfSym *tab = (ElfSym *)(synAt(ctx, SynSymtab));
-  std::vector<std::vector<ElfSym>> groups;
-  std::unordered_map<u32, u32> groupOf; // by the id of the file
-  auto group = [&](u32 file) -> std::vector<ElfSym> & {
-    auto [it, inserted] = groupOf.try_emplace(file, groups.size());
-    if (inserted)
-      groups.emplace_back();
-    return groups[it->second];
-  };
-  u32 i = 1;
-  for (ObjFile *f : ctx.liveObjs)
-    if (f->numLocals) {
-      group(f->id).assign(tab + i, tab + i + f->numLocals);
-      i += f->numLocals;
-    }
-  if (i == ctx.numLocalSyms)
-    return;
-  for (const Ifunc &f : ctx.ifuncs)
-    if (f.isCanonical)
-      group(fileOfIfunc(ctx, f).id).push_back(tab[i++]);
-  for (u32 id : ctx.symVector)
-    if (!ctx.hasFileSym && symtabPart(ctx, id) == Localized)
-      group(ctx.symDef[id].file).push_back(tab[i++]);
-  ElfSym *out = tab + 1;
-  for (auto &g : groups)
-    out = std::copy(g.begin(), g.end(), out);
-}
-
 // BYTE and others, over the gaps that they are in
 static void writeData(Ctx &ctx, const OutSec &o) {
   for (size_t i = 0; o.type != SHT_NOBITS && o.compressed.empty() && i < o.desc->commands.size(); ++i)
@@ -984,8 +994,12 @@ void yauld::writeOutput(Ctx &ctx) {
   for (const OutSec &o : ctx.outs)
     writeData(ctx, o);
   checkErrors(ctx);
-  if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers))
-    groupLocals(ctx);
+  if (!ctx.localOrder.empty()) {
+    ElfSym *tab = (ElfSym *)synAt(ctx, SynSymtab);
+    const std::vector<ElfSym> old(tab, tab + ctx.localOrder.size());
+    for (u32 i = 0; i < old.size(); ++i)
+      tab[ctx.localOrder[i]] = old[i];
+  }
   phase(ctx, "write");
   if (ctx.arg.buildIdHash) {
     writeBuildId(ctx);
