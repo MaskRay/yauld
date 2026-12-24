@@ -688,7 +688,8 @@ static bool addArgs(Ctx &ctx, std::vector<Arg> &args) {
   for (Arg &arg : args) {
     hasInput |= arg.kind == Arg::File || arg.kind == Arg::JustSymbols || arg.kind == Arg::Library;
     if (arg.kind == Arg::DefaultScript && arg.error.empty()) {
-      defaultScript = &arg;
+      if (checkInput(ctx, arg.file))
+        defaultScript = &arg;
       continue;
     }
     addFile(ctx, arg);
@@ -696,7 +697,7 @@ static bool addArgs(Ctx &ctx, std::vector<Arg> &args) {
   }
   // -T replaces --default-script.
   if (defaultScript && !hasScript)
-    addFile(ctx, *defaultScript);
+    readLinkerScript(ctx, *defaultScript);
   return hasInput;
 }
 
