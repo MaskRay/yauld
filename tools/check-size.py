@@ -12,7 +12,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("-n", type=int, default=20000)
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang")
-    p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
+    p.add_argument("--reference", default=os.environ.get("YAULD_ORACLE", "/tmp/out/custom1/bin/ld.lld"))
     p.add_argument("linkers", nargs="*", default=["build/yauld"])
     a = p.parse_args()
     linkers = [a.reference] + [os.path.abspath(l) for l in a.linkers]

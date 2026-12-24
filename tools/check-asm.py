@@ -2113,7 +2113,7 @@ def check(a, name, files, lines, scripts={}):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--linker", default="build/yauld")
-    p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
+    p.add_argument("--reference", default=os.environ.get("YAULD_ORACLE", "/tmp/out/custom1/bin/ld.lld"))
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang")
     p.add_argument("--extra", action="append", default=[], help="an option for LINKER only")
     p.add_argument("-j", type=int, default=8)

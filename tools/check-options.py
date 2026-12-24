@@ -69,7 +69,7 @@ t.a -o x
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--linker", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../build/yauld"))
-p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
+p.add_argument("--reference", default=os.environ.get("YAULD_ORACLE", "/tmp/out/custom1/bin/ld.lld"))
 p.add_argument("--clang", default="/home/ray/Stable/bin/clang")
 a = p.parse_args()
 

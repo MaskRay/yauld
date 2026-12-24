@@ -98,7 +98,7 @@ def wrapper():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--linker", default="build/yauld")
-    p.add_argument("--reference", default="/tmp/out/custom1/bin/ld.lld")
+    p.add_argument("--reference", default=os.environ.get("YAULD_ORACLE", "/tmp/out/custom1/bin/ld.lld"))
     p.add_argument("--driver", default="/data/code/auld/tools/lit/run.py")
     p.add_argument("--filter", help="only run tests whose path matches REGEX")
     p.add_argument("--list", action="append", default=[], help="also list the links of KIND")
