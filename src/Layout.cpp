@@ -530,12 +530,17 @@ static void assignEntry(Ctx &ctx) {
   const string &entry = ctx.arg.entry;
   const u32 id = findSymbol(ctx, entry);
   u64 value;
-  if (id && ctx.symState[id] & Inserted)
-    ctx.entryVA = kindOf(ctx, id) == KDefined ? addressOf(ctx.symVA[id]) : 0;
-  else if (toInteger(entry, value))
+  if (id && ctx.symState[id] & Inserted) {
+    if (kindOf(ctx, id) != KDefined)
+      return;
+    // As in lld, a TLS symbol has its offset in the TLS segment.
+    const u64 base = typeOf(ctx, id) == STT_TLS ? ctx.tlsBase : 0;
+    ctx.entryVA = addressOf(ctx.symVA[id]) - base;
+  } else if (toInteger(entry, value)) {
     ctx.entryVA = value;
-  else if (ctx.arg.warnMissingEntry)
+  } else if (ctx.arg.warnMissingEntry) {
     warn(ctx, "cannot find entry symbol " + entry + "; not setting start address");
+  }
 }
 
 // Phases
