@@ -820,6 +820,15 @@ static void indexSymbols(Ctx &ctx) {
   });
 }
 
+static Slots &addSlots(Ctx &ctx, u32 id) {
+  u32 &i = ctx.slotsOfSym[id];
+  if (!i) {
+    i = ctx.slots.n;
+    ctx.slots.push({});
+  }
+  return ctx.slots[i];
+}
+
 static void countSymbols(Ctx &ctx) {
   if (ctx.definesShared)
     defineSharedSymbols(ctx);
@@ -873,7 +882,8 @@ static void countSymbols(Ctx &ctx) {
   };
   if (ctx.needsTlsLd)
     addGot(0, {}, GotTlsLd); // the first entry
-  ctx.slots = allocBound<Slots>(ctx.symBound);
+  ctx.slotsOfSym = allocBound<u32>(ctx.symBound);
+  ctx.slots.push({});
   auto allocate = [&](u32 id, LocalSym local, bool isIfunc, u16 fl, Slots &s) {
     if (isIfunc) {
       ctx.ifuncs.push({id, local, bool(fl & NeedAddress), 0});
@@ -890,7 +900,8 @@ static void countSymbols(Ctx &ctx) {
   for (auto &v : needs)
     for (u32 id : v) {
       u16 fl = ctx.symFlags[id].load(relaxed);
-      allocate(id, {}, !(fl & Preempt) && targetOf(ctx, id).ifunc, fl, ctx.slots[id]); // spares typeOf() a cache miss
+      allocate(id, {}, !(fl & Preempt) && targetOf(ctx, id).ifunc, fl,
+               addSlots(ctx, id)); // spares typeOf() a cache miss
     }
   for (LocalNeed &n : ctx.localNeeds)
     allocate(0, n.local, ctx.liveObjs[n.local.file]->syms[n.local.sym].type() == STT_GNU_IFUNC, n.flags, n.slots);
@@ -898,7 +909,7 @@ static void countSymbols(Ctx &ctx) {
     Ifunc &f = ctx.ifuncs[i];
     f.plt = ctx.pltSyms.n + i + 1;
     ctx.numResolvers += f.isCanonical;
-    Slots &s = f.id ? ctx.slots[f.id] : findLocalNeed(ctx, f.local)->slots;
+    Slots &s = f.id ? addSlots(ctx, f.id) : findLocalNeed(ctx, f.local)->slots;
     s.plt = f.plt;
     if (!f.isCanonical)
       s.got[GotAddress] = inGotPlt | f.plt;
@@ -2077,11 +2088,11 @@ static void assignValues(Ctx &ctx) {
   parallelForSymbols(ctx, [&](u32 id) {
     u32 kind = kindOf(ctx, id);
     if (kind == KShared) // only calls use the address
-      ctx.symVA[id] = pcOnlyVA | (ctx.symFlags[id].load(relaxed) & NeedPlt ? pltEntryVA(ctx, ctx.slots[id].plt) : 0);
+      ctx.symVA[id] = pcOnlyVA | (ctx.symFlags[id].load(relaxed) & NeedPlt ? pltEntryVA(ctx, slotsOf(ctx, id).plt) : 0);
     else if (kind != KDefined)
       ctx.symVA[id] = pcOnlyVA | slowVA;
     else if (mayPreempt && ctx.symFlags[id].load(relaxed) & Preempt)
-      ctx.symVA[id] = slowVA | (isOfDso(ctx, id) ? pltEntryVA(ctx, ctx.slots[id].plt) : ctx.symVA[id]);
+      ctx.symVA[id] = slowVA | (isOfDso(ctx, id) ? pltEntryVA(ctx, slotsOf(ctx, id).plt) : ctx.symVA[id]);
   });
 
   for (const CopiedSym &c : ctx.copiedSyms)
@@ -2212,7 +2223,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   if (ctx.hasDynsym && ctx.arg.sysvHash)
     buildSysvHash(ctx);
   for (u32 i = 0; i < ctx.dynSyms.n; ++i)
-    ctx.slots[ctx.dynSyms[i].id].dynsym = i + 1;
+    addSlots(ctx, ctx.dynSyms[i].id).dynsym = i + 1;
   checkSharedReferences(ctx);
   phase(ctx, "symbols");
   u64 ehSize = layoutEhFrame(ctx);

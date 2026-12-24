@@ -701,7 +701,8 @@ struct Ctx {
   u64 maxPageSize = 0, commonPageSize = 0;
 
   // Contents of synthetic sections
-  Slots *slots = nullptr;
+  u32 *slotsOfSym = nullptr; // by symbol id: index into slots
+  Vec<Slots> slots;          // the first element is for symbols that have none
   Vec<GotEntry> gotEntries;
   Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;

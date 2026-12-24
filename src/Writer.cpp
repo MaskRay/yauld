@@ -503,7 +503,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
   if (defined && isOfDso(ctx, id)) {
     // The dynamic linker takes an undefined function with a value for the address of the function.
     s.value = addressOf(ctx.symVA[id]);
-    if (!ctx.slots[id].plt) { // a copy
+    if (!slotsOf(ctx, id).plt) { // a copy
       s.shndx = ctx.shndxOfClass[ctx.symSec[id]->osec];
       s.size = def.size;
     }
@@ -787,10 +787,10 @@ static void writeSmall(Ctx &ctx) {
   Vec<Rela> rela;
   for (const DynReloc &r : ctx.dynRelocs)
     rela.push({ctx.outs[ctx.outOfClass[r.sec->osec]].addr + offsetOf(ctx, *r.sec) + r.off, r.type,
-               ctx.slots[r.sym].dynsym, r.addend});
+               slotsOf(ctx, r.sym).dynsym, r.addend});
   for (const CopiedSym &c : ctx.copiedSyms)
     if (!c.alias)
-      rela.push({addressOf(ctx.symVA[c.id]), ctx.arch->copyRel, ctx.slots[c.id].dynsym, 0});
+      rela.push({addressOf(ctx.symVA[c.id]), ctx.arch->copyRel, slotsOf(ctx, c.id).dynsym, 0});
   u8 *got = at(SynGot);
   for (u32 i = 0; i < ctx.gotEntries.n; ++i) {
     const GotEntry &g = ctx.gotEntries[i];
@@ -798,7 +798,7 @@ static void writeSmall(Ctx &ctx) {
     u64 v = gotValue(ctx, g);
     bool relative = type == ctx.arch->relativeRel, preempt = ctx.symFlags[g.id].load(relaxed) & Preempt;
     if (type && !relative)
-      rela.push({gotEntryVA(ctx, i + 1), type, preempt ? ctx.slots[g.id].dynsym : 0, i64(v)});
+      rela.push({gotEntryVA(ctx, i + 1), type, preempt ? slotsOf(ctx, g.id).dynsym : 0, i64(v)});
     // The second entry of a TLS descriptor stores the addend.
     if (g.use == GotTlsDesc ? g.second && ctx.arg.applyDynamicRelocs
                             : !type || ctx.arg.applyDynamicRelocs || (relative && ctx.arg.relrPack))
@@ -815,7 +815,7 @@ static void writeSmall(Ctx &ctx) {
 
   ctx.arch->writePlt(ctx);
   for (u32 i = 0; i < ctx.pltSyms.n; ++i)
-    ((Rela *)at(SynRelaPlt))[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, ctx.slots[ctx.pltSyms[i]].dynsym, 0};
+    ((Rela *)at(SynRelaPlt))[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0};
 }
 
 // Tasks

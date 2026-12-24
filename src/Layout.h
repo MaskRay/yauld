@@ -84,12 +84,13 @@ inline string_view nameOfIfunc(Ctx &ctx, const Ifunc &i) {
   return i.id ? symName(ctx, i.id) : rawName(ctx, fileOfIfunc(ctx, i), i.local.sym);
 }
 
+inline const Slots &slotsOf(Ctx &ctx, u32 id) { return ctx.slots[ctx.slotsOfSym[id]]; }
 LocalNeed *findLocalNeed(Ctx &ctx, LocalSym local); // or null
 inline const Slots &slotsOf(Ctx &ctx, const ObjFile &f, u32 sym) {
   if (sym >= f.firstGlobal)
-    return ctx.slots[f.symId[sym - f.firstGlobal]];
+    return slotsOf(ctx, f.symId[sym - f.firstGlobal]);
   LocalNeed *need = findLocalNeed(ctx, {f.pos, sym});
-  return need ? need->slots : ctx.slots[0]; // no slots
+  return need ? need->slots : ctx.slots[0];
 }
 u64 sizeOf(Ctx &ctx, const ObjFile &f, u32 sym); // 0 if the address is a PLT entry
 u32 gotRelType(Ctx &ctx, const GotEntry &g);     // of its dynamic relocation, or 0

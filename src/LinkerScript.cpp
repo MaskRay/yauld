@@ -42,9 +42,9 @@ ExprValue yauld::symbolValue(Ctx &ctx, string_view name, string_view loc) {
     v.base = l.cls;
     v.offset = offsetOf(ctx, l);
   } else if (isOfDso(ctx, id)) {
-    if (ctx.slots[id].plt) {
+    if (slotsOf(ctx, id).plt) {
       const Sec &plt = synSec(ctx, ctx.arch->pltSec ? SynPltSec : SynPlt);
-      v = {plt.osec, pltEntryVA(ctx, ctx.slots[id].plt) - baseAddress(ctx, plt.osec), loc};
+      v = {plt.osec, pltEntryVA(ctx, slotsOf(ctx, id).plt) - baseAddress(ctx, plt.osec), loc};
       v.type = STT_FUNC;
     } else {
       v = {s->osec, offsetOf(ctx, *s), loc};
