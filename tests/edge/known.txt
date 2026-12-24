@@ -115,18 +115,6 @@ i386 | 99 refused
 icf-rel | 7 refused
 incompatible-emulation | 5 refused
 just-symbols | 2 refused
-just-symbols | m.o --just-symbols=j2.exe --just-symbols=j1.exe -o %o | messages
-just-symbols | m.o --just-symbols=j1.exe --just-symbols=j1.exe -o %o | messages
-just-symbols | m.o n.o --just-symbols=j1.exe -z muldefs -o x.out --dependency-file=%o | output
-just-symbols | m.o --just-symbols=j1.exe n.o -z muldefs -o %o --verbose | messages
-just-symbols | --just-symbols=j1.exe lib.a --just-symbols=j2.exe u.o lib.a -o %o -t --warn-backrefs -e d1 --print-archive-stats=- | messages
-just-symbols | nofile.o --just-symbols=missing.exe m.o -o %o | messages
-just-symbols | nofile.o m.o --just-symbols=junk.txt -o %o | messages
-just-symbols | cut.o m.o --just-symbols=cut.exe -o %o | messages
-just-symbols | m.o --just-symbols=cut.exe cut.o nofile.o -o %o | messages
-just-symbols | nofile.o --just-symbols=cut.exe cut.o m.o -o %o | messages
-just-symbols | n.o --just-symbols=shstr.exe -o %o | exit status, messages, output
-just-symbols | --just-symbols=shstr.exe n.o -o %o | exit status, messages, output
 just-symbols | kn.o --just-symbols=kr.o -o %o | output
 just-symbols | kn.o --just-symbols=k.o -o %o -M | messages, output
 just-symbols | kn.o k.o --just-symbols=k.o -o %o -z muldefs -M | messages, output

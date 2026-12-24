@@ -335,9 +335,9 @@ void Binder::bindFile(u32 pos) {
 }
 
 // Returns whether a second definition of the symbol is no error: both are absolute and have the same value.
-static bool mayRepeat(Ctx &ctx, u32 id, const ElfSym &second) {
-  const ElfSym &first = elfSym(ctx, id);
-  return first.shndx == SHN_ABS && second.shndx == SHN_ABS && second.value && first.value == second.value;
+static bool mayRepeat(Ctx &ctx, u32 id, const ObjFile &file, const ElfSym &second) {
+  const bool areAbsolute = !ctx.symSec[id] && file.secOf(second) == noSec;
+  return areAbsolute && second.value && elfSym(ctx, id).value == second.value;
 }
 
 void yauld::bindSymbols(Ctx &ctx) {
@@ -351,7 +351,7 @@ void yauld::bindSymbols(Ctx &ctx) {
       const u32 globalIndex = duplicate.sym - file.firstGlobal;
       const u32 id = file.symId[globalIndex];
       const DiagKey key{2ull << 32 | file.pos, globalIndex};
-      if (!mayRepeat(ctx, id, file.syms[duplicate.sym]) && isWanted(ctx, key))
+      if (!mayRepeat(ctx, id, file, file.syms[duplicate.sym]) && isWanted(ctx, key))
         diag(ctx, key, duplicateSymbol(ctx, id, file, duplicate.sym));
     }
   });
@@ -953,7 +953,7 @@ Target yauld::targetOf(Ctx &ctx, const ObjFile &file, u32 symIndex) {
   target.undef = sym.shndx == SHN_UNDEF || (secIndex != noSec && !isLive);
   target.absolute = secIndex < firstSec || target.undef;
   target.tls = sym.type() == STT_TLS;
-  target.ifunc = sym.type() == STT_GNU_IFUNC && !target.absolute;
+  target.ifunc = sym.type() == STT_GNU_IFUNC;
   return target;
 }
 

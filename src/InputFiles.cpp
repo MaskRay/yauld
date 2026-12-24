@@ -520,9 +520,13 @@ static void addFile(Ctx &ctx, Arg &arg) {
   if (arg.kind == Arg::JustSymbols) {
     if (!isElf(ctx, file.path, file.data, file.size))
       fatal(ctx, file.path + ": not an ELF file");
+    const u64 shoff = ((const Ehdr *)file.data)->shoff;
+    const bool is64Bit = file.data[EI_CLASS] == ELFCLASS64;
+    if (is64Bit && (shoff > file.size || file.size - shoff < sizeof(Shdr)))
+      fatal(ctx, file.path + ": section header table goes past the end of the file: e_shoff = " + hex(shoff));
     ObjFile *obj = newObj(file.data, file.size, save(file.path), {});
     obj->justSymbols = true;
-    ctx.items.push_back({InputItem::Obj, addObj(ctx, obj, nextOrder(ctx, arg))});
+    ctx.items.push_back({InputItem::Obj, addObj(ctx, obj, /*order=*/0)});
     return;
   }
   if (arg.state.isBinary) {
@@ -725,10 +729,12 @@ static void inferTarget(Ctx &ctx) {
 void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   addKnownClasses(ctx);
   ctx.pool.start(ctx, std::min(ctx.arg.threads, maxThreads));
-  // lld loads these at once, and the others later.
-  std::stable_partition(args.begin(), args.end(), [](const Arg &arg) { return arg.kind == Arg::JustSymbols; });
   openArgs(ctx, args);
   const bool hasInput = addArgs(ctx, args);
+  // lld loads the files of --just-symbols at once, and the others later.
+  std::stable_partition(ctx.items.begin(), ctx.items.end(), [&](const InputItem &item) {
+    return item.kind == InputItem::Obj && ctx.objs[item.id]->justSymbols;
+  });
   reproduceThinMembers(ctx);
   collectPatterns(ctx);
   if (ctx.items.empty() && !hasInput && !ctx.e.count)
