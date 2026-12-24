@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
   phase(ctx, "resolve");
   bindSymbols(ctx);
   if (!ctx.arg.dependencyFile.empty())
-    writeDependencyFile(ctx);
+    ctx.dependencyFile = openReport(ctx, ctx.arg.dependencyFile);
   yauld::combineFeatures(ctx);
   ctx.arch = ctx.arch->withPltOf(ctx.arg, ctx.features);
   setPageSizes(ctx);

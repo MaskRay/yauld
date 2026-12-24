@@ -12,7 +12,7 @@
 using namespace yauld;
 
 void yauld::writeDependencyFile(Ctx &ctx) {
-  FILE *f = openReport(ctx, ctx.arg.dependencyFile);
+  FILE *f = ctx.dependencyFile;
   if (!f)
     return;
   auto escape = [](const string &path) {
@@ -51,7 +51,8 @@ void yauld::writeDependencyFile(Ctx &ctx) {
   }
   s += "\n" + rules;
   fputs(s.c_str(), f);
-  closeReport(ctx, f, ctx.arg.dependencyFile);
+  if (!isWritten(f))
+    diag(ctx, {}, "cannot write " + ctx.arg.dependencyFile + ": " + strerror(errno), false, true);
 }
 
 // Relocations

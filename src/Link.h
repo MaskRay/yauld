@@ -619,6 +619,7 @@ struct Ctx {
   u32 nextBackref = 0;
   std::vector<Arg> dependentLibraries; // of extracted files, not in items yet
   std::vector<string> dependencies;
+  FILE *dependencyFile = nullptr;
   std::unordered_set<string> seenDependencies;
   u64 inputBytes = 0;
   u32 lastOrder = 0, lastGroup = 0; // of the files so far
@@ -842,7 +843,7 @@ void addSymbolsOfLinker(Ctx &ctx);
 void redirectSymbols(Ctx &ctx);
 void addCommonSections(Ctx &ctx);
 void assignVersions(Ctx &ctx);
-void writeDependencyFile(Ctx &ctx);
+void writeDependencyFile(Ctx &ctx); // on any thread
 void bindSymbols(Ctx &ctx);
 void markLive(Ctx &ctx);
 void printGcSections(Ctx &ctx);

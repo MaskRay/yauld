@@ -496,8 +496,12 @@ template <class Scan, bool Pic> void Marker::run() {
     };
     numActive.fetch_add(1);
     drain();
-    for (u32 i; (i = next.fetch_add(1)) < ctx.liveObjs.n;) {
-      markRoots(ctx, *ctx.liveObjs[i], stack);
+    for (u32 i; (i = next.fetch_add(1)) <= ctx.liveObjs.n;) {
+      if (!i) {
+        writeDependencyFile(ctx);
+        continue;
+      }
+      markRoots(ctx, *ctx.liveObjs[i - 1], stack);
       drain();
     }
     numActive.fetch_sub(1);
@@ -525,8 +529,10 @@ template <class Scan, bool Pic> void Marker::run() {
 
 template <class Scan, bool Pic> static void markAll(Ctx &ctx) {
   const bool relocatable = ctx.arg.relocatable;
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
-    ObjFile &f = *ctx.liveObjs[i];
+  parallelFor(ctx, ctx.liveObjs.n + 1, [&](size_t i) {
+    if (!i)
+      return writeDependencyFile(ctx);
+    ObjFile &f = *ctx.liveObjs[i - 1];
     Vec<Sec *> stack; // stays empty
     for (u32 s = firstSec; s < f.numSecs; ++s) {
       if (f.state[s].load(relaxed) & Discarded)
@@ -650,6 +656,7 @@ void yauld::markLive(Ctx &ctx) {
         dsoOf(ctx, id).needed.store(true, relaxed);
     withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
   }
+  reportDiags(ctx);
   if (ctx.arg.copyRelocs)
     keepUsedSymbols(ctx);
 }
