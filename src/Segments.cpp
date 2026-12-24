@@ -318,7 +318,7 @@ void PhdrCreator::run() {
     add(PT_OPENBSD_NOBTCFI, PF_X).align = 0;
   if (config.zWxneeded)
     add(PT_OPENBSD_WXNEEDED, PF_X).align = 0;
-  addSingle(PT_GNU_PROPERTY, ctx.syn[SynGnuProperty].out);
+  addNamed(PT_GNU_PROPERTY, ".note.gnu.property");
   addNotes();
 }
 

@@ -2841,6 +2841,7 @@ for name, *lines in [
         ("phdrs-memory", "phdrs.t 2.o -z stack-size=4096", "phdrs.t 2.o -N --gc-sections"),
         ("defsym", "-pie --version-script=v.ver --defsym f=abs --defsym a1=0x10 --defsym high=0 --defsym t2=t --defsym r1=var --defsym r2=r1 1.o 3.o -x",
          "-pie --version-script=v.ver --defsym f=abs --defsym a1=0 --defsym high=0 --defsym t2=t --defsym r1=1 --defsym r2=2 1.o 3.o --compress-sections=.*tab=zlib"),
+        ("sections", "-T sort.t 3.o -z force-ibt"),
         ("demoted", "-pie 2.o --as-needed lib2.so -z nodynamic-undefined-weak"),
         ("link-order", "--gc-sections 1.o -r"),
         ("nonalloc-error", "2.o -r", "1.o -r"),
