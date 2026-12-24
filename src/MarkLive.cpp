@@ -185,9 +185,14 @@ void Binder::splitFile(ObjFile &file) {
     if (group.kept)
       continue;
     for (u32 i = 0; i < group.numMembers; ++i) {
-      const u32 member = file.secIdx[read<u32>(file.data + group.off + 4 * i)];
-      if (member >= firstSec)
-        file.state[member].store(Discarded, relaxed);
+      const u32 header = read<u32>(file.data + group.off + 4 * i);
+      if (header >= file.numShdrs) {
+        diag(ctx, {file.pos, i}, file.name() + ": invalid section index in group: " + std::to_string(header));
+        continue;
+      }
+      const u32 secIndex = file.secIdx[header];
+      if (secIndex >= firstSec)
+        file.state[secIndex].store(Discarded, relaxed);
     }
   }
 
@@ -216,6 +221,8 @@ void Binder::splitFile(ObjFile &file) {
 void Binder::bindFile(u32 pos) {
   ObjFile &file = *ctx.liveObjs[pos];
   splitFile(file);
+  // Messages about symbols follow those about sections.
+  const u64 major = 1ull << 32 | pos;
 
   // The global symbols of the file, by index from firstGlobal on
   const ElfSym *globals = file.syms + file.firstGlobal;
@@ -227,7 +234,7 @@ void Binder::bindFile(u32 pos) {
       return;
     if ((elfSym(ctx, id).type() == STT_TLS) == bool(file.symInfo[i] & ITls))
       return;
-    diag(ctx, {pos, i},
+    diag(ctx, {major, i},
          "TLS attribute mismatch: " + demangle(ctx, fullName(ctx, id)) + "\n>>> in " + fileOf(ctx, id) + "\n>>> in " +
              file.name());
   };
@@ -239,7 +246,7 @@ void Binder::bindFile(u32 pos) {
                        ") has invalid binding: " + std::to_string(binding);
     if (ctx.e.noinhibitExec)
       fatal(ctx, withoutRecovery(ctx, msg));
-    diag(ctx, {pos, i}, msg);
+    diag(ctx, {major, i}, msg);
   };
 
   for (u32 i = 0; i < numGlobals; ++i) {
@@ -297,7 +304,7 @@ void yauld::bindSymbols(Ctx &ctx) {
       ObjFile &file = *duplicate.file;
       const u32 globalIndex = duplicate.sym - file.firstGlobal;
       const u32 id = file.symId[globalIndex];
-      const DiagKey key{1ull << 32 | file.pos, globalIndex};
+      const DiagKey key{2ull << 32 | file.pos, globalIndex};
       if (!mayRepeat(ctx, id, file.syms[duplicate.sym]) && isWanted(ctx, key))
         diag(ctx, key, duplicateSymbol(ctx, id, file, duplicate.sym));
     }

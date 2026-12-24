@@ -689,6 +689,11 @@ l: ret
     # A definition or a reference lacks extern "C". Only the first two messages have a suggestion.
     "extern-c": ([START + 'call _ZN1n2cfEi\ncall h\n.globl _Z1hv, "n::cf"\n_Z1hv:\n"n::cf":\n',
                   START + "call _Z1fIiE\ncall fn\n.globl f, _ZN1a2fnEv\nf:\n_ZN1a2fnEv:\n", "nop\n"], ["1.o", "2.o"]),
+    # An invalid member is an error only in a group that is not kept. Otherwise, the others are not linked.
+    "group-member": ([START + G, G + "".join(f'.section .{x},"aG",@progbits,g,comdat\n.weak {x}\n{x}: .long 1\n' for x in "hi")
+                      + "# PATCH member=99", "nop\n"],
+                     ["2.o -e 0 --gc-sections -u h", "2.o 1.o --gc-sections", "1.o 2.o 2.o", "1.o 2.o --noinhibit-exec",
+                      "-r --force-group-allocation 2.o"]),
     # The debug section of a live group keeps sections.
     "nonalloc-group": ([START + """call g
 .section .text.g,"axG",@progbits,g,comdat
@@ -2235,7 +2240,7 @@ ENV = {**os.environ, "LLVM_DISABLE_SYMBOLIZATION": "1"}
 
 def patch(path, edits):
     """Sets st_shndx of symbols: SYMBOL=ST_SHNDX[:ENTRY], where ENTRY is for a new SHT_SYMTAB_SHNDX section. entries=N sets
-    the number of its entries."""
+    the number of its entries, member=N the first member of the first section group."""
     with open(path, "rb") as f:
         b = bytearray(f.read())
     shoff, n = struct.unpack_from("<Q", b, 0x28)[0], struct.unpack_from("<H", b, 0x3c)[0]
@@ -2248,6 +2253,9 @@ def patch(path, edits):
         index[b[name:b.index(0, name)].decode()] = i
     table = [0] * (size // 24)
     for name, value, entry in re.findall(r"(\w+)=(\w+)(?::(\d+))?", edits):
+        if name == "member":
+            struct.pack_into("<I", b, next(h[4] for h in headers if h[1] == 17) + 4, int(value))
+            continue
         if name == "entries":
             table = (table + [0] * int(value))[:int(value)]
             continue

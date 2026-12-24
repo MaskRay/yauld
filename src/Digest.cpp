@@ -535,9 +535,15 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(co
   auto member = [&](u32 i) { return read<u32>(words + sizeof(u32) * (i + 1)); };
   bool hasAlloc = false;
   for (u32 i = 0; i < numMembers; ++i) {
-    if (member(i) >= file.numShdrs)
+    if (member(i) < file.numShdrs) {
+      hasAlloc |= file.secs[file.secIdx[member(i)]].flags & SAlloc;
+      continue;
+    }
+    if (!ctx.arg.resolveGroups)
       return problem("invalid section index in group: " + std::to_string(member(i)));
-    hasAlloc |= file.secs[file.secIdx[member(i)]].flags & SAlloc;
+    // As in lld, such members are not linked. Binder::splitFile() reports the index if the group is not kept.
+    hasAlloc = false;
+    break;
   }
 
   // --gc-sections keeps or drops the members together, unless they are all without SHF_ALLOC.
