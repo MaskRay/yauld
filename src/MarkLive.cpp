@@ -606,6 +606,8 @@ void yauld::markLive(Ctx &ctx) {
   PerThread<Vec<u32>> exported;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 st = ctx.symState[id], kind = st & KindMask;
+    if (kind == KShared && !ctx.arg.gcSections && st & UsedInObj && !(st & Weak))
+      setFlag(dsoOf(ctx, id).needed);
     if (isLocalized(st))
       ctx.symState[id] = st &= ~Exported;
     else if (kind == KDefined && ctx.arg.exportDynamic && st & UsedInObj)
@@ -651,9 +653,6 @@ void yauld::markLive(Ctx &ctx) {
       }
     withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? m.run<Scan, true>() : m.run<Scan, false>(); });
   } else {
-    for (u32 id : ctx.symVector)
-      if (kindOf(ctx, id) == KShared && ctx.symState[id] & UsedInObj && !(ctx.symState[id] & Weak))
-        dsoOf(ctx, id).needed.store(true, relaxed);
     withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
   }
   reportDiags(ctx);
