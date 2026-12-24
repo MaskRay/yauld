@@ -1,5 +1,6 @@
 #include "DWARF.h"
 #include "Compress.h"
+#include "MarkLive.h"
 #include <algorithm>
 #include <cinttypes>
 #include <cstdarg>
@@ -83,6 +84,16 @@ DWARFObject::DWARFObject(Ctx &ctx, const ObjFile &file) : ctx(ctx), file(file) {
       lineSection = {data, &s};
     else if (name == ".debug_str_offsets")
       strOffsetsSection = {data, &s};
+    else if (name == ".debug_addr")
+      addrSection = {data, &s};
+    else if (name == ".debug_ranges")
+      rangesSection = {data, &s};
+    else if (name == ".debug_rnglists")
+      rnglistsSection = {data, &s};
+    else if (name == ".debug_gnu_pubnames")
+      gnuPubnamesSection = {data, &s};
+    else if (name == ".debug_gnu_pubtypes")
+      gnuPubtypesSection = {data, &s};
     else if (name == ".debug_info" && !(file.shdrs[i].flags & SHF_GROUP))
       infoSection = {data, &s};
   }
@@ -259,7 +270,7 @@ bool DWARFFormValue::extractValue(const DWARFDataExtractor &d, u64 *offsetPtr, F
     case DW_FORM_addr:
     case DW_FORM_ref_addr: {
       u16 size = Form == DW_FORM_addr ? fp.AddrSize : fp.getRefAddrByteSize();
-      uval = d.getRelocatedValue(size, offsetPtr, nullptr, &err);
+      uval = d.getRelocatedValue(size, offsetPtr, Form == DW_FORM_addr ? &SectionIndex : nullptr, &err);
       break;
     }
     case DW_FORM_exprloc:
@@ -329,6 +340,30 @@ bool DWARFFormValue::extractValue(const DWARFDataExtractor &d, u64 *offsetPtr, F
   if (isBlock)
     data = reinterpret_cast<const u8 *>(d.getBytes(offsetPtr, uval, &err).data());
   return !err;
+}
+
+std::optional<SectionedAddress> DWARFFormValue::getAsSectionedAddress() const {
+  switch (Form) {
+  case DW_FORM_addr:
+    return SectionedAddress{uval, SectionIndex};
+  case DW_FORM_addrx:
+  case DW_FORM_addrx1:
+  case DW_FORM_addrx2:
+  case DW_FORM_addrx3:
+  case DW_FORM_addrx4:
+  case DW_FORM_GNU_addr_index:
+  case DW_FORM_LLVM_addrx_offset: {
+    bool addrOffset = Form == DW_FORM_LLVM_addrx_offset;
+    if (!U)
+      return std::nullopt;
+    std::optional<SectionedAddress> sa = U->getAddrOffsetSectionItem(addrOffset ? uval >> 32 : uval);
+    if (sa && addrOffset)
+      sa->Address += uval & 0xffffffff;
+    return sa;
+  }
+  default:
+    return std::nullopt;
+  }
 }
 
 std::optional<u64> DWARFFormValue::getAsSectionOffset() const {
@@ -691,6 +726,14 @@ Error DWARFUnit::tryExtractDIEsIfNeeded(bool cuDieOnly) {
     return Error::success();
 
   DWARFDie unitDie{this, Offset + Size, UnitDieAbbrev};
+  AddrOffsetSectionBase = toSectionOffset(unitDie.find(DW_AT_addr_base));
+  if (!AddrOffsetSectionBase)
+    AddrOffsetSectionBase = toSectionOffset(unitDie.find(DW_AT_GNU_addr_base));
+  RangeSectionBase = toSectionOffset(unitDie.find(DW_AT_rnglists_base))
+                         .value_or(FormParams.Version < 5         ? 0
+                                   : FormParams.Format == DWARF64 ? 20
+                                                                  : 12);
+
   if (FormParams.Version >= 5) {
     // determineStringOffsetsTableContribution
     if (std::optional<u64> offset = toSectionOffset(unitDie.find(DW_AT_str_offsets_base))) {
@@ -719,6 +762,20 @@ template <class V> void DWARFUnit::forEachDie(V &&visit) {
     extractDIEsToVector(true, NumDies > 1, false, visit);
 }
 
+std::optional<SectionedAddress> DWARFUnit::getAddrOffsetSectionItem(u32 index) const {
+  if (!AddrOffsetSectionBase)
+    return std::nullopt;
+  const DWARFObject &obj = Context->getDWARFObj();
+  const u8 addrSize = FormParams.AddrSize;
+  u64 offset = *AddrOffsetSectionBase + u32(index * addrSize);
+  if (obj.addrSection.Data.size() < offset + addrSize)
+    return std::nullopt;
+  DWARFDataExtractor da(obj, obj.addrSection, addrSize);
+  u64 section;
+  u64 address = da.getRelocatedAddress(&offset, &section);
+  return SectionedAddress{address, section};
+}
+
 bool DWARFUnit::getStringOffsetSectionItem(u32 index, u64 &result) const {
   if (!StrOffsetsBase)
     return false;
@@ -733,6 +790,167 @@ bool DWARFUnit::getStringOffsetSectionItem(u32 index, u64 &result) const {
 }
 
 // DWARFDie
+
+// DWARFDebugRangeList::extract and getAbsoluteRanges in one pass.
+Error DWARFUnit::extractRangeList(u64 offset, std::optional<SectionedAddress> baseAddr,
+                                  std::vector<DWARFAddressRange> &res) const {
+  const DWARFObject &obj = Context->getDWARFObj();
+  const u8 addressSize = FormParams.AddrSize;
+  DWARFDataExtractor data(obj, obj.rangesSection, addressSize);
+  if (!data.isValidOffset(offset))
+    return Error(format("invalid range list offset 0x%" PRIx64, offset));
+  const u64 baseSelection = computeTombstoneAddress(addressSize);
+  const u64 tombstone = baseSelection - 1;
+  for (;;) {
+    u64 sectionIndex = UndefSection;
+    u64 prevOffset = offset;
+    u64 startAddress = data.getRelocatedAddress(&offset);
+    u64 endAddress = data.getRelocatedAddress(&offset, &sectionIndex);
+    if (offset != prevOffset + 2 * addressSize)
+      return Error(format("invalid range list entry at offset 0x%" PRIx64, prevOffset));
+    if (startAddress == 0 && endAddress == 0)
+      return Error::success();
+    if (startAddress == baseSelection) {
+      baseAddr = SectionedAddress{endAddress, sectionIndex};
+      continue;
+    }
+    if (startAddress == tombstone)
+      continue;
+    DWARFAddressRange e{startAddress, endAddress, sectionIndex};
+    if (baseAddr) {
+      if (baseAddr->Address == tombstone)
+        continue;
+      e.LowPC += baseAddr->Address;
+      e.HighPC += baseAddr->Address;
+      if (e.SectionIndex == UndefSection)
+        e.SectionIndex = baseAddr->SectionIndex;
+    }
+    res.push_back(e);
+  }
+}
+
+// DWARFListTableBase::findList on a table without a parsed header, and
+// DWARFDebugRnglist::getAbsoluteRanges in one pass.
+Error DWARFUnit::extractRnglist(u64 offset, std::optional<SectionedAddress> baseAddr,
+                                std::vector<DWARFAddressRange> &res) const {
+  const DWARFObject &obj = Context->getDWARFObj();
+  DWARFDataExtractor data(obj, obj.rnglistsSection, FormParams.AddrSize);
+  if (offset >= data.size())
+    return Error(format("invalid range list offset 0x%" PRIx64, offset));
+  static const char *const names[] = {"DW_RLE_end_of_list",   "DW_RLE_base_addressx", "DW_RLE_startx_endx",
+                                      "DW_RLE_startx_length", "DW_RLE_offset_pair",   "DW_RLE_base_address",
+                                      "DW_RLE_start_end",     "DW_RLE_start_length"};
+  enum { end_of_list, base_addressx, startx_endx, startx_length, offset_pair, base_address, start_end, start_length };
+  const u64 tombstone = computeTombstoneAddress(FormParams.AddrSize);
+  auto addrx = [&](u64 index) { return getAddrOffsetSectionItem(index).value_or(SectionedAddress()); };
+  while (data.isValidOffset(offset)) {
+    // RangeListEntry::extract
+    const u64 entryOffset = offset;
+    u8 encoding = data.getU8(&offset);
+    DataError err;
+    DWARFAddressRange e{0, 0, UndefSection};
+    bool isRange = true;
+    switch (encoding) {
+    case end_of_list:
+      return Error::success();
+    case base_addressx: {
+      u64 index = data.getULEB128(&offset, &err);
+      baseAddr = getAddrOffsetSectionItem(index).value_or(SectionedAddress{index, UndefSection});
+      isRange = false;
+      break;
+    }
+    case base_address:
+      e.LowPC = data.getRelocatedAddress(&offset, &e.SectionIndex, &err);
+      baseAddr = SectionedAddress{e.LowPC, e.SectionIndex};
+      isRange = false;
+      break;
+    case startx_endx:
+    case startx_length: {
+      SectionedAddress start = addrx(data.getULEB128(&offset, &err));
+      u64 value = data.getULEB128(&offset, &err);
+      e = {start.Address, encoding == startx_endx ? addrx(value).Address : start.Address + value, start.SectionIndex};
+      break;
+    }
+    case offset_pair:
+      e.LowPC = data.getULEB128(&offset, &err);
+      e.HighPC = data.getULEB128(&offset, &err);
+      if (baseAddr) {
+        isRange = e.LowPC != tombstone && baseAddr->Address != tombstone;
+        e.LowPC += baseAddr->Address;
+        e.HighPC += baseAddr->Address;
+        e.SectionIndex = baseAddr->SectionIndex;
+      }
+      break;
+    case start_end:
+      e.LowPC = data.getRelocatedAddress(&offset, &e.SectionIndex, &err);
+      e.HighPC = data.getRelocatedAddress(&offset, nullptr, &err);
+      break;
+    case start_length:
+      e.LowPC = data.getRelocatedAddress(&offset, &e.SectionIndex, &err);
+      e.HighPC = e.LowPC + data.getULEB128(&offset, &err);
+      break;
+    default:
+      return Error(format("unknown rnglists encoding 0x%" PRIx32 " at offset 0x%" PRIx64, u32(encoding), entryOffset));
+    }
+    if (err)
+      return Error(format("read past end of table when reading %s encoding at "
+                          "offset 0x%" PRIx64,
+                          names[encoding], entryOffset));
+    if (!isRange || e.LowPC == tombstone)
+      continue;
+    if ((encoding == start_end || encoding == start_length) && baseAddr && e.SectionIndex == UndefSection)
+      e.SectionIndex = baseAddr->SectionIndex;
+    res.push_back(e);
+  }
+  return Error(format("no end of list marker detected at end of %s table "
+                      "starting at offset 0x%" PRIx64,
+                      ".debug_rnglists", u64(0)));
+}
+
+Error DWARFUnit::collectAddressRanges(std::vector<DWARFAddressRange> &ranges) {
+  DWARFDie unitDie = getUnitDIE();
+  if (!unitDie)
+    return Error("No unit DIE");
+
+  std::optional<DWARFFormValue> low = unitDie.find(DW_AT_low_pc);
+  std::optional<SectionedAddress> lowPC = toSectionedAddress(low);
+  if (lowPC && lowPC->Address != computeTombstoneAddress(FormParams.AddrSize)) {
+    std::optional<DWARFFormValue> high = unitDie.find(DW_AT_high_pc);
+    std::optional<u64> highPC;
+    if (std::optional<SectionedAddress> address = toSectionedAddress(high))
+      highPC = address->Address;
+    else if (high && (highPC = high->getAsUnsignedConstant()))
+      *highPC += lowPC->Address;
+    if (highPC) {
+      ranges.push_back({lowPC->Address, *highPC, lowPC->SectionIndex});
+      return Error::success();
+    }
+  }
+
+  std::optional<DWARFFormValue> value = unitDie.find(DW_AT_ranges);
+  if (!value)
+    return Error::success();
+  // LLVM dereferences an empty optional for a form of another class, which
+  // reads the form.
+  u64 offset = value->getAsSectionOffset().value_or(value->Form);
+  // DWARF v5 describes address ranges in .debug_rnglists.
+  const bool isV5 = FormParams.Version >= 5;
+  const DWARFObject &obj = Context->getDWARFObj();
+  const unsigned offsetSize = FormParams.getDwarfOffsetByteSize();
+  if (value->Form == DW_FORM_rnglistx) {
+    // getRnglistOffset: an offset entry past the end reads as 0.
+    u64 entry = RangeSectionBase + u32(offsetSize * u32(offset));
+    offset = RangeSectionBase +
+             DWARFDataExtractor(obj, isV5 ? obj.rnglistsSection : obj.rangesSection, 0).getUnsigned(&entry, offsetSize);
+  }
+  // getBaseAddress
+  if (!low)
+    lowPC = toSectionedAddress(unitDie.find(DW_AT_entry_pc));
+  Error e = isV5 ? extractRnglist(offset, lowPC, ranges) : extractRangeList(RangeSectionBase + offset, lowPC, ranges);
+  if (e)
+    e.msg = "decoding address ranges: " + e.msg;
+  return e;
+}
 
 std::optional<DWARFFormValue> DWARFDie::find(Attribute attr) const {
   if (!AbbrevDecl)
@@ -1288,6 +1506,106 @@ const DWARFDebugLine::LineTable *DWARFContext::getLineTableForUnit(DWARFUnit *u,
       return nullptr;
   }
   return &it->second;
+}
+
+// .gdb_index
+
+std::vector<CuEntry> dwarf::readCuList(DWARFContext &dwarf) {
+  std::vector<CuEntry> ret;
+  for (DWARFUnit *cu : dwarf.compile_units())
+    ret.push_back({cu->Offset, cu->Length + 4});
+  return ret;
+}
+
+Error dwarf::readAddressAreas(DWARFContext &dwarf, std::vector<AddressEntry> &areas) {
+  u32 cuIdx = 0;
+  std::vector<DWARFAddressRange> ranges;
+  for (DWARFUnit *cu : dwarf.compile_units()) {
+    Error e = cu->tryExtractDIEsIfNeeded(false);
+    ranges.clear();
+    if (!e)
+      e = cu->collectAddressRanges(ranges);
+    if (e) {
+      areas.clear();
+      return e;
+    }
+    for (const DWARFAddressRange &r : ranges)
+      if (r.SectionIndex != UndefSection && r.LowPC != r.HighPC)
+        areas.push_back({r.SectionIndex, r.LowPC, r.HighPC, cuIdx});
+    ++cuIdx;
+  }
+  return Error::success();
+}
+
+void dwarf::parsePubTable(const DWARFDataExtractor &data, std::vector<PubTableEntry> &entries, Diags &recoverable) {
+  u64 offset = 0;
+  while (data.isValidOffset(offset)) {
+    const string prefix = format("name lookup table at offset 0x%" PRIx64, offset);
+    u64 pos = offset;
+    DataError err;
+    auto [length, dwarfFormat] = data.getInitialLength(&pos, &err);
+    if (err) {
+      report(recoverable, prefix + " parsing failed: " + err.message());
+      return;
+    }
+
+    offset = pos + length;
+    DWARFDataExtractor setData(data, offset);
+    const unsigned offsetSize = getDwarfOffsetByteSize(dwarfFormat);
+    setData.getU16(&pos, &err); // version
+    const u64 cuOffset = setData.getRelocatedValue(offsetSize, &pos, nullptr, &err);
+    setData.getUnsigned(&pos, offsetSize, &err); // the unit's size
+    if (err) {
+      report(recoverable, prefix + " does not have a complete header: " + err.message());
+      continue;
+    }
+
+    while (setData.getUnsigned(&pos, offsetSize, &err) != 0) {
+      u8 descriptor = setData.getU8(&pos, &err) & 0xf0;
+      string_view name = setData.getCStrRef(&pos, &err);
+      if (!err)
+        entries.push_back({name, cuOffset, 0, descriptor});
+    }
+    if (err)
+      report(recoverable, prefix + " parsing failed: " + err.message());
+    else if (pos != offset)
+      report(recoverable,
+             prefix + format(" has a terminator at offset 0x%" PRIx64 " before the expected end at 0x%" PRIx64,
+                             pos - offsetSize, offset - offsetSize));
+  }
+}
+
+std::vector<FoundSection> dwarf::findSections(Ctx &ctx, std::initializer_list<string_view> names) {
+  std::vector<std::vector<FoundSection>> foundIn(ctx.liveObjs.n);
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+    ObjFile &file = *ctx.liveObjs[pos];
+    if (!file.shdrs)
+      return;
+    for (u32 shndx = 1; shndx < file.numShdrs; ++shndx) {
+      const string_view name = file.shstrtab + file.shdrs[shndx].name;
+      if (!name.starts_with(".debug_"))
+        continue;
+      const u32 secIndex = file.secIdx[shndx];
+      if (secIndex < firstSec || file.state[secIndex].load(relaxed) & Discarded ||
+          file.secs[secIndex].osec == OStripped)
+        continue;
+      const auto it = std::find(names.begin(), names.end(), name);
+      if (it != names.end())
+        foundIn[pos].push_back({&file, secIndex, u32(it - names.begin())});
+    }
+  });
+
+  std::vector<FoundSection> all;
+  for (const std::vector<FoundSection> &found : foundIn)
+    all.insert(all.end(), found.begin(), found.end());
+  return all;
+}
+
+void dwarf::dropSection(const FoundSection &found) {
+  ObjFile &file = *found.file;
+  file.state[found.secIndex].store(0, relaxed);
+  for (Dependent dependent : dependentsOf(file, found.secIndex))
+    file.state[dependent.sec].store(0, relaxed);
 }
 
 // DWARFCache

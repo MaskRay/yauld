@@ -725,7 +725,7 @@ static void writeSmall(Ctx &ctx) {
       ctx.out.fillGap(off, off + 1);
     else if (i == SynEhFrame)
       ctx.out.fillGap(off + size - 4, off + size);
-    else if (i != SynEhFrameHdr && i != SynRelaDyn) {
+    else if (i != SynEhFrameHdr && i != SynRelaDyn && i != SynGdbIndex) {
       ctx.out.prepare(off, size);
       ctx.out.fillGap(off, off + size);
     }
@@ -823,7 +823,7 @@ static void writeSmall(Ctx &ctx) {
 namespace {
 struct Task {
   u64 off; // in the file
-  enum Kind { Range, ShardOf, Compressed, Eh, Locals, Globals, Relative } kind;
+  enum Kind { Range, ShardOf, Compressed, Eh, Locals, Globals, Relative, GdbIndex } kind;
   u32 a;
   u64 begin, end;
 };
@@ -836,7 +836,7 @@ static bool isSynthetic(Ctx &ctx, const OutSec &o) {
          placedSize(ctx, *ctx.synFile, ctx.synFile->secs[runs[0].first]) == o.size;
 }
 
-// The contents of one or all sections with input sections
+// The contents of one or all sections with input sections or with an index of the linker
 static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
     const OutSec &o = ctx.outs[i];
@@ -862,6 +862,17 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
       if (m.shards[s].size)
         v.push({fileOffset(ctx, m) + m.shards[s].off, Task::ShardOf, i, s, 0});
   }
+
+  // SECTIONS may have placed an index among other sections.
+  auto addIndexTasks = [&](Synthetic index, Task::Kind kind, u32 numTasks) {
+    const OutSec &o = *synOut(ctx, index);
+    if (o.type == SHT_NOBITS || !o.compressed.empty() || (only && only != &o))
+      return;
+    for (u32 task = 0; task < numTasks; ++task)
+      v.push({o.off + offsetOf(ctx, synSec(ctx, index)), kind, task, 0, 0});
+  };
+  if (synOut(ctx, SynGdbIndex))
+    addIndexTasks(SynGdbIndex, Task::GdbIndex, numGdbIndexTasks(ctx));
 }
 
 static Vec<Task> makeTasks(Ctx &ctx) {
@@ -922,7 +933,9 @@ static void writeData(Ctx &ctx, const OutSec &o) {
 }
 
 static void writeContents(Ctx &ctx, const Task &t) {
-  if (t.kind == Task::Range)
+  if (t.kind == Task::GdbIndex)
+    writeGdbIndex(ctx, ctx.out.buf + t.off, t.a);
+  else if (t.kind == Task::Range)
     writeRange(ctx, ctx.outs[t.a], t.begin, t.end);
   else
     writeShard(ctx, *ctx.mergedSecs[t.a], ctx.mergedSecs[t.a]->shards[t.begin]);
@@ -944,9 +957,10 @@ void yauld::compressSections(Ctx &ctx) {
     }
     if (ctx.e.count)
       continue;
-    if (std::any_of(ctx.classRuns[o.cls].begin(), ctx.classRuns[o.cls].end(),
-                    [&](const RunRef &r) { return r.file == ctx.synFile; }))
-      unsupported(ctx, "--compress-sections for " + str(o.name));
+    // addSectionTasks() has no tasks for the other sections of the linker.
+    for (int i = 0; i < numSynthetics; ++i)
+      if (synOut(ctx, Synthetic(i)) == &o && i != SynGdbIndex)
+        unsupported(ctx, "--compress-sections for " + str(o.name));
     // Write it to a buffer that takes the place of the output file.
     o.align = 1;
     o.off = 0;
@@ -999,6 +1013,7 @@ void yauld::writeOutput(Ctx &ctx) {
     switch (t.kind) {
     case Task::Range:
     case Task::ShardOf:
+    case Task::GdbIndex:
       writeContents(ctx, t);
       break;
     case Task::Compressed: {

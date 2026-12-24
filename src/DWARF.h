@@ -159,11 +159,18 @@ enum Tag : u16 { DW_TAG_null = 0, DW_TAG_variable = 0x34 };
 enum Attribute : u16 {
   DW_AT_name = 0x03,
   DW_AT_stmt_list = 0x10,
+  DW_AT_low_pc = 0x11,
+  DW_AT_high_pc = 0x12,
   DW_AT_decl_file = 0x3a,
   DW_AT_decl_line = 0x3b,
   DW_AT_external = 0x3f,
+  DW_AT_entry_pc = 0x52,
+  DW_AT_ranges = 0x55,
   DW_AT_linkage_name = 0x6e,
-  DW_AT_str_offsets_base = 0x72
+  DW_AT_str_offsets_base = 0x72,
+  DW_AT_addr_base = 0x73,
+  DW_AT_rnglists_base = 0x74,
+  DW_AT_GNU_addr_base = 0x2133
 };
 enum Form : u16 {
   DW_FORM_addr = 0x01,
@@ -269,6 +276,10 @@ struct SectionedAddress {
   u64 SectionIndex = UndefSection;
 };
 
+struct DWARFAddressRange {
+  u64 LowPC, HighPC, SectionIndex;
+};
+
 struct DWARFSection {
   string_view Data;
   const Sec *sec = nullptr;
@@ -285,7 +296,8 @@ struct DWARFObject {
   Ctx &ctx;
   const ObjFile &file;
   DWARFObject(Ctx &ctx, const ObjFile &file);
-  DWARFSection infoSection, lineSection, strOffsetsSection;
+  DWARFSection infoSection, lineSection, strOffsetsSection, addrSection, rangesSection, rnglistsSection,
+      gnuPubnamesSection, gnuPubtypesSection;
   string_view abbrevSection, lineStrSection, strSection;
   // Fills `out` and returns true if a relocation applies at offset `pos`.
   bool find(const DWARFSection &sec, u64 pos, RelocAddrEntry &out) const;
@@ -311,6 +323,9 @@ public:
 
   // Reads a value and applies the relocation at its offset, if there is one.
   u64 getRelocatedValue(u32 size, u64 *off, u64 *sectionIndex = nullptr, DataError *err = nullptr) const;
+  u64 getRelocatedAddress(u64 *off, u64 *sectionIndex = nullptr, DataError *err = nullptr) const {
+    return getRelocatedValue(AddressSize, off, sectionIndex, err);
+  }
   // On an error returns {0, DWARF32} and leaves the offset unchanged.
   std::pair<u64, dwarf::DwarfFormat> getInitialLength(u64 *off, DataError *err) const;
 };
@@ -327,6 +342,7 @@ public:
     const char *cstr;
   };
   const u8 *data = nullptr;
+  u64 SectionIndex = UndefSection; // of DW_FORM_addr
   const DWARFContext *C = nullptr;
   const DWARFUnit *U = nullptr;
 
@@ -335,6 +351,7 @@ public:
   static bool skipValue(dwarf::Form form, const DWARFDataExtractor &data, u64 *offsetPtr, dwarf::FormParams params);
   bool extractValue(const DWARFDataExtractor &data, u64 *offsetPtr, dwarf::FormParams fp, const DWARFContext *ctx,
                     const DWARFUnit *cu);
+  std::optional<SectionedAddress> getAsSectionedAddress() const;
   std::optional<u64> getAsSectionOffset() const;
   std::optional<u64> getAsUnsignedConstant() const;
   // Null where LLVM returns an error.
@@ -344,6 +361,9 @@ public:
 const char *toString(const std::optional<DWARFFormValue> &v, const char *dflt);
 inline u64 toUnsigned(const std::optional<DWARFFormValue> &v, u64 dflt) {
   return (v ? v->getAsUnsignedConstant() : std::nullopt).value_or(dflt);
+}
+inline std::optional<SectionedAddress> toSectionedAddress(const std::optional<DWARFFormValue> &v) {
+  return v ? v->getAsSectionedAddress() : std::nullopt;
 }
 inline std::optional<u64> toSectionOffset(const std::optional<DWARFFormValue> &v) {
   return v ? v->getAsSectionOffset() : std::nullopt;
@@ -410,12 +430,18 @@ struct DWARFDie {
 
 class DWARFUnit : public DWARFUnitHeader {
   mutable const DWARFAbbreviationDeclarationSet *Abbrevs = nullptr;
-  std::optional<u64> StrOffsetsBase;
+  std::optional<u64> AddrOffsetSectionBase, StrOffsetsBase;
+  // The base of DW_FORM_rnglistx, or of DW_AT_ranges before DWARF v5.
+  u64 RangeSectionBase = 0;
   // DieArray.size() and DieArray[0] of LLVM's unit; the DIEs are not kept.
   u32 NumDies = 0;
   const DWARFAbbreviationDeclaration *UnitDieAbbrev = nullptr;
 
   template <class V> u32 extractDIEsToVector(bool appendCUDie, bool appendNonCUDies, bool warn, V &&visit);
+  Error extractRangeList(u64 offset, std::optional<SectionedAddress> baseAddr,
+                         std::vector<DWARFAddressRange> &ranges) const;
+  Error extractRnglist(u64 offset, std::optional<SectionedAddress> baseAddr,
+                       std::vector<DWARFAddressRange> &ranges) const;
 
 public:
   DWARFContext *Context = nullptr;
@@ -429,8 +455,11 @@ public:
   DWARFDie getUnitDIE();
   // Calls visit(DWARFDie) for each DIE of dies(), null entries included.
   template <class V> void forEachDie(V &&visit);
+  std::optional<SectionedAddress> getAddrOffsetSectionItem(u32 index) const;
   // False where LLVM returns an error.
   bool getStringOffsetSectionItem(u32 index, u64 &result) const;
+  // Appends the ranges of the unit DIE: low_pc/high_pc, else DW_AT_ranges.
+  Error collectAddressRanges(std::vector<DWARFAddressRange> &ranges);
 };
 
 struct DILineInfo {
@@ -511,6 +540,38 @@ public:
   // Null if the unit has no line table; `err` is the error LLVM returns.
   const DWARFDebugLine::LineTable *getLineTableForUnit(DWARFUnit *u, Error &err);
 };
+
+struct CuEntry {
+  u64 cuOffset, cuLength;
+};
+std::vector<CuEntry> readCuList(DWARFContext &dwarf);
+struct AddressEntry {
+  u64 sectionIndex, lowAddress, highAddress;
+  u32 cuIndex;
+};
+// On an error `areas` is empty. Ranges without a section or with zero size are skipped.
+Error readAddressAreas(DWARFContext &dwarf, std::vector<AddressEntry> &areas);
+
+// An entry of .debug_gnu_pubnames or .debug_gnu_pubtypes.
+struct PubTableEntry {
+  string_view Name;
+  u64 CuOffset; // of the unit in .debug_info
+  u32 Hash;     // for the caller
+  u8 Descriptor;
+};
+// Appends to `entries`; problems go to `recoverable` as Report.
+void parsePubTable(const DWARFDataExtractor &data, std::vector<PubTableEntry> &entries, Diags &recoverable);
+
+struct FoundSection {
+  ObjFile *file;
+  u32 secIndex;
+  u32 nameIndex; // in the `names` of findSections()
+};
+// Returns the input sections with one of the names, except for those in discarded groups and those that --strip-debug
+// removes.
+std::vector<FoundSection> findSections(Ctx &ctx, std::initializer_list<string_view> names);
+// Leaves the section, and with --emit-relocs its relocations, out of the output.
+void dropSection(const FoundSection &found);
 
 // The source locations of one object file.
 class DWARFCache {

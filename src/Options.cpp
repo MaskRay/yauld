@@ -215,7 +215,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_debug_names, OPT_no_debug_names},
     {OPT_execute_only, OPT_no_execute_only},
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
-    {OPT_gdb_index, OPT_no_gdb_index},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_relax_gp, OPT_no_relax_gp},
     {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
@@ -635,6 +634,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     if (!c.callGraphSort && a->value != "none")
       error(ctx, "unknown --call-graph-profile-sort= value: " + a->value);
   }
+  c.gdbIndex = flag(OPT_gdb_index, OPT_no_gdb_index, false);
   c.warnSymbolOrdering = flag(OPT_warn_symbol_ordering, OPT_no_warn_symbol_ordering, true);
   for (auto [id, path] : {std::pair(OPT_call_graph_ordering_file, &c.callGraphFile),
                           {OPT_symbol_ordering_file, &c.symbolOrderingFile},
@@ -899,6 +899,7 @@ void yauld::checkOptions(Ctx &ctx) {
   if (c.stripAll && c.copyRelocs)
     error(ctx, "--strip-all and --emit-relocs may not be used together");
   for (auto [isGiven, option] : {std::pair(c.shared, "-shared"),
+                                 {c.gdbIndex, "--gdb-index"},
                                  {bool(c.icf), "--icf"},
                                  {c.pie, "-pie"},
                                  {c.exportDynamic, "--export-dynamic"},

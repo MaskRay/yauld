@@ -18,6 +18,9 @@ MUST_LINK = {  # compiler options, linker options
     "no-pie-gc": ("-O1 -fPIC -fno-plt -ftls-model=global-dynamic", "-no-pie -Wl,--gc-sections"),
     "thin-archive": ("-O2 -fPIE", "-pie"),
     "sysv-hash": ("-O2 -fPIE", "-pie -Wl,--hash-style=sysv"),
+    "gdb-index": ("-O2 -fPIE -g -ggnu-pubnames", "-pie -Wl,--gdb-index,--gc-sections"),
+    "gdb-index-dwarf4": ("-O0 -fPIE -g -gdwarf-4 -ggnu-pubnames", "-pie -Wl,--gdb-index,--compress-debug-sections=zlib"),
+    "gdb-index-split": ("-O2 -fPIE -g -gsplit-dwarf -ggnu-pubnames", "-pie -Wl,--gdb-index"),
     "O2-retpoline": ("-O2 -fPIE -fcf-protection=none", "-pie -Wl,-O2,-z,retpolineplt"),
 }
 MATRIX = {

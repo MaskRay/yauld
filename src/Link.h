@@ -333,6 +333,7 @@ enum Synthetic {
   SynPltSec, // what calls use with IBT
   SynIplt,
   SynGnuProperty,
+  SynGdbIndex,
   SynGnuStack,
   SynSymtab,
   SynShstrtab,
@@ -553,6 +554,7 @@ struct Config {
   bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
   bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
   bool branchToBranch = false;
+  bool gdbIndex = false;
   bool relocatable = false, copyRelocs = false; // -r; either -r or --emit-relocs
   bool resolveGroups = true;                    // section groups are not in the output
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
@@ -694,6 +696,7 @@ struct Ctx {
     Sec *sec, *kept;
   };
   std::vector<string_view> symbolOrder; // --symbol-ordering-file
+  struct GdbIndex *gdbIndex = nullptr;  // --gdb-index
   std::vector<Call> calls;              // the call graph profile
   Vec<FoldedSec> folded;                // --icf, by the position of kept in the input
   std::vector<OutSec> outs;
@@ -864,6 +867,13 @@ void foldSections(Ctx &ctx);    // --icf
 void readSymbolOrder(Ctx &ctx); // --symbol-ordering-file
 void readCallGraph(Ctx &ctx);   // for --call-graph-profile-sort
 void sortSections(Ctx &ctx);    // within each input section description
+
+// --gdb-index. A size of 0 means that there is no such section in the output. Tasks write it in parallel.
+void createGdbIndex(Ctx &ctx);
+u64 sizeOfGdbIndex(Ctx &ctx);
+u32 numGdbIndexTasks(Ctx &ctx);
+void writeGdbIndex(Ctx &ctx, u8 *buf, u32 task);
+
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
