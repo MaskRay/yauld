@@ -65,6 +65,7 @@ t.a -o x
 --demangel
 --entri=foo t.o
 --compress-debug-section=zlib
+t.o -o thin
 """
 
 p = argparse.ArgumentParser(description=__doc__)
@@ -94,6 +95,7 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["ar", "rcS", "t.a", "t.so"], check=True)
     open("rsp", "w").write('--hash-style=gnu "a b" @nested')
     open("nested", "w").write("-z foo")
+    os.mkdir("thin")
     cases = ["", *CASES.strip().splitlines()]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         results = list(pool.map(run, cases))

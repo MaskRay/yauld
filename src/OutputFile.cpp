@@ -84,6 +84,10 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
   size = newSize;
   struct stat st;
   const bool exists = !stat(path.c_str(), &st);
+  if (exists && S_ISDIR(st.st_mode)) {
+    errno = EISDIR;
+    failedTo(ctx, "failed to open");
+  }
   if (path == "-" || (exists && !S_ISREG(st.st_mode))) {
     buf = (u8 *)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (buf == MAP_FAILED)
