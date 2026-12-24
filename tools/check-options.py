@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Compares the messages and exit codes of yauld and lld for command lines with errors, warnings, and aliases."""
+"""Compares the messages, exit codes and --reproduce archives of yauld and lld for command lines with errors, warnings,
+and aliases."""
 import argparse
 import concurrent.futures
 import difflib
+import hashlib
 import os
 import shlex
 import shutil
@@ -66,6 +68,13 @@ t.a -o x
 --entri=foo t.o
 --compress-debug-section=zlib
 t.o -o thin
+--reproduce=r.tar t.o --whole-archive thin/t.a thin/t.a -T s.t -shared --hash-style sysv -zrelro -z now -melf_x86_64
+--reproduce r.tar 'a b.o' -Lthin/x/.. -L none --library-path=thin -l:t.a -Map=thin/m --Map thin/n -o thin/out -d -E --build-id
+--reproduce=r.tar @long --allow-multiple-definition
+--reproduce=r.tar t.o none
+--reproduce=none/r.tar t.o
+--reproduce=r.tar --remap-inputs-file=map x.o yy.o --remap-inputs 'z*=a b.o' zz -z muldefs
+--remap-inputs=x= --remap-inputs=[=b --remap-inputs a=b=c --remap-inputs-file=s.t --remap-inputs-file=none t.o
 """
 
 p = argparse.ArgumentParser(description=__doc__)
@@ -81,6 +90,10 @@ def run(case):
         shutil.copytree(".", d, dirs_exist_ok=True)
         for l in linkers:
             r = subprocess.run([l, *shlex.split(case)], capture_output=True, text=True, cwd=d)
+            if os.path.exists(f"{d}/r.tar"):
+                with open(f"{d}/r.tar", "rb") as f:
+                    r.stdout += hashlib.sha256(f.read()).hexdigest() + "\n"
+                os.remove(f"{d}/r.tar")
             text = (r.stdout + r.stderr).replace(l, "LINKER").replace("ld.lld: ", "").replace("yauld: ", "")
             out.append([*text.splitlines(), f"exit {r.returncode}"])
     return out
@@ -95,7 +108,18 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["ar", "rcS", "t.a", "t.so"], check=True)
     open("rsp", "w").write('--hash-style=gnu "a b" @nested')
     open("nested", "w").write("-z foo")
-    os.mkdir("thin")
+    os.makedirs("thin/x")
+    shutil.copy("t.o", "thin/t.o")
+    shutil.copy("t.o", "a b.o")
+    subprocess.run(["ar", "rcST", "thin/t.a", "thin/t.o"], check=True)
+    open("s.t", "w").write("VERSION { V1 { local: *; }; }")
+    open("map", "w").write("# comment\n\nx.o=t.o\ny*.o=/dev/null\n")
+    # Paths around the limits of the fields of a tar header
+    long = [f"{'d' * n}/{'f' * 97}{suffix}" for n in range(90, 130) for suffix in (".o", "f.o")]
+    for path in long:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        shutil.copy("t.o", path)
+    open("long", "w").write("\n".join(long))
     cases = ["", *CASES.strip().splitlines()]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         results = list(pool.map(run, cases))

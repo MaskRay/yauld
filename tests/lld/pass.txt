@@ -849,6 +849,13 @@ ELF/relro-omagic.s
 ELF/relro-script.s
 ELF/relro-tls.s
 ELF/relro.s
+ELF/reproduce-backslash.s
+ELF/reproduce-deplibs.s
+ELF/reproduce-error.s
+ELF/reproduce-linkerscript.s
+ELF/reproduce-thin-archive.s
+ELF/reproduce-windows.s
+ELF/reproduce.s
 ELF/resolution-shared.s
 ELF/resolution.s
 ELF/rodynamic.s

@@ -55,8 +55,7 @@ static std::vector<string_view> splitIntoLines(string_view text) {
   return lines;
 }
 
-// Returns no lines after an error.
-static std::vector<string_view> readLines(Ctx &ctx, const string &path) {
+std::vector<string_view> yauld::readLines(Ctx &ctx, const string &path) {
   Mapped file{path};
   if (!mapInput(ctx, file))
     return {};

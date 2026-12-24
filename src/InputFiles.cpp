@@ -5,6 +5,7 @@
 
 #include "Arch.h"
 #include "LinkerScript.h"
+#include "Reproduce.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fcntl.h>
@@ -63,13 +64,16 @@ void yauld::makeWritable(const void *p, size_t size) {
   mprotect((void *)begin, u64(p) + size - begin, PROT_READ | PROT_WRITE);
 }
 
+// Returns the path of a member of a thin archive. The archive has it relative to its own directory.
+static string thinPath(const ObjFile &file) {
+  const string dir = file.member[0] == '/' ? "" : str(file.path.substr(0, file.path.rfind('/') + 1));
+  return dir + str(file.member);
+}
+
 void yauld::mapThin(Ctx &ctx, ObjFile &file) {
   if (!file.thin || file.data)
     return;
-  // The path is relative to the archive.
-  Mapped member{str(file.member)};
-  if (file.member[0] != '/')
-    member.path = str(file.path.substr(0, file.path.rfind('/') + 1)) + member.path;
+  Mapped member{thinPath(file)};
   mapFile(member);
   if (member.error)
     fatal(ctx, str(file.path) + ": could not get the buffer for a child of the archive: '" + member.path +
@@ -93,9 +97,16 @@ string yauld::joinPath(const string &dir, string_view name) {
   return dir + (hasSlash ? "" : "/") + str(name);
 }
 
-// For --chroot
-static string chrooted(Ctx &ctx, const string &path) {
-  return !ctx.arg.chroot.empty() && path[0] == '/' ? ctx.arg.chroot + path : path;
+// Applies --chroot and --remap-inputs.
+static string redirected(Ctx &ctx, string path) {
+  if (!ctx.arg.chroot.empty() && path[0] == '/')
+    path = ctx.arg.chroot + path;
+  if (const auto it = ctx.arg.remappedInputs.find(path); it != ctx.arg.remappedInputs.end())
+    return it->second;
+  for (const auto &[pattern, to] : ctx.arg.remappedGlobs)
+    if (pattern.match(path))
+      return to;
+  return path;
 }
 
 bool yauld::isUnder(string path, const string &dir) {
@@ -357,13 +368,13 @@ static void openArg(Ctx &ctx, Arg &arg) {
     arg.error = (arg.kind == Arg::Library ? "unable to find library -l" : "cannot find linker script ") + arg.name;
     return;
   }
-  arg.file.path = chrooted(ctx, path);
+  arg.file.path = redirected(ctx, path);
   mapFile(arg.file);
   if (!arg.file.error && !arg.state.isBinary && !arg.isScript() && isArchive(arg.file))
     ArchiveReader(ctx, arg.file, arg.state.wholeArchive).run();
 }
 
-// Reports a file that could not be opened, or records it for --dependency-file.
+// Reports a file that could not be opened, or records it for --dependency-file and --reproduce.
 static bool checkInput(Ctx &ctx, const Mapped &file) {
   log(ctx, file.path);
   if (file.error) {
@@ -372,11 +383,13 @@ static bool checkInput(Ctx &ctx, const Mapped &file) {
   }
   if (ctx.seenDependencies.insert(file.path).second)
     ctx.dependencies.push_back(file.path);
+  if (ctx.tar)
+    ctx.tar->append(relativeToRoot(file.path), {(const char *)file.data, file.size});
   return true;
 }
 
 bool yauld::mapInput(Ctx &ctx, Mapped &file) {
-  file.path = chrooted(ctx, file.path);
+  file.path = redirected(ctx, file.path);
   mapFile(file);
   return checkInput(ctx, file);
 }
@@ -427,6 +440,8 @@ static void addArchive(Ctx &ctx, const Arg &arg) {
   if (shared.empty() || wholeArchive) {
     ctx.inputBytes += archive.size;
     for (ObjFile *member : archive.members) {
+      if (ctx.tar && member->thin)
+        ctx.thinMembers.push_back(member);
       if (member->size)
         members.push_back(addObj(ctx, member, order));
       else
@@ -440,6 +455,14 @@ static void addArchive(Ctx &ctx, const Arg &arg) {
   ctx.archiveUses.push_back({archive.path, members.size()});
   for (u32 id : members)
     ctx.items.push_back({wholeArchive ? InputItem::Obj : InputItem::Lazy, id});
+}
+
+// Adds the members of thin archives since the last call to the archive of --reproduce.
+static void reproduceThinMembers(Ctx &ctx) {
+  for (ObjFile *member : std::exchange(ctx.thinMembers, {})) {
+    mapThin(ctx, *member);
+    ctx.tar->append(relativeToRoot(thinPath(*member)), {(const char *)member->data, member->size});
+  }
 }
 
 // lld: LinkerDriver::addFile
@@ -581,8 +604,10 @@ void yauld::addDependentLibraries(Ctx &ctx) {
   if (ctx.dependentLibraries.empty())
     return;
   std::vector<Arg> libraries = std::exchange(ctx.dependentLibraries, {});
-  for (Arg &arg : libraries)
+  for (Arg &arg : libraries) {
     addFile(ctx, arg);
+    reproduceThinMembers(ctx);
+  }
   allocSymbols(ctx);
 }
 
@@ -673,6 +698,7 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   std::stable_partition(args.begin(), args.end(), [](const Arg &arg) { return arg.kind == Arg::JustSymbols; });
   openArgs(ctx, args);
   const bool hasInput = addArgs(ctx, args);
+  reproduceThinMembers(ctx);
   collectPatterns(ctx);
   if (ctx.items.empty() && !hasInput && !ctx.e.count)
     error(ctx, "no input files");

@@ -7,6 +7,7 @@
 #include "Arch.h"
 #include "InputFiles.h"
 #include "LinkerScript.h"
+#include "Reproduce.h"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -34,6 +35,7 @@ struct Option {
   u8 prefixes; // bits: 1 for "-", 2 for "--"
   const char *name;
   OptKind kind;
+  bool isAlias; // of another option with the same ID
   const char *aliasValue;
   const char *help;
   const char *valueName;
@@ -44,16 +46,17 @@ struct OptArg {
   OptId id;
   // For --o=v: --o=v, --o and v
   string text;
-  string spelling;
+  string spelling; // that of the option which an alias stands for
   string value;
+  const Option *option = nullptr; // never an alias
   bool handled = false;
 };
 } // namespace
 
 // If a name starts with another, it precedes it: the first match is the longest.
 static const Option options[] = {
-#define OPTION(id, prefixes, name, kind, aliasValue, help, valueName)                                                  \
-  {OPT_##id, prefixes, name, kind, aliasValue, help, valueName},
+#define OPTION(id, prefixes, name, kind, isAlias, aliasValue, help, valueName)                                         \
+  {OPT_##id, prefixes, name, kind, isAlias, aliasValue, help, valueName},
 #include "Options.inc"
 #undef OPTION
 };
@@ -183,25 +186,31 @@ static int matchOption(const std::vector<string> &argv, size_t i, const Option &
     if (arg.compare(0, numDashes, "--", numDashes) || arg.compare(numDashes, nameEnd - numDashes, option.name))
       continue;
 
-    const string spelling = arg.substr(0, nameEnd);
+    const Option *target = &option;
+    string spelling = arg.substr(0, nameEnd);
+    if (option.isAlias) {
+      target = std::find_if(std::begin(options), std::end(options),
+                            [&](const Option &other) { return other.id == option.id && !other.isAlias; });
+      spelling = (target->prefixes & 2 ? "--" : "-") + string(target->name);
+    }
     const string rest = arg.substr(nameEnd);
     if (option.kind == Joined || (option.kind == JoinedOrSeparate && !rest.empty())) {
-      args.push_back({option.id, arg, spelling, rest});
+      args.push_back({option.id, arg, spelling, rest, target});
       return 1;
     }
     if (option.kind == SeparateOrEq && rest[0] == '=') {
-      args.push_back({option.id, arg, spelling, rest.substr(1)});
+      args.push_back({option.id, arg, spelling, rest.substr(1), target});
       return 1;
     }
     if (!rest.empty())
       return 0;
     if (option.kind == Flag) {
-      args.push_back({option.id, arg, spelling, option.aliasValue ? option.aliasValue : ""});
+      args.push_back({option.id, arg, spelling, option.aliasValue ? option.aliasValue : "", target});
       return 1;
     }
     // The value is the next argument.
     if (i + 1 < argv.size())
-      args.push_back({option.id, arg + " " + argv[i + 1], spelling, argv[i + 1]});
+      args.push_back({option.id, arg + " " + argv[i + 1], spelling, argv[i + 1], target});
     else
       errors.insert(errors.begin(), arg + ": missing argument");
     return 2;
@@ -774,6 +783,107 @@ static void readListOptions(Ctx &ctx, const OptArgList &args) {
   });
 }
 
+// --reproduce
+
+static string quote(const string &s) { return s.find(' ') == string::npos ? s : "\"" + s + "\""; }
+
+// Returns the contents of the response file with which the archive reproduces the link. (lld: createResponseFile)
+static string makeResponseFile(const std::vector<OptArg> &args) {
+  auto rewrite = [](const string &path) { return quote(fileExists(path) ? relativeToRoot(path) : path); };
+  string text = "--chroot .\n";
+  for (const OptArg &arg : args) {
+    switch (arg.id) {
+    case OPT_reproduce:
+      break;
+    case OPT_input:
+      text += rewrite(arg.value) + "\n";
+      break;
+    case OPT_o:
+    case OPT_Map:
+    case OPT_dependency_file:
+    case OPT_print_archive_stats:
+    case OPT_why_extract:
+      // The archive has no directories for the output.
+      text += arg.spelling + (arg.option->kind == Joined ? "" : " ") +
+              quote(arg.value.substr(arg.value.rfind('/') + 1)) + "\n";
+      break;
+    case OPT_call_graph_ordering_file:
+    case OPT_default_script:
+    case OPT_dynamic_list:
+    case OPT_export_dynamic_symbol_list:
+    case OPT_just_symbols:
+    case OPT_library_path:
+    case OPT_remap_inputs_file:
+    case OPT_retain_symbols_file:
+    case OPT_rpath:
+    case OPT_script:
+    case OPT_symbol_ordering_file:
+    case OPT_sysroot:
+    case OPT_version_script:
+      text += arg.spelling + " " + rewrite(arg.value) + "\n";
+      break;
+    default:
+      text += arg.spelling;
+      if (arg.option->kind != Flag)
+        text += (arg.option->kind == Joined ? "" : " ") + quote(arg.value);
+      text += "\n";
+    }
+  }
+  return text;
+}
+
+static void startReproducer(Ctx &ctx, const OptArgList &args, const std::vector<OptArg> &opts) {
+  const OptArg *arg = args.last({OPT_reproduce});
+  const char *path = arg ? arg->value.c_str() : getenv("LLD_REPRODUCE");
+  if (!path)
+    return;
+  TarWriter *tar = new TarWriter;
+  if (!tar->open(path)) {
+    error(ctx, "--reproduce: cannot open " + string(path));
+    return;
+  }
+  ctx.tar = tar;
+  tar->append("response.txt", makeResponseFile(opts));
+  tar->append("version.txt", "LLD 24.0.0\n");
+}
+
+// --remap-inputs
+
+// location: of the text, for an error. Returns whether the text is valid.
+static bool addRemapping(Ctx &ctx, string_view text, const string &location) {
+  const size_t equalSign = text.find('=');
+  const bool isValid = equalSign != string_view::npos && equalSign + 1 < text.size() &&
+                       text.find('=', equalSign + 1) == string_view::npos;
+  if (!isValid) {
+    error(ctx, location + ": parse error, not 'from-glob=to-file'");
+    return false;
+  }
+  const string_view from = text.substr(0, equalSign);
+  const string to(text.substr(equalSign + 1));
+  if (from.find_first_of("?*[") == string_view::npos) {
+    ctx.arg.remappedInputs[string(from)] = to;
+    return true;
+  }
+  GlobPattern pattern;
+  const string problem = pattern.parse(from);
+  if (!problem.empty()) {
+    error(ctx, location + ": " + problem + ": " + str(from));
+    return false;
+  }
+  ctx.arg.remappedGlobs.emplace_back(pattern, to);
+  return true;
+}
+
+static void readRemappings(Ctx &ctx, const OptArgList &args) {
+  args.each(OPT_remap_inputs, [&](const OptArg &arg) { addRemapping(ctx, save(arg.value), arg.spelling); });
+  args.each(OPT_remap_inputs_file, [&](const OptArg &arg) {
+    u32 lineNumber = 0;
+    for (string_view line : readLines(ctx, arg.value))
+      if (!addRemapping(ctx, line, arg.value + ":" + std::to_string(++lineNumber)))
+        break;
+  });
+}
+
 static void readThreads(Ctx &ctx, const OptArgList &args) {
   const OptArg *arg = args.last({OPT_threads});
   if (!arg) {
@@ -1230,6 +1340,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   std::vector<OptArg> opts = parse(expanded, parseErrors);
   const OptArgList args(ctx, opts);
   readDiagnosticOptions(ctx, args, parseErrors);
+  startReproducer(ctx, args, opts);
 
   const bool help = args.has(OPT_help);
   const bool version = args.has(OPT_version);
@@ -1250,6 +1361,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   readAddressOptions(ctx, args);
   if (ctx.arg.relocatable)
     adjustForRelocatable(ctx.arg);
+  readRemappings(ctx, args);
   ignoreOptions(ctx, args);
 
   // -v without inputs only prints the version.

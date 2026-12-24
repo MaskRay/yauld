@@ -44,6 +44,8 @@ void setPageSizes(Ctx &ctx);
 void mapFile(Mapped &file);
 // Maps a file that --dependency-file lists. Reports an error.
 bool mapInput(Ctx &ctx, Mapped &file);
+// Returns the lines of such a file that are neither empty nor comments, or none after an error.
+std::vector<string_view> readLines(Ctx &ctx, const string &path);
 // Maps a member of a thin archive.
 void mapThin(Ctx &ctx, ObjFile &file);
 bool fileExists(const string &path);

@@ -467,6 +467,7 @@ struct SynPlace {
 
 struct OutputDesc;
 class ThunkCreator;
+class TarWriter;
 
 struct OutSec {
   string_view name;
@@ -719,6 +720,8 @@ struct Ctx {
   std::vector<Arg> dependentLibraries; // of extracted files, not in items yet
   std::vector<string> dependencies;
   FILE *dependencyFile = nullptr;
+  TarWriter *tar = nullptr;           // for --reproduce
+  std::vector<ObjFile *> thinMembers; // for `tar`, which does not have them yet
   std::unordered_set<string> seenDependencies;
   u64 inputBytes = 0;
   // Of the files so far

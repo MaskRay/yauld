@@ -4,6 +4,7 @@
 #include "Base.h"
 #include "Glob.h"
 #include <optional>
+#include <unordered_map>
 
 namespace yauld {
 // Positional options that apply to an input file
@@ -52,6 +53,8 @@ struct Config {
   string chroot;
   string sysroot;
   string dependencyFile;
+  std::unordered_map<string, string> remappedInputs;         // --remap-inputs
+  std::vector<std::pair<GlobPattern, string>> remappedGlobs; // the same for patterns; the first match counts
   std::vector<string> searchPaths;
   bool nostdlib = false; // SEARCH_DIR has no effect
   bool dependentLibraries = true;
