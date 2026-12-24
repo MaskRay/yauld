@@ -1568,8 +1568,10 @@ h: ret
 .addrsig_sym taken2
 .globl _start
 _start: call f1; call f2; call g1; call g2; call h1; call h2
-.quad f1, f2, r1, r2, d1, d2, w1, w2, m1, m2, abs1, abs2, taken1, taken2, a1, a2, e1, e2, rec1, rec2, n1, n2, u1, u2, z1, z2, ord1, ord2, lord1, lord2
+.quad f1, f2, r1, r2, d1, d2, w1, w2, m1, m2, abs1, abs2, taken1, taken2, a1, a2, e1, e2, rec1, rec2, n1, n2, u1, u2, z1, z2, got1, got2, .text.got1, .text.got2
 """ + "".join(f"""
+.section .text.got{i},"ax",@progbits
+got{i}: pushq f{i}@GOTPCREL(%rip); pushq g{i}@GOTPCREL(%rip); pushq ext@GOTPCREL(%rip)
 .section .text.f{i},"ax",@progbits
 .globl f{i}
 .type f{i},@function
@@ -1634,12 +1636,8 @@ u{i}: .byte 4, 4
 z{i}:
 .section .text.o{i},"ax",@progbits
 .byte 7, 7
-.section .order,"ao",@progbits,.text.g{i},unique,{i}
-.globl ord{i}
-ord{i}: .quad .text.g{i}
-lord{i}: .byte 0
 .section .debug_info,"",@progbits
-.quad g{i}, .text.g{i}+1, f{i}, r{i}, ord{i}, lord{i}
+.quad g{i}, .text.g{i}+1, f{i}, r{i}
 .section .debug_line,"",@progbits
 .quad g{i}, f{i}
 .section .debug_ranges,"",@progbits
@@ -1680,13 +1678,23 @@ x2: jmp y
 call x
 .section .text.l,"ax",@progbits
 call x2
-"""] + ['.section .text.a,"ax",@progbits\nnop\n.section .text.b,"ax",@progbits\nnop\n.section .addr,"e",@0x6fff4c03\n' + b for b in (".byte 0x80\n", ".byte 9\n")],
+"""] + ['.section .text.a,"ax",@progbits\nnop\n.section .text.b,"ax",@progbits\nnop\n.section .addr,"e",@0x6fff4c03\n' + b for b in (".byte 0x80\n", ".byte 9\n")]
+        + [START + refs + "".join(f"""
+.section .text.q{i},"ax",@progbits
+.byte 7, 7
+.section .order,"awo",@progbits,.text.q{i},unique,{i}
+.globl ord{i}
+ord{i}: .quad .text.q{i}
+lord{i}: .byte 0
+.section .debug_info,"",@progbits
+.quad ord{i}, lord{i}
+""" for i in (1, 2)) for refs in ("", ".data\n.quad ord1, ord2, lord1, lord2\n")],
         [f"--icf={i} --print-icf-sections {o}" for i in ("all", "safe") for o in (
-            "1.o 2.o", "1.o 2.o -pie", "1.o 2.o -shared", "1.o 2.o -shared -z notext", "1.o 2.o -shared -z notext -Bsymbolic", "1.o 2.o --gc-sections --print-gc-sections", "1.o 2.o --ignore-data-address-equality", "2.o 1.o -Map=-",
+            "1.o 2.o", "1.o 2.o -pie -z notext", "1.o 2.o -shared", "1.o 2.o -shared -z notext", "1.o 2.o -shared -z notext -Bsymbolic", "1.o 2.o --gc-sections --print-gc-sections", "1.o 2.o --ignore-data-address-equality", "2.o 1.o -Map=-",
             "1.o 2.o --keep-unique f2 --keep-unique=none --keep-unique ext", "1.o 2.o --emit-relocs", "1.o 2.o --emit-relocs --gc-sections -O2 --no-branch-to-branch", "1.o 2.o -O2", "1.o 2.o -O0",
-            "1.o 2.o --branch-to-branch -pie", "1.o 2.o --export-dynamic-symbol=f*", "1.o 2.o -E", "1.o 2.o --unique", "1.o 2.o -T place.t", "1.o 2.o -T discard.t", "1.o 2.o -T split.t -Map=-",
+            "1.o 2.o --branch-to-branch -pie", "1.o 2.o --export-dynamic-symbol=f*", "1.o 2.o -E", "1.o 2.o --unique", "1.o 2.o -T place.t", "1.o 2.o -T discard.t", "1.o 2.o -T split.t -Map=-", "1.o 2.o -T split.t -pie -z notext",
             "1.o 2.o --wrap ext --defsym __wrap_ext=5", "1.o 2.o --defsym g3=ext", "1.o 2.o --strip-all --threads=1", "1.o 2.o --discard-all", "1.o 2.o --cref", "3.o", "3.o --wrap x2 --defsym __wrap_x2=y",
-            "3.o 3.o --noinhibit-exec", "4.o 3.o", "5.o 3.o", "4.o 5.o 3.o --noinhibit-exec", "1.o 2.o --compress-debug-sections=zlib", "1.o 2.o -z dead-reloc-in-nonalloc=.debug_info=9",
+            "3.o 3.o --noinhibit-exec", "4.o 3.o", "5.o 3.o", "6.o", "7.o", "6.o --gc-sections", "7.o --gc-sections -pie --noinhibit-exec", "1.o 2.o 6.o --noinhibit-exec", "4.o 5.o 3.o --noinhibit-exec", "1.o 2.o --compress-debug-sections=zlib", "1.o 2.o -z dead-reloc-in-nonalloc=.debug_info=9",
             "1.o 2.o --eh-frame-hdr", "1.o 2.o --icf=none", "1.o 2.o --no-print-icf-sections", "1.o --just-symbols=2.o", "1.o 2.o --orphan-handling=warn -z keep-text-section-prefix")]
         + ["-r --icf=all 1.o", "--icf=none 1.o 2.o --print-icf-sections", "--keep-unique none 1.o 2.o"],
         {"place.t": "SECTIONS { .text : { *(.text .text.*) } .r : { *(.rodata .rodata.*) } }",
