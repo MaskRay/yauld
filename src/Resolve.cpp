@@ -93,6 +93,9 @@ static void beginObject(Ctx &ctx, ObjFile &f, u32 cause = 0, u32 from = 0) {
     failFile(ctx, f, f.problem);
   if (f.needsExecStack)
     errorOrWarn(ctx, f.name() + ": requires an executable stack, but -z execstack is not specified");
+  if (ctx.arg.icf == Config::FoldSafe && f.addrsig && !f.shdrs[f.addrsig].link)
+    warn(ctx, f.name() + ": --icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index " + std::to_string(f.addrsig) +
+                  "] with sh_link=0 (likely created using objcopy or ld -r)");
   for (Dependent d : f.dependents)
     if (f.secs[d.sec].flags & SLinkOrder && f.secs[d.on].flags & (SPieces | SEh))
       error(ctx, "a section " + f.secName(&f.secs[d.sec]) +

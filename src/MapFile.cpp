@@ -9,6 +9,7 @@ using namespace yauld;
 
 namespace {
 struct MapSym {
+  const ObjFile *file;
   u32 sec, sym; // in the file
   u64 va;
 };
@@ -45,7 +46,7 @@ static std::vector<MapSym> symbolsOf(Ctx &ctx, const ObjFile &f) {
         continue;
       va = ctx.symVA[id];
     }
-    v.push_back({s, i, addressOf(va) - (sym.type() == STT_TLS ? ctx.tlsBase : 0)});
+    v.push_back({&f, s, i, addressOf(va) - (sym.type() == STT_TLS ? ctx.tlsBase : 0)});
   }
   std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.sec != b.sec ? a.sec < b.sec : a.va < b.va; });
   return v;
@@ -55,7 +56,14 @@ using CopyOrder = std::unordered_map<u32, u32>; // of the symbols of shared libr
 static void writeCopy(Ctx &ctx, Text &t, u32 sec, const CopyOrder &order);
 static void writeSynthetic(Ctx &ctx, Text &t, Synthetic s, u32 align);
 
-static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, const std::vector<MapSym> &syms,
+using SymsOfFile = std::vector<std::vector<MapSym>>; // by position in liveObjs
+static std::span<const MapSym> symbolsOf(const std::vector<MapSym> &syms, u32 sec) {
+  auto [begin, end] = std::equal_range(syms.begin(), syms.end(), MapSym{nullptr, sec, 0, 0},
+                                       [](const MapSym &a, const MapSym &b) { return a.sec < b.sec; });
+  return {begin, end};
+}
+
+static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, const SymsOfFile &syms,
                      const CopyOrder &order) {
   const ObjFile &f = *run.file;
   if (&f == ctx.copyFile)
@@ -76,9 +84,27 @@ static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, cons
     }
     t.section(va, placedSize(ctx, f, s), 1u << placedAlign(ctx, f, s), s.flags & SPieces ? "<internal>" : f.name(),
               f.secName(&s));
-    auto sym = std::partition_point(syms.begin(), syms.end(), [&](const MapSym &m) { return m.sec < i; });
-    for (; sym != syms.end() && sym->sec == i; ++sym)
-      t.symbol(sym->va, sizeOf(ctx, f, sym->sym), symbolName(ctx, f, sym->sym));
+    std::span<const MapSym> own = symbolsOf(syms[f.pos], i);
+    std::vector<MapSym> all;
+    auto folded =
+        std::lower_bound(ctx.folded.begin(), ctx.folded.end(), &s, [&](const Ctx::FoldedSec &a, const Sec *b) {
+          return std::pair(ctx.objs[a.kept->file]->pos, a.kept) < std::pair(f.pos, (Sec *)b);
+        });
+    for (; folded != ctx.folded.end() && folded->kept == &s; ++folded) {
+      if (all.empty())
+        all.assign(own.begin(), own.end());
+      const ObjFile &g = *ctx.objs[folded->sec->file];
+      std::span<const MapSym> more = symbolsOf(syms[g.pos], g.indexOf(folded->sec));
+      all.insert(all.end(), more.begin(), more.end());
+    }
+    if (!all.empty()) {
+      std::sort(all.begin(), all.end(), [](auto &a, auto &b) {
+        return std::tuple(a.va, a.file->pos, a.sym) < std::tuple(b.va, b.file->pos, b.sym);
+      });
+      own = all;
+    }
+    for (const MapSym &m : own)
+      t.symbol(m.va, sizeOf(ctx, *m.file, m.sym), symbolName(ctx, *m.file, m.sym));
   }
 }
 
@@ -156,7 +182,7 @@ static void writeSynthetic(Ctx &ctx, Text &t, Synthetic s, u32 align) {
 }
 
 static void writeMap(Ctx &ctx, FILE *file) {
-  std::vector<std::vector<MapSym>> syms(ctx.liveObjs.n); // by position in liveObjs
+  SymsOfFile syms(ctx.liveObjs.n);
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { syms[i] = symbolsOf(ctx, *ctx.liveObjs[i]); });
   CopyOrder order;
   for (ObjFile *f : ctx.liveObjs)
@@ -200,7 +226,7 @@ static void writeMap(Ctx &ctx, FILE *file) {
       ctx, parts.size(),
       [&](size_t i) {
         if (Part &p = parts[i]; p.run)
-          writeRun(ctx, p.text, *p.out, *p.run, syms[p.run->file->pos], order);
+          writeRun(ctx, p.text, *p.out, *p.run, syms, order);
       },
       16);
   fputs("             VMA              LMA     Size Align Out     In      Symbol\n", file);

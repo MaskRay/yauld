@@ -341,8 +341,8 @@ static u32 readGnuProperty(u32 featureAnd, const u8 *p, const u8 *end) {
   return features;
 }
 
-constexpr u32 shtLlvmDependentLibraries = 0x6fff4c04, shtLlvmCallGraphProfile = 0x6fff4c09, shtLlvmLto = 0x6fff4c0c,
-              shtLlvmDyndbg = 0x6fff4c10, shtCrel = 0x40000014;
+constexpr u32 shtLlvmAddrsig = 0x6fff4c03, shtLlvmDependentLibraries = 0x6fff4c04, shtLlvmCallGraphProfile = 0x6fff4c09,
+              shtLlvmLto = 0x6fff4c0c, shtLlvmDyndbg = 0x6fff4c10, shtCrel = 0x40000014;
 
 static void fail(ObjFile &f, const string &what) {
   if (!f.problem)
@@ -455,6 +455,8 @@ template <bool CopyRelocs> static const char *digestSections(Ctx &ctx, ObjFile &
     if ((shf & SHF_EXCLUDE && !relocatable) || (type == shtLlvmLto && relocatable)) {
       if (type == shtLlvmCallGraphProfile)
         fail(f, ".llvm.call-graph-profile");
+      if (type == shtLlvmAddrsig && inFile(sh.offset, sh.size, f.size))
+        f.addrsig = i;
       f.secIdx[i] = discardedSec;
       continue;
     }

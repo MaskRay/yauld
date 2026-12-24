@@ -36,8 +36,6 @@ int main(int argc, char **argv) {
   setPageSizes(ctx);
   phase(ctx, "bind");
   markLive(ctx);
-  if (ctx.arg.branchToBranch)
-    yauld::redirectBranches(ctx);
   phase(ctx, "mark");
   if (ctx.arg.gcSections && !ctx.arg.printGcSections.empty())
     printGcSections(ctx);

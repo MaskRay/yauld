@@ -17,6 +17,7 @@ Target targetOf(Ctx &ctx, const ObjFile &f, u32 sym);
 u32 pieceAt(const Merge &m, u64 off);
 void scanExact(Ctx &ctx);
 std::span<Dependent> dependentsOf(ObjFile &f, u32 s);
+const Sec *functionOf(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &fde); // null if the FDE is dead
 
 // Diagnostics
 inline DiagKey scanKey(const ObjFile &f, const Sec *s, u32 rel) { // as lld with one thread: .eh_frame first

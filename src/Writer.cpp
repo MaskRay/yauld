@@ -133,6 +133,12 @@ static void writeTombstones(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
 static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   const Arch &arch = *ctx.arch;
   const std::optional<u64> tombstone = tombstoneIn(ctx, f, s);
+  // The address of a folded function is that of another one, but breakpoints on it should work.
+  const bool seesFolding = ctx.folded.n && tombstone && className(ctx, s.osec) != ".debug_line";
+  auto isFolded = [&](u32 sym) {
+    const Sec *to = sym < f.firstGlobal ? &f.secs[f.secOf(f.syms[sym])] : ctx.symSec[f.symId[sym - f.firstGlobal]];
+    return to && (sym < f.firstGlobal ? f : *ctx.objs[to->file]).stateOf(to) & Folded;
+  };
   // References to strings mostly go to the piece after the last one.
   const Merge *last = nullptr;
   u64 lastVA = 0;
@@ -142,7 +148,8 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
     if (unlikely(r.sym >= f.numSyms))
       failFile(ctx, f, "invalid symbol index");
     u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym], v = sva + r.addend;
-    if (likely(!(sva >> 62) && r.offset + 8 <= s.size)) {
+    const bool dead = unlikely(seesFolding) && isFolded(r.sym);
+    if (likely(!(sva >> 62) && r.offset + 8 <= s.size && !dead)) {
       if (r.type == arch.symbolicRel) {
         write<u64>(loc, v);
         continue;
@@ -175,7 +182,7 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
     if (cls == CNone)
       continue;
     Target t = targetOf(ctx, f, r.sym);
-    bool defined = isDefined(ctx, t), isAbs = isAbsolute(cls);
+    bool defined = isDefined(ctx, t) && !dead, isAbs = isAbsolute(cls);
     DiagKey key{u64(loc - ctx.out.buf)};
     v = defined ? targetVA(ctx, f, r, sva) - (t.tls && !t.absolute ? ctx.tlsBase : 0) : r.addend;
     if (isAbs && tombstone && !defined)

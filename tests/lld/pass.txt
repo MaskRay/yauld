@@ -65,6 +65,8 @@ ELF/copy-rel-version.s
 ELF/copy-relocation-zero-addr.s
 ELF/cref.s
 ELF/ctors_dtors_priority.s
+ELF/dead-reloc-in-nonalloc.s
+ELF/debug-dead-reloc-icf.s
 ELF/debug-dead-reloc-relocatable.s
 ELF/debug-dead-reloc-tls.s
 ELF/debug-gc.s
@@ -118,6 +120,8 @@ ELF/eh-frame-fde-encoding.s
 ELF/eh-frame-hdr-abs-fde.s
 ELF/eh-frame-hdr-augmentation.s
 ELF/eh-frame-hdr-comdat.s
+ELF/eh-frame-hdr-icf-fde.s
+ELF/eh-frame-hdr-icf.s
 ELF/eh-frame-hdr-no-out2.s
 ELF/eh-frame-hdr-oscillation.s
 ELF/eh-frame-hdr-zero-range.s
@@ -140,6 +144,9 @@ ELF/emit-relocs-debug.s
 ELF/emit-relocs-discard-locals.s
 ELF/emit-relocs-eh-frame.s
 ELF/emit-relocs-gc.s
+ELF/emit-relocs-icf.s
+ELF/emit-relocs-icf1.s
+ELF/emit-relocs-icf2.s
 ELF/emit-relocs-merge.s
 ELF/emit-relocs-mergeable.s
 ELF/emit-relocs-mergeable2.s
@@ -226,6 +233,16 @@ ELF/got.s
 ELF/help.s
 ELF/hidden-shared-err.s
 ELF/hidden-vis-shared.s
+ELF/icf-keep-unique.s
+ELF/icf-many-sections.s
+ELF/icf-merged-sections.s
+ELF/icf-none.s
+ELF/icf-preemptible.s
+ELF/icf-reference-graph.s
+ELF/icf-safe.s
+ELF/icf-section.s
+ELF/icf-symbol-type.s
+ELF/icf8.s
 ELF/ignore-plugin.test
 ELF/image-base.s
 ELF/incompatible-ar-first.s
@@ -247,11 +264,13 @@ ELF/invalid-cie-reference.s
 ELF/invalid-dynamic-list.test
 ELF/invalid-fde-rel.s
 ELF/invalid-local-symbol-in-dso.s
+ELF/invalid/addrsig-symbol-index.test
 ELF/invalid/bad-reloc-target.test
 ELF/invalid/common-symbol-alignment.test
 ELF/invalid/data-encoding.test
 ELF/invalid/dynamic-section-broken.test
 ELF/invalid/eh-frame-hdr-no-out.s
+ELF/invalid/ehframe-broken-relocation.test
 ELF/invalid/entsize.yaml
 ELF/invalid/executable.s
 ELF/invalid/invalid-binding.test
@@ -374,6 +393,8 @@ ELF/linkerscript/group.s
 ELF/linkerscript/header-addr.test
 ELF/linkerscript/header-alloc.test
 ELF/linkerscript/huge-temporary-file.s
+ELF/linkerscript/icf-output-sections.s
+ELF/linkerscript/icf.s
 ELF/linkerscript/image-base.s
 ELF/linkerscript/implicit-program-header.test
 ELF/linkerscript/include-cycle.s
@@ -608,6 +629,7 @@ ELF/pr36475.s
 ELF/pre_init_fini_array.s
 ELF/pre_init_fini_array_missing.s
 ELF/print-archive-stats.s
+ELF/print-icf.s
 ELF/progname.s
 ELF/program-header-layout.s
 ELF/protected-data-access.s
@@ -829,6 +851,7 @@ ELF/x86-64-reloc-8-16.s
 ELF/x86-64-reloc-debug-overflow.s
 ELF/x86-64-reloc-error-reporting.s
 ELF/x86-64-reloc-error.s
+ELF/x86-64-reloc-error2.s
 ELF/x86-64-reloc-gotoff64.s
 ELF/x86-64-reloc-gotpc64.s
 ELF/x86-64-reloc-pc32.s

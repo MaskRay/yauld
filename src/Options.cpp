@@ -216,11 +216,8 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_execute_only, OPT_no_execute_only},
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
     {OPT_gdb_index, OPT_no_gdb_index},
-    {OPT_icf_all, OPT_icf_none},
-    {OPT_icf_safe, OPT_icf_none},
     {OPT_no_warn_symbol_ordering, OPT_warn_symbol_ordering},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
-    {OPT_print_icf_sections, OPT_no_print_icf_sections},
     {OPT_relax_gp, OPT_no_relax_gp},
     {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
 };
@@ -518,6 +515,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
                                                            {OPT_wrap, &c.wrap},
                                                            {OPT_filter, &c.filters},
                                                            {OPT_auxiliary, &c.auxiliaries},
+                                                           {OPT_keep_unique, &c.keepUnique},
                                                            {OPT_version_script, &c.versionScripts},
                                                            {OPT_dynamic_list, &c.dynamicLists},
                                                            {OPT_export_dynamic_symbol_list, &c.dynamicLists}};
@@ -538,7 +536,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
       }
   }
   last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol, OPT_wrap, OPT_filter,
-        OPT_auxiliary, OPT_version_script, OPT_export_dynamic_symbol_list, OPT_export_dynamic_symbol,
+        OPT_auxiliary, OPT_keep_unique, OPT_version_script, OPT_export_dynamic_symbol_list, OPT_export_dynamic_symbol,
         OPT_exclude_libs});
   c.symbolicList = last({OPT_dynamic_list});
   for (OptArg *a : named)
@@ -600,6 +598,9 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     if (c.sortSection == SortBy::Default)
       error(ctx, "unknown --sort-section rule: " + a->value);
   }
+  if (OptArg *a = last({OPT_icf_none, OPT_icf_safe, OPT_icf_all}))
+    c.icf = a->id == OPT_icf_all ? Config::FoldAll : a->id == OPT_icf_safe ? Config::FoldSafe : Config::NoFolding;
+  c.printIcfSections = flag(OPT_print_icf_sections, OPT_no_print_icf_sections, false);
   c.ignoreFunctionAddress = last({OPT_ignore_function_address_equality});
   c.ignoreDataAddress = last({OPT_ignore_data_address_equality});
   if (OptArg *a = last({OPT_eb, OPT_el}))
@@ -850,6 +851,7 @@ void yauld::checkOptions(Ctx &ctx) {
   if (c.stripAll && c.copyRelocs)
     error(ctx, "--strip-all and --emit-relocs may not be used together");
   for (auto [isGiven, option] : {std::pair(c.shared, "-shared"),
+                                 {bool(c.icf), "--icf"},
                                  {c.pie, "-pie"},
                                  {c.exportDynamic, "--export-dynamic"},
                                  {!c.sectionHeader, "-z nosectionheader"}})

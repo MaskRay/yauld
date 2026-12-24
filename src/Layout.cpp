@@ -491,11 +491,14 @@ static void layoutInputs(Ctx &ctx) {
     of.reserve(nc); // zeros
     bool anyOrdered = false;
     for (u32 i = firstSec; i < f.numSecs; ++i) {
-      if (!hasPlace(ctx, f, i))
+      const bool isFolded = f.state[i].load(relaxed) & Folded; // as in lld, it still has a say in the attributes
+      if (!hasPlace(ctx, f, i) && !isFolded)
         continue;
       const Sec &s = f.secs[i];
       u8 p2 = placedAlign(ctx, f, s);
       commit(ctx, info[s.osec], {u64(pos) << 32 | i, secType(s.type), s.flags, s.entsize, p2, false});
+      if (isFolded)
+        continue;
       if (!of[s.osec]) {
         if (isOrdered[s.osec]) {
           anyOrdered = true;
@@ -588,6 +591,12 @@ static void layoutInputs(Ctx &ctx) {
     ctx.classRuns[c].push({ctx.liveObjs[pos], 0, i, i, linkedTo});
   for (u32 c : order)
     ctx.outs[ctx.outOfClass[c]].size = isOrdered[c] ? placeOrdered(ctx, c) : at[c];
+  // Folding may leave no section with SHF_LINK_ORDER of an output section.
+  if (ctx.folded.n && std::erase_if(ctx.outs, [&](const OutSec &o) { return !ctx.classRuns[o.cls].n; })) {
+    std::fill(ctx.outOfClass.begin(), ctx.outOfClass.end(), -1);
+    for (u32 i = 0; i < ctx.outs.size(); ++i)
+      ctx.outOfClass[ctx.outs[i].cls] = i;
+  }
 }
 
 // Demotion, GOT and PLT slots, .symtab, .dynsym
@@ -2005,6 +2014,8 @@ static void computeDynamic(Ctx &ctx) {
 }
 
 static void assignValues(Ctx &ctx) {
+  for (auto [s, kept] : ctx.folded)
+    ctx.objs[s->file]->secOff[ctx.objs[s->file]->indexOf(s)] = offsetOf(ctx, *kept);
   std::vector<u64> classAddr(ctx.outOfClass.size());
   for (u32 c = 0; c < classAddr.size(); ++c)
     classAddr[c] = ctx.outOfClass[c] < 0 ? 0 : ctx.outs[ctx.outOfClass[c]].addr;
@@ -2167,7 +2178,11 @@ void yauld::layoutOutput(Ctx &ctx) {
   phase(ctx, "merge");
   if (ctx.script->hasDescriptions)
     commitSections(ctx);
-  else
+  if (ctx.arg.icf)
+    foldSections(ctx);
+  if (ctx.arg.branchToBranch)
+    redirectBranches(ctx);
+  if (!ctx.script->hasDescriptions)
     layoutInputs(ctx);
   phase(ctx, "runs");
   if (!ctx.arg.relocatable)

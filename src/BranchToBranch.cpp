@@ -37,7 +37,7 @@ static Jump jumpAt(Ctx &ctx, const Redirect &r, i64 addend) {
   if (t.preempt || t.ifunc || t.undef || t.absolute || (t.id && (kindOf(ctx, t.id) != KDefined || !ctx.symSec[t.id])))
     return {};
   const ElfSym &sym = t.id ? elfSym(ctx, t.id) : f.syms[r.rela.sym];
-  Sec *s = t.id ? ctx.symSec[t.id] : &f.secs[f.secOf(sym)];
+  Sec *s = keptOf(ctx, t.id ? ctx.symSec[t.id] : &f.secs[f.secOf(sym)]);
   if ((s->flags & (SExec | SWrite | SPieces | SEh | SNobits)) != SExec)
     return {};
   const ObjFile &g = *ctx.objs[s->file];

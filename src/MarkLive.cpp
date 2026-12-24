@@ -892,14 +892,13 @@ void ExactScanner::scanRange(Sec *s, u32 first, u32 last) {
     (*ctx.relative).push(s);
 }
 
-static bool isFdeLive(Ctx &ctx, const ObjFile &f, const Rela *rels, const EhPiece &fde) {
+const Sec *yauld::functionOf(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &fde) {
   if (fde.rel == noRel)
-    return false;
-  u32 sym = rels[fde.rel].sym;
-  if (sym < f.firstGlobal)
-    return f.state[f.secOf(f.syms[sym])].load(relaxed) & Live;
-  const Sec *s = ctx.symSec[f.symId[sym - f.firstGlobal]];
-  return s && ctx.objs[s->file]->stateOf(s) & Live;
+    return nullptr;
+  const u32 sym = f.rels(&s)[fde.rel].sym;
+  const Sec *to = sym < f.firstGlobal ? &f.secs[f.secOf(f.syms[sym])] : ctx.symSec[f.symId[sym - f.firstGlobal]];
+  const ObjFile &g = sym < f.firstGlobal || !to ? f : *ctx.objs[to->file];
+  return to && (g.stateOf(to) & (Live | Folded)) == Live ? to : nullptr;
 }
 
 // Also assigns the offsets of the live FDEs, relative to the first one of the file.
@@ -916,7 +915,7 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
       if (ctx.arch->classOf(r.type) != CPc || r.sym >= f.firstGlobal || f.syms[r.sym].type() >= STT_TLS)
         return false;
       u32 s = f.secOf(f.syms[r.sym]);
-      return s >= firstSec && f.state[s].load(relaxed) == Live;
+      return s >= firstSec && f.state[s].load(relaxed) & Live;
     };
     auto scan = [&](const EhPiece &p) {
       for (u32 i = p.rel; i < eh.sec->numRel && rels[i].offset < p.off + p.size; ++i)
@@ -927,7 +926,7 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
       if (c.rel != noRel)
         scan(c);
     for (EhPiece &d : eh.fdes)
-      if (isFdeLive(ctx, f, rels, d)) {
+      if (functionOf(ctx, f, *eh.sec, d)) {
         scan(d);
         d.out = f.ehSize;
         f.ehSize += d.size;

@@ -53,7 +53,9 @@ inline u8 secTypeCode(u32 type) {
 }
 // ObjFile::state bits.
 // Orphan: still without an output section, while matchSections() runs
-enum : u8 { Live = 1, Discarded = 2, Orphan = 4 };
+// KeepUnique: not to be folded
+// Folded: equal to an earlier section, whose place it has if it is Live; relOff is the index in Ctx::folded
+enum : u8 { Live = 1, Discarded = 2, Orphan = 4, KeepUnique = 8, Folded = 16 };
 
 // Indices into ObjFile::secs that name no section: symbols in them are absolute or undefined.
 constexpr u32 noSec = 0, discardedSec = 1, firstSec = 2;
@@ -120,6 +122,7 @@ struct ObjFile {
   const char *problem;    // what makes the file unsupported
   u32 features;           // Arch::featureAnd
   u32 pos;                // in liveObjs
+  u32 addrsig;            // section header index of .llvm_addrsig, or 0
 
   const Shdr *shdrs;  // null for the files of the linker, which have
   string_view *names; // the names of secs instead
@@ -499,8 +502,8 @@ struct VersionDef {
 struct Config {
   string emulation, bfdName; // from -m and OUTPUT_FORMAT
   string output, chroot, interp, rpath, dependencyFile, sysroot, entry, init = "_init", fini = "_fini", soname;
-  std::vector<string> searchPaths, undefined, undefinedGlobs, tracedSymbols, wrap, filters, auxiliaries, excludeLibs,
-      versionScripts, dynamicLists;
+  std::vector<string> searchPaths, undefined, undefinedGlobs, keepUnique, tracedSymbols, wrap, filters, auxiliaries,
+      excludeLibs, versionScripts, dynamicLists;
   std::vector<VersionDef> versions = {{"local", {}, {}}, {"global", {}, {}}}; // by version index
   std::vector<SymbolPattern> dynamicList;
   InputState lastState; // at the end of the command line, for dependent libraries
@@ -541,6 +544,8 @@ struct Config {
   enum Report { NoReport, Warning, Error } zCetReport = NoReport;
   // Whether a PLT entry or a copy may stand in for a protected function or variable of a shared library.
   bool ignoreFunctionAddress = false, ignoreDataAddress = false;
+  enum { NoFolding, FoldSafe, FoldAll } icf = NoFolding;
+  bool printIcfSections = false;
   bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
   bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
   bool branchToBranch = false;
@@ -674,6 +679,10 @@ struct Ctx {
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 
   // Layout
+  struct FoldedSec {
+    Sec *sec, *kept;
+  };
+  Vec<FoldedSec> folded; // --icf, by the position of kept in the input
   std::vector<OutSec> outs;
   std::vector<OutPhdr> phdrs;
   // By class, in address order. Has one section per entry if that is not the order of the input.
@@ -837,6 +846,7 @@ void writeDependencyFile(Ctx &ctx);
 void bindSymbols(Ctx &ctx);
 void markLive(Ctx &ctx);
 void printGcSections(Ctx &ctx);
+void foldSections(Ctx &ctx); // --icf
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);

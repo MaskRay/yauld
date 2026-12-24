@@ -1551,6 +1551,135 @@ h: ret
          "relro.t": "SECTIONS { . = SIZEOF_HEADERS; .text : { *(.text*) } . = DATA_SEGMENT_ALIGN(4096, 4096); .data : { *(.data) LONG(SIZEOF(.text)) } empty : {} e2 : { e2sym = .; } ASSERT(. < 5, \"dot\") }",
          "assign.t": "a = 5; SECTIONS { b = .; .text : AT(0x5000) { c = .; *(.text) d = .; QUAD(e) } PROVIDE(ext2 = 1); PROVIDE_HIDDEN(weak = 2); e = . + 1; __bss_start = ADDR(.bss); }",
          "v.ver": "v3 { global: f; local: *; };"}),
+    "icf": (["""
+.addrsig
+.addrsig_sym taken2
+.globl _start
+_start: call f1; call f2; call g1; call g2; call h1; call h2
+.quad f1, f2, r1, r2, d1, d2, w1, w2, m1, m2, abs1, abs2, taken1, taken2, a1, a2, e1, e2, rec1, rec2, n1, n2, u1, u2, z1, z2, ord1, ord2, lord1, lord2
+""" + "".join(f"""
+.section .text.f{i},"ax",@progbits
+.globl f{i}
+.type f{i},@function
+f{i}: .cfi_startproc
+call g{i}
+.cfi_def_cfa_offset 16
+jmp ext
+.cfi_endproc
+.size f{i}, .-f{i}
+.section .text.g{i},"ax",@progbits
+.p2align {i + 2}
+.type g{i},@function
+g{i}: movl $5, %eax; ret
+local{i}: nop
+.section .text.h{i},"ax",@progbits
+.globl h{i}
+h{i}: .cfi_startproc
+.cfi_lsda 0x1b, .Llsda{i}
+.cfi_personality 0x9b, DW.ref
+nop
+ret
+.cfi_endproc
+.section .gcc_except_table.h{i},"a",@progbits
+.Llsda{i}: .long 1
+.section .rodata.r{i},"a",@progbits
+r{i}: .quad 1, local{i}
+.section .data.rel.ro.d{i},"aw",@progbits
+d{i}: .quad r{i}, g{i}+4
+.section .data.w{i},"aw",@progbits
+w{i}: .quad 7
+.section .rodata.str,"aMS",@progbits,1
+.if {i} == 2
+.asciz "x"
+.endif
+.Ls{i}: .asciz "same"
+.section .rodata.m{i},"a",@progbits
+m{i}: .quad .Ls{i}, .Ls{i}+1
+.quad .rodata.str+{(i - 1) * 2}
+.section .text.abs{i},"ax",@progbits
+abs{i}: .quad const{i}, const{i}+1
+const{i} = 0x55
+.section .text.taken{i},"ax",@progbits
+.globl taken{i}
+taken{i}: .byte 1, 2, 3
+.section .text.a{i},"ax",@progbits
+a{i}: call b{i}; nop
+.section .text.b{i},"ax",@progbits
+b{i}: call a{i}; nop
+.section .text.e{i},"ax",@progbits
+e{i}: .quad ext, weak{i}
+.weak weak{i}
+.section .text.rec{i},"ax",@progbits
+rec{i}: call rec{i}; .byte 9
+.section .text.n{i},"ax",@progbits
+.globl n{i}
+.hidden n{i}
+n{i}: jmp n{3 - i}; .byte 8
+.section cident{i},"ax",@progbits
+.globl u{i}
+u{i}: .byte 4, 4
+.section .text.z{i},"ax",@progbits
+z{i}:
+.section .text.o{i},"ax",@progbits
+.byte 7, 7
+.section .order,"ao",@progbits,.text.g{i},unique,{i}
+.globl ord{i}
+ord{i}: .quad .text.g{i}
+lord{i}: .byte 0
+.section .debug_info,"",@progbits
+.quad g{i}, .text.g{i}+1, f{i}, r{i}, ord{i}, lord{i}
+.section .debug_line,"",@progbits
+.quad g{i}, f{i}
+.section .debug_ranges,"",@progbits
+.quad .text.g{i}, .text.g{i}+3
+""" for i in (1, 2)) + """
+.section .text.short,"ax",@progbits
+.byte 1, 2
+.section .init,"ax",@progbits
+.byte 7, 7
+.section .fini,"ax",@progbits
+.byte 7, 7
+.data
+.globl DW.ref
+.hidden DW.ref
+DW.ref: .quad ext
+""", """.globl ext, g3
+ext: ret
+.section .text.g3,"ax",@progbits
+g3: movl $5, %eax; ret
+.byte 0x90
+.section .text.same,"ax",@progbits
+call g3
+.section .text.same2,"ax",@progbits
+call g3
+.section .text.big,"ax",@progbits
+.p2align 6
+.byte 7, 7
+""", START + """.section .text.x,"ax",@progbits
+.globl x
+x: jmp y
+.section .text.y,"ax",@progbits
+.globl y
+y: jmp x
+.section .text.x2,"ax",@progbits
+.globl x2
+x2: jmp y
+.section .text.k,"ax",@progbits
+call x
+.section .text.l,"ax",@progbits
+call x2
+"""] + ['.section .text.a,"ax",@progbits\nnop\n.section .text.b,"ax",@progbits\nnop\n.section .addr,"e",@0x6fff4c03\n' + b for b in (".byte 0x80\n", ".byte 9\n")],
+        [f"--icf={i} --print-icf-sections {o}" for i in ("all", "safe") for o in (
+            "1.o 2.o", "1.o 2.o -pie", "1.o 2.o -shared", "1.o 2.o -shared -z notext", "1.o 2.o -shared -z notext -Bsymbolic", "1.o 2.o --gc-sections --print-gc-sections", "1.o 2.o --ignore-data-address-equality", "2.o 1.o -Map=-",
+            "1.o 2.o --keep-unique f2 --keep-unique=none --keep-unique ext", "1.o 2.o --emit-relocs", "1.o 2.o --emit-relocs --gc-sections -O2 --no-branch-to-branch", "1.o 2.o -O2", "1.o 2.o -O0",
+            "1.o 2.o --branch-to-branch -pie", "1.o 2.o --export-dynamic-symbol=f*", "1.o 2.o -E", "1.o 2.o --unique", "1.o 2.o -T place.t", "1.o 2.o -T discard.t", "1.o 2.o -T split.t -Map=-",
+            "1.o 2.o --wrap ext --defsym __wrap_ext=5", "1.o 2.o --defsym g3=ext", "1.o 2.o --strip-all --threads=1", "1.o 2.o --discard-all", "1.o 2.o --cref", "3.o", "3.o --wrap x2 --defsym __wrap_x2=y",
+            "3.o 3.o --noinhibit-exec", "4.o 3.o", "5.o 3.o", "4.o 5.o 3.o --noinhibit-exec", "1.o 2.o --compress-debug-sections=zlib", "1.o 2.o -z dead-reloc-in-nonalloc=.debug_info=9",
+            "1.o 2.o --eh-frame-hdr", "1.o 2.o --icf=none", "1.o 2.o --no-print-icf-sections", "1.o --just-symbols=2.o", "1.o 2.o --orphan-handling=warn -z keep-text-section-prefix")]
+        + ["-r --icf=all 1.o", "--icf=none 1.o 2.o --print-icf-sections", "--keep-unique none 1.o 2.o"],
+        {"place.t": "SECTIONS { .text : { *(.text .text.*) } .r : { *(.rodata .rodata.*) } }",
+         "discard.t": "SECTIONS { /DISCARD/ : { *(.text.g1 .debug_info .order) } }",
+         "split.t": "SECTIONS { .a : { *(.text.f1 .text.g2) } .b : { *(.text.f2 .text.g1) } .text : { *(.text.*) *(.text) } .empty : { *(.data.rel.ro.d2) } }"}),
     "insert": ([START + """call f
 call ext@plt
 mov c@gotpcrel(%rip), %rax

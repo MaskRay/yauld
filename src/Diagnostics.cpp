@@ -174,7 +174,9 @@ static string functionName(string_view mangled) {
 static string suggestion(Ctx &ctx, const ObjFile &f, string_view name) {
   std::unordered_map<string_view, u32> locals;
   for (u32 i = 0; i < f.firstGlobal; ++i)
-    if (const ElfSym &s = f.syms[i]; s.shndx != SHN_UNDEF && s.name && !(f.state[f.secOf(s)].load(relaxed) & Discarded))
+    if (const ElfSym &s = f.syms[i]; s.shndx != SHN_UNDEF && s.name &&
+                                     !(f.state[f.secOf(s)].load(relaxed) & Discarded) &&
+                                     (f.state[f.secOf(s)].load(relaxed) & (Live | Folded)) != Folded)
       locals.try_emplace(f.strtab + s.name, i);
   auto describe = [&](const string &name, const string &file, const char *before, const char *after) {
     return string("\n>>> did you mean") + before + name + after + "\n>>> defined in: " + file;
@@ -302,7 +304,7 @@ void yauld::reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
     string_view name = rawName(ctx, *r.file, r.sym);
     string msg = inObject ? discardedMessage(ctx, f, d.sym) : "";
     if (!msg.empty())
-      suggest = false;
+      suggest &= f.state[f.secOf(f.syms[d.sym])].load(relaxed) & Folded && !name.empty();
     else {
       const char *visibility[] = {"", "internal ", "hidden ", "protected "};
       msg = string("undefined ") + visibility[id ? visOf(ctx, id) : 0] + "symbol: " + symbolName(ctx, *r.file, r.sym);

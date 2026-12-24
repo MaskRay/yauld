@@ -56,7 +56,7 @@ inline const Merged &mergedOf(Ctx &ctx, const ObjFile &f, const Sec &s) {
 }
 inline bool hasPlace(Ctx &ctx, const ObjFile &f, u32 i) {
   const Sec &s = f.secs[i];
-  if (!(f.state[i].load(relaxed) & Live) || s.flags & SEh)
+  if ((f.state[i].load(relaxed) & (Live | Folded)) != Live || s.flags & SEh)
     return false;
   return !(s.flags & SPieces) || mergedOf(ctx, f, s).leader == &s;
 }
@@ -65,7 +65,13 @@ inline u64 placedSize(Ctx &ctx, const ObjFile &f, const Sec &s) {
     return ctx.largeSizes.find(&s)->second;
   return s.flags & SPieces ? mergedOf(ctx, f, s).size : s.size;
 }
-inline u64 offsetOf(Ctx &ctx, const Sec &s) { return ctx.objs[s.file]->secOff[ctx.objs[s.file]->indexOf(&s)]; }
+inline Sec *keptOf(Ctx &ctx, Sec *s) {
+  return unlikely((ctx.objs[s->file]->stateOf(s) & (Live | Folded)) == (Live | Folded)) ? ctx.folded[s->relOff].kept : s;
+}
+inline u64 offsetOf(Ctx &ctx, const Sec &sec) {
+  const Sec *s = keptOf(ctx, (Sec *)&sec);
+  return ctx.objs[s->file]->secOff[ctx.objs[s->file]->indexOf(s)];
+}
 u64 offsetOf(Ctx &ctx, const LinkerSym &s);
 inline u64 fileOffset(Ctx &ctx, const Merged &m) {
   return ctx.outs[ctx.outOfClass[m.leader->osec]].off + offsetOf(ctx, *m.leader);
