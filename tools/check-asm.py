@@ -640,6 +640,34 @@ OPTIONS = {  # the files, and the command lines that link them
                  '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
                  ".globl shared\nshared: ret\n"],
                 [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
+    # Symbols in sections that are not in the output
+    "dropped-sections": ([START + """nop
+.cfi_startproc
+nop
+.cfi_endproc
+.section .eh_frame,"a",@unwind
+le: .long 12, 0
+le2: .long 1, 2
+.globl ge
+ge:
+.section .debug_str,"MS",@progbits,1
+.asciz "abc"
+.asciz "x"
+.ascii "abc"
+.globl gs
+gs: ls: .asciz "def"
+.section .debug_w,"MS",@progbits,2
+.short 1,0,1,1
+lw: .short 0
+.section .debug_c,"M",@progbits,4
+.long 1,2
+.short 1
+lc: .short 5
+.section .debug_info,"",@progbits
+.long 2
+li: .long 3
+"""], [f"1.o --discard-none{o}" for o in ("", " -S", " -S -O0", " -T t -Map=-", " -T t -S -shared", " -T t --emit-relocs")] + ["1.o -T t --gc-sections -shared"],
+        {"t": "SECTIONS { .text : { *(.text) } /DISCARD/ : { *(.eh_frame*) } }"}),
     "section-mismatch": ([START + "".join(f'.section {name},"{flags}",@{type}{",8" if "M" in flags else ""},unique,{i}\n.quad 1\n' for i, (name, flags, type) in enumerate((
         (".b", "aw", "nobits"), (".a", "aw", "note"), (".b", "aw", "note"), (".b", "awT", "progbits"), (".a", "aw", "init_array"), (".x", "aM", "note"),
         (".x", "aw", "0x7"), (".x", "aM", "unwind"), (".got", "aw", "note")))).replace(".quad 1", ".zero 8", 1) + ".data\n.quad .data\n", ""], [

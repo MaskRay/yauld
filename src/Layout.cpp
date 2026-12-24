@@ -304,12 +304,29 @@ static void finalizeAddresses(Ctx &ctx) {
   return (sym.value & vaMask) | pcOnlyVA;
 }
 
+// Returns the offset of a symbol in a section that --strip-debug drops. In lld, a merge section still has pieces then,
+// and that is the offset in one.
+static u64 strippedOffset(const ObjFile &file, const Sec &sec, u64 off) {
+  const Shdr &shdr = file.shdrs[file.headerOf(&sec)];
+  if (!off || !(shdr.flags & SHF_MERGE) || !shdr.entsize || shdr.flags & SHF_COMPRESSED || off > shdr.size)
+    return off;
+  if (!(shdr.flags & SHF_STRINGS))
+    return off % shdr.entsize;
+  const u8 *data = file.data + shdr.offset;
+  auto isTerminator = [&](u64 at) { return std::all_of(data + at, data + at + shdr.entsize, [](u8 c) { return !c; }); };
+  u64 start = off - off % shdr.entsize;
+  while (start && !isTerminator(start - shdr.entsize))
+    start -= shdr.entsize;
+  return off - start;
+}
+
 // Sets the values of the symbols that a file defines. classAddr: the addresses of the output sections by class
 static void assignFileValues(Ctx &ctx, ObjFile &file, const std::vector<u64> &classAddr) {
   u64 *secAddr = alloc<u64>(file.numSecs);
   for (u32 i = firstSec; i < file.numSecs; ++i)
     secAddr[i] = classAddr[file.secs[i].osec] + file.secOff[i];
 
+  const bool stripDebug = ctx.arg.stripDebug && ctx.arg.optimize;
   // Returns the address with the flag bits of symVA.
   auto valueOf = [&](const ElfSym &sym) -> u64 {
     const u32 secIndex = file.secOf(sym);
@@ -320,6 +337,8 @@ static void assignFileValues(Ctx &ctx, ObjFile &file, const std::vector<u64> &cl
     if (!(file.state[secIndex].load(relaxed) & Live))
       return pcOnlyVA;
     const Sec &sec = file.secs[secIndex];
+    if (unlikely(stripDebug) && sec.osec == OStripped)
+      return strippedOffset(file, sec, sym.value);
     if (likely(!(sec.flags & (SPieces | SEh | STls))))
       return secAddr[secIndex] + sym.value;
     if (sec.flags & SPieces) {
@@ -513,7 +532,11 @@ static void sortOutputs(Ctx &ctx) {
       ctx.syn[i].out = ctx.outOfClass[synSec(ctx, Synthetic(i)).osec];
   for (int out : ctx.outOfClass)
     ctx.shndxOfClass.push_back(shndxOf(ctx, out));
-  ctx.shndxOfClass[OStripped] = reservedShndx(SHN_ABS);
+  // SECTIONS may discard .eh_frame, but not the symbols in it.
+  const u32 ehFrameClass = synSec(ctx, SynEhFrame).osec;
+  for (u32 cls : {u32(OStripped), ehFrameClass})
+    if (ctx.outOfClass[cls] < 0)
+      ctx.shndxOfClass[cls] = reservedShndx(SHN_ABS);
 }
 
 void yauld::layoutOutput(Ctx &ctx) {

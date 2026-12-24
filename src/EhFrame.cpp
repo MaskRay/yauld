@@ -152,6 +152,8 @@ static CieKey keyOf(const ObjFile &file, const Sec &sec, const EhPiece &cie) {
 }
 
 void yauld::layoutCies(Ctx &ctx) {
+  if (!synSec(ctx, SynEhFrame).type)
+    return;
   std::unordered_map<CieKey, u32, CieHash> offsets;
   u32 &size = ctx.ciesSize;
   u8 p2align = 0;

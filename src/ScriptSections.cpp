@@ -209,10 +209,12 @@ static void discard(Ctx &ctx, ObjFile &file, u32 secIndex) {
       error(ctx, "discarding .shstrtab section is not allowed");
     file.state[secIndex].store(Discarded, relaxed);
     file.secs[secIndex].type = 0;
+    // The symbols in the sections of the files stay.
     if (secIndex == firstSec + SynEhFrame)
       for (ObjFile *obj : ctx.liveObjs)
         for (const EhSec &eh : obj->ehs)
-          discard(ctx, *obj, obj->indexOf(eh.sec));
+          for (const Dependent &dependent : dependentsOf(*obj, obj->indexOf(eh.sec)))
+            discard(ctx, *obj, dependent.sec);
   }
   for (const Dependent &dependent : dependentsOf(file, secIndex))
     discard(ctx, file, dependent.sec);

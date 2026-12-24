@@ -8,6 +8,7 @@
 #include "Arch/Scan.h"
 #include "Compress.h"
 #include "Crel.h"
+#include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>
 #include <span>
@@ -1219,6 +1220,9 @@ const Sec *yauld::functionOf(Ctx &ctx, const ObjFile &file, const Sec &ehFrame, 
 
 // Scans the live pieces. Also assigns the offsets of the live FDEs, relative to the first one of the file.
 void ExactScanner::scanEhFrames(ObjFile &file) {
+  // SECTIONS may discard .eh_frame.
+  if (!synSec(ctx, SynEhFrame).type)
+    return;
   for (EhSec &eh : file.ehs) {
     if (!(file.stateOf(eh.sec) & Live))
       continue;
