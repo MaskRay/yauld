@@ -855,7 +855,7 @@ static void writeEhFrameHdr(Ctx &ctx) {
 
 // Returns the address that the value of a TLS symbol is relative to.
 static u64 tlsBaseFor(Ctx &ctx, const ObjFile &file) {
-  if (!ctx.threadPointer && !ctx.arg.relocatable)
+  if (!ctx.hasTlsSegment && !ctx.arg.relocatable)
     diag(ctx, {file.pos}, file.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
   return ctx.tlsBase;
 }

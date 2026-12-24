@@ -655,6 +655,9 @@ OPTIONS = {  # the files, and the command lines that link them
                       "-z gcs=always", "-z cet-report=error", "-z mark-plt", "--branch-to-branch", "-O2")]),
     "debug-folded-pcrel": ([".globl _start\n_start: ret\n" + "".join(f'.section .text.f{i},"ax"\nf{i}: mov $1, %eax\nret\n.size f{i}, 6\n' for i in (1, 2)) + "".join(
         f'.section {name},""\n.long f2, f2 - ., f2@size\n.quad .text.f2 - ., f2 - .\n' for name in (".debug_x", ".debug_line", ".other")), ""], ["--threads=1 1.o", "--threads=1 --icf=all 1.o"]),
+    # The thread pointer is 0.
+    "tls-at-start": ([A64 + ".globl _start\n_start: add x0, x0, :tprel_lo12:t\n.section .tdata,\"awT\"\nt: .quad 1\n", ""], ["-T low.lds 1.o"],
+                     {"low.lds": "SECTIONS { .tdata 0x10 : { *(.tdata) } .text 0x1000 : { *(.text) } }"}),
     "entry-tls": (['.globl _start, e\n_start: ret\n.quad e@tpoff\n.section .tdata,"awT",@progbits\n.quad 1\ne: .quad 2\n', ""], ["-e e 1.o", "-pie -e e 1.o"]),
     # Pairs that can be relaxed, only in part or not at all: other registers, a gap, an addend, a lone load
     "aarch64-relax": ([A64_DEFS + "".join(f'.section .text.r{i},"ax"\n' + code for i, code in enumerate((

@@ -866,8 +866,9 @@ struct Ctx {
   std::vector<LinkerSym> linkerSyms;
   u64 tlsBase = 0;
   u64 threadPointer = 0;
-  u32 elfFlags = 0;   // e_flags
-  u64 headerSize = 0; // of the ELF header and the program headers
+  bool hasTlsSegment = false; // whether both are set
+  u32 elfFlags = 0;           // e_flags
+  u64 headerSize = 0;         // of the ELF header and the program headers
   u64 shdrOff = 0;
   u64 fileSize = 0;
   u64 imageBase = 0;

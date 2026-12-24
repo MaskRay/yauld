@@ -471,11 +471,12 @@ static void computeTlsBase(Ctx &ctx) {
     const OutSec &first = ctx.outs[tls->first];
     const OutSec &last = ctx.outs[tls->last];
     ctx.tlsBase = first.addr;
+    ctx.hasTlsSegment = true;
     ctx.threadPointer = ctx.arch->threadPointer(first.addr, last.addr + last.size - first.addr, tls->align);
   }
 
   // PHDRS may lack PT_TLS, which is an error where a symbol is written. Go on with zeros.
-  if (ctx.threadPointer || ctx.arg.relocatable)
+  if (ctx.hasTlsSegment || ctx.arg.relocatable)
     return;
   if (std::none_of(ctx.outs.begin(), ctx.outs.end(), [](const OutSec &out) { return out.flags & SHF_TLS; }))
     return;
