@@ -49,7 +49,7 @@ static u64 destinationVA(Ctx &ctx, const Destination &destination) {
 }
 
 // lld: AArch64::needsThunk
-static bool needsThunk(Ctx &ctx, u64 range, u64 src, const Destination &destination) {
+[[gnu::always_inline]] static inline bool needsThunk(Ctx &ctx, u64 range, u64 src, const Destination &destination) {
   const u64 value = valueOf(ctx, destination);
   if (likely(!(value & (slowVA | pcOnlyVA))))
     return !isInRange(range, src, value + destination.addend);
@@ -587,9 +587,11 @@ void ThunkCreator::findBranches(Part &part) {
     const u64 va = part.range->out->addr + file.secOff[secIndex];
     const Rela *rels = file.rels(&sec);
     for (u32 i = 0; i < sec.numRel; ++i) {
-      const u64 reach = ctx.arch->branchRange(rels[i].type);
-      if (!reach)
+      // Avoid a virtual call for each relocation.
+      const u32 type = rels[i].type;
+      if (type != R_AARCH64_CALL26 && type != R_AARCH64_JUMP26 && type != R_AARCH64_PLT32)
         continue;
+      const u64 reach = ctx.arch->branchRange(type);
       if (known != old.end() && known->sec == secIndex && known->rel == i) {
         part.branches.push_back(*known++);
         continue;
@@ -600,7 +602,7 @@ void ThunkCreator::findBranches(Part &part) {
       const Destination destination =
           isRedirected ? destinationOf(redirects[0]) : Destination{&file, rels[i].sym, rels[i].addend};
       if (isAssigned(ctx, destination) || needsThunk(ctx, reach - margin, va + rels[i].offset, destination))
-        part.branches.push_back({secIndex, i, rels[i].type});
+        part.branches.push_back({secIndex, i, type});
     }
   });
 }
