@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
     ctx.dependencyFile = openReport(ctx, ctx.arg.dependencyFile);
   yauld::combineFeatures(ctx);
   ctx.arch = ctx.arch->withPltOf(ctx.arg, ctx.features);
+  ctx.elfFlags = ctx.arch->elfFlags(ctx);
   setPageSizes(ctx);
   phase(ctx, "bind");
 

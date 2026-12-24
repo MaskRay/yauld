@@ -68,6 +68,8 @@ static bool isRelative(Ctx &ctx, const ObjFile &file, const Rela &rel) {
 u32 yauld::gotRelType(Ctx &ctx, const GotEntry &entry) {
   const Arch &arch = *ctx.arch;
   const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
+  // Then the offset in the TLS segment and the module are known.
+  const bool isInExecutable = !isPreemptible && !ctx.arg.shared;
   if (entry.second)
     return entry.use == GotTlsGd && isPreemptible ? arch.tlsOffsetRel : 0;
   switch (entry.use) {
@@ -83,10 +85,10 @@ u32 yauld::gotRelType(Ctx &ctx, const GotEntry &entry) {
   case GotTlsDesc:
     return arch.tlsDescRel;
   case GotTlsIe:
-    return arch.tlsGotRel;
+    return isInExecutable ? 0 : arch.tlsGotRel;
   case GotTlsGd:
   case GotTlsLd:
-    return arch.tlsModuleRel;
+    return isInExecutable ? 0 : arch.tlsModuleRel;
   default:
     return 0;
   }
@@ -139,7 +141,7 @@ void yauld::addRelativeGot(Ctx &ctx, u32 first) {
     if (gotRelType(ctx, ctx.gotEntries[i]) != ctx.arch->relativeRel)
       continue;
     if (ctx.arg.relrPack && !isTagged(ctx, ctx.gotEntries[i]))
-      got.relr.push(8 * i);
+      got.relr.push(8 * u64(ctx.arch->gotHeaderEntries + i));
     else
       got.rela.push(i);
   }

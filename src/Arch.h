@@ -9,6 +9,10 @@ namespace yauld {
 enum RelClass : u8 {
   CNone,
   CLow, // the lowest 12 bits of S + A, which do not depend on where the output is loaded
+  // S + A is part of a difference of two addresses, which one more relocation at the same place completes.
+  CDiff,    // of a size that the type tells
+  CUlebSet, // of a ULEB128. A CUlebSub follows.
+  CUlebSub,
   CPc,  // S + A - P, also in pages
   CPlt, // the same, may go through a PLT entry
   // Classes up to here need nothing if the symbol is in the output.
@@ -21,10 +25,14 @@ enum RelClass : u8 {
   CTlsOff,     // offset in the TLS segment; in code, as CTlsLe after the relaxation of CTlsLd
   CSize,       // the size of the symbol plus A: may be dynamic
   CTlsIe,      // the GOT entry with that offset
+  CTlsIeOnly,  // the same, but an executable has it, too
   CTlsDesc,    // the GOT entries with a TLS descriptor
   CTlsDescCall,
+  CTlsGdOnly, // the GOT entries for __tls_get_addr, also in an executable
   CTlsGd,
   CTlsLd,    // with CTlsGd, the relocation of the call to __tls_get_addr follows
+  CHint,     // changes nothing, but marks an instruction that can be relaxed
+  CRelax,    // allows to relax the relocation before it
   CTlsDebug, // the offset in the TLS segment, only in sections without SHF_ALLOC
   // Relative to _GLOBAL_OFFSET_TABLE_
   CGotBasePc,  // GOT + A - P
@@ -63,6 +71,8 @@ struct Arch {
   u32 tlsDescRel;
   // Stores an unsigned 32-bit address.
   u32 abs32Rel;
+  // What DTPREL relocations and the GOT entries like them subtract
+  u32 dtpBias;
 
   // The SHF_* for SMachine, which no other target supports
   u64 machineFlag;
@@ -79,6 +89,9 @@ struct Arch {
 
   // Whether _GLOBAL_OFFSET_TABLE_ is the start of .got.plt instead of .got
   bool gotBaseInGotPlt;
+  // The number of entries before those for symbols. The first one of .got has the address of .dynamic.
+  u32 gotHeaderEntries;
+  u32 gotPltHeaderEntries;
   // Whether symbols have the address of an entry in .plt.sec, while .plt only binds lazily.
   bool pltSec;
   u32 pltHeaderSize;
@@ -113,6 +126,8 @@ struct Arch {
   virtual string relocName(u32 type) const = 0;
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
   bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &rel);
+  // Returns e_flags, after a check that the files can be linked with each other.
+  virtual u32 elfFlags(Ctx &ctx) const { return 0; }
   virtual u64 threadPointer(u64 tlsAddr, u64 tlsSize, u64 tlsAlign) const = 0;
 
   // Applies relocations of a section to the contents at `at`, whose address is va.
@@ -159,6 +174,7 @@ inline bool mergesToProgbits(Ctx &ctx, u32 type) {
 
 const Arch *getX86_64();
 const Arch *getAArch64();
+const Arch *getRISCV();
 // These return null if the target is not supported.
 const Arch *findArch(const Ehdr &ehdr);
 const Arch *findArch(string_view emulation);

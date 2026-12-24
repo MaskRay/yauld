@@ -61,6 +61,12 @@ void yauld::addSymbolsOfLinker(Ctx &ctx) {
     define(ctx, name, STV_DEFAULT, LinkerSym::Edata);
 }
 
+// Returns the class of the first output section with the name, or absoluteBase.
+static int classOfName(Ctx &ctx, string_view name) {
+  auto it = std::find_if(ctx.outs.begin(), ctx.outs.end(), [&](const OutSec &out) { return out.name == name; });
+  return it == ctx.outs.end() ? int(absoluteBase) : int(it->cls);
+}
+
 // lld: Writer::addStartEndSymbols, addStartStopSymbols, and more of finalizeSections
 static void addSymbolsOfSections(Ctx &ctx) {
   auto addRange = [&](const string &start, const string &end, u32 visibility, int cls) {
@@ -90,6 +96,14 @@ static void addSymbolsOfSections(Ctx &ctx) {
     // As in lld, the end alone is that of no relocations.
     define(ctx, isRela ? "__rela_iplt_end" : "__rel_iplt_end", STV_HIDDEN,
            hasStart ? LinkerSym::RelaDynEnd : LinkerSym::Header);
+  }
+  // The global pointer reaches 2 KiB in both directions.
+  if (ctx.arch->machine == EM_RISCV && !ctx.arg.shared) {
+    const int sdata = classOfName(ctx, ".sdata");
+    const bool hasSdata = sdata != absoluteBase;
+    if (define(ctx, "__global_pointer$", STV_DEFAULT, hasSdata ? LinkerSym::ClassStart : LinkerSym::Header,
+               hasSdata ? sdata : int(elfHeader)))
+      ctx.linkerSyms.back().offset = 0x800;
   }
   const char *tlsName = "_TLS_MODULE_BASE_";
   const u32 tlsSym = ctx.arch->machine == EM_X86_64 ? findSymbol(ctx, tlsName) : 0;
@@ -141,7 +155,9 @@ static void placeLinkerSyms(Ctx &ctx) {
       placeIn(SynDynamic);
       break;
     case LinkerSym::Bss:
-      sym.cls = outOf(ctx, OBss) ? int(OBss) : int(absoluteBase);
+      sym.cls = ctx.arch->machine == EM_RISCV ? classOfName(ctx, ".sbss") : int(absoluteBase);
+      if (sym.cls == absoluteBase && outOf(ctx, OBss))
+        sym.cls = OBss;
       break;
     case LinkerSym::End:
       sym.cls = lastLoaded;

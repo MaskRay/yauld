@@ -185,9 +185,12 @@ static const char *readProperties(Ctx &ctx, T &file, std::span<const u8> propert
         return propertyProblem(base, property, "FEATURE_1_AND entry is too short");
       file.features |= read<u32>(property + headerSize);
     }
-    if constexpr (std::is_same_v<T, ObjFile>)
+    if constexpr (std::is_same_v<T, ObjFile>) {
       if (type == GNU_PROPERTY_AARCH64_FEATURE_PAUTH && ctx.arch->machine == EM_AARCH64)
         setUnsupported(file, "the PAuth ABI");
+      if (file.features && ctx.arch->machine == EM_RISCV)
+        setUnsupported(file, "GNU_PROPERTY_RISCV_FEATURE_1_AND");
+    }
     properties = properties.subspan(size);
   }
   return nullptr;

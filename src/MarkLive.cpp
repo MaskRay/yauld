@@ -1043,6 +1043,11 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
     };
     if (cls == CUnsupported)
       unsupported(ctx, locationOf(ctx, file, sec, rel.offset) + ": relocation " + ctx.arch->relocName(rel.type));
+    if (cls == CRelax) {
+      if (ctx.arg.relax)
+        unsupported(ctx, "relaxation for RISC-V without --no-relax");
+      continue;
+    }
     if (cls == CUnknown || cls == CTlsDebug) {
       // lld does not find the place in a synthetic section, or past the end of a section.
       const bool hasPlace = !(sec->flags & (SEh | SPieces)) && rel.offset < sec->size;
@@ -1106,7 +1111,8 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
     // copy of a variable, or the address of a function is that of its PLT entry.
     auto needAddress = [&] {
       const u32 type = typeOf(ctx, target.id);
-      if (target.undef || shared || (pic && cls != CPc && cls != CLow && cls != CSize)) {
+      const bool isBaseIndependent = cls == CPc || cls == CLow || cls == CSize || cls == CUlebSet || cls == CUlebSub;
+      if (target.undef || shared || (pic && !isBaseIndependent)) {
         needPic();
         return;
       }
@@ -1161,11 +1167,13 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       need(NeedPlt);
       continue;
     }
-    if (target.ifunc && (cls == CLow || cls == CPc || cls == CAbs || cls == CWord || cls == CSize))
+    if (target.ifunc && (cls <= CPc || cls == CAbs || cls == CWord || cls == CSize))
       need(NeedAddress);
 
     switch (cls) {
     case CLow:
+    case CUlebSet:
+    case CUlebSub:
       if (target.preempt && (pic || !target.undef))
         needAddress();
       break;
@@ -1241,6 +1249,12 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
     case CTlsIe:
       if (target.preempt || shared)
         needGot(GotTlsIe);
+      break;
+    case CTlsIeOnly:
+      needGot(GotTlsIe);
+      break;
+    case CTlsGdOnly:
+      needGot(GotTlsGd);
       break;
     case CTlsDesc:
     case CTlsGd:

@@ -54,6 +54,7 @@ local8:
 M32 = "# for i386\n"
 CREL = "# with SHT_CREL\n"
 A64 = "# for aarch64\n"  # The first file of a case has it for all files.
+RV = "# for riscv64\n.option norelax\n"  # The same
 G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
 FORMAT = 'OUTPUT_FORMAT("elf64-x86-64-freebsd", elf64-big, elf64-little) OUTPUT_FORMAT(elf64-x86-64)'
@@ -374,6 +375,67 @@ local2: .quad 0
 .weak tund
 .text
 """
+RV_REFS = {
+    "pcrel": "1: auipc a0, %pcrel_hi({0})\naddi a0, a0, %pcrel_lo(1b)\nsd a1, %pcrel_lo(1b)(a0)\n2: auipc a2, %pcrel_hi({0}+0x1800)\nlb a2, %pcrel_lo(2b)(a2)\n",
+    "got": "1: auipc a0, %got_pcrel_hi({0})\nld a0, %pcrel_lo(1b)(a0)\n.word %gotpcrel({0})\n",
+    "call": "call {0}\ntail {0}@plt\n.word %pltpcrel({0}+4)\n",
+    "branch": "beqz a0, {0}\nj {0}\n.option push\n.option norvc\nj {0}\nbeqz a0, {0}\n.option pop\n",
+    "near": ".word {0} - .\n.reloc ., R_RISCV_32_PCREL, {0}+1\n.word 0\n",
+    "abs": "lui a0, %hi({0}+0x800)\naddi a0, a0, %lo({0}+0x800)\nsw a1, %lo({0})(a0)\n.word {0}\n",
+    "diff": "".join(f".reloc ., R_RISCV_{first}, {{0}}+3\n.reloc ., R_RISCV_{second}, _start\n.quad 0x0102030405060708\n" for first, second in (
+        ("ADD8", "SUB8"), ("ADD16", "SUB16"), ("ADD32", "SUB32"), ("ADD64", "SUB64"), ("SET6", "SUB6"), ("SET8", "SUB8"),
+        ("SET16", "SUB16"), ("SET32", "SUB32"))),
+    "uleb": ".reloc ., R_RISCV_SET_ULEB128, {0}\n.reloc ., R_RISCV_SUB_ULEB128, {0}-300\n.byte 0x80, 0x80, 0, 0\n",
+    "data": ".data\n.p2align 3\n.quad {0}, {0}+9\n.section .rodata,\"a\"\n.p2align 3\n.quad {0}\n",
+    "debug": "".join(f'.section {name},""\n.quad {{0}}\n.word {{0}}+1\n.reloc ., R_RISCV_ADD32, {{0}}+2\n.reloc ., R_RISCV_SUB32, loc\n.word 5\n'
+                     ".reloc ., R_RISCV_SET_ULEB128, {0}\n.reloc ., R_RISCV_SUB_ULEB128, {0}-9\n.byte 0x80, 0\n"
+                     ".reloc ., R_RISCV_32_PCREL, {0}\n.word 0\n" for name in (".debug_x", ".debug_loc", ".other")),
+}
+RV_DEFS = RV + """.globl _start, glob, hid, ifn, obj
+.hidden hid
+.weak weakund
+.type ifn, %gnu_indirect_function
+.type _start, %function
+.type glob, %function
+_start: ret
+glob: nop
+hid: nop
+loc: nop
+ifn: ret
+.type lifn, %gnu_indirect_function
+lifn: ret
+.data
+.p2align 4
+.type obj, %object
+obj: .quad 1, 2
+.size obj, 16
+.text
+"""
+RV_ABS = ".globl abs, habs\n.hidden habs\nabs = 0x1230\nhabs = 0x10\n"
+RV_SO = (".option norelax\n.globl sofn, soobj, sotls\n.type sofn, %function\nsofn: ret\n.data\n.p2align 4\n.type soobj, %object\n"
+         'soobj: .quad 5, 6\n.size soobj, 16\n.section .tdata,"awT"\nsotls: .quad 1\n')
+RV_TLS_REFS = {
+    "gd": "1: auipc a0, %tls_gd_pcrel_hi({0})\naddi a0, a0, %pcrel_lo(1b)\ncall __tls_get_addr@plt\n",
+    "ie": "1: auipc a0, %tls_ie_pcrel_hi({0})\nld a0, %pcrel_lo(1b)(a0)\nadd a0, a0, tp\n",
+    "le": "lui a0, %tprel_hi({0})\nadd a0, a0, tp, %tprel_add({0})\naddi a0, a0, %tprel_lo({0})\nsw a1, %tprel_lo({0}+8)(a0)\n",
+    "desc": "1: auipc a2, %tlsdesc_hi({0})\nld a3, %tlsdesc_load_lo(1b)(a2)\naddi a0, a2, %tlsdesc_add_lo(1b)\njalr t0, 0(a3), %tlsdesc_call(1b)\n",
+    # Other instructions are between those of the sequence.
+    "desc-gap": "1: auipc a2, %tlsdesc_hi({0})\nnop\nld a3, %tlsdesc_load_lo(1b)(a2)\nnop\naddi a0, a2, %tlsdesc_add_lo(1b)\nnop\njalr t0, 0(a3), %tlsdesc_call(1b)\n",
+}
+RV_TLS = """.section .tdata,"awT",%progbits
+.p2align 5
+.quad 1
+.globl t1, t2
+.hidden t2
+t1: .quad 2
+t2: .quad 3
+local: .quad 4
+.section .tbss,"awT",%nobits
+.space 0x1000
+local2: .quad 0
+.weak tund
+.text
+"""
 A64_PIC = "-no-pie", "-pie", "-shared", "-shared -Bsymbolic", "-static"
 KEEP_GOING = "--noinhibit-exec --unresolved-symbols=ignore-all"  # Compares the output in spite of errors.
 # The read-only section makes the code two segments, and the file short.
@@ -530,6 +592,67 @@ OPTIONS = {  # the files, and the command lines that link them
         f'.section .text.{i},"ax"\n' + refs.format(sym) for i, sym in enumerate(("t1", "t2", "local", "local2", "local+8", "sotls", "tund"))), A64_SO], [
             f"{pic} 1.o lib2.so {o}" for pic in A64_PIC for o in ("", "--no-relax", "--emit-relocs", "--gc-sections", KEEP_GOING)])
        for kind, refs in A64_TLS_REFS.items()},
+    **{"riscv-" + kind: ([RV_DEFS + '.section .rodata.x,"a"\n.quad 0\n.text\n' + "".join(
+        f'.section .text.{i},"ax"\n' + refs.format(sym) for i, sym in enumerate(A64_SYMS)), RV_ABS, RV_SO], [
+            f"--threads=1 {pic} 1.o 2.o lib2.so {o}" for pic in A64_PIC for o in (
+                "", "--no-relax", "--gc-sections --icf=all", "--no-relax --emit-relocs", "-O2 -z notext", "-Bsymbolic-functions -z now", KEEP_GOING, KEEP_GOING + " -z notext")] + [
+            f"--threads=1 {pic} 1.o 2.o lib2.so --unresolved-symbols=ignore-all" for pic in ("-no-pie", "-shared", "-pie --apply-dynamic-relocs")])
+       for kind, refs in RV_REFS.items()},
+    **{"riscv-tls-" + kind: ([RV_DEFS + RV_TLS + "".join(
+        f'.section .text.{i},"ax"\n' + refs.format(sym) for i, sym in enumerate(("t1", "t2", "local", "local2", "local+8", "sotls", "tund"))), RV_SO], [
+            f"{pic} 1.o lib2.so {o}" for pic in A64_PIC for o in ("", "--no-relax", "--no-relax --emit-relocs", "--gc-sections", "--apply-dynamic-relocs", KEEP_GOING)])
+       for kind, refs in RV_TLS_REFS.items()},
+    "riscv-plt": ([RV_DEFS + "call sofn\ncall ifn\nlui a0, %hi(sofn)\ncall glob\nlui a1, %hi(ifn)\n.data\n.quad ifn, lifn, sofn\n", RV_SO], [
+        f"{pic} 1.o lib2.so {o}" for pic in A64_PIC for o in ("", "-z now", "--no-relax --emit-relocs", "--pack-dyn-relocs=none", "-z separate-code",
+                                                              "-z rel", "--apply-dynamic-relocs", "--icf=all", KEEP_GOING)]),
+    "riscv-variant-cc": ([RV_DEFS + ".variant_cc glob\n.variant_cc loc\n.variant_cc und\ncall glob\ncall sofn\ncall und\n",
+                          RV_SO + ".variant_cc sofn\n", ".globl glob\nglob: ret\n", ".variant_cc glob\n.option norelax\ncall glob\n"], [
+        f"{pic} --unresolved-symbols=ignore-all {files}" for pic in ("-pie", "-shared") for files in ("1.o", "1.o 2.o", "3.o 4.o", "4.o", "4.o 2.o")]),
+    # Values that are out of range or not aligned
+    "riscv-range": ([RV_DEFS + "".join(refs.format("big1") for kind, refs in RV_REFS.items() if kind not in ("debug", "data")) + "".join(
+        RV_TLS_REFS["le"].format("tbig+1")) + '.section .tbss,"awT",%nobits\n.zero 0x100000000\n.globl tbig\n.hidden tbig\ntbig: .zero 8\n' +
+        '.section .big,"aw",%nobits\n.globl big1\n.hidden big1\n.byte 0\nbig1: .quad 0\n', ""], [
+        f"-no-pie 1.o {o} --error-limit=0" for o in ("", "--section-start=.big=0x4000000", "--noinhibit-exec --section-start=.big=0x4000000",
+                                                     "--noinhibit-exec --section-start=.big=0x180000000")]),
+    "riscv-pcrel-lo": ([RV + ".globl _start, glob\n.weak und\n_start: ret\n" + "".join(f".reloc ., R_RISCV_PCREL_LO12_I, {s}\naddi a0, a0, 0\n.reloc ., R_RISCV_PCREL_LO12_S, {s}\nsd a0, 0(a0)\n" for s in (
+        "und", "abs", "other", "_start", "_start+4", "glob", "last", "ifn")) + "glob: auipc a0, %got_pcrel_hi(_start)\n"
+        ".type ifn,@gnu_indirect_function\nifn: auipc a0, %pcrel_hi(_start)\n"
+        # Two relocations at the label, and those after it are not sorted
+        "last: auipc a0, 0\n.reloc last, R_RISCV_PCREL_HI20, glob+0x1234\n.reloc last, R_RISCV_GOT_HI20, glob\n.reloc _start, R_RISCV_NONE\n"
+        '.section .text.other,"ax"\nother: auipc a0, %pcrel_hi(_start)\n', ".globl abs\nabs = 5\n"], [
+        f"{o} 1.o 2.o {KEEP}" for o in ("-no-pie", "-pie") for KEEP in ("", "--noinhibit-exec", "--gc-sections --noinhibit-exec")]),
+    "riscv-uleb-errors": ([RV + ".globl _start\n_start: ret\n" + "".join(f'.section .{name},"{flags}"\n{text}' for flags in ("ax", "") for name, text in (
+        (f"large{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.byte 0x7f, 0x55\n"),
+        (f"lone{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.reloc ., R_RISCV_32, _start\n.word 0\n"),
+        (f"none{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+9\n.reloc ., R_RISCV_NONE\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.word 0x80\n"),
+        (f"relax{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+9\n.reloc ., R_RISCV_RELAX\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.word 0x80\n"),
+        (f"apart{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.reloc .+1, R_RISCV_SUB_ULEB128, _start\n.word 0\n"),
+        (f"end{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.word 0\n"))) +
+        '.section .debug_lone,""\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.word 0\n', ""], [f"--threads=1 --no-relax 1.o {o}" for o in ("", "--noinhibit-exec")]),
+    # The global pointer, and the order of small sections
+    "riscv-small-data": ([RV + ".globl _start\n_start: ret\n.data\n.quad __global_pointer$, __bss_start, _edata, _end\n" + "".join(
+        f'.section {name},"aw",@{type}\n.space {i + 1}\n' for i, (name, type) in enumerate(small)) for small in (
+            ((".sdata", "progbits"), (".sbss", "nobits"), (".bss", "nobits"), (".lbss", "nobits"), (".sdata.x", "progbits"), (".sbss.y", "nobits")),
+            ((".bss", "nobits"), (".data.x", "progbits")), ((".sbss", "nobits"),), ())], [
+        f"{o} {n}.o" for n in range(1, 5) for o in ("-no-pie", "-pie", "-shared --unresolved-symbols=ignore-all", "-T small.lds")], {
+        "small.lds": "SECTIONS { .text : { *(.text) } .data : { *(.data*) } .sdata : { *(.sdata.*) } .sbss : { *(.sbss) } }"}),
+    "riscv-eh-frame": ([RV + '.globl _start\n.type pers,@function\npers: ret\n_start:\n.cfi_startproc\n.cfi_personality 0x1b, pers\nnop\n.cfi_def_cfa_offset 16\nret\n.cfi_endproc\n'
+                        '.section .text.a,"ax"\n.cfi_startproc\nret\n.cfi_endproc\n.section .text.empty,"ax"\n.cfi_startproc\n.cfi_endproc\n'
+                        # Differences that only the linker computes, one of which is 0
+                        + "".join(f'.section .text.b{i},"ax"\nb{i}: nop\nm{i}: ret\ne{i}:\n.section .eh_frame,"a",@progbits\nc{i}: .word 16, 0\n.byte 1\n.asciz "zR"\n.byte 1, 124, 1, 1, 27, 12, 2, 0\n'
+                                  f".word 20, .-c{i}\n.reloc ., R_RISCV_32_PCREL, b{i}\n.word 0\n.reloc ., R_RISCV_ADD32, {end}{i}\n.reloc ., R_RISCV_SUB32, b{i}\n.word 0\n.byte 0\n"
+                                  f".reloc ., R_RISCV_SET6, m{i}\n.reloc ., R_RISCV_SUB6, b{i}\n.byte 0x40, 0, 0\n.word 0\n" for i, end in enumerate("eb")), ""], [
+        f"{pic} 1.o {o}" for pic in A64_PIC for o in ("", "--gc-sections", "--icf=all", "-z rela")]),
+    # Differences with a folded function, whose address counts even where it gets a tombstone
+    "riscv-folded": ([RV + ".globl _start, f1, f2\n_start: ret\n" + "".join(f'.section .text.f{i},"ax"\nf{i}: li a0, 1\nret\n' for i in (1, 2)) + "".join(
+        f'.section {name},""\n.word f2\n.reloc ., R_RISCV_ADD32, f2\n.reloc ., R_RISCV_SUB32, _start\n.word 0\n.reloc ., R_RISCV_SET_ULEB128, f2+4\n.reloc ., R_RISCV_SUB_ULEB128, f2\n.word 0\n'
+        for name in (".debug_x", ".debug_line", ".other")), ""], ["1.o", "--icf=all 1.o", "--gc-sections 1.o", "--gc-sections --icf=all -u f2 1.o"]),
+    # Files that cannot be linked with each other
+    "riscv-flags": ([RV + ".globl _start\n_start: ret\n"], ["1.o", "1.o 1.o -b binary group", "-m elf64lriscv -b binary group", "-m elf64lriscv 1.o",
+                    "-m elf_x86_64 1.o", "-m aarch64linux 1.o"]),
+    "for-riscv": ([START], [f"1.o {o}" for o in ("--relax-gp", "-z zicfilp=unlabeled", "-z zicfiss=always", "-z zicfiss-report=error", "-m elf64lriscv")]),
+    "riscv-not-for": ([RV + ".globl _start\n_start: ret\n"], [f"1.o {o}" for o in ("--execute-only", "--fix-cortex-a53-843419", "-z pac-plt", "-z force-bti", "-z bti-report=error",
+                      "-z gcs=always", "-z cet-report=error", "-z mark-plt", "--branch-to-branch", "-O2")]),
     "debug-folded-pcrel": ([".globl _start\n_start: ret\n" + "".join(f'.section .text.f{i},"ax"\nf{i}: mov $1, %eax\nret\n.size f{i}, 6\n' for i in (1, 2)) + "".join(
         f'.section {name},""\n.long f2, f2 - ., f2@size\n.quad .text.f2 - ., f2 - .\n' for name in (".debug_x", ".debug_line", ".other")), ""], ["--threads=1 1.o", "--threads=1 --icf=all 1.o"]),
     "entry-tls": (['.globl _start, e\n_start: ret\n.quad e@tpoff\n.section .tdata,"awT",@progbits\n.quad 1\ne: .quad 2\n', ""], ["-e e 1.o", "-pie -e e 1.o"]),
@@ -2965,10 +3088,12 @@ def check(a, name, files, lines, scripts={}):
     lib2.so has the last file, linked with the version script lib2.ver and the name `soname` if there are such scripts."""
     allSame, report = True, []
     with tempfile.TemporaryDirectory() as d:
-        target = "--target=aarch64-linux-gnu" if files[0].startswith(A64) else "-m64"
+        target = ["--target=aarch64-linux-gnu"] if files[0].startswith(A64) else ["-m64"]
+        if files[0].startswith(RV):
+            target = ["--target=riscv64-linux-gnu", "-mno-relax", "-mno-default-build-attributes"]
         for i, text in enumerate(["", *files]):
             crel = ["-Wa,--crel,--allow-experimental-crel"] if a.crel or CREL in text else []
-            subprocess.run([a.cc, "-m32" if text.startswith(M32) else target, *crel, "-c", "-x", "assembler", "-", "-o",
+            subprocess.run([a.cc, *(["-m32"] if text.startswith(M32) else target), *crel, "-c", "-x", "assembler", "-", "-o",
                             f"{d}/{i}.o"], input=text, text=True, check=True)
             if "# PATCH " in text:
                 patch(f"{d}/{i}.o", text.split("# PATCH ")[1])

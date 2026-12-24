@@ -42,6 +42,7 @@ struct AArch64 final : Arch {
     imageBase = 0x200000;
     pltHeaderSize = 32;
     pltEntrySize = hasBti || hasPac ? 24 : 16;
+    gotPltHeaderEntries = 3;
     thunkSpacing = (128 << 20) - 0x30000; // with some room for the thunks
     featureAnd = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
     keepsBranchType = true;
@@ -171,7 +172,6 @@ constexpr u32 btiC = 0xd503245f;
 constexpr u32 brX17 = 0xd61f0220;
 
 static u64 pageOf(u64 addr) { return addr & ~u64(0xfff); }
-static bool fitsSigned(i64 value, u32 bits) { return value << (64 - bits) >> (64 - bits) == value; }
 
 // Replaces the bits of an instruction that the mask has.
 static void setBits(u8 *loc, u32 mask, u32 bits) { write<u32>(loc, (read<u32>(loc) & ~mask) | bits); }
@@ -220,39 +220,8 @@ static u32 fieldSize(u32 type) {
   }
 }
 
-static void checkEnd(Ctx &ctx, const Sec &sec, const Rela &rel) {
-  if (rel.offset + fieldSize(rel.type) > sec.size)
-    unsupported(ctx,
-                locationOf(ctx, *ctx.objs[sec.file], &sec, rel.offset) + ": a relocation past the end of the section");
-}
-
 namespace {
-// A place that a relocation changes
-struct Place {
-  Ctx &ctx;
-  const ObjFile &file;
-  const Sec &sec;
-  const Rela &rel;
-  u8 *loc;
-  mutable u32 numErrors = 0;
-
-  void checkSigned(i64 value, u32 bits) const {
-    if (!fitsSigned(value, bits))
-      rangeError(ctx, file, sec, rel, loc, value, -(1ll << (bits - 1)), (1ull << (bits - 1)) - 1, numErrors++);
-  }
-  void checkUnsigned(u64 value, u32 bits) const {
-    if (value >> bits)
-      rangeError(ctx, file, sec, rel, loc, value, 0, (1ull << bits) - 1, numErrors++);
-  }
-  // For a field that can have a signed or an unsigned value
-  void checkEither(u64 value, u32 bits) const {
-    if (value >> bits && !fitsSigned(value, bits))
-      rangeError(ctx, file, sec, rel, loc, value, -(1ll << (bits - 1)), (1ull << bits) - 1, numErrors++);
-  }
-  void checkAlign(u64 value, u32 align) const {
-    if (value & (align - 1))
-      alignmentError(ctx, file, sec, rel, loc, value, align, numErrors++);
-  }
+struct AArch64Place : Place {
   // Stores the lowest 12 bits of an address in a load or store of `size` bytes, which counts in units of this size.
   void storeOffset(u64 value, u32 size) const {
     checkAlign(value, size);
@@ -264,7 +233,7 @@ struct Place {
 } // namespace
 
 // Stores what a relocation of the type evaluates to. (lld: AArch64::relocate)
-void Place::store(u32 type, u64 value) const {
+void AArch64Place::store(u32 type, u64 value) const {
   switch (type) {
   // Data
   case R_AARCH64_ABS64:
@@ -417,8 +386,8 @@ void Place::store(u32 type, u64 value) const {
 }
 
 void AArch64::store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const {
-  checkEnd(ctx, sec, rel);
-  Place{ctx, file, sec, rel, loc}.store(rel.type, value);
+  checkEnd(ctx, sec, rel, fieldSize(rel.type));
+  AArch64Place{ctx, file, sec, rel, loc}.store(rel.type, value);
 }
 
 // Relaxation
@@ -445,8 +414,8 @@ private:
   bool relaxGot(const Rela &adrp, const Rela *ldr);
   bool relaxPage(const Rela &adrp, const Rela *add, u64 symVA);
   u64 stringVA(const Rela &rel);
-  void relaxTlsDesc(const Place &place, const RelocValue &resolved, u64 pc) const;
-  void relaxTlsIe(const Place &place, i64 tpOffset) const;
+  void relaxTlsDesc(const AArch64Place &place, const RelocValue &resolved, u64 pc) const;
+  void relaxTlsIe(const AArch64Place &place, i64 tpOffset) const;
   void relocateSlow(const Rela &rel, u8 *loc, u64 pc, u64 symVA);
 
   Ctx &ctx;
@@ -591,7 +560,7 @@ bool Relocator::relaxPage(const Rela &adrp, const Rela *add, u64 symVA) {
 
 // TLS descriptors to initial-exec or local-exec. The input is adrp x0, :tlsdesc:foo; ldr x1, [x0, :tlsdesc_lo12:foo];
 // add x0, x0, :tlsdesc_lo12:foo; blr x1. (lld: relaxTlsGdToIe, relaxTlsGdToLe)
-void Relocator::relaxTlsDesc(const Place &place, const RelocValue &resolved, u64 pc) const {
+void Relocator::relaxTlsDesc(const AArch64Place &place, const RelocValue &resolved, u64 pc) const {
   const Rela &rel = place.rel;
   const u64 tpOffset = resolved.tpOffset;
   if (!resolved.target.preempt)
@@ -618,7 +587,7 @@ void Relocator::relaxTlsDesc(const Place &place, const RelocValue &resolved, u64
 
 // Initial-exec to local-exec: adrp xN, :gottprel:foo; ldr xN, [xN, :gottprel_lo12:foo] -> movz xN, :tprel_g1:foo;
 // movk xN, :tprel_g0_nc:foo (lld: relaxTlsIeToLe)
-void Relocator::relaxTlsIe(const Place &place, i64 tpOffset) const {
+void Relocator::relaxTlsIe(const AArch64Place &place, i64 tpOffset) const {
   place.checkUnsigned(tpOffset, 32);
   const bool isAdrp = place.rel.type == R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21;
   const u32 reg = read<u32>(place.loc) & 0x1f;
@@ -632,13 +601,13 @@ void Relocator::relaxTlsIe(const Place &place, i64 tpOffset) const {
 [[gnu::noinline]] void Relocator::relocateSlow(const Rela &rel, u8 *loc, u64 pc, u64 symVA) {
   if (rel.type == R_AARCH64_NONE)
     return;
-  checkEnd(ctx, sec, rel);
+  checkEnd(ctx, sec, rel, fieldSize(rel.type));
   const RelocValue resolved = resolve(ctx, file, sec, rel, symVA);
   if (resolved.isUnused)
     return;
 
   const Target &target = resolved.target;
-  const Place place{ctx, file, sec, rel, loc};
+  const AArch64Place place{ctx, file, sec, rel, loc};
   const bool shared = ctx.arg.shared;
   const bool isPage = rel.type == R_AARCH64_ADR_PREL_PG_HI21 || rel.type == R_AARCH64_ADR_PREL_PG_HI21_NC;
   u64 value = resolved.value;
@@ -730,7 +699,7 @@ void Relocator::run(const Rela *rel, const Rela *runEnd) {
     const bool isSimple = likely(!(symVA & slowVA) && symbol && rel->offset + 4 <= sec.size);
     if (rel->type == R_AARCH64_CALL26 && isSimple) {
       const u64 distance = symbol + rel->addend - pc;
-      Place{ctx, file, sec, *rel, loc}.checkSigned(distance, 28);
+      AArch64Place{ctx, file, sec, *rel, loc}.checkSigned(distance, 28);
       setImm26(loc, distance);
     } else if (rel->type == R_AARCH64_ADD_ABS_LO12_NC && isSimple) {
       setImm12(loc, symbol + rel->addend);
@@ -746,7 +715,7 @@ void Relocator::run(const Rela *rel, const Rela *runEnd) {
           continue;
         }
         if (rel->type == R_AARCH64_ADR_PREL_PG_HI21 && isSimple && !(symVA & pcOnlyVA)) {
-          Place{ctx, file, sec, *rel, loc}.store(rel->type, pageOf(symbol + rel->addend) - pageOf(pc));
+          AArch64Place{ctx, file, sec, *rel, loc}.store(rel->type, pageOf(symbol + rel->addend) - pageOf(pc));
           continue;
         }
       }
@@ -828,7 +797,6 @@ void AArch64::writePlt(Ctx &ctx) const {
   writeJump(at, headerVA + (at - header), synAddr(ctx, SynGotPlt) + 16);
   fillNops(at + jumpSize, header + pltHeaderSize);
 
-  constexpr u64 gotPltHeaderEntries = 3;
   for (u32 i = 0; i < ctx.pltSyms.size; ++i) {
     const u16 flags = ctx.symFlags[ctx.pltSyms[i]].load(relaxed);
     const bool isLanding = flags & (NeedAddress | NeedCopy | NeedLanding);

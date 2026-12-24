@@ -10,7 +10,7 @@ static bool contains(const std::vector<string_view> &names, string_view name) {
 }
 
 template <class Pred> static const Arch *findIf(Pred pred) {
-  static const Arch *const arches[] = {getX86_64(), getAArch64()};
+  static const Arch *const arches[] = {getX86_64(), getAArch64(), getRISCV()};
   auto it = std::find_if(std::begin(arches), std::end(arches), pred);
   return it == std::end(arches) ? nullptr : *it;
 }

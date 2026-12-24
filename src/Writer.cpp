@@ -201,7 +201,8 @@ static RelClass classInNonAlloc(const Arch &arch, u32 type) {
   const RelClass cls = arch.classOf(type);
   if (cls == CNone || !arch.isDebugRel(type))
     return cls == CNone ? CNone : CUnknown;
-  const bool isKnown = isAbsolute(cls) || cls == CSize || cls == CPc || cls == CGotBasePc || cls == CGotBaseRel;
+  const bool isKnown = isAbsolute(cls) || cls == CSize || cls == CPc || cls == CGotBasePc || cls == CGotBaseRel ||
+                       cls == CDiff || cls == CUlebSub;
   return isKnown ? cls : CUnknown;
 }
 
@@ -209,6 +210,26 @@ static void reportUnknown(Ctx &ctx, const ObjFile &file, const Sec &sec, const R
   diag(ctx, {u64(loc - ctx.out.buf)},
        locationOf(ctx, file, &sec, rel.offset) + ": unknown relocation (" + std::to_string(rel.type) +
            ") against symbol " + symbolName(ctx, file, rel.sym));
+}
+
+void yauld::storeUleb128(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) {
+  u8 *at = loc;
+  const u8 *end = loc - rel.offset + sec.size;
+  u64 rest = value;
+  for (; at < end && *at & 0x80; rest >>= 7)
+    *at++ = 0x80 | (rest & 0x7f);
+  if (at >= end)
+    unsupported(ctx, locationOf(ctx, file, &sec, rel.offset) + ": a relocation past the end of the section");
+  *at = rest;
+  if (rest >= 0x80)
+    diag(ctx, {u64(loc - ctx.out.buf)},
+         locationOf(ctx, file, &sec, rel.offset) + ": ULEB128 value " + std::to_string(value) +
+             " exceeds available space; references '" + symbolName(ctx, file, rel.sym) + "'");
+}
+
+void yauld::reportUnpaired(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc) {
+  diag(ctx, {u64(loc - ctx.out.buf)},
+       locationOf(ctx, file, &sec, rel.offset) + ": R_RISCV_SET_ULEB128 not paired with R_RISCV_SUB_ULEB128");
 }
 
 // Does with -r what relocateNonAlloc() does: checks the types, and handles targets that are not in the output.
@@ -239,6 +260,8 @@ public:
 private:
   bool isFolded(u32 symIndex) const;
   bool relocateToString(const Rela &rel, u8 *loc);
+  u64 symVAOf(const Rela &rel) const;
+  void relocateUleb128(const Rela &set, const Rela &sub, u8 *loc);
   void relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead);
 
   Ctx &ctx;
@@ -293,6 +316,24 @@ bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
   return true;
 }
 
+u64 NonAllocRelocator::symVAOf(const Rela &rel) const {
+  if (unlikely(rel.sym >= file.numSyms))
+    failFile(ctx, file, "invalid symbol index");
+  return rel.sym < file.firstGlobal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
+}
+
+// Stores the difference of two addresses, or the tombstone if the first one is not in the output.
+void NonAllocRelocator::relocateUleb128(const Rela &set, const Rela &sub, u8 *loc) {
+  const Rela *const rels[] = {&set, &sub};
+  u64 values[2];
+  bool isInOutput[2];
+  for (u32 i = 0; i < 2; ++i) {
+    isInOutput[i] = isDefined(ctx, targetOf(ctx, file, rels[i]->sym));
+    values[i] = isInOutput[i] ? targetVA(ctx, file, *rels[i], symVAOf(*rels[i])) : u64(rels[i]->addend);
+  }
+  storeUleb128(ctx, file, sec, set, loc, tombstone && !isInOutput[0] ? *tombstone : values[0] - values[1]);
+}
+
 // Handles all relocations. isDead: the target is in the output, but absolute references to it get the tombstone.
 void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead) {
   const RelClass relClass = classInNonAlloc(arch, rel.type);
@@ -320,12 +361,12 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
     if (target.undef)
       unsupported(ctx, locationOf(ctx, file, &sec, rel.offset) + ": the size of a symbol that is not in the output");
     value = rel.addend + sizeOf(ctx, file, rel.sym);
-  } else if (relClass == CPc || relClass == CGotBasePc) {
+  } else if (relClass == CPc || relClass == CGotBasePc || relClass == CUlebSub) {
     diag(ctx, key,
          locationOf(ctx, file, &sec, rel.offset) + ": has non-ABS relocation " + arch.relocName(rel.type) +
              " against symbol '" + symbolName(ctx, file, rel.sym) + "'",
          /*isWarning=*/relClass == CPc);
-    if (relClass == CGotBasePc)
+    if (relClass != CPc)
       return;
     value -= offsetOf(ctx, sec) + rel.offset;
   }
@@ -335,12 +376,11 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
 void NonAllocRelocator::run() {
   // The address of a folded function is that of another one, but breakpoints on it should work.
   const bool seesFolding = ctx.folded.size && tombstone && className(ctx, sec.osec) != ".debug_line";
-  for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
+  const Rela *rels = file.rels(&sec);
+  for (u32 i = 0; i < sec.numRel; ++i) {
+    const Rela &rel = rels[i];
     u8 *loc = at + rel.offset;
-    if (unlikely(rel.sym >= file.numSyms))
-      failFile(ctx, file, "invalid symbol index");
-    const bool isLocal = rel.sym < file.firstGlobal;
-    const u64 symVA = isLocal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
+    const u64 symVA = symVAOf(rel);
     const u64 value = symVA + rel.addend;
     const bool isDead = unlikely(seesFolding) && isFolded(rel.sym);
 
@@ -358,6 +398,13 @@ void NonAllocRelocator::run() {
     }
     if (symVA == slowVA && rel.type == arch.abs32Rel && rel.offset + 4 <= sec.size && relocateToString(rel, loc))
       continue;
+    if (arch.classOf(rel.type) == CUlebSet) {
+      // As in lld, the rest of the section stays as it is after an error.
+      if (i + 1 == sec.numRel || arch.classOf(rels[i + 1].type) != CUlebSub || rels[i + 1].offset != rel.offset)
+        return reportUnpaired(ctx, file, sec, rel, loc);
+      relocateUleb128(rel, rels[++i], loc);
+      continue;
+    }
     relocateSlowly(rel, loc, symVA, isDead);
   }
 }
@@ -620,6 +667,24 @@ struct WideFdeEntry {
 };
 } // namespace
 
+// Whether relocations change the size of the range of an FDE, which is 0 in the input. offset: of the field in the
+// section (lld: hasZeroPcRange)
+static bool isRangeRelocated(Ctx &ctx, const ObjFile &file, const Sec &sec, const EhPiece &fde, u64 offset, u32 size) {
+  if (ctx.arch->machine != EM_RISCV || fde.rel == noRel)
+    return false;
+  const Rela *rels = file.rels(&sec);
+  std::vector<u64> values;
+  for (u32 i = fde.rel; i < sec.numRel && rels[i].offset < offset + size; ++i) {
+    if (rels[i].offset < offset)
+      continue;
+    const u32 symIndex = rels[i].sym;
+    const u64 symVA =
+        symIndex < file.firstGlobal ? file.localVA[symIndex] : ctx.symVA[file.symId[symIndex - file.firstGlobal]];
+    values.push_back(targetVA(ctx, file, rels[i], symVA));
+  }
+  return !values.empty() && !(values.size() == 2 && values[0] == values[1]);
+}
+
 // Calls fn(eh, fde, entry) for the live FDEs of a file. (lld: EhFrameHeader::forEachFde)
 static void forEachFde(Ctx &ctx, const ObjFile &file, auto fn) {
   const u64 headerVA = synAddr(ctx, SynEhFrameHdr);
@@ -645,7 +710,9 @@ static void forEachFde(Ctx &ctx, const ObjFile &file, auto fn) {
       }
       const u8 *rangeSize = data + fde.off + 8 + pointerSize;
       const bool hasRange = pointerSize && fde.size >= 8 + 2 * pointerSize;
-      if (hasRange && std::all_of(rangeSize, rangeSize + pointerSize, [](u8 byte) { return byte == 0; })) {
+      const bool isZero =
+          hasRange && std::all_of(rangeSize, rangeSize + pointerSize, [](u8 byte) { return byte == 0; });
+      if (isZero && !isRangeRelocated(ctx, file, sec, fde, rangeSize - data, pointerSize)) {
         fn(eh, fde, WideFdeEntry{INT64_MAX, 0});
         continue;
       }
@@ -966,6 +1033,7 @@ static void writeElfHeader(Ctx &ctx) {
   header.type = ctx.arg.pic ? ET_DYN : ET_EXEC;
   header.machine = ctx.arch->machine;
   header.version = EV_CURRENT;
+  header.flags = ctx.elfFlags;
   header.entry = ctx.entryVA;
   header.ehsize = sizeof(Ehdr);
   header.phnum = ctx.phdrs.size();
@@ -1067,7 +1135,10 @@ static void writeHeaders(Ctx &ctx) {
 // Returns the addend of the dynamic relocation of a GOT entry or, if it has none, its contents.
 static u64 gotValue(Ctx &ctx, const GotEntry &entry) {
   const bool isModuleId = entry.use == GotTlsLd || (entry.use == GotTlsGd && !entry.second);
-  if (isModuleId || ctx.symFlags[entry.id].load(relaxed) & Preempt)
+  const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
+  if (isModuleId && !isPreemptible && !ctx.arg.shared)
+    return 1; // that of the executable
+  if (isModuleId || isPreemptible)
     return 0;
   u64 va;
   bool isUndefined;
@@ -1080,7 +1151,12 @@ static u64 gotValue(Ctx &ctx, const GotEntry &entry) {
     va = targetVA(ctx, file, {0, 0, symIndex, 0}, file.localVA[symIndex]);
     isUndefined = targetOf(ctx, file, symIndex).undef;
   }
-  return entry.use == GotAddress || isUndefined ? va : va - ctx.tlsBase;
+  if (entry.use == GotAddress)
+    return va;
+  const bool isTpOffset = entry.use == GotTlsIe && !ctx.arg.shared;
+  if (!isUndefined)
+    va -= isTpOffset ? ctx.threadPointer : ctx.tlsBase;
+  return entry.use == GotTlsGd ? va - ctx.arch->dtpBias : va;
 }
 
 void yauld::computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out) {
@@ -1177,7 +1253,13 @@ Vec<Rela> yauld::computeOtherDynRelocs(Ctx &ctx) {
 }
 
 static void writeGot(Ctx &ctx) {
-  u8 *got = synAt(ctx, SynGot);
+  u8 *header = synAt(ctx, SynGot);
+  if (!header)
+    return;
+  const u32 headerEntries = ctx.arch->gotHeaderEntries;
+  if (headerEntries)
+    write<u64>(header, synAddr(ctx, SynDynamic));
+  u8 *got = header + 8 * headerEntries;
   for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
     const GotEntry &entry = ctx.gotEntries[i];
     const u32 type = gotRelType(ctx, entry);

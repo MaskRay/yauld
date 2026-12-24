@@ -64,10 +64,25 @@ struct AArch64Scan {
   static bool relaxesGot(bool pic, const u8 *loc, const Rela &rel) { return false; }
 };
 
+struct RISCVScan {
+  static constexpr bool usesThunks = false;
+  static constexpr auto classes = [] {
+    std::array<RelClass, R_RISCV_VENDOR + 1> c;
+    c.fill(CUnknown);
+#define RELOC(name, relClass) c[name] = relClass;
+#include "RISCV.inc"
+#undef RELOC
+    return c;
+  }();
+  static bool relaxesGot(bool pic, const u8 *loc, const Rela &rel) { return false; }
+};
+
 // Calls fn with the Scan struct of the target.
 template <class F> void withScan(const Arch &arch, F fn) {
   if (arch.machine == EM_AARCH64)
     fn(AArch64Scan());
+  else if (arch.machine == EM_RISCV)
+    fn(RISCVScan());
   else
     fn(X86_64Scan());
 }

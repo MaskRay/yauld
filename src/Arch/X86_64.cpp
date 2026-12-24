@@ -19,6 +19,7 @@ struct X86_64 final : Arch {
     emulations = {"elf_x86_64", "elf_amd64"};
     outputFormats = {"elf64-x86-64"};
     machineFlag = SHF_X86_64_LARGE;
+    gotPltHeaderEntries = 3;
     gotBaseInGotPlt = true;
     classes = X86_64Scan::classes.data();
     numClasses = X86_64Scan::classes.size();
@@ -567,9 +568,6 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela 
 }
 
 // PLT entries. Each pc-relative field is the target minus the address of the next instruction.
-
-// The number of words of .got.plt before those of the entries
-constexpr u64 gotPltHeaderEntries = 3;
 
 // -z retpolineplt (lld: Retpoline, RetpolineZNow)
 void X86_64::writeRetpolines(Ctx &ctx) const {

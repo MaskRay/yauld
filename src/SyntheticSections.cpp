@@ -135,7 +135,6 @@ static bool needsRelroPadding(Ctx &ctx) {
 }
 
 void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
-  constexpr u32 gotPltHeaderEntries = 3;
   const Config &config = ctx.arg;
   const Arch &arch = *ctx.arch;
   const bool hasEhFrame = synSec(ctx, SynEhFrame).type &&
@@ -143,7 +142,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   const u64 numDynsym = ctx.dynSyms.size + 1;
   const u64 numIfuncs = ctx.ifuncs.size;
   const u64 numPlt = ctx.pltSyms.size;
-  ctx.numGotPlt = needsGotPltHeader(ctx) ? gotPltHeaderEntries + numPlt : 0;
+  ctx.numGotPlt = needsGotPltHeader(ctx) ? arch.gotPltHeaderEntries + numPlt : 0;
   if (config.shared && std::any_of(ctx.gotEntries.begin(), ctx.gotEntries.end(),
                                    [](const GotEntry &entry) { return entry.use == GotTlsIe; }))
     ctx.arg.dtFlags |= DF_STATIC_TLS;
@@ -190,7 +189,8 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynEhFrame, ehFrameSize, hasEhFrame);
   add(SynPackageNote, 16 + alignTo(config.packageMetadata.size() + 1, 4));
   const bool hasGotBase = !arch.gotBaseInGotPlt && refersToGotBase(ctx);
-  add(SynGot, 8 * u64(ctx.gotEntries.size), ctx.gotEntries.size || ctx.gotRelaxed || hasGotBase);
+  add(SynGot, 8 * u64(arch.gotHeaderEntries + ctx.gotEntries.size),
+      ctx.gotEntries.size || ctx.gotRelaxed || hasGotBase);
   add(SynGotPlt, 8 * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
   add(SynRelaPlt, dynRelSize(ctx) * numPltRelocs, numPltRelocs);
   // The header of .plt or, with .plt.sec, that of the latter
@@ -282,6 +282,7 @@ void yauld::computeDynamic(Ctx &ctx) {
     add(DT_DEBUG, 0);
 
   const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
+  const bool isRISCV = ctx.arch->machine == EM_RISCV;
   // Relocations. Returns false if there is no such section. One that SECTIONS discards counts.
   auto addRange = [&](Synthetic syn, i64 tag, i64 sizeTag, u64 extraSize) {
     const bool exists = synOut(ctx, syn) || ctx.syn[syn].discarded;
@@ -313,9 +314,10 @@ void yauld::computeDynamic(Ctx &ctx) {
     add(config.androidRelrTags ? DT_ANDROID_RELRENT : DT_RELRENT, 8);
   }
   if (addRange(SynRelaPlt, DT_JMPREL, DT_PLTRELSZ, 0)) {
+    static_assert(int(STO_RISCV_VARIANT_CC) == int(STO_AARCH64_VARIANT_PCS));
     auto isVariantPcs = [&](u32 id) { return otherBits(ctx, id) & STO_AARCH64_VARIANT_PCS; };
-    if (isAArch64 && std::any_of(ctx.pltSyms.begin(), ctx.pltSyms.end(), isVariantPcs))
-      add(DT_AARCH64_VARIANT_PCS, 0);
+    if ((isAArch64 || isRISCV) && std::any_of(ctx.pltSyms.begin(), ctx.pltSyms.end(), isVariantPcs))
+      add(isRISCV ? DT_RISCV_VARIANT_CC : DT_AARCH64_VARIANT_PCS, 0);
     add(DT_PLTGOT, synAddr(ctx, SynGotPlt));
     add(DT_PLTREL, tag);
   }

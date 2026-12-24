@@ -1075,7 +1075,7 @@ static void readEmulation(Ctx &ctx, const OptArgList &args) {
   constexpr string_view otherNames =
       " aarch64elfb aarch64linuxb armelf armelf_linux_eabi armelfb armelfb_linux_eabi elf32_x86_64 elf32btsmip "
       "elf32btsmipn32 elf32ltsmip elf32ltsmipn32 elf32lriscv elf32ppc elf32ppclinux elf32lppc elf32lppclinux "
-      "elf32loongarch elf64btsmip elf64ltsmip elf64lriscv elf64ppc elf64lppc elf_i386 elf_iamcu elf64_sparc msp430elf "
+      "elf32loongarch elf64btsmip elf64ltsmip elf64ppc elf64lppc elf_i386 elf_iamcu elf64_sparc msp430elf "
       "elf64_amdgpu elf64loongarch elf64_s390 hexagonelf ";
   ctx.arch = findArch(name);
   arg->handled = ctx.arch;
@@ -1631,6 +1631,7 @@ void yauld::checkOptions(Ctx &ctx) {
     config.output = "a.out";
 
   const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
+  const bool isRISCV = ctx.arch->machine == EM_RISCV;
   const bool isX86 = ctx.arch->machine == EM_X86_64;
   const std::pair<bool, const char *> wrongOptions[] = {
       {config.cmseImplib, "--cmse-implib is only supported on ARM targets"},
@@ -1649,12 +1650,12 @@ void yauld::checkOptions(Ctx &ctx) {
       {!isAArch64 && config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
       {config.tocOptimize, "--toc-optimize is only supported on PowerPC64 targets"},
       {config.pcrelOptimize, "--pcrel-optimize is only supported on PowerPC64 targets"},
-      {config.relaxGp, "--relax-gp is only supported on RISC-V targets"},
-      {config.zZicfilpUnlabeledReport, "-z zicfilip-unlabeled-report is only supported on RISC-V targets"},
-      {config.zZicfilpFuncSigReport, "-z zicfilip-func-sig-report is only supported on RISC-V targets"},
-      {config.zZicfissReport, "-z zicfiss-report is only supported on RISC-V targets"},
-      {config.hasZicfilp, "-z zicfilp is only supported on RISC-V targets"},
-      {config.hasZicfiss, "-z zicfiss is only supported on RISC-V targets"},
+      {!isRISCV && config.relaxGp, "--relax-gp is only supported on RISC-V targets"},
+      {!isRISCV && config.zZicfilpUnlabeledReport, "-z zicfilip-unlabeled-report is only supported on RISC-V targets"},
+      {!isRISCV && config.zZicfilpFuncSigReport, "-z zicfilip-func-sig-report is only supported on RISC-V targets"},
+      {!isRISCV && config.zZicfissReport, "-z zicfiss-report is only supported on RISC-V targets"},
+      {!isRISCV && config.hasZicfilp, "-z zicfilp is only supported on RISC-V targets"},
+      {!isRISCV && config.hasZicfiss, "-z zicfiss is only supported on RISC-V targets"},
       {!isX86 && config.zCetReport, "-z cet-report only supported on X86 and X86_64"},
       {!isX86 && config.zMarkPlt, "-z mark-plt only supported on X86_64"},
       {isX86 && config.zMarkPlt && !config.isRela, "-z mark-plt requires -z rela"},
@@ -1691,6 +1692,18 @@ void yauld::checkOptions(Ctx &ctx) {
   if (config.zRetpolineplt && config.zForceIbt)
     error(ctx, "-z force-ibt may not be used with -z retpolineplt");
   checkErrors(ctx);
+  if (isRISCV) {
+    const std::pair<bool, const char *> missing[] = {
+        {config.relocatable, "-r"},
+        {config.copyRelocs && config.relax, "--emit-relocs without --no-relax"},
+        {config.relaxGp, "--relax-gp"},
+        {config.zZicfilpUnlabeledReport || config.zZicfilpFuncSigReport || config.hasZicfilp, "-z zicfilp"},
+        {config.zZicfissReport || config.hasZicfiss, "-z zicfiss"},
+    };
+    for (const auto &[isGiven, option] : missing)
+      if (isGiven)
+        unsupported(ctx, string(option) + " for RISC-V");
+  }
   // ld.lld loses relocations.
   if (config.copyRelocs && config.branchToBranch)
     unsupported(ctx, "--emit-relocs with --branch-to-branch, which -O2 implies,");

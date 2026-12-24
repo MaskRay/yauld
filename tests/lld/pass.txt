@@ -263,6 +263,7 @@ ELF/eh-frame-negative-pcrel-sdata2.s
 ELF/eh-frame-negative-pcrel-sdata4.s
 ELF/eh-frame-negative-pcrel-sdata8.s
 ELF/eh-frame-nonzero-offset-aarch64.s
+ELF/eh-frame-nonzero-offset-riscv.s
 ELF/eh-frame-nonzero-offset-x86.s
 ELF/eh-frame-padding-no-rosegment.s
 ELF/eh-frame-plt.s
@@ -899,6 +900,17 @@ ELF/resolution-shared.s
 ELF/resolution.s
 ELF/retain-symbols-file.s
 ELF/retain-und.s
+ELF/riscv-eh-frame-hdr-zero-range.s
+ELF/riscv-elf-flags.s
+ELF/riscv-flags.s
+ELF/riscv-pcrel-hilo-error-sections.s
+ELF/riscv-pcrel-hilo-error.s
+ELF/riscv-reloc-64-pic.s
+ELF/riscv-reloc-plt32.s
+ELF/riscv-tlsdesc-gd-mixed.s
+ELF/riscv-undefined-weak.s
+ELF/riscv64-reloc-64-pic.s
+ELF/riscv64-reloc-got32-pcrel.s
 ELF/rodynamic.s
 ELF/section-align-0.test
 ELF/section-layout.s

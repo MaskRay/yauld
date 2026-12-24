@@ -118,6 +118,9 @@ u32 yauld::rankOf(Ctx &ctx, OutSec &out) {
   }
   if (out.type == SHT_NOBITS)
     rank |= RankBss;
+  // .sdata and .sbss are next to each other, so that more of them is near the global pointer.
+  if (ctx.arch->machine == EM_RISCV && (out.name == ".sdata" || (out.type == SHT_NOBITS && out.name != ".sbss")))
+    rank |= 1;
   return rank;
 }
 

@@ -76,7 +76,7 @@ constexpr u32 inGotPlt = 1u << 31;
 inline u64 gotEntryVA(Ctx &ctx, u32 slot) {
   if (slot & inGotPlt)
     return gotPltEntryVA(ctx, slot & ~inGotPlt);
-  return synAddr(ctx, SynGot) + sizeof(u64) * u64(slot - 1);
+  return synAddr(ctx, SynGot) + sizeof(u64) * u64(ctx.arch->gotHeaderEntries + slot - 1);
 }
 
 // Returns null if there is none.
@@ -219,6 +219,10 @@ u64 sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex);
 // Reports a value that is not a multiple of align.
 [[gnu::cold]] void alignmentError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc,
                                   u64 value, u32 align, u32 numErrors);
+
+// Stores the difference of a CUlebSet and a CUlebSub relocation.
+void storeUleb128(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value);
+void reportUnpaired(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc);
 
 // .symtab
 
