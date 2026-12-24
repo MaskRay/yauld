@@ -166,40 +166,64 @@ inline u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {
 void mergeSections(Ctx &ctx);
 
 // OutputSections.cpp
-void appendSection(Ctx &ctx, ObjFile &f, u32 i, bool needed = true);
-u32 checkedSize(Ctx &ctx, u64 size, string_view name);
-void resizeSynthetic(Ctx &ctx, Synthetic s, u64 size);
+
+// Finds the output sections, and gives the input sections offsets. Not with descriptions
 void layoutInputs(Ctx &ctx);
+// Adds a section of synFile or copyFile to the end of its output section. As in lld, one that is not needed still has a
+// say in the attributes of the output section.
+void appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed = true);
+// Changes the size of the only or last section of an output section.
+void resizeSynthetic(Ctx &ctx, Synthetic syn, u64 size);
+// Returns the size of a section, which has to be less than 4 GiB.
+u32 checkedSize(Ctx &ctx, u64 size, string_view name);
+// Orders sections with SHF_LINK_ORDER as those that they are linked to. (lld: Writer::resolveShfLinkOrder)
 void resolveLinkOrder(Ctx &ctx);
+// Sets sh_link and sh_info of relocation sections and groups. (lld: OutputSection::finalize)
 void linkCopiedSections(Ctx &ctx);
 
 // SymbolTables.cpp
 void demoteSymbols(Ctx &ctx);
-constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux);
+// Gives symbols places in the symbol tables, the GOT and the PLT.
+void layoutSymbolTables(Ctx &ctx);
 Slots &addSlots(Ctx &ctx, u32 id);
-void countSymbols(Ctx &ctx);
-void buildGnuHash(Ctx &ctx);
-void buildSysvHash(Ctx &ctx);
+constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux); // of an entry of .gnu.version_d
 
 // EhFrame.cpp
+
+// Returns the size of .eh_frame.
 u64 layoutEhFrame(Ctx &ctx);
-u64 ehOffset(const ObjFile &f, const Sec &s, u64 off);
+// Returns the offset in .eh_frame of an offset in an input section.
+u64 ehOffset(const ObjFile &file, const Sec &sec, u64 off);
 
 // Segments.cpp
+
+// Returns the address of the output section in --section-start, or null.
 const u64 *startOption(Ctx &ctx, string_view name);
-bool isRelro(Ctx &ctx, const OutSec &o);
+bool isRelro(Ctx &ctx, const OutSec &out);
+// Creates the segments without PHDRS.
 void createPhdrs(Ctx &ctx);
+// PT_PHDR and the addresses keep the space for the program headers.
 void removeEmptyLoads(Ctx &ctx);
 void assignFileOffsets(Ctx &ctx);
+// Reports output sections that overlap.
 void checkSections(Ctx &ctx);
+// Stops if addresses are too large for this linker.
 void checkSupported(Ctx &ctx);
 
 // RelativeRelocs.cpp
+
+// Finds all relative relocations.
 void collectRelative(Ctx &ctx);
+// Puts them in the order of the addresses.
 void orderRelative(Ctx &ctx);
+// Computes .relr.dyn. Returns whether its size has changed.
 bool encodeRelr(Ctx &ctx);
 
 // SyntheticSections.cpp
 void createSyntheticSections(Ctx &ctx);
+// Adds those that are needed to the output sections.
+void addSyntheticSections(Ctx &ctx, u64 ehFrameSize);
+// Sets sh_link and sh_info.
+void linkSyntheticSections(Ctx &ctx);
 void computeDynamic(Ctx &ctx);
 } // namespace yauld

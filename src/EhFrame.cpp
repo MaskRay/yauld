@@ -1,6 +1,6 @@
 //===- EhFrame.cpp - Layout of .eh_frame --------------------------------===//
 
-// Merges equal CIEs and gives CIEs and FDEs offsets.
+// Merges equal CIEs and gives CIEs and live FDEs offsets. All CIEs precede the FDEs.
 
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -9,154 +9,215 @@
 
 using namespace yauld;
 
-constexpr u8 ehAbs = 0, ehPcRel = 0x10; // DW_EH_PE_*
+// DW_EH_PE_*
+constexpr u8 ehAbsolute = 0;
+constexpr u8 ehPcRelative = 0x10;
+constexpr u8 ehAligned = 0x50;
+constexpr u8 ehApplicationMask = 0x70;
 
-// lld: EhReader, which goes on after an error
-static u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &cie) {
-  const u8 *data = f.data + s.off, *p = data + cie.off, *end = p + cie.size;
-  auto corrupt = [&](const u8 *at, const string &why) {
-    errorOrWarn(ctx, "corrupted .eh_frame: " + why + "\n>>> defined in " + placeOf(ctx, f, &s, at - data));
-  };
-  auto byte = [&]() -> u8 {
-    if (p < end)
-      return *p++;
-    corrupt(p, "unexpected end of CIE");
-    return 0;
-  };
-  auto leb = [&] {
-    const u8 *start = p;
-    while (p < end)
-      if (!(*p++ & 0x80))
-        return;
-    corrupt(start, "corrupted CIE (failed to read LEB128)");
-  };
-  auto augmentation = [&]() -> string_view {
-    p += 8;
-    u8 version = byte();
-    if (version != 1 && version != 3) {
-      corrupt(p - 1, "FDE version 1 or 3 expected, but got " + std::to_string(version));
-      return "";
-    }
-    string_view aug((const char *)p, strnlen((const char *)p, end - p));
-    if (p + aug.size() == end) {
-      corrupt(p, "corrupted CIE (failed to read string)");
-      aug = "";
-    } else
-      p += aug.size() + 1;
-    leb();
-    leb();
-    if (version == 1)
-      byte();
-    else
-      leb();
-    return aug;
-  };
-  auto personality = [&] {
-    u8 enc = byte();
-    u32 size = ehPointerSize(enc);
-    if ((enc & 0xf0) == 0x50)
-      corrupt(p - 1, "DW_EH_PE_aligned encoding is not supported");
-    else if (!size)
-      corrupt(p - 1, "unknown FDE encoding");
-    else if (size >= end - p)
-      corrupt(p - 1, "corrupted CIE");
-    else
-      p += size;
-  };
-  string_view aug = augmentation();
-  for (char c : aug) {
-    if (c == 'R')
-      return byte();
-    if (c == 'z')
-      leb();
-    else if (c == 'L')
-      byte();
-    else if (c == 'P')
-      personality();
-    else if (c != 'B' && c != 'S' && c != 'G') {
-      corrupt((const u8 *)aug.data(), "unknown .eh_frame augmentation string: " + str(aug));
-      break;
-    }
+namespace {
+// Reads the encoding of the addresses in FDEs from a CIE. Like lld's, it goes on after an error.
+class EhReader {
+public:
+  EhReader(Ctx &ctx, const ObjFile &file, const Sec &sec, const EhPiece &cie)
+      : ctx(ctx), file(file), sec(sec), pos(file.data + sec.off + cie.off), end(pos + cie.size) {}
+  u8 fdeEncoding();
+
+private:
+  void corrupt(const u8 *at, const string &why) {
+    const u64 off = at - (file.data + sec.off);
+    errorOrWarn(ctx, "corrupted .eh_frame: " + why + "\n>>> defined in " + placeOf(ctx, file, &sec, off));
   }
-  return ehAbs;
+  u8 readByte();
+  void skipLeb128();
+  string_view readString();
+  string_view readAugmentation();
+  void skipPersonality();
+
+  Ctx &ctx;
+  const ObjFile &file;
+  const Sec &sec;
+  const u8 *pos;
+  const u8 *end;
+};
+} // namespace
+
+u8 EhReader::readByte() {
+  if (pos < end)
+    return *pos++;
+  corrupt(pos, "unexpected end of CIE");
+  return 0;
 }
 
-// Returns the size of the output section.
-u64 yauld::layoutEhFrame(Ctx &ctx) {
-  struct Key {
-    string_view bytes;
-    u64 personality;
-    bool operator==(const Key &) const = default;
-  };
-  struct Hash {
-    size_t operator()(const Key &k) const {
-      return std::hash<string_view>()(k.bytes) ^ k.personality * 0x9e3779b97f4a7c15;
+void EhReader::skipLeb128() {
+  const u8 *start = pos;
+  while (pos < end)
+    if (!(*pos++ & 0x80))
+      return;
+  corrupt(start, "corrupted CIE (failed to read LEB128)");
+}
+
+string_view EhReader::readString() {
+  const string_view s((const char *)pos, strnlen((const char *)pos, end - pos));
+  if (pos + s.size() == end) {
+    corrupt(pos, "corrupted CIE (failed to read string)");
+    return "";
+  }
+  pos += s.size() + 1;
+  return s;
+}
+
+// Reads the augmentation string and skips what is between it and the augmentation data.
+string_view EhReader::readAugmentation() {
+  pos += 8; // length and CIE id
+  const u8 version = readByte();
+  if (version != 1 && version != 3) {
+    corrupt(pos - 1, "FDE version 1 or 3 expected, but got " + std::to_string(version));
+    return "";
+  }
+  const string_view augmentation = readString();
+  skipLeb128(); // code alignment factor
+  skipLeb128(); // data alignment factor
+  // return address register
+  if (version == 1)
+    readByte();
+  else
+    skipLeb128();
+  return augmentation;
+}
+
+void EhReader::skipPersonality() {
+  const u8 encoding = readByte();
+  const u32 size = ehPointerSize(encoding);
+  if ((encoding & 0xf0) == ehAligned)
+    corrupt(pos - 1, "DW_EH_PE_aligned encoding is not supported");
+  else if (!size)
+    corrupt(pos - 1, "unknown FDE encoding");
+  else if (size >= end - pos)
+    corrupt(pos - 1, "corrupted CIE");
+  else
+    pos += size;
+}
+
+u8 EhReader::fdeEncoding() {
+  const string_view augmentation = readAugmentation();
+  for (char c : augmentation) {
+    switch (c) {
+    case 'R':
+      return readByte();
+    case 'z':
+      skipLeb128();
+      break;
+    case 'L':
+      readByte();
+      break;
+    case 'P':
+      skipPersonality();
+      break;
+    case 'B':
+    case 'S':
+    case 'G':
+      break;
+    default:
+      corrupt((const u8 *)augmentation.data(), "unknown .eh_frame augmentation string: " + str(augmentation));
+      return ehAbsolute;
     }
-  };
-  std::unordered_map<Key, u32, Hash> cies;
-  u32 off = 0;
+  }
+  return ehAbsolute;
+}
+
+namespace {
+// CIEs are equal if they have the same bytes and personality function.
+struct CieKey {
+  string_view bytes;
+  u64 personality; // symbol id, or for a local symbol its file and index
+  bool operator==(const CieKey &) const = default;
+};
+struct CieHash {
+  size_t operator()(const CieKey &key) const {
+    return std::hash<string_view>()(key.bytes) ^ key.personality * 0x9e3779b97f4a7c15;
+  }
+};
+} // namespace
+
+static CieKey keyOf(const ObjFile &file, const Sec &sec, const EhPiece &cie) {
+  const string_view bytes((const char *)file.data + sec.off + cie.off, cie.size);
+  if (cie.rel == noRel)
+    return {bytes, 0};
+  const u32 symIndex = file.rels(&sec)[cie.rel].sym;
+  if (symIndex >= file.firstGlobal)
+    return {bytes, file.symId[symIndex - file.firstGlobal]};
+  return {bytes, u64(file.id) << 32 | symIndex};
+}
+
+// Merges the CIEs of all files and returns their size.
+static u32 layoutCies(Ctx &ctx) {
+  std::unordered_map<CieKey, u32, CieHash> offsets;
+  u32 size = 0;
   u8 p2align = 0;
-  for (ObjFile *f : ctx.liveObjs)
-    for (EhSec &eh : f->ehs) {
-      if (!(f->stateOf(eh.sec) & Live))
+  for (ObjFile *file : ctx.liveObjs)
+    for (EhSec &eh : file->ehs) {
+      if (!(file->stateOf(eh.sec) & Live))
         continue;
       p2align = std::max(p2align, eh.sec->p2align);
-      for (EhPiece &c : eh.cies) {
-        string_view bytes((const char *)f->data + eh.sec->off + c.off, c.size);
-        u64 personality = 0;
-        if (c.rel != noRel) {
-          u32 sym = f->rels(eh.sec)[c.rel].sym;
-          personality = sym >= f->firstGlobal ? f->symId[sym - f->firstGlobal] : u64(f->id) << 32 | sym;
-        }
-        auto [it, inserted] = cies.try_emplace({bytes, personality}, off);
-        // cie holds the offset of the first equal CIE; only that one is written.
-        c.cie = it->second;
-        if (inserted) {
-          c.out = off;
-          off += c.size;
-          u8 enc = ctx.fdeEncodings[c.out] = fdeEncoding(ctx, *f, *eh.sec, c);
-          if (enc &= 0x70; enc && enc != ehPcRel)
-            errorOrWarn(ctx, "unknown FDE size encoding");
-        }
+      for (EhPiece &cie : eh.cies) {
+        const auto [it, isNew] = offsets.try_emplace(keyOf(*file, *eh.sec, cie), size);
+        cie.cie = it->second;
+        // Only the first one of equal CIEs is written.
+        if (!isNew)
+          continue;
+        cie.out = size;
+        size += cie.size;
+        const u8 encoding = EhReader(ctx, *file, *eh.sec, cie).fdeEncoding();
+        ctx.fdeEncodings[cie.out] = encoding;
+        const u8 application = encoding & ehApplicationMask;
+        if (application != ehAbsolute && application != ehPcRelative)
+          errorOrWarn(ctx, "unknown FDE size encoding");
       }
     }
-  if (!ctx.script->hasDescriptions) // which may have SUBALIGN
+  // Descriptions may have SUBALIGN.
+  if (!ctx.script->hasDescriptions)
     synSec(ctx, SynEhFrame).p2align = p2align;
-  u64 at = off;
-  std::vector<u64> starts;
-  for (ObjFile *f : ctx.liveObjs) {
-    starts.push_back(at);
-    ctx.firstFde.push(ctx.numFdes);
-    at += f->ehSize;
-    ctx.numFdes += f->numFdes;
-  }
-  if (at > INT32_MAX)
-    unsupported(ctx, ".eh_frame of 2 GiB or more");
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
-    for (EhSec &eh : ctx.liveObjs[i]->ehs)
-      for (EhPiece &d : eh.fdes)
-        if (d.out != dead)
-          d.out += starts[i];
-  });
-  return at + 4;
+  return size;
 }
 
-// In the output section.
-u64 yauld::ehOffset(const ObjFile &f, const Sec &s, u64 off) {
-  for (const EhSec &eh : f.ehs) {
-    if (eh.sec != &s)
-      continue;
-    const EhPiece *best = nullptr;
-    auto find = [&](const Vec<EhPiece> &v) {
-      const EhPiece *p = std::upper_bound(v.begin(), v.end(), off, [](u64 o, const EhPiece &p) { return o < p.off; });
-      return p == v.begin() ? nullptr : p - 1;
-    };
-    best = find(eh.fdes);
-    if (!best || best->off + best->size <= off)
-      best = find(eh.cies);
-    if (!best)
-      return off;
-    return (best->out == dead ? 0 : best->out) + (off - best->off);
+u64 yauld::layoutEhFrame(Ctx &ctx) {
+  u64 size = layoutCies(ctx);
+  std::vector<u64> firstOffset; // of the FDEs, by position in liveObjs
+  for (const ObjFile *file : ctx.liveObjs) {
+    firstOffset.push_back(size);
+    ctx.firstFde.push(ctx.numFdes);
+    size += file->ehSize;
+    ctx.numFdes += file->numFdes;
   }
-  return off;
+  if (size > INT32_MAX)
+    unsupported(ctx, ".eh_frame of 2 GiB or more");
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+    for (EhSec &eh : ctx.liveObjs[pos]->ehs)
+      for (EhPiece &fde : eh.fdes)
+        if (fde.out != dead)
+          fde.out += firstOffset[pos];
+  });
+  constexpr u32 terminatorSize = 4;
+  return size + terminatorSize;
+}
+
+// Returns the last piece that starts at the offset or before it, or null.
+static const EhPiece *lastPieceBefore(const Vec<EhPiece> &pieces, u64 off) {
+  const EhPiece *next = std::upper_bound(pieces.begin(), pieces.end(), off,
+                                         [](u64 off, const EhPiece &piece) { return off < piece.off; });
+  return next == pieces.begin() ? nullptr : next - 1;
+}
+
+u64 yauld::ehOffset(const ObjFile &file, const Sec &sec, u64 off) {
+  const auto eh = std::find_if(file.ehs.begin(), file.ehs.end(), [&](const EhSec &eh) { return eh.sec == &sec; });
+  if (eh == file.ehs.end())
+    return off;
+  const EhPiece *piece = lastPieceBefore(eh->fdes, off);
+  if (!piece || piece->off + piece->size <= off)
+    piece = lastPieceBefore(eh->cies, off);
+  if (!piece)
+    return off;
+  const u64 start = piece->out == dead ? 0 : piece->out;
+  return start + (off - piece->off);
 }

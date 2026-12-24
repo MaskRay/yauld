@@ -1,6 +1,7 @@
 //===- MergeSections.cpp - Contents of SHF_MERGE sections ---------------===//
 
-// Finds the equal pieces of the sections that are merged and gives the different ones offsets.
+// Finds the equal pieces of the sections that are merged and gives the different ones offsets. The pieces have been
+// hashed when the files were read. Shards, which are chosen by the hash, are independent of each other.
 
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -12,253 +13,383 @@
 
 using namespace yauld;
 
-// Sets the offsets of the 32 shards and returns the size of all.
+constexpr u32 numShards = std::extent_v<decltype(Merged::shards)>;
+
+static u32 shardOf(u32 hash) { return hash >> (32 - std::countr_zero(numShards)); }
+
+// Sets the offsets of the shards and returns the size of all.
 static u64 placeShards(Shard *shards, u64 align) {
   u64 off = 0;
-  for (Shard &s : std::span(shards, 32)) {
-    if (s.size)
+  for (Shard &shard : std::span(shards, numShards)) {
+    if (shard.size)
       off = alignTo(off, align);
-    s.off = off;
-    off += s.size;
+    shard.off = off;
+    off += shard.size;
   }
   return off;
 }
 
-// Compares the reversed strings of n and m bytes that end at p and q, by 8 bytes at a time while both have that many.
-static bool tailGreater(const u8 *p, u32 n, const u8 *q, u32 m) {
-  u32 i = 0, common = std::min(n, m);
-  for (; i + 8 <= common; i += 8)
-    if (u64 a = read<u64>(p - i - 8), b = read<u64>(q - i - 8); a != b)
+// Tail merging
+
+// Compares the reversed strings that end at aEnd and bEnd, by 8 bytes at a time while both have that many.
+static bool tailGreater(const u8 *aEnd, u32 aLen, const u8 *bEnd, u32 bLen) {
+  const u32 common = std::min(aLen, bLen);
+  u32 i = 0;
+  for (; i + 8 <= common; i += 8) {
+    const u64 a = read<u64>(aEnd - i - 8);
+    const u64 b = read<u64>(bEnd - i - 8);
+    if (a != b)
       return a > b;
-  for (; i < common; ++i)
-    if (u8 a = *(p - i - 1), b = *(q - i - 1); a != b)
+  }
+  for (; i < common; ++i) {
+    const u8 a = *(aEnd - i - 1);
+    const u8 b = *(bEnd - i - 1);
+    if (a != b)
       return a > b;
-  return n > m;
+  }
+  return aLen > bLen;
 }
 
-// lld: MergeTailSection. For -O2: a string that is the end of another one needs no space. Returns the new shards and
-// sets the offsets of all pieces of the old ones, which have the different strings.
-static Shard *mergeTails(Ctx &ctx, Merged &g) {
+namespace {
+// lld: MergeTailSection. For -O2: a string that is the end of another one needs no space.
+class TailMerger {
+public:
+  TailMerger(Ctx &ctx, Merged &merged) : ctx(ctx), merged(merged) {}
+  // Returns the new shards, and sets the offsets of all pieces of the old ones, which have the different strings.
+  Shard *run();
+
+private:
+  // A string without its byte of 0
   struct Tail {
     u64 key; // the last 8 bytes
     const u8 *end;
     u32 len;
     Shard::Piece *piece;
-    bool operator<(const Tail &t) const { return key != t.key ? key > t.key : tailGreater(end, len, t.end, t.len); }
-    bool endsWith(const Tail &t) const { return len >= t.len && !memcmp(end - t.len, t.end - t.len, t.len); }
+    bool operator<(const Tail &other) const {
+      return key != other.key ? key > other.key : tailGreater(end, len, other.end, other.len);
+    }
+    bool endsWith(const Tail &other) const {
+      return len >= other.len && !memcmp(end - other.len, other.end - other.len, other.len);
+    }
   };
-  u32 first[33] = {};
-  for (u32 i = 0; i < 32; ++i)
-    first[i + 1] = first[i] + g.shards[i].pieces.n;
-  const u32 n = first[32];
-  Vec<Tail> v{alloc<Tail>(n), n, n};
-  parallelFor(ctx, 32, [&](size_t i) {
-    Tail *t = &v[first[i]];
-    for (Shard::Piece &p : g.shards[i].pieces) {
-      u32 len = p.len - 1; // All strings end with a byte of 0.
+
+  void collectTails();
+  void sortTails();
+  void findBounds();
+  void placeTails(Shard &shard, u32 first, u32 last);
+
+  Ctx &ctx;
+  Merged &merged;
+  Tail *tails = nullptr;
+  u32 numTails = 0;
+  // Of the old shards in `tails`
+  u32 firstTail[numShards + 1] = {};
+  // Of the new shards in the sorted `tails`
+  u32 bounds[numShards + 1] = {};
+};
+} // namespace
+
+void TailMerger::collectTails() {
+  for (u32 i = 0; i < numShards; ++i)
+    firstTail[i + 1] = firstTail[i] + merged.shards[i].pieces.n;
+  numTails = firstTail[numShards];
+  tails = alloc<Tail>(numTails);
+  parallelFor(ctx, numShards, [&](size_t i) {
+    Tail *tail = tails + firstTail[i];
+    for (Shard::Piece &piece : merged.shards[i].pieces) {
+      const u32 len = piece.len - 1;
+      const u32 keyLen = std::min(len, 8u);
       u64 key = 0;
-      memcpy((u8 *)&key + 8 - std::min(len, 8u), p.p + len - std::min(len, 8u), std::min(len, 8u));
-      *t++ = {key, p.p + len, len, &p};
+      memcpy((u8 *)&key + 8 - keyLen, piece.p + len - keyLen, keyLen);
+      *tail++ = {key, piece.p + len, len, &piece};
     }
   });
+}
 
-  // Sample sort
+// Sample sort
+void TailMerger::sortTails() {
+  if (numTails < 8192) {
+    std::sort(tails, tails + numTails);
+    return;
+  }
+
   constexpr u32 numBuckets = 256;
-  if (n < 8192)
-    std::sort(v.begin(), v.end());
-  else {
-    std::vector<Tail> splitters;
-    for (u32 i = 0; i < numBuckets * 16; ++i)
-      splitters.push_back(v[u64(n) * i / (numBuckets * 16)]);
-    std::sort(splitters.begin(), splitters.end());
-    for (u32 i = 1; i < numBuckets; ++i)
-      splitters[i - 1] = splitters[i * 16];
-    splitters.resize(numBuckets - 1);
-    std::vector<std::array<u32, numBuckets>> at(32); // counts, then positions, by shard and bucket
-    u8 *bucket = alloc<u8>(n);
-    parallelFor(ctx, 32, [&](size_t i) {
-      for (u32 k = first[i]; k < first[i + 1]; ++k)
-        ++at[i][bucket[k] = std::upper_bound(splitters.begin(), splitters.end(), v[k]) - splitters.begin()];
-    });
-    u32 begin[numBuckets + 1], pos = 0;
-    for (u32 b = 0; b < numBuckets; ++b) {
-      begin[b] = pos;
-      for (u32 i = 0; i < 32; ++i)
-        pos += std::exchange(at[i][b], pos);
-    }
-    begin[numBuckets] = n;
-    Tail *sorted = alloc<Tail>(n);
-    parallelFor(ctx, 32, [&](size_t i) {
-      for (u32 k = first[i]; k < first[i + 1]; ++k)
-        sorted[at[i][bucket[k]]++] = v[k];
-    });
-    parallelFor(ctx, numBuckets, [&](size_t b) { std::sort(sorted + begin[b], sorted + begin[b + 1]); });
-    v.p = sorted;
-  }
+  constexpr u32 samplesPerBucket = 16;
+  constexpr u32 numSamples = numBuckets * samplesPerBucket;
+  std::vector<Tail> splitters;
+  for (u32 i = 0; i < numSamples; ++i)
+    splitters.push_back(tails[u64(numTails) * i / numSamples]);
+  std::sort(splitters.begin(), splitters.end());
+  for (u32 i = 1; i < numBuckets; ++i)
+    splitters[i - 1] = splitters[i * samplesPerBucket];
+  splitters.resize(numBuckets - 1);
 
-  // Strings with a common end are neighbors, the longest first. So one that does not end its predecessor ends none.
-  u32 bound[33] = {};
-  for (u32 i = 1; i <= 32; ++i) {
-    bound[i] = std::max(bound[i - 1], u32(u64(n) * i / 32));
-    while (bound[i] < n && bound[i] && v[bound[i] - 1].endsWith(v[bound[i]]))
-      ++bound[i];
-  }
-  const u64 align = 1ull << g.p2align;
-  Shard *shards = alloc<Shard>(32);
-  parallelFor(ctx, 32, [&](size_t i) {
-    Shard &s = shards[i];
-    s.pieces.reserve(bound[i + 1] - bound[i]);
-    const Tail *last = nullptr;
-    for (u32 k = bound[i]; k < bound[i + 1]; ++k) {
-      const Tail &t = v[k];
-      if (u64 off = s.size - t.piece->len; last && last->endsWith(t) && !(off & (align - 1))) {
-        t.piece->off = off;
-        continue;
-      }
-      last = &t;
-      t.piece->off = alignTo(s.size, align);
-      s.size = t.piece->off + t.piece->len;
-      s.pieces.push(*t.piece);
+  // By shard and bucket: first the number of strings, then the position of the next one
+  std::vector<std::array<u32, numBuckets>> positions(numShards);
+  u8 *bucketOf = alloc<u8>(numTails);
+  parallelFor(ctx, numShards, [&](size_t shard) {
+    for (u32 i = firstTail[shard]; i < firstTail[shard + 1]; ++i) {
+      bucketOf[i] = std::upper_bound(splitters.begin(), splitters.end(), tails[i]) - splitters.begin();
+      ++positions[shard][bucketOf[i]];
     }
   });
-  g.size = placeShards(shards, align);
-  parallelFor(ctx, 32, [&](size_t i) {
-    for (u32 k = bound[i]; k < bound[i + 1]; ++k)
-      v[k].piece->off += shards[i].off;
+  u32 firstOfBucket[numBuckets + 1];
+  u32 pos = 0;
+  for (u32 bucket = 0; bucket < numBuckets; ++bucket) {
+    firstOfBucket[bucket] = pos;
+    for (u32 shard = 0; shard < numShards; ++shard)
+      pos += std::exchange(positions[shard][bucket], pos);
+  }
+  firstOfBucket[numBuckets] = numTails;
+
+  Tail *sorted = alloc<Tail>(numTails);
+  parallelFor(ctx, numShards, [&](size_t shard) {
+    for (u32 i = firstTail[shard]; i < firstTail[shard + 1]; ++i)
+      sorted[positions[shard][bucketOf[i]]++] = tails[i];
+  });
+  parallelFor(ctx, numBuckets,
+              [&](size_t bucket) { std::sort(sorted + firstOfBucket[bucket], sorted + firstOfBucket[bucket + 1]); });
+  tails = sorted;
+}
+
+// Strings with a common end are neighbors, the longest first. So one that does not end its predecessor ends none, and
+// may be the first one of a new shard.
+void TailMerger::findBounds() {
+  for (u32 i = 1; i <= numShards; ++i) {
+    u32 &bound = bounds[i];
+    bound = std::max(bounds[i - 1], u32(u64(numTails) * i / numShards));
+    while (bound < numTails && bound && tails[bound - 1].endsWith(tails[bound]))
+      ++bound;
+  }
+}
+
+void TailMerger::placeTails(Shard &shard, u32 first, u32 last) {
+  const u64 align = 1ull << merged.p2align;
+  shard.pieces.reserve(last - first);
+  const Tail *previous = nullptr; // that needs space
+  for (u32 i = first; i < last; ++i) {
+    const Tail &tail = tails[i];
+    const u64 offInPrevious = shard.size - tail.piece->len;
+    if (previous && previous->endsWith(tail) && !(offInPrevious & (align - 1))) {
+      tail.piece->off = offInPrevious;
+      continue;
+    }
+    previous = &tail;
+    tail.piece->off = alignTo(shard.size, align);
+    shard.size = tail.piece->off + tail.piece->len;
+    shard.pieces.push(*tail.piece);
+  }
+}
+
+Shard *TailMerger::run() {
+  collectTails();
+  sortTails();
+  findBounds();
+  Shard *shards = alloc<Shard>(numShards);
+  parallelFor(ctx, numShards, [&](size_t i) { placeTails(shards[i], bounds[i], bounds[i + 1]); });
+  merged.size = placeShards(shards, 1ull << merged.p2align);
+  parallelFor(ctx, numShards, [&](size_t shard) {
+    for (u32 i = bounds[shard]; i < bounds[shard + 1]; ++i)
+      tails[i].piece->off += shards[shard].off;
   });
   return shards;
 }
 
-void yauld::mergeSections(Ctx &ctx) {
-  std::unordered_map<u64, u32> parents; // Merge::key -> index into mergedSecs
-  auto addMember = [&](Merge &m) {
-    auto [it, inserted] = parents.try_emplace(m.key, ctx.mergedSecs.n);
-    m.parent = it->second;
-    if (inserted) {
-      ctx.mergedSecs.push(new (alloc<Merged>()) Merged{});
-      ctx.mergedSecs.back()->leader = m.sec;
-    }
-    Merged &g = *ctx.mergedSecs[m.parent];
-    g.p2align = std::max(g.p2align, m.p2align);
-    g.members.push(&m);
-  };
-  if (ctx.script->hasDescriptions)
-    for (Merge *m : mergesInOrder(ctx))
-      addMember(*m);
-  else
-    for (ObjFile *f : ctx.liveObjs)
-      for (Merge &m : f->merges)
-        if (f->stateOf(m.sec) & Live)
-          addMember(m);
+// Merging of equal pieces
 
-  // Sort the live pieces into shards, a chunk of members at a time, so that the lists of a shard are in input order.
+namespace {
+class Merger {
+public:
+  Merger(Ctx &ctx) : ctx(ctx) {}
+  void run();
+
+private:
+  // A live piece of an input section
   struct Ref {
-    const u8 *p;
-    u32 *out;
-    u32 len, hash; // later len is the offset in the shard, or for -O2 the index of the piece
+    const u8 *data;
+    u32 *out; // element of Merge::out
+    // Once the piece has been looked up, this is its offset in the shard, or with -O2 the index in Shard::pieces.
+    u32 len;
+    u32 hash;
   };
+  // Consecutive members of a merged section. Their pieces are sorted into shards by one thread, so that all pieces of a
+  // shard are in input order.
   struct Chunk {
-    Merged *parent;
-    u32 first, last;
-    Vec<Ref> refs[32];
+    Merged *merged;
+    u32 firstMember;
+    u32 lastMember;
+    Vec<Ref> refs[numShards];
   };
+  struct ShardTask {
+    Merged *merged;
+    u32 shard;
+    u32 firstChunk;
+    u32 lastChunk;
+  };
+
+  void addMember(Merge &member);
+  void addMembers();
+  void createChunks(Merged &merged);
+  void collectRefs(Chunk &chunk);
+  void mergeShard(const ShardTask &task);
+  void setOffsets(Chunk &chunk);
+  bool mergesTails(const Merged &merged) const { return ctx.arg.optimize == 2 && merged.leader->flags & SStrings; }
+
+  Ctx &ctx;
+  std::unordered_map<u64, u32> mergedOf; // by Merge::key: index into mergedSecs
   std::vector<Chunk> chunks;
-  struct Task {
-    Merged *parent;
-    u32 shard, firstChunk, lastChunk;
-  };
-  std::vector<Task> tasks;
-  auto mergesTails = [&](const Merged &g) { return ctx.arg.optimize == 2 && g.leader->flags & SStrings; };
-  for (Merged *g : ctx.mergedSecs) {
-    u32 firstChunk = chunks.size(), pieces = 0;
-    for (u32 i = 0, first = 0; i < g->members.n; ++i)
-      if ((pieces += g->members[i]->numPieces) >= 4096 || i + 1 == g->members.n) {
-        chunks.push_back({g, first, i + 1, {}});
-        first = i + 1;
-        pieces = 0;
-      }
-    for (u32 s = 0; s < 32; ++s)
-      tasks.push_back({g, s, firstChunk, u32(chunks.size())});
+  std::vector<ShardTask> tasks;
+};
+} // namespace
+
+void Merger::addMember(Merge &member) {
+  const auto [it, isNew] = mergedOf.try_emplace(member.key, ctx.mergedSecs.n);
+  if (isNew) {
+    Merged *merged = new (alloc<Merged>()) Merged{};
+    merged->leader = member.sec;
+    ctx.mergedSecs.push(merged);
   }
-  parallelFor(ctx, chunks.size(), [&](size_t i) {
-    Chunk &c = chunks[i];
-    u32 numLive[32] = {};
-    for (u32 k = c.first; k < c.last; ++k)
-      for (const atomic<u32> &hash : std::span(c.parent->members[k]->hash, c.parent->members[k]->numPieces))
-        if (u32 h = hash.load(relaxed); h & 1)
-          ++numLive[h >> 27];
-    for (u32 s = 0; s < 32; ++s)
-      c.refs[s].reserve(numLive[s]);
-    for (u32 k = c.first; k < c.last; ++k) {
-      const Merge &m = *c.parent->members[k];
-      const u8 *data = m.data;
-      for (u32 i = 0; i < m.numPieces; ++i)
-        if (u32 h = m.hash[i].load(relaxed); h & 1)
-          c.refs[h >> 27].push({data + m.off[i], &m.out[i], m.off[i + 1] - m.off[i], h});
-    }
-  });
-  parallelFor(ctx, tasks.size(), [&](size_t i) {
-    Task &t = tasks[i];
-    Shard &shard = t.parent->shards[t.shard];
-    u64 align = u64(1) << t.parent->p2align;
-    const bool tails = mergesTails(*t.parent);
-    u32 num = 0;
-    for (u32 c = t.firstChunk; c < t.lastChunk; ++c)
-      num += chunks[c].refs[t.shard].n;
-    if (!num)
-      return;
-    struct Slot {
-      u32 hash, piece; // piece: index + 1
-    };
-    u32 mask = std::bit_ceil(num * 3 / 2) - 1;
-    Slot *slots = alloc<Slot>(mask + 1);
-    shard.pieces.reserve(num);
-    for (u32 c = t.firstChunk; c < t.lastChunk; ++c) {
-      Vec<Ref> &refs = chunks[c].refs[t.shard];
-      for (u32 k = 0; k < refs.n; ++k) {
-        if (k + 8 < refs.n)
-          prefetch(&slots[refs[k + 8].hash >> 1 & mask]);
-        Ref &r = refs[k];
-        for (u32 at = r.hash >> 1 & mask;; at = (at + 1) & mask) {
-          Slot &slot = slots[at];
-          if (!slot.piece) {
-            shard.size = alignTo(shard.size, align);
-            shard.pieces.push({r.p, r.len, u32(shard.size)});
-            slot = {r.hash, shard.pieces.n};
-            shard.size += r.len;
-            if (shard.size > UINT32_MAX)
-              unsupported(ctx, "a merged section of 4 GiB or more");
-          } else if (Shard::Piece &q = shard.pieces[slot.piece - 1];
-                     slot.hash != r.hash || q.len != r.len || memcmp(q.p, r.p, r.len))
-            continue;
-          r.len = tails ? slot.piece - 1 : shard.pieces[slot.piece - 1].off;
-          break;
-        }
-      }
-    }
-  });
-  for (Merged *g : ctx.mergedSecs) {
-    g->size = placeShards(g->shards, u64(1) << g->p2align);
-    if (g->size > UINT32_MAX)
-      unsupported(ctx, "a merged section of 4 GiB or more");
-  }
-  std::vector<Shard *> merged(ctx.mergedSecs.n);
-  for (u32 i = 0; i < merged.size(); ++i)
-    if (mergesTails(*ctx.mergedSecs[i]))
-      merged[i] = mergeTails(ctx, *ctx.mergedSecs[i]);
-  parallelFor(ctx, chunks.size(), [&](size_t i) {
-    const bool tails = mergesTails(*chunks[i].parent);
-    for (u32 s = 0; s < 32; ++s)
-      for (const Shard &shard = chunks[i].parent->shards[s]; Ref &r : chunks[i].refs[s])
-        *r.out = tails ? shard.pieces[r.len].off : r.len + shard.off;
-  });
-  for (u32 i = 0; i < merged.size(); ++i)
-    if (merged[i])
-      std::copy_n(merged[i], 32, ctx.mergedSecs[i]->shards);
+  member.parent = it->second;
+  Merged &merged = *ctx.mergedSecs[member.parent];
+  merged.p2align = std::max(merged.p2align, member.p2align);
+  merged.members.push(&member);
 }
 
-u64 yauld::mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off) {
-  const Merge &m = f.merges[s.relOff];
-  u32 k = pieceAt(m, off);
-  return offsetOf(ctx, *ctx.mergedSecs[m.parent]->leader) + m.out[k] + (off - m.off[k]);
+void Merger::addMembers() {
+  if (ctx.script->hasDescriptions) {
+    for (Merge *member : mergesInOrder(ctx))
+      addMember(*member);
+    return;
+  }
+  for (ObjFile *file : ctx.liveObjs)
+    for (Merge &member : file->merges)
+      if (file->stateOf(member.sec) & Live)
+        addMember(member);
+}
+
+void Merger::createChunks(Merged &merged) {
+  constexpr u32 minPieces = 4096;
+  const u32 firstChunk = chunks.size();
+  u32 firstMember = 0;
+  u32 numPieces = 0;
+  for (u32 i = 0; i < merged.members.n; ++i) {
+    numPieces += merged.members[i]->numPieces;
+    if (numPieces < minPieces && i + 1 != merged.members.n)
+      continue;
+    chunks.push_back({&merged, firstMember, i + 1, {}});
+    firstMember = i + 1;
+    numPieces = 0;
+  }
+  for (u32 shard = 0; shard < numShards; ++shard)
+    tasks.push_back({&merged, shard, firstChunk, u32(chunks.size())});
+}
+
+// Sorts the live pieces of a chunk into shards.
+void Merger::collectRefs(Chunk &chunk) {
+  const auto members = std::span(chunk.merged->members.p + chunk.firstMember, chunk.lastMember - chunk.firstMember);
+  u32 numLive[numShards] = {};
+  for (const Merge *member : members)
+    for (const atomic<u32> &pieceHash : std::span(member->hash, member->numPieces)) {
+      const u32 hash = pieceHash.load(relaxed);
+      if (hash & 1)
+        ++numLive[shardOf(hash)];
+    }
+  for (u32 shard = 0; shard < numShards; ++shard)
+    chunk.refs[shard].reserve(numLive[shard]);
+
+  for (const Merge *member : members) {
+    const u8 *data = member->data;
+    for (u32 i = 0; i < member->numPieces; ++i) {
+      const u32 hash = member->hash[i].load(relaxed);
+      if (hash & 1)
+        chunk.refs[shardOf(hash)].push(
+            {data + member->off[i], &member->out[i], member->off[i + 1] - member->off[i], hash});
+    }
+  }
+}
+
+// Puts the different pieces of a shard into it, with a hash table that uses linear probing.
+void Merger::mergeShard(const ShardTask &task) {
+  struct Slot {
+    u32 hash;
+    u32 piece; // index + 1, or 0
+  };
+  Shard &shard = task.merged->shards[task.shard];
+  const u64 align = u64(1) << task.merged->p2align;
+  const bool keepsIndex = mergesTails(*task.merged);
+  u32 numRefs = 0;
+  for (u32 i = task.firstChunk; i < task.lastChunk; ++i)
+    numRefs += chunks[i].refs[task.shard].n;
+  if (!numRefs)
+    return;
+
+  const u32 mask = std::bit_ceil(numRefs * 3 / 2) - 1;
+  Slot *slots = alloc<Slot>(mask + 1);
+  shard.pieces.reserve(numRefs);
+  for (u32 i = task.firstChunk; i < task.lastChunk; ++i) {
+    Vec<Ref> &refs = chunks[i].refs[task.shard];
+    for (u32 k = 0; k < refs.n; ++k) {
+      if (k + 8 < refs.n)
+        prefetch(&slots[refs[k + 8].hash >> 1 & mask]);
+      Ref &ref = refs[k];
+      for (u32 pos = ref.hash >> 1 & mask;; pos = (pos + 1) & mask) {
+        Slot &slot = slots[pos];
+        if (!slot.piece) {
+          shard.size = alignTo(shard.size, align);
+          shard.pieces.push({ref.data, ref.len, u32(shard.size)});
+          slot = {ref.hash, shard.pieces.n};
+          shard.size += ref.len;
+          if (shard.size > UINT32_MAX)
+            unsupported(ctx, "a merged section of 4 GiB or more");
+        } else {
+          const Shard::Piece &piece = shard.pieces[slot.piece - 1];
+          if (slot.hash != ref.hash || piece.len != ref.len || memcmp(piece.p, ref.data, ref.len))
+            continue;
+        }
+        ref.len = keepsIndex ? slot.piece - 1 : shard.pieces[slot.piece - 1].off;
+        break;
+      }
+    }
+  }
+}
+
+// Sets the offsets of the pieces of the input sections.
+void Merger::setOffsets(Chunk &chunk) {
+  const bool hasIndex = mergesTails(*chunk.merged);
+  for (u32 i = 0; i < numShards; ++i) {
+    const Shard &shard = chunk.merged->shards[i];
+    for (const Ref &ref : chunk.refs[i])
+      *ref.out = hasIndex ? shard.pieces[ref.len].off : ref.len + shard.off;
+  }
+}
+
+void Merger::run() {
+  addMembers();
+  for (Merged *merged : ctx.mergedSecs)
+    createChunks(*merged);
+  parallelFor(ctx, chunks.size(), [&](size_t i) { collectRefs(chunks[i]); });
+  parallelFor(ctx, tasks.size(), [&](size_t i) { mergeShard(tasks[i]); });
+  for (Merged *merged : ctx.mergedSecs) {
+    merged->size = placeShards(merged->shards, u64(1) << merged->p2align);
+    if (merged->size > UINT32_MAX)
+      unsupported(ctx, "a merged section of 4 GiB or more");
+  }
+
+  // The offsets come from the old shards, but the new ones are written.
+  std::vector<Shard *> newShards(ctx.mergedSecs.n);
+  for (u32 i = 0; i < newShards.size(); ++i)
+    if (mergesTails(*ctx.mergedSecs[i]))
+      newShards[i] = TailMerger(ctx, *ctx.mergedSecs[i]).run();
+  parallelFor(ctx, chunks.size(), [&](size_t i) { setOffsets(chunks[i]); });
+  for (u32 i = 0; i < newShards.size(); ++i)
+    if (newShards[i])
+      std::copy_n(newShards[i], numShards, ctx.mergedSecs[i]->shards);
+}
+
+void yauld::mergeSections(Ctx &ctx) { Merger(ctx).run(); }
+
+u64 yauld::mergedOffset(Ctx &ctx, const ObjFile &file, const Sec &sec, u64 off) {
+  const Merge &merge = file.merges[sec.relOff];
+  const u32 piece = pieceAt(merge, off);
+  return offsetOf(ctx, *ctx.mergedSecs[merge.parent]->leader) + merge.out[piece] + (off - merge.off[piece]);
 }

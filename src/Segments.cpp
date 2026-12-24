@@ -1,17 +1,17 @@
 //===- Segments.cpp - Segments and file offsets -------------------------===//
 
-// The order of output sections, program headers without PHDRS, and where everything is in the file.
+// The order of the output sections, the program headers without PHDRS, and where everything is in the file.
 
 #include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>
-#include <utility>
 
 using namespace yauld;
 
 namespace {
+// Bits of OutSec::rank. A section with a higher rank follows. (lld: RankFlags)
 enum : u32 {
-  RankNoStart = 1 << 27,
+  RankNoStart = 1 << 27, // without --section-start
   RankNotAlloc = 1 << 26,
   RankLargeExecWrite = 1 << 16,
   RankLargeAlt = 1 << 15,
@@ -27,155 +27,252 @@ enum : u32 {
 };
 } // namespace
 
+static bool isAlloc(const OutSec &out) { return out.flags & SHF_ALLOC; }
+
+// Whether the section takes no space in a PT_LOAD segment: .tbss
+static bool isTbss(const OutSec &out) { return out.flags & SHF_TLS && out.type == SHT_NOBITS; }
+
 const u64 *yauld::startOption(Ctx &ctx, string_view name) {
-  const u64 *start = nullptr; // the last one wins
-  for (auto &[section, va] : ctx.arg.sectionStarts)
+  // The last one counts.
+  const u64 *start = nullptr;
+  for (const auto &[section, va] : ctx.arg.sectionStarts)
     if (section == name)
       start = &va;
   return start;
 }
 
-bool yauld::isRelro(Ctx &ctx, const OutSec &o) {
+// lld: isRelroSection
+bool yauld::isRelro(Ctx &ctx, const OutSec &out) {
+  static constexpr string_view names[] = {
+      ".data.rel.ro", ".bss.rel.ro",    ".jcr", ".eh_frame", ".fini_array",
+      ".init_array",  ".preinit_array", ".toc", ".ctors",    ".dtors",
+  };
   if (!ctx.arg.zRelro)
     return false;
-  if (o.relro)
+  if (out.relro)
     return true;
-  if ((o.flags & (SHF_ALLOC | SHF_WRITE)) != (SHF_ALLOC | SHF_WRITE))
+  if (!isAlloc(out) || !(out.flags & SHF_WRITE))
     return false;
-  if (o.flags & SHF_TLS || o.type == SHT_INIT_ARRAY || o.type == SHT_FINI_ARRAY || o.type == SHT_PREINIT_ARRAY)
+  if (out.flags & SHF_TLS)
     return true;
-  for (Synthetic s : {SynGot, SynDynamic, SynRelroPadding, SynGotPlt})
-    if (synSec(ctx, s).type && synSec(ctx, s).osec == o.cls && (s != SynGotPlt || ctx.arg.zNow))
-      return true;
-  for (const char *s : {".data.rel.ro", ".bss.rel.ro", ".jcr", ".eh_frame", ".fini_array", ".init_array",
-                        ".preinit_array", ".toc", ".ctors", ".dtors"})
-    if (o.name == s)
-      return true;
-  return ctx.arg.zKeepDataPrefix && (o.name == ".data.rel.ro.hot" || o.name == ".data.rel.ro.unlikely");
+  if (out.type == SHT_INIT_ARRAY || out.type == SHT_FINI_ARRAY || out.type == SHT_PREINIT_ARRAY)
+    return true;
+
+  auto has = [&](Synthetic syn) { return synSec(ctx, syn).type && synSec(ctx, syn).osec == out.cls; };
+  if (has(SynGot) || has(SynDynamic) || has(SynRelroPadding))
+    return true;
+  // With lazy binding, .got.plt is written later.
+  if (has(SynGotPlt) && ctx.arg.zNow)
+    return true;
+  if (std::find(std::begin(names), std::end(names), out.name) != std::end(names))
+    return true;
+  return ctx.arg.zKeepDataPrefix && (out.name == ".data.rel.ro.hot" || out.name == ".data.rel.ro.unlikely");
 }
 
-// Large sections are away from the small ones, after .bss by default.
-u32 yauld::rankOf(Ctx &ctx, OutSec &o) {
-  if (o.startVA)
+// lld: getSectionRank. Large sections are away from the small ones, after .bss by default.
+u32 yauld::rankOf(Ctx &ctx, OutSec &out) {
+  if (out.startVA)
     return 0;
-  if (!(o.flags & SHF_ALLOC))
+  if (!isAlloc(out))
     return RankNoStart | RankNotAlloc;
-  bool exec = o.flags & SHF_EXECINSTR, write = o.flags & SHF_WRITE, large = o.flags & shfLarge,
-       afterBss = ctx.arg.zLrodataAfterBss;
+
+  const bool isExec = out.flags & SHF_EXECINSTR;
+  const bool isWritable = out.flags & SHF_WRITE;
+  const bool isLarge = out.flags & shfLarge;
+  const bool largeAfterBss = ctx.arg.zLrodataAfterBss;
   u32 rank = RankNoStart;
-  if (!write && !exec) {
-    rank |= o.name == ".interp" ? 1 : o.type == SHT_NOTE ? 2 : o.type != SHT_PROGBITS ? 3 : RankRodata;
-    if (large == afterBss)
-      rank |= large ? RankLargeAlt : RankLarge;
-  } else if (exec) {
-    rank |= !large ? (write ? RankExecWrite : RankExec)
-                   : (write ? RankLargeExecWrite : RankLargeExec) | (afterBss ? RankLargeAlt : 0);
+  if (isExec) {
+    if (isLarge) {
+      rank |= isWritable ? RankLargeExecWrite : RankLargeExec;
+      if (largeAfterBss)
+        rank |= RankLargeAlt;
+    } else {
+      rank |= isWritable ? RankExecWrite : RankExec;
+    }
+  } else if (isWritable) {
+    rank |= RankWrite;
+    if (!(out.flags & SHF_TLS))
+      rank |= RankNotTls;
+    if (isRelro(ctx, out))
+      out.relro = true;
+    else
+      rank |= RankNotRelro;
+    if (isLarge)
+      rank |= largeAfterBss ? RankLargeAlt : RankLarge;
   } else {
-    const bool relro = isRelro(ctx, o);
-    o.relro |= relro;
-    rank |= RankWrite | (o.flags & SHF_TLS ? 0 : RankNotTls) | (relro ? 0 : RankNotRelro);
-    if (large)
-      rank |= afterBss ? RankLargeAlt : RankLarge;
+    // Sections that the loader reads come first.
+    if (out.name == ".interp")
+      rank |= 1;
+    else if (out.type == SHT_NOTE)
+      rank |= 2;
+    else if (out.type != SHT_PROGBITS)
+      rank |= 3;
+    else
+      rank |= RankRodata;
+    if (isLarge && largeAfterBss)
+      rank |= RankLargeAlt;
+    else if (!isLarge && !largeAfterBss)
+      rank |= RankLarge;
   }
-  return rank | (o.type == SHT_NOBITS ? RankBss : 0);
+  if (out.type == SHT_NOBITS)
+    rank |= RankBss;
+  return rank;
 }
 
 bool yauld::precedes(const OutSec &a, const OutSec &b) {
-  return a.rank != b.rank ? a.rank < b.rank : a.startVA && *a.startVA < *b.startVA;
+  if (a.rank != b.rank)
+    return a.rank < b.rank;
+  return a.startVA && *a.startVA < *b.startVA;
 }
 
-u32 yauld::phdrFlags(const OutSec &o) {
-  return PF_R | (o.flags & SHF_WRITE ? PF_W : 0) | (o.flags & SHF_EXECINSTR ? PF_X : 0);
+// Program headers
+
+u32 yauld::phdrFlags(const OutSec &out) {
+  u32 flags = PF_R;
+  if (out.flags & SHF_WRITE)
+    flags |= PF_W;
+  if (out.flags & SHF_EXECINSTR)
+    flags |= PF_X;
+  return flags;
 }
 
-void yauld::extend(Ctx &ctx, OutPhdr &p, int out) {
-  if (p.first == -3)
-    p.first = out;
-  p.last = out;
-  p.align = std::max<u64>(p.align, ctx.outs[out].align);
+void yauld::extend(Ctx &ctx, OutPhdr &phdr, int out) {
+  if (phdr.first == OutPhdr::Empty)
+    phdr.first = out;
+  phdr.last = out;
+  phdr.align = std::max<u64>(phdr.align, ctx.outs[out].align);
 }
 
-void yauld::createPhdrs(Ctx &ctx) {
-  const Config &c = ctx.arg;
-  const int n = ctx.outs.size();
-  auto add = [&](u32 type, u32 flags, int first = -3) -> OutPhdr & {
+namespace {
+// lld: Writer::createPhdrs
+class PhdrCreator {
+public:
+  PhdrCreator(Ctx &ctx) : ctx(ctx), config(ctx.arg), numOuts(ctx.outs.size()) {}
+  void run();
+
+private:
+  // first: also the last section, if it is not one of the headers
+  OutPhdr &add(u32 type, u32 flags, int first = OutPhdr::Empty) {
     return ctx.phdrs.emplace_back(OutPhdr{type, flags, type == PT_LOAD ? ctx.maxPageSize : 1, first, first});
-  };
-  auto single = [&](u32 type, int i) {
-    if (i >= 0)
-      extend(ctx, add(type, phdrFlags(ctx.outs[i])), i);
-  };
-  auto needsLoad = [](const OutSec &o) { return o.flags & SHF_ALLOC && !(o.flags & SHF_TLS && o.type == SHT_NOBITS); };
-
-  u32 flags = c.omagic ? PF_R | PF_W | PF_X : PF_R;
-  int load = -1;
-  if (!c.nmagic && !c.omagic) {
-    add(PT_PHDR, PF_R, -2).align = 8;
-    int interp = n - 1; // may be of input sections, as in libc.so.6
-    while (interp >= 0 && ctx.outs[interp].name != ".interp")
-      --interp;
-    single(PT_INTERP, interp);
-    load = ctx.phdrs.size();
-    add(PT_LOAD, flags, -1).last = -2;
   }
+  // Adds a segment that consists of one output section. out: its index, or -1
+  void addSingle(u32 type, int out) {
+    if (out >= 0)
+      extend(ctx, add(type, phdrFlags(ctx.outs[out])), out);
+  }
+  u32 loadFlags(const OutSec &out) const { return config.omagic ? PF_R | PF_W | PF_X : phdrFlags(out); }
+  static bool needsLoad(const OutSec &out) { return isAlloc(out) && !isTbss(out); }
+  void addHeaders();
+  void findRelros();
+  bool startsLoad(int out, u32 flags) const;
+  void addLoads();
+  void addTls();
+  void addNotes();
 
-  std::vector<OutPhdr> relros; // one for each run of RELRO sections
-  std::vector<bool> followsRelro(n);
+  Ctx &ctx;
+  const Config &config;
+  const int numOuts;
+  int load = -1;     // index of the last PT_LOAD segment
+  u32 loadPerms = 0; // PF_* of its first section
+  std::vector<OutPhdr> relros;
+  std::vector<bool> followsRelro; // by output section
+};
+} // namespace
+
+void PhdrCreator::addHeaders() {
+  add(PT_PHDR, PF_R, OutPhdr::ProgramHeaders).align = 8;
+  // .interp may come from an input section, as in libc.so.6.
+  int interp = numOuts - 1;
+  while (interp >= 0 && ctx.outs[interp].name != ".interp")
+    --interp;
+  addSingle(PT_INTERP, interp);
+
+  load = ctx.phdrs.size();
+  loadPerms = PF_R;
+  add(PT_LOAD, loadPerms, OutPhdr::FileHeader).last = OutPhdr::ProgramHeaders;
+}
+
+// There is one segment for each run of RELRO sections.
+void PhdrCreator::findRelros() {
+  followsRelro.resize(numOuts);
   bool inRelro = false;
-  for (int i = 0; i < n; ++i) {
+  for (int i = 0; i < numOuts; ++i) {
     if (!needsLoad(ctx.outs[i]))
       continue;
-    if (isRelro(ctx, ctx.outs[i])) {
-      if (!inRelro)
-        relros.push_back({PT_GNU_RELRO, PF_R, 1, i, i});
-      relros.back().last = i;
-      inRelro = true;
-    } else
-      followsRelro[i] = std::exchange(inRelro, false);
-  }
-
-  for (int i = 0; i < n; ++i) {
-    OutSec &o = ctx.outs[i];
-    if (!needsLoad(o))
+    if (!isRelro(ctx, ctx.outs[i])) {
+      followsRelro[i] = inRelro;
+      inRelro = false;
       continue;
-    u32 f = c.omagic ? PF_R | PF_W | PF_X : phdrFlags(o), incompatible = f ^ flags;
-    if (!c.roSegment && !(f & PF_W))
-      incompatible &= ~PF_X;
-    const int first = load < 0 ? -1 : ctx.phdrs[load].first, last = load < 0 ? -1 : ctx.phdrs[load].last;
-    // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
-    bool isSeparate =
-        !ctx.script->hasSections && last >= 0 && ctx.outs[last].type == SHT_NOBITS && o.type != SHT_NOBITS;
-    const OutputDesc *d = o.desc, *p = first >= 0 ? ctx.outs[first].desc : nullptr;
-    isSeparate |= d->region != (p ? p->region : nullptr) ||
-                  (last >= 0 && (d->lma || d->lmaRegion != (p ? p->lmaRegion : nullptr)));
-    if (load < 0 || incompatible || followsRelro[i] || isSeparate) {
-      load = ctx.phdrs.size();
-      add(PT_LOAD, flags = f);
     }
-    ctx.phdrs[load].flags |= f;
-    extend(ctx, ctx.phdrs[load], i);
-    o.load = load;
+    if (!inRelro)
+      relros.push_back({PT_GNU_RELRO, PF_R, 1, i, i});
+    relros.back().last = i;
+    inRelro = true;
   }
+}
 
-  OutPhdr tls{PT_TLS, PF_R, 1, -3, -3};
-  for (int i = 0; i < n; ++i)
+// Returns whether the section cannot be in the last PT_LOAD segment.
+bool PhdrCreator::startsLoad(int out, u32 flags) const {
+  if (load < 0 || followsRelro[out])
+    return true;
+  u32 incompatible = flags ^ loadPerms;
+  // Without the segment for read-only data, it may be executable.
+  if (!config.roSegment && !(flags & PF_W))
+    incompatible &= ~PF_X;
+  if (incompatible)
+    return true;
+
+  const OutPhdr &phdr = ctx.phdrs[load];
+  const OutSec &sec = ctx.outs[out];
+  // SECTIONS has no space for the alignment of another segment after SHT_NOBITS.
+  if (!ctx.script->hasSections && phdr.last >= 0 && ctx.outs[phdr.last].type == SHT_NOBITS && sec.type != SHT_NOBITS)
+    return true;
+
+  // The distance between the load address and the address is the same in the whole segment.
+  const OutputDesc *first = phdr.first >= 0 ? ctx.outs[phdr.first].desc : nullptr;
+  const MemoryRegion *region = first ? first->region : nullptr;
+  const MemoryRegion *lmaRegion = first ? first->lmaRegion : nullptr;
+  if (sec.desc->region != region)
+    return true;
+  return phdr.last >= 0 && (sec.desc->lma || sec.desc->lmaRegion != lmaRegion);
+}
+
+void PhdrCreator::addLoads() {
+  for (int i = 0; i < numOuts; ++i) {
+    OutSec &out = ctx.outs[i];
+    if (!needsLoad(out))
+      continue;
+    const u32 flags = loadFlags(out);
+    if (startsLoad(i, flags)) {
+      load = ctx.phdrs.size();
+      loadPerms = flags;
+      add(PT_LOAD, flags);
+    }
+    ctx.phdrs[load].flags |= flags;
+    extend(ctx, ctx.phdrs[load], i);
+    out.load = load;
+  }
+}
+
+void PhdrCreator::addTls() {
+  OutPhdr tls{PT_TLS, PF_R, 1, OutPhdr::Empty, OutPhdr::Empty};
+  for (int i = 0; i < numOuts; ++i)
     if (ctx.outs[i].flags & SHF_TLS)
       extend(ctx, tls, i);
-  if (tls.first != -3)
+  if (tls.first != OutPhdr::Empty)
     ctx.phdrs.push_back(tls);
-  single(PT_DYNAMIC, ctx.syn[SynDynamic].out);
-  ctx.phdrs.insert(ctx.phdrs.end(), relros.begin(), relros.end());
-  single(PT_GNU_EH_FRAME, ctx.syn[SynEhFrameHdr].out);
-  if (c.gnuStack != Config::NoGnuStack)
-    add(PT_GNU_STACK, PF_R | PF_W | (c.gnuStack == Config::ExecStack ? PF_X : 0)).align = 0;
-  single(PT_GNU_PROPERTY, ctx.syn[SynGnuProperty].out);
-  int note = -1;
-  for (int i = 0; i < n; ++i) {
-    if (ctx.outs[i].type != SHT_NOTE || !(ctx.outs[i].flags & SHF_ALLOC)) {
+}
+
+// Consecutive SHT_NOTE sections are in one segment if they have the same alignment.
+void PhdrCreator::addNotes() {
+  int note = -1; // index of the segment of the previous section
+  for (int i = 0; i < numOuts; ++i) {
+    const OutSec &out = ctx.outs[i];
+    if (out.type != SHT_NOTE || !isAlloc(out)) {
       note = -1;
       continue;
     }
-    if (note < 0 || ctx.outs[ctx.phdrs[note].last].align != ctx.outs[i].align || ctx.outs[i].desc->lma) {
+    if (note < 0 || ctx.outs[ctx.phdrs[note].last].align != out.align || out.desc->lma) {
       note = ctx.phdrs.size();
       add(PT_NOTE, PF_R);
     }
@@ -183,22 +280,79 @@ void yauld::createPhdrs(Ctx &ctx) {
   }
 }
 
-// lld: Writer::fixSectionAlignments. The address of the first section of a segment. Where the segments may share a
-// page of the file, the address skips a page instead of the file having a hole.
-u64 yauld::loadStart(Ctx &ctx, const OutPhdr &load, u64 dot) {
-  const u64 page = ctx.maxPageSize;
-  const Config &c = ctx.arg;
-  const OutPhdr *previous = nullptr, *tls = nullptr;
-  for (const OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_TLS)
-      tls = &p;
-    else if (p.type == PT_LOAD && &p < &load && p.first != -3)
-      previous = &p;
-  if (c.separate == Config::SeparateLoadable ||
-      (c.separate == Config::SeparateCode && previous && (previous->flags ^ load.flags) & PF_X))
-    return alignTo(dot, page);
-  return alignTo(dot, page) + (tls && tls->first == load.first ? alignTo(dot % page, tls->align) : dot % page);
+void PhdrCreator::run() {
+  if (!config.nmagic && !config.omagic)
+    addHeaders();
+  findRelros();
+  addLoads();
+  addTls();
+  addSingle(PT_DYNAMIC, ctx.syn[SynDynamic].out);
+  ctx.phdrs.insert(ctx.phdrs.end(), relros.begin(), relros.end());
+  addSingle(PT_GNU_EH_FRAME, ctx.syn[SynEhFrameHdr].out);
+  if (config.gnuStack != Config::NoGnuStack) {
+    const u32 exec = config.gnuStack == Config::ExecStack ? PF_X : 0;
+    add(PT_GNU_STACK, PF_R | PF_W | exec).align = 0;
+  }
+  addSingle(PT_GNU_PROPERTY, ctx.syn[SynGnuProperty].out);
+  addNotes();
 }
+
+void yauld::createPhdrs(Ctx &ctx) { PhdrCreator(ctx).run(); }
+
+// lld: Writer::fixSectionAlignments. Where the segments may share a page of the file, the address skips a page instead
+// of the file having a hole.
+u64 yauld::loadStart(Ctx &ctx, const OutPhdr &load, u64 dot) {
+  const OutPhdr *previous = nullptr;
+  const OutPhdr *tls = nullptr;
+  for (const OutPhdr &phdr : ctx.phdrs) {
+    if (phdr.type == PT_TLS)
+      tls = &phdr;
+    else if (phdr.type == PT_LOAD && &phdr < &load && phdr.first != OutPhdr::Empty)
+      previous = &phdr;
+  }
+
+  const u64 page = ctx.maxPageSize;
+  const u64 nextPage = alignTo(dot, page);
+  if (ctx.arg.separate == Config::SeparateLoadable)
+    return nextPage;
+  const bool changesExec = previous && (previous->flags ^ load.flags) & PF_X;
+  if (ctx.arg.separate == Config::SeparateCode && changesExec)
+    return nextPage;
+  u64 offInPage = dot % page;
+  if (tls && tls->first == load.first)
+    offInPage = alignTo(offInPage, tls->align);
+  return nextPage + offInPage;
+}
+
+void yauld::removeEmptyLoads(Ctx &ctx) {
+  auto isEmpty = [&](const OutPhdr &phdr) {
+    if (phdr.first == OutPhdr::Removed)
+      return true;
+    if (phdr.type != PT_LOAD)
+      return false;
+    if (phdr.first < 0)
+      return phdr.first == OutPhdr::Empty;
+    const OutSec &last = ctx.outs[phdr.last];
+    return last.addr + last.size == ctx.outs[phdr.first].addr;
+  };
+
+  std::vector<int> newIndex; // by old index
+  int numKept = 0;
+  for (const OutPhdr &phdr : ctx.phdrs) {
+    if (isEmpty(phdr)) {
+      newIndex.push_back(-1);
+      continue;
+    }
+    newIndex.push_back(numKept);
+    ctx.phdrs[numKept++] = phdr;
+  }
+  ctx.phdrs.resize(numKept);
+  for (OutSec &out : ctx.outs)
+    if (out.load >= 0)
+      out.load = newIndex[out.load];
+}
+
+// File offsets
 
 static string rangeToString(u64 start, u64 size) {
   char buf[60];
@@ -206,114 +360,152 @@ static string rangeToString(u64 start, u64 size) {
   return buf;
 }
 
-// The addresses and the size of PT_PHDR keep the space for the program headers.
-void yauld::removeEmptyLoads(Ctx &ctx) {
-  std::vector<int> index;
-  int kept = 0;
-  for (OutPhdr &p : ctx.phdrs) {
-    const OutSec &last = ctx.outs[std::max(p.last, 0)];
-    bool empty =
-        p.first == -4 ||
-        (p.type == PT_LOAD && (p.first == -3 || (p.first >= 0 && last.addr + last.size == ctx.outs[p.first].addr)));
-    index.push_back(empty ? -1 : kept);
-    if (!empty)
-      ctx.phdrs[kept++] = p;
+// Returns the end of the sections with SHF_ALLOC. (lld: computeFileOffset)
+static u64 placeAllocSections(Ctx &ctx) {
+  int firstTls = -1;
+  int lastExec = -1; // the last section of the last executable segment
+  for (const OutPhdr &phdr : ctx.phdrs) {
+    if (phdr.type == PT_TLS)
+      firstTls = phdr.first;
+    else if (phdr.type == PT_LOAD && phdr.flags & PF_X)
+      lastExec = phdr.last;
   }
-  ctx.phdrs.resize(kept);
-  for (OutSec &o : ctx.outs)
-    o.load = o.load < 0 ? -1 : index[o.load];
-}
 
-void yauld::assignFileOffsets(Ctx &ctx) {
   u64 off = ctx.headerSize;
-  int tls = -1, nobitsLoad = -1, lastExec = -1; // lastExec: the last section of the last executable segment
-  for (OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_TLS)
-      tls = p.first;
-    else if (p.type == PT_LOAD && p.flags & PF_X)
-      lastExec = p.last;
+  int nobitsLoad = -1; // the last segment with an SHT_NOBITS section
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
-    OutSec &o = ctx.outs[i];
-    if (!(o.flags & SHF_ALLOC))
+    OutSec &out = ctx.outs[i];
+    if (!isAlloc(out))
       continue;
-    const OutPhdr *l = o.load >= 0 ? &ctx.phdrs[o.load] : nullptr;
-    if (l && l->first == i)
-      off += (o.addr - off) & (l->align - 1);
-    else if (o.type == SHT_NOBITS && i != tls)
-      ;
-    else if (!l)
-      off = alignTo(off, o.align);
-    else if (o.size == 0 && o.load == nobitsLoad)
-      ;
-    else if (l->first < 0)
-      off = o.addr - ctx.imageBase;
-    else
-      off = ctx.outs[l->first].off + o.addr - ctx.outs[l->first].addr;
-    o.off = off;
-    if (o.type != SHT_NOBITS)
-      off += o.size;
-    else if (l)
-      nobitsLoad = o.load;
+    const bool isNobits = out.type == SHT_NOBITS;
+    const OutPhdr *load = out.load >= 0 ? &ctx.phdrs[out.load] : nullptr;
+    if (load && load->first == i) {
+      // The offset is congruent to the address modulo the page size.
+      off += (out.addr - off) & (load->align - 1);
+    } else if (isNobits && i != firstTls) {
+      // It stays where the previous section ends.
+    } else if (!load) {
+      off = alignTo(off, out.align);
+    } else if (out.size == 0 && out.load == nobitsLoad) {
+      // The same
+    } else if (load->first < 0) {
+      off = out.addr - ctx.imageBase;
+    } else {
+      const OutSec &first = ctx.outs[load->first];
+      off = first.off + out.addr - first.addr;
+    }
+
+    out.off = off;
+    if (!isNobits)
+      off += out.size;
+    else if (load)
+      nobitsLoad = out.load;
     // What follows is not to be mapped with the code.
     if (ctx.arg.separate != Config::NoSeparate && i == lastExec)
       off = alignTo(off, ctx.maxPageSize);
   }
-  u32 num = 1;
-  for (OutSec &o : ctx.outs) // the others
-    if (o.flags & SHF_ALLOC)
-      ++num;
-    else if (ctx.arg.sectionHeader) {
-      ++num;
-      o.off = alignTo(off, o.align);
-      off = o.off + o.size;
+  return off;
+}
+
+void yauld::assignFileOffsets(Ctx &ctx) {
+  u64 off = placeAllocSections(ctx);
+  u32 numHeaders = 1;
+  for (OutSec &out : ctx.outs) {
+    if (isAlloc(out)) {
+      ++numHeaders;
+    } else if (ctx.arg.sectionHeader) {
+      ++numHeaders;
+      out.off = alignTo(off, out.align);
+      off = out.off + out.size;
     }
-  for (int s = 0; s < numSynthetics; ++s)
-    if (SynPlace &p = ctx.syn[s]; p.out >= 0)
-      p.off = ctx.outs[p.out].off + ctx.synFile->secOff[firstSec + s];
+  }
+  for (int i = 0; i < numSynthetics; ++i) {
+    SynPlace &place = ctx.syn[i];
+    if (place.out >= 0)
+      place.off = ctx.outs[place.out].off + ctx.synFile->secOff[firstSec + i];
+  }
+  // As in lld, there is space for the section headers even with -z nosectionheader.
   ctx.shdrOff = alignTo(off, 8);
-  ctx.fileSize = ctx.shdrOff + num * sizeof(Shdr); // as in lld also with -z nosectionheader
+  ctx.fileSize = ctx.shdrOff + numHeaders * sizeof(Shdr);
+
   // The location counter of SECTIONS may have gone back.
-  for (const OutSec &o : ctx.outs)
-    if (o.type != SHT_NOBITS && (o.off > ctx.fileSize || o.off + o.size > ctx.fileSize))
-      error(ctx, "unable to place section " + str(o.name) + " at file offset " + rangeToString(o.off, o.size) +
+  for (const OutSec &out : ctx.outs) {
+    if (out.type == SHT_NOBITS)
+      continue;
+    if (out.off > ctx.fileSize || out.off + out.size > ctx.fileSize)
+      error(ctx, "unable to place section " + str(out.name) + " at file offset " + rangeToString(out.off, out.size) +
                      "; check your linker script for overflows");
+  }
+}
+
+// Checks of the result
+
+namespace {
+// The start of an output section in the file or in memory
+struct SectionStart {
+  u64 start;
+  const OutSec *out;
+};
+} // namespace
+
+// Reports neighbors that overlap. what: which kind of address `sections` has (lld: checkOverlap)
+static void checkOverlap(Ctx &ctx, const char *what, std::vector<SectionStart> &sections, bool isVirtual) {
+  std::sort(sections.begin(), sections.end(),
+            [](const SectionStart &a, const SectionStart &b) { return a.start < b.start; });
+  for (size_t i = 1; i < sections.size(); ++i) {
+    const auto [start, a] = sections[i - 1];
+    const auto [nextStart, b] = sections[i];
+    if (nextStart >= start + a->size)
+      continue;
+    // The sections of an OVERLAY have the same address.
+    if (isVirtual && a->desc->inOverlay && b->desc->inOverlay)
+      continue;
+    const string aName = str(a->name);
+    const string bName = str(b->name);
+    errorOrWarn(ctx, "section " + aName + " " + what + " range overlaps with " + bName + "\n>>> " + aName +
+                         " range is " + rangeToString(start, a->size) + "\n>>> " + bName + " range is " +
+                         rangeToString(nextStart, b->size));
+  }
 }
 
 // lld: Writer::checkSections
 void yauld::checkSections(Ctx &ctx) {
-  auto check = [&](const char *what, auto startOf, bool isFile, bool nobits) {
-    std::vector<std::pair<u64, const OutSec *>> v;
-    for (const OutSec &o : ctx.outs)
-      if (o.size && (nobits || o.type != SHT_NOBITS) && (isFile || (o.flags & SHF_ALLOC && !(o.flags & SHF_TLS))))
-        v.push_back({startOf(o), &o});
-    std::sort(v.begin(), v.end(), [&](auto &a, auto &b) { return a.first < b.first; });
-    for (size_t i = 1; i < v.size(); ++i) {
-      auto [start, a] = v[i - 1];
-      auto [next, b] = v[i];
-      if (next < start + a->size && !(nobits && a->desc->inOverlay && b->desc->inOverlay))
-        errorOrWarn(ctx, "section " + str(a->name) + " " + what + " range overlaps with " + str(b->name) + "\n>>> " +
-                             str(a->name) + " range is " + rangeToString(start, a->size) + "\n>>> " + str(b->name) +
-                             " range is " + rangeToString(next, b->size));
-    }
-  };
-  for (const OutSec &o : ctx.outs)
-    if (o.flags & SHF_ALLOC && o.addr + o.size < o.addr)
-      errorOrWarn(ctx, "section " + str(o.name) + " at " + hex(o.addr) + " of size " + hex(o.size) +
+  for (const OutSec &out : ctx.outs)
+    if (isAlloc(out) && out.addr + out.size < out.addr)
+      errorOrWarn(ctx, "section " + str(out.name) + " at " + hex(out.addr) + " of size " + hex(out.size) +
                            " exceeds available address space");
-  check("file", [](const OutSec &o) { return o.off; }, true, false);
+
+  std::vector<SectionStart> files;
+  std::vector<SectionStart> addresses;
+  std::vector<SectionStart> loadAddresses;
+  for (const OutSec &out : ctx.outs) {
+    if (!out.size)
+      continue;
+    const bool isNobits = out.type == SHT_NOBITS;
+    if (!isNobits)
+      files.push_back({out.off, &out});
+    if (!isAlloc(out) || out.flags & SHF_TLS)
+      continue;
+    addresses.push_back({out.addr, &out});
+    if (!isNobits)
+      loadAddresses.push_back({loadAddress(ctx, out), &out});
+  }
+  checkOverlap(ctx, "file", files, /*isVirtual=*/false);
   if (ctx.arg.relocatable)
     return;
-  check("virtual address", [](const OutSec &o) { return o.addr; }, false, true);
-  check("load address", [&](const OutSec &o) { return loadAddress(ctx, o); }, false, false);
+  checkOverlap(ctx, "virtual address", addresses, /*isVirtual=*/true);
+  checkOverlap(ctx, "load address", loadAddresses, /*isVirtual=*/false);
 }
 
 void yauld::checkSupported(Ctx &ctx) {
   u64 end = 0;
-  for (const OutSec &o : ctx.outs)
-    if (o.flags & SHF_ALLOC)
-      end = std::max(end, o.addr + o.size);
+  for (const OutSec &out : ctx.outs)
+    if (isAlloc(out))
+      end = std::max(end, out.addr + out.size);
   if (end > vaMask)
     unsupported(ctx, "an address of 2^62 or more");
-  if (ctx.gotRelaxed && end > INT32_MAX && !(ctx.arg.pic && end - ctx.imageBase <= INT32_MAX))
+
+  const bool isSmallImage = ctx.arg.pic && end - ctx.imageBase <= INT32_MAX;
+  if (ctx.gotRelaxed && end > INT32_MAX && !isSmallImage)
     unsupported(ctx, "relaxed GOT relocations at addresses of 2 GiB or more");
 }

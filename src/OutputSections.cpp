@@ -1,7 +1,8 @@
 //===- OutputSections.cpp - Output sections from input sections ---------===//
 
 // Without the descriptions of a linker script: which output sections there are, and where the input sections are in
-// them.
+// them. An output section has a class, the number of its name. Its input sections are in the order of the input, except
+// for .init_array and the like and sections with SHF_LINK_ORDER.
 
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -12,128 +13,145 @@
 using namespace yauld;
 
 namespace {
+// Attributes of the output section of a class
 struct ClassInfo {
   u64 first = ~0ull; // position of its first section
   u32 type = 0;
   u16 flags = 0;
-  i32 entsize = -1;
+  i32 entsize = -1; // -1: there are no sections yet
   u8 p2align = 0;
-  bool badType = false;
+  bool isIncompatible = false; // types or flags
 };
-struct ClassInfos {
-  std::vector<ClassInfo> v;
-  Vec<std::tuple<u32, i64, u32, u32, u32>> ordered; // class, priority, position in liveObjs, RunRef::first, linkedTo
+// A section of a class that is ordered
+struct OrderedSection {
+  u32 cls;
+  i64 priority;
+  u32 filePos; // in liveObjs
+  u32 sec;
+  u32 linkedTo; // RunRef::linkedTo
+  auto operator<=>(const OrderedSection &) const = default;
+};
+// What a thread has found
+struct ThreadInfo {
+  std::vector<ClassInfo> classes;
+  Vec<OrderedSection> ordered;
 };
 } // namespace
 
-static void commit(Ctx &ctx, ClassInfo &c, const ClassInfo &d) {
-  if (c.entsize < 0) {
-    u64 first = std::min(c.first, d.first);
-    c = d;
-    c.first = first;
+// lld: OutputSection::commitSection. Adds the attributes of some sections of the class to those of the others.
+static void commit(Ctx &ctx, ClassInfo &info, const ClassInfo &added) {
+  const u64 first = std::min(info.first, added.first);
+  if (info.entsize < 0) {
+    info = added;
+    info.first = first;
     return;
   }
-  c.first = std::min(c.first, d.first);
-  if (c.type != d.type) {
-    c.badType |= !mergesToProgbits(ctx, c.type) || !mergesToProgbits(ctx, d.type);
-    c.type = SHT_PROGBITS;
+  info.first = first;
+  if (info.type != added.type) {
+    if (!mergesToProgbits(ctx, info.type) || !mergesToProgbits(ctx, added.type))
+      info.isIncompatible = true;
+    info.type = SHT_PROGBITS;
   }
-  c.badType |= d.badType;
-  c.badType |= (c.flags ^ d.flags) & STls;
-  c.flags |= d.flags;
-  c.p2align = std::max(c.p2align, d.p2align);
-  if (c.entsize != d.entsize)
-    c.entsize = 0;
+  if (added.isIncompatible || (info.flags ^ added.flags) & STls)
+    info.isIncompatible = true;
+  info.flags |= added.flags;
+  info.p2align = std::max(info.p2align, added.p2align);
+  if (info.entsize != added.entsize)
+    info.entsize = 0;
 }
 
-static u64 place(const Run &r, u64 pos) {
-  for (u32 k = 0; k < r.numSegs; ++k)
-    pos = alignTo(pos, 1ull << r.segs[k].p2) + r.segs[k].size;
-  return pos;
-}
-
-// lld: getPriority. The N of .init_array.N, 65535 - N for .ctors.N, or 65536
 int yauld::priority(string_view name) {
-  size_t pos = name.rfind('.');
-  int v = 65536;
-  const char *b = name.data() + pos + 1, *e = name.data() + name.size();
-  if (int n; pos != string::npos && std::from_chars(b, e, n).ptr == e && b != e)
-    v = pos == strlen(".ctors") && (name.starts_with(".ctors") || name.starts_with(".dtors")) ? 65535 - n : n;
-  return v;
+  constexpr int noPriority = 65536;
+  const size_t dot = name.rfind('.');
+  if (dot == string_view::npos)
+    return noPriority;
+  const char *digits = name.data() + dot + 1;
+  const char *end = name.data() + name.size();
+  int number;
+  if (digits == end || std::from_chars(digits, end, number).ptr != end)
+    return noPriority;
+  const bool isCtors = dot == strlen(".ctors") && (name.starts_with(".ctors") || name.starts_with(".dtors"));
+  return isCtors ? 65535 - number : number;
 }
 
-// lld: compCtors. .ctors and .dtors run backwards. The sections in crtbegin.o and crtend.o mark their ends.
-i64 yauld::ctorsPriority(const ObjFile &f, string_view name) {
-  string_view s = f.member.empty() ? f.path : f.member;
-  s.remove_prefix(s.rfind('/') + 1);
-  auto isCrt = [&](string_view which) {
-    string_view t = s;
-    if (!t.ends_with(".o"))
-      return false;
-    t.remove_suffix(2);
-    if (t.starts_with("clang_rt."))
-      return t.substr(strlen("clang_rt.")).starts_with(which);
-    return t.starts_with(which) && t.size() <= which.size() + 1;
-  };
-  return (isCrt("crtbegin") ? -1ll << 40 : isCrt("crtend") ? 1ll << 40 : 0) - priority(name);
+// Whether the file is <which>.o, <which>?.o, as in crtbeginS.o, or clang_rt.<which>*.o. (lld: isCrt)
+static bool isCrt(const ObjFile &file, string_view which) {
+  constexpr string_view clangPrefix = "clang_rt.";
+  string_view name = file.member.empty() ? file.path : file.member;
+  name.remove_prefix(name.rfind('/') + 1);
+  if (!name.ends_with(".o"))
+    return false;
+  name.remove_suffix(2);
+  if (name.starts_with(clangPrefix))
+    return name.substr(clangPrefix.size()).starts_with(which);
+  return name.starts_with(which) && name.size() <= which.size() + 1;
 }
 
-// Returns the size of the output section.
+i64 yauld::ctorsPriority(const ObjFile &file, string_view name) {
+  constexpr i64 farAway = 1ll << 40;
+  i64 end = 0;
+  if (isCrt(file, "crtbegin"))
+    end = -farAway;
+  else if (isCrt(file, "crtend"))
+    end = farAway;
+  return end - priority(name);
+}
+
+// Gives the sections of a class offsets in the order of classRuns, and returns the size of the output section.
 static u64 placeOrdered(Ctx &ctx, u32 cls) {
-  u64 at = 0;
-  for (RunRef &r : ctx.classRuns[cls]) {
-    const Sec &s = r.file->secs[r.first];
-    at = alignTo(at, 1ull << placedAlign(ctx, *r.file, s));
-    r.file->secOff[r.first] = at;
-    r.end = at += placedSize(ctx, *r.file, s);
+  u64 pos = 0;
+  for (RunRef &run : ctx.classRuns[cls]) {
+    const Sec &sec = run.file->secs[run.first];
+    pos = alignTo(pos, 1ull << placedAlign(ctx, *run.file, sec));
+    run.file->secOff[run.first] = pos;
+    pos += placedSize(ctx, *run.file, sec);
+    run.end = pos;
   }
-  return at;
+  return pos;
 }
 
 [[noreturn]] static void failTypes(Ctx &ctx, u32 cls) {
   fatal(ctx, withoutRecovery(ctx, "incompatible types or flags of input sections for " + str(className(ctx, cls))));
 }
 
-// Adds a section of synFile or copyFile to the end of its output section. As in lld, one that is not needed still has a
-// say in the attributes of the output section.
-void yauld::appendSection(Ctx &ctx, ObjFile &f, u32 i, bool needed) {
-  const Sec &s = f.secs[i];
+void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
+  const Sec &sec = file.secs[secIndex];
   if (needed)
-    f.state[i].store(Live, relaxed);
-  if (ctx.script->hasDescriptions) { // which has a place for those of synFile already
-    if (&f == ctx.copyFile)
-      addSection(ctx, f, i);
+    file.state[secIndex].store(Live, relaxed);
+  // Descriptions have a place for the synthetic sections already.
+  if (ctx.script->hasDescriptions) {
+    if (&file == ctx.copyFile)
+      addSection(ctx, file, secIndex);
     return;
   }
-  int &out = ctx.outOfClass[s.osec];
-  const bool isNew = out < 0;
-  if (isNew && !needed)
-    return;
-  if (isNew) {
-    out = ctx.outs.size();
-    ctx.outs.emplace_back();
+
+  const u32 type = secType(sec.type);
+  int &outIndex = ctx.outOfClass[sec.osec];
+  if (outIndex < 0) {
+    if (!needed)
+      return;
+    outIndex = ctx.outs.size();
+    OutSec &out = ctx.outs.emplace_back();
+    out.name = className(ctx, sec.osec);
+    out.cls = sec.osec;
+    out.type = type;
+    out.entsize = sec.entsize;
   }
-  OutSec &o = ctx.outs[out];
-  const u32 type = secType(s.type);
-  if (isNew) {
-    o.name = className(ctx, s.osec);
-    o.cls = s.osec;
-    o.type = type;
-    o.entsize = s.entsize;
-  } else {
-    if (o.type != type && (!mergesToProgbits(ctx, o.type) || !mergesToProgbits(ctx, type)))
-      failTypes(ctx, s.osec);
-    o.type = o.type == type ? type : u32(SHT_PROGBITS);
-    o.entsize = o.entsize == s.entsize ? s.entsize : 0;
+  OutSec &out = ctx.outs[outIndex];
+  if (out.type != type) {
+    if (!mergesToProgbits(ctx, out.type) || !mergesToProgbits(ctx, type))
+      failTypes(ctx, sec.osec);
+    out.type = SHT_PROGBITS;
   }
-  o.flags |= outFlags(s.flags);
-  o.align = std::max(o.align, 1u << s.p2align);
+  if (out.entsize != sec.entsize)
+    out.entsize = 0;
+  out.flags |= outFlags(sec.flags);
+  out.align = std::max(out.align, 1u << sec.p2align);
   if (!needed)
     return;
-  f.state[i].store(Live, relaxed);
-  f.secOff[i] = alignTo(o.size, 1ull << s.p2align);
-  o.size = f.secOff[i] + placedSize(ctx, f, s);
-  ctx.classRuns[s.osec].push({&f, o.size, i, i});
+  file.secOff[secIndex] = alignTo(out.size, 1ull << sec.p2align);
+  out.size = file.secOff[secIndex] + placedSize(ctx, file, sec);
+  ctx.classRuns[sec.osec].push({&file, out.size, secIndex, secIndex});
 }
 
 u32 yauld::checkedSize(Ctx &ctx, u64 size, string_view name) {
@@ -142,209 +160,329 @@ u32 yauld::checkedSize(Ctx &ctx, u64 size, string_view name) {
   return size;
 }
 
-// Without SECTIONS it is the last section of its output section.
-void yauld::resizeSynthetic(Ctx &ctx, Synthetic s, u64 size) {
-  Sec &sec = synSec(ctx, s);
-  sec.size = checkedSize(ctx, size, ctx.synFile->names[firstSec + s]);
+void yauld::resizeSynthetic(Ctx &ctx, Synthetic syn, u64 size) {
+  Sec &sec = synSec(ctx, syn);
+  sec.size = checkedSize(ctx, size, ctx.synFile->names[firstSec + syn]);
+  // With descriptions, assignAddresses() does the rest.
   if (ctx.script->hasDescriptions)
     return;
-  u64 end = ctx.synFile->secOff[firstSec + s] + size;
-  ctx.classRuns[sec.osec].back().end = synOut(ctx, s)->size = end;
+  const u64 end = ctx.synFile->secOff[firstSec + syn] + size;
+  ctx.classRuns[sec.osec].back().end = end;
+  synOut(ctx, syn)->size = end;
 }
 
-void yauld::layoutInputs(Ctx &ctx) {
-  u32 nc = numClasses(ctx);
-  PerThread<ClassInfos> infos;
-  PerThread<Vec<u32>> runOf;
-  std::vector<u8> isOrdered(nc);
-  for (u32 c : {OInitArray, OFiniArray, OCtors, ODtors})
-    isOrdered[c] = true;
-  for (u32 i = 0; ctx.hasLinkOrder && i < ctx.liveObjs.n; ++i)
-    for (Dependent d : ctx.liveObjs[i]->dependents)
-      if (hasPlace(ctx, *ctx.liveObjs[i], d.sec))
-        isOrdered[ctx.liveObjs[i]->secs[d.sec].osec] = true;
-  std::vector<Vec<Run>> fileRuns(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
-    ObjFile &f = *ctx.liveObjs[pos];
-    Vec<Run> &runs = fileRuns[pos];
-    auto &[info, orderedSecs] = *infos;
-    info.resize(nc);
-    Vec<u32> &of = *runOf;
-    of.reserve(nc); // zeros
-    bool anyOrdered = false;
-    for (u32 i = firstSec; i < f.numSecs; ++i) {
-      const bool isFolded = f.state[i].load(relaxed) & Folded; // as in lld, it still has a say in the attributes
-      if (!hasPlace(ctx, f, i) && !isFolded)
-        continue;
-      const Sec &s = f.secs[i];
-      u8 p2 = placedAlign(ctx, f, s);
-      commit(ctx, info[s.osec], {u64(pos) << 32 | i, secType(s.type), s.flags, s.entsize, p2, false});
-      if (isFolded)
-        continue;
-      if (!of[s.osec]) {
-        if (isOrdered[s.osec]) {
-          anyOrdered = true;
-          continue;
-        }
-        runs.push({s.osec, 0, i, i, {}, 0});
-        of[s.osec] = runs.n;
-      }
-      Run &r = runs[of[s.osec] - 1];
-      r.last = i;
-      u64 size = placedSize(ctx, f, s);
-      if (!r.numSegs || p2 > r.segs[r.numSegs - 1].p2) {
-        if (r.numSegs == std::size(r.segs))
-          unsupported(ctx, f.name() + ": more than 8 increasing alignments");
-        r.segs[r.numSegs++] = {size, p2};
-      } else
-        r.segs[r.numSegs - 1].size = alignTo(r.segs[r.numSegs - 1].size, 1ull << p2) + size;
-    }
-    for (Run &r : runs)
-      of[r.cls] = 0;
-    for (u32 h = 1; anyOrdered && h < f.numShdrs; ++h)
-      if (u32 i = f.secIdx[h]; i >= firstSec && hasPlace(ctx, f, i) && isOrdered[f.secs[i].osec]) {
-        const char *name = f.shstrtab + f.shdrs[h].name;
-        u32 cls = f.secs[i].osec;
-        orderedSecs.push({cls,
-                          cls == OInitArray || cls == OFiniArray ? priority(name)
-                          : cls == OCtors || cls == ODtors       ? ctorsPriority(f, name)
-                                                                 : 0,
-                          u32(pos), i, f.secs[i].flags & SLinkOrder ? f.secIdx[f.shdrs[h].link] : 0});
-      }
-  });
+namespace {
+// Finds the output sections and gives the input sections offsets. The threads work on whole files. Where the sections
+// of a file start in an output section depends on the files before, so that a file is first summarized by a Run for
+// each output section.
+class InputLayout {
+public:
+  InputLayout(Ctx &ctx) : ctx(ctx), numCls(numClasses(ctx)), isOrdered(numCls), fileRuns(ctx.liveObjs.n) {}
+  void run();
 
-  std::vector<ClassInfo> info(nc);
-  infos.each([&](ClassInfos &c) {
-    for (u32 i = 0; i < c.v.size(); ++i)
-      if (c.v[i].entsize >= 0)
-        commit(ctx, info[i], c.v[i]);
-  });
-  std::vector<u32> order;
-  for (u32 c = 0; c < nc; ++c)
-    if (info[c].entsize >= 0 && c != OStripped)
-      order.push_back(c);
-  std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return info[a].first < info[b].first; });
-  ctx.outOfClass.assign(nc, -1);
-  for (u32 c : order) {
-    const ClassInfo &i = info[c];
-    if (i.badType)
-      failTypes(ctx, c);
-    ctx.outOfClass[c] = ctx.outs.size();
-    OutSec &o = ctx.outs.emplace_back();
-    o.name = className(ctx, c);
-    o.cls = c;
-    o.type = i.type;
-    o.align = 1u << i.p2align;
-    o.entsize = i.entsize;
-    o.flags = outFlags(i.flags);
-  }
+private:
+  void findOrderedClasses();
+  void summarize(u32 filePos);
+  void addToRun(Run &run, u64 size, u8 p2align, const ObjFile &file);
+  void collectOrdered(ObjFile &file, Vec<OrderedSection> &ordered);
+  void createOutputs();
+  void placeRuns();
+  void setOffsets(u32 filePos);
+  void placeOrderedClasses();
+  void removeEmptyOutputs();
 
-  ctx.classRuns.resize(nc);
-  std::vector<u64> at(nc);
-  for (u32 pos = 0; pos < ctx.liveObjs.n; ++pos)
-    for (Run &r : fileRuns[pos]) {
-      r.start = at[r.cls];
-      at[r.cls] = place(r, r.start);
-      ctx.classRuns[r.cls].push({ctx.liveObjs[pos], at[r.cls], r.first, r.last});
-    }
+  Ctx &ctx;
+  const u32 numCls;
+  // Classes whose sections are not in the order of the input
+  std::vector<u8> isOrdered;
+  std::vector<Vec<Run>> fileRuns; // by position in liveObjs
+  PerThread<ThreadInfo> threadInfos;
+  // By class: index in the runs of the current file + 1. All are 0 between two files.
+  PerThread<Vec<u32>> runOfClass;
+  std::vector<u32> classOrder; // of the first sections
+  std::vector<u64> sizes;      // by class, without those that are ordered
+};
+} // namespace
 
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
-    ObjFile &f = *ctx.liveObjs[pos];
-    Vec<u32> &of = *runOf;
-    of.reserve(nc);
-    Vec<Run> &runs = fileRuns[pos];
-    for (u32 k = 0; k < runs.n; ++k)
-      of[runs[k].cls] = k + 1;
-    for (u32 i = firstSec; i < f.numSecs; ++i) {
-      const Sec &s = f.secs[i];
-      if (!hasPlace(ctx, f, i) || !of[s.osec]) // or its class is ordered
-        continue;
-      u64 &p = runs[of[s.osec] - 1].start;
-      p = alignTo(p, 1ull << placedAlign(ctx, f, s));
-      f.secOff[i] = p;
-      p += placedSize(ctx, f, s);
-    }
-  });
-
-  std::vector<std::tuple<u32, i64, u32, u32, u32>> found;
-  infos.each([&](ClassInfos &c) { found.insert(found.end(), c.ordered.begin(), c.ordered.end()); });
-  std::sort(found.begin(), found.end());
-  for (auto [c, prio, pos, i, linkedTo] : found)
-    ctx.classRuns[c].push({ctx.liveObjs[pos], 0, i, i, linkedTo});
-  for (u32 c : order)
-    ctx.outs[ctx.outOfClass[c]].size = isOrdered[c] ? placeOrdered(ctx, c) : at[c];
-  // Folding may leave no section with SHF_LINK_ORDER of an output section.
-  if (ctx.folded.n && std::erase_if(ctx.outs, [&](const OutSec &o) { return !ctx.classRuns[o.cls].n; })) {
-    std::fill(ctx.outOfClass.begin(), ctx.outOfClass.end(), -1);
-    for (u32 i = 0; i < ctx.outs.size(); ++i)
-      ctx.outOfClass[ctx.outs[i].cls] = i;
-  }
+void InputLayout::findOrderedClasses() {
+  for (u32 cls : {OInitArray, OFiniArray, OCtors, ODtors})
+    isOrdered[cls] = true;
+  if (!ctx.hasLinkOrder)
+    return;
+  for (const ObjFile *file : ctx.liveObjs)
+    for (const Dependent &dependent : file->dependents)
+      if (hasPlace(ctx, *file, dependent.sec))
+        isOrdered[file->secs[dependent.sec].osec] = true;
 }
 
-// lld: Writer::resolveShfLinkOrder. Sections with SHF_LINK_ORDER get the order of the sections they are linked to and
-// precede others.
-void yauld::resolveLinkOrder(Ctx &ctx) {
-  std::vector<OutSec *> outs;
-  auto sort = [&](OutSec &o, std::span<RunRef> runs) {
-    if (std::none_of(runs.begin(), runs.end(), [](const RunRef &r) { return r.linkedTo; }))
-      return;
-    if (!ctx.script->hasDescriptions)
-      outs.push_back(&o);
-    using Key = std::tuple<bool, u64, int, u64>;
-    std::vector<std::pair<Key, RunRef>> v;
-    for (const RunRef &r : runs) {
-      const ObjFile &f = *r.file;
-      Key key{true, 0, 0, 0};
-      if (r.linkedTo) {
-        const Sec &to = f.secs[r.linkedTo];
-        const u8 state = f.state[r.linkedTo].load(relaxed);
-        if (int out = ctx.outOfClass[to.osec]; state & Live && to.osec != OStripped)
-          key = {false, ctx.outs[out].addr, out, f.secOff[r.linkedTo]};
-        else
-          error(ctx, f.place(&f.secs[r.first]) + ": sh_link points to discarded section " +
-                         (state & Discarded ? "<internal>:()" : f.place(&to)));
-      }
-      v.push_back({key, r});
-    }
-    std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first < b.first; });
-    // lld's map has them unsorted after an error. With -r, their offsets remain, so that the order has no effect.
-    for (size_t i = 0; i < v.size() && !ctx.e.count && !ctx.arg.relocatable; ++i)
-      runs[i] = v[i].second;
-    if (!std::get<0>(v[0].first) && runs.data() == ctx.classRuns[o.cls].p) // as in lld, the first section counts
-      o.link = std::get<2>(v[0].first) + 1;
-  };
-  for (OutSec &o : ctx.outs) {
-    if (!(o.flags & SHF_LINK_ORDER) || !(ctx.arg.sectionHeader || o.flags & SHF_ALLOC))
+// Adds a section to the end of a run.
+void InputLayout::addToRun(Run &run, u64 size, u8 p2align, const ObjFile &file) {
+  if (run.numSegs && p2align <= run.segs[run.numSegs - 1].p2align) {
+    u64 &segSize = run.segs[run.numSegs - 1].size;
+    segSize = alignTo(segSize, 1ull << p2align) + size;
+    return;
+  }
+  if (run.numSegs == std::size(run.segs))
+    unsupported(ctx, file.name() + ": more than 8 increasing alignments");
+  run.segs[run.numSegs++] = {size, p2align};
+}
+
+void InputLayout::collectOrdered(ObjFile &file, Vec<OrderedSection> &ordered) {
+  for (u32 header = 1; header < file.numShdrs; ++header) {
+    const u32 secIndex = file.secIdx[header];
+    if (secIndex < firstSec || !hasPlace(ctx, file, secIndex))
       continue;
-    std::span<RunRef> runs{ctx.classRuns[o.cls].p, ctx.classRuns[o.cls].n};
-    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) { sort(o, runs.subspan(in.first, in.num)); });
+    const Sec &sec = file.secs[secIndex];
+    if (!isOrdered[sec.osec])
+      continue;
+    const char *name = file.shstrtab + file.shdrs[header].name;
+    i64 prio = 0;
+    if (sec.osec == OInitArray || sec.osec == OFiniArray)
+      prio = priority(name);
+    else if (sec.osec == OCtors || sec.osec == ODtors)
+      prio = ctorsPriority(file, name);
+    const u32 linkedTo = sec.flags & SLinkOrder ? file.secIdx[file.shdrs[header].link] : 0;
+    ordered.push({sec.osec, prio, file.pos, secIndex, linkedTo});
   }
-  for (OutSec *o : outs)
-    o->size = placeOrdered(ctx, o->cls);
 }
 
-// lld: finalizeShtGroup. Members may be in the same output section, or in none.
-std::vector<u32> yauld::membersInOutput(Ctx &ctx, const ObjFile &f, const Sec &group) {
-  std::vector<u32> v;
-  for (u32 i = 4; i < group.size; i += 4)
-    if (u32 s = f.secIdx[read<u32>(f.data + group.off + i)]; s >= firstSec && f.state[s].load(relaxed) & Live)
-      if (u32 out = ctx.outOfClass[f.secs[s].osec] + 1; std::find(v.begin(), v.end(), out) == v.end())
-        v.push_back(out);
-  return v;
+void InputLayout::summarize(u32 filePos) {
+  ObjFile &file = *ctx.liveObjs[filePos];
+  Vec<Run> &runs = fileRuns[filePos];
+  ThreadInfo &info = *threadInfos;
+  info.classes.resize(numCls);
+  Vec<u32> &runOf = *runOfClass;
+  runOf.reserve(numCls); // zeros
+  bool hasOrdered = false;
+  for (u32 i = firstSec; i < file.numSecs; ++i) {
+    // As in lld, a section that is folded still has a say in the attributes.
+    const bool isFolded = file.state[i].load(relaxed) & Folded;
+    if (!isFolded && !hasPlace(ctx, file, i))
+      continue;
+    const Sec &sec = file.secs[i];
+    const u8 p2align = placedAlign(ctx, file, sec);
+    const u64 pos = u64(filePos) << 32 | i;
+    commit(ctx, info.classes[sec.osec], {pos, secType(sec.type), sec.flags, sec.entsize, p2align, false});
+    if (isFolded)
+      continue;
+    if (!runOf[sec.osec]) {
+      if (isOrdered[sec.osec]) {
+        hasOrdered = true;
+        continue;
+      }
+      runs.push({sec.osec, 0, i, i, {}, 0});
+      runOf[sec.osec] = runs.n;
+    }
+    Run &run = runs[runOf[sec.osec] - 1];
+    run.last = i;
+    addToRun(run, placedSize(ctx, file, sec), p2align, file);
+  }
+  for (const Run &run : runs)
+    runOf[run.cls] = 0;
+  if (hasOrdered)
+    collectOrdered(file, info.ordered);
 }
 
-// Relocation sections and groups. lld: OutputSection::finalize
+void InputLayout::createOutputs() {
+  std::vector<ClassInfo> classes(numCls);
+  threadInfos.each([&](ThreadInfo &info) {
+    for (u32 cls = 0; cls < info.classes.size(); ++cls)
+      if (info.classes[cls].entsize >= 0)
+        commit(ctx, classes[cls], info.classes[cls]);
+  });
+  for (u32 cls = 0; cls < numCls; ++cls)
+    if (classes[cls].entsize >= 0 && cls != OStripped)
+      classOrder.push_back(cls);
+  std::sort(classOrder.begin(), classOrder.end(), [&](u32 a, u32 b) { return classes[a].first < classes[b].first; });
+
+  ctx.outOfClass.assign(numCls, -1);
+  for (u32 cls : classOrder) {
+    const ClassInfo &info = classes[cls];
+    if (info.isIncompatible)
+      failTypes(ctx, cls);
+    ctx.outOfClass[cls] = ctx.outs.size();
+    OutSec &out = ctx.outs.emplace_back();
+    out.name = className(ctx, cls);
+    out.cls = cls;
+    out.type = info.type;
+    out.align = 1u << info.p2align;
+    out.entsize = info.entsize;
+    out.flags = outFlags(info.flags);
+  }
+}
+
+static u64 endOf(const Run &run, u64 pos) {
+  for (u32 i = 0; i < run.numSegs; ++i)
+    pos = alignTo(pos, 1ull << run.segs[i].p2align) + run.segs[i].size;
+  return pos;
+}
+
+void InputLayout::placeRuns() {
+  ctx.classRuns.resize(numCls);
+  sizes.resize(numCls);
+  for (u32 filePos = 0; filePos < ctx.liveObjs.n; ++filePos)
+    for (Run &run : fileRuns[filePos]) {
+      u64 &size = sizes[run.cls];
+      run.start = size;
+      size = endOf(run, run.start);
+      ctx.classRuns[run.cls].push({ctx.liveObjs[filePos], size, run.first, run.last});
+    }
+}
+
+void InputLayout::setOffsets(u32 filePos) {
+  ObjFile &file = *ctx.liveObjs[filePos];
+  Vec<Run> &runs = fileRuns[filePos];
+  Vec<u32> &runOf = *runOfClass;
+  runOf.reserve(numCls);
+  for (u32 i = 0; i < runs.n; ++i)
+    runOf[runs[i].cls] = i + 1;
+  for (u32 i = firstSec; i < file.numSecs; ++i) {
+    const Sec &sec = file.secs[i];
+    // A class without a run is ordered.
+    if (!hasPlace(ctx, file, i) || !runOf[sec.osec])
+      continue;
+    u64 &pos = runs[runOf[sec.osec] - 1].start;
+    pos = alignTo(pos, 1ull << placedAlign(ctx, file, sec));
+    file.secOff[i] = pos;
+    pos += placedSize(ctx, file, sec);
+  }
+  for (const Run &run : runs)
+    runOf[run.cls] = 0;
+}
+
+void InputLayout::placeOrderedClasses() {
+  std::vector<OrderedSection> ordered;
+  threadInfos.each([&](ThreadInfo &info) { ordered.insert(ordered.end(), info.ordered.begin(), info.ordered.end()); });
+  std::sort(ordered.begin(), ordered.end());
+  for (const OrderedSection &section : ordered)
+    ctx.classRuns[section.cls].push({ctx.liveObjs[section.filePos], 0, section.sec, section.sec, section.linkedTo});
+  for (u32 cls : classOrder)
+    ctx.outs[ctx.outOfClass[cls]].size = isOrdered[cls] ? placeOrdered(ctx, cls) : sizes[cls];
+}
+
+// Folding may leave no section with SHF_LINK_ORDER of an output section.
+void InputLayout::removeEmptyOutputs() {
+  if (!ctx.folded.n)
+    return;
+  if (!std::erase_if(ctx.outs, [&](const OutSec &out) { return !ctx.classRuns[out.cls].n; }))
+    return;
+  std::fill(ctx.outOfClass.begin(), ctx.outOfClass.end(), -1);
+  for (u32 i = 0; i < ctx.outs.size(); ++i)
+    ctx.outOfClass[ctx.outs[i].cls] = i;
+}
+
+void InputLayout::run() {
+  findOrderedClasses();
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t filePos) { summarize(filePos); });
+  createOutputs();
+  placeRuns();
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t filePos) { setOffsets(filePos); });
+  placeOrderedClasses();
+  removeEmptyOutputs();
+}
+
+void yauld::layoutInputs(Ctx &ctx) { InputLayout(ctx).run(); }
+
+// SHF_LINK_ORDER
+
+namespace {
+// Orders sections as the ones that they are linked to. Sections without a link follow.
+struct LinkOrderKey {
+  bool hasNoLink = true;
+  u64 addr = 0; // of the output section
+  int out = 0;
+  u64 off = 0;
+  auto operator<=>(const LinkOrderKey &) const = default;
+};
+} // namespace
+
+static LinkOrderKey linkOrderKey(Ctx &ctx, const RunRef &run) {
+  if (!run.linkedTo)
+    return {};
+  const ObjFile &file = *run.file;
+  const Sec &linked = file.secs[run.linkedTo];
+  const u8 state = file.state[run.linkedTo].load(relaxed);
+  if (state & Live && linked.osec != OStripped) {
+    const int out = ctx.outOfClass[linked.osec];
+    return {/*hasNoLink=*/false, ctx.outs[out].addr, out, file.secOff[run.linkedTo]};
+  }
+  const string name = state & Discarded ? "<internal>:()" : file.place(&linked);
+  error(ctx, file.place(&file.secs[run.first]) + ": sh_link points to discarded section " + name);
+  return {};
+}
+
+// Sorts some sections of an output section. Returns false if none of them has a link.
+static bool sortByLink(Ctx &ctx, OutSec &out, std::span<RunRef> runs) {
+  if (std::none_of(runs.begin(), runs.end(), [](const RunRef &run) { return run.linkedTo; }))
+    return false;
+  using Item = std::pair<LinkOrderKey, RunRef>;
+  std::vector<Item> items;
+  for (const RunRef &run : runs)
+    items.push_back({linkOrderKey(ctx, run), run});
+  std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.first < b.first; });
+  // lld's map has them unsorted after an error. With -r, their offsets remain, so that the order has no effect.
+  if (!ctx.e.count && !ctx.arg.relocatable)
+    for (size_t i = 0; i < items.size(); ++i)
+      runs[i] = items[i].second;
+  // As in lld, the first section of the output section decides about sh_link.
+  const LinkOrderKey &first = items[0].first;
+  if (!first.hasNoLink && runs.data() == ctx.classRuns[out.cls].p)
+    out.link = first.out + 1;
+  return true;
+}
+
+void yauld::resolveLinkOrder(Ctx &ctx) {
+  std::vector<OutSec *> sorted;
+  for (OutSec &out : ctx.outs) {
+    if (!(out.flags & SHF_LINK_ORDER) || !(ctx.arg.sectionHeader || out.flags & SHF_ALLOC))
+      continue;
+    const Vec<RunRef> &runs = ctx.classRuns[out.cls];
+    const std::span<RunRef> all{runs.p, runs.n};
+    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
+      if (sortByLink(ctx, out, all.subspan(in.first, in.num)) && !ctx.script->hasDescriptions)
+        sorted.push_back(&out);
+    });
+  }
+  // The keys depend on the old offsets.
+  for (OutSec *out : sorted)
+    out->size = placeOrdered(ctx, out->cls);
+}
+
+// -r and --emit-relocs
+
+std::vector<u32> yauld::membersInOutput(Ctx &ctx, const ObjFile &file, const Sec &group) {
+  std::vector<u32> members;
+  for (u32 off = 4; off < group.size; off += 4) {
+    const u32 secIndex = file.secIdx[read<u32>(file.data + group.off + off)];
+    if (secIndex < firstSec || !(file.state[secIndex].load(relaxed) & Live))
+      continue;
+    // Members may be in the same output section, or in none.
+    const u32 shndx = ctx.outOfClass[file.secs[secIndex].osec] + 1;
+    if (std::find(members.begin(), members.end(), shndx) == members.end())
+      members.push_back(shndx);
+  }
+  return members;
+}
+
 void yauld::linkCopiedSections(Ctx &ctx) {
-  for (OutSec &o : ctx.outs) {
-    const auto &runs = ctx.classRuns[o.cls];
-    const ObjFile *f = ctx.arg.copyRelocs && runs.n && runs[0].file->shdrs ? runs[0].file : nullptr;
-    if (o.type == SHT_GROUP || (o.type == SHT_RELA && f))
-      o.link = ctx.syn[SynSymtab].out + 1;
-    if (o.type == SHT_GROUP && f)
-      o.info = symtabIndex(ctx, *f, f->shdrs[f->headerOf(&f->secs[runs[0].first])].info);
-    else if (o.type == SHT_RELA && f) {
-      o.info = ctx.outOfClass[f->secs[f->secs[runs[0].first].relOff].osec] + 1;
-      o.flags |= SHF_INFO_LINK;
+  for (OutSec &out : ctx.outs) {
+    // The first section, if it is from an input file
+    const Vec<RunRef> &runs = ctx.classRuns[out.cls];
+    const ObjFile *file = nullptr;
+    if (ctx.arg.copyRelocs && runs.n && runs[0].file->shdrs)
+      file = runs[0].file;
+
+    if (out.type == SHT_GROUP) {
+      out.link = ctx.syn[SynSymtab].out + 1;
+      if (file) {
+        const Sec &group = file->secs[runs[0].first];
+        out.info = symtabIndex(ctx, *file, file->shdrs[file->headerOf(&group)].info);
+      }
+    } else if (out.type == SHT_RELA && file) {
+      const Sec &target = file->secs[file->secs[runs[0].first].relOff];
+      out.link = ctx.syn[SynSymtab].out + 1;
+      out.info = ctx.outOfClass[target.osec] + 1;
+      out.flags |= SHF_INFO_LINK;
     }
   }
 }

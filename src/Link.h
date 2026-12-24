@@ -386,10 +386,14 @@ struct OutPhdr {
 // The sections of one file in one output section. Its size depends on where it starts only until the largest alignment
 // so far is reached, hence the segments.
 struct Run {
-  u32 cls, numSegs, first, last;
+  u32 cls;
+  u32 numSegs;
+  // Indices of its first and last section in ObjFile::secs
+  u32 first;
+  u32 last;
   struct {
     u64 size;
-    u32 p2;
+    u32 p2align;
   } segs[8];
   u64 start;
 };
