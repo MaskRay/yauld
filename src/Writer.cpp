@@ -1024,13 +1024,14 @@ static Rela irelativeOf(Ctx &ctx, const Ifunc &ifunc) {
 
 // Writes what the ifuncs have in .got.plt, .symtab and .strtab.
 static void writeIfuncs(Ctx &ctx) {
-  ElfSym *entry = ctx.arg.stripAll ? nullptr : (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
+  const bool hasSymtab = synOut(ctx, SynSymtab);
+  ElfSym *entry = hasSymtab ? (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver : nullptr;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = ctx.resolverNames;
   for (const Ifunc &ifunc : ctx.ifuncs) {
     if (ctx.arg.applyDynamicRelocs)
       write<u64>(synAt(ctx, SynGotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynGotPlt)), ifunc.resolver);
-    if (!ifunc.isCanonical || ctx.arg.stripAll)
+    if (!ifunc.isCanonical || !hasSymtab)
       continue;
 
     // The symbol has the address of the PLT entry. A second one of the same name has that of the resolver.
@@ -1164,7 +1165,8 @@ static void fillGaps(Ctx &ctx) {
     fillGap(pos, out->off);
     pos = std::max(pos, out->off + out->size);
   }
-  fillGap(pos, ctx.arg.sectionHeader ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
+  const bool hasShdrs = ctx.arg.sectionHeader && !ctx.arg.oformatBinary;
+  fillGap(pos, hasShdrs ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
 
   for (int i = 0; i < numSynthetics; ++i) {
     if (ctx.syn[i].out < 0 || ctx.outs[ctx.syn[i].out].type == SHT_NOBITS)
@@ -1221,6 +1223,8 @@ static void writeNotes(Ctx &ctx) {
 
 // Writes the section symbols for --emit-relocs and -r, and the STT_FILE symbol before localized symbols.
 static void writeSpecialSymbols(Ctx &ctx) {
+  if (!synOut(ctx, SynSymtab))
+    return;
   const u64 symtabOff = ctx.syn[SynSymtab].off;
   ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
   u32 index = ctx.firstResolver - ctx.sectionSyms.size();
@@ -1262,10 +1266,14 @@ static void writeDynamicSymbols(Ctx &ctx) {
 
 // Writes the headers and all that is too small for tasks of its own.
 static void writeSmall(Ctx &ctx) {
-  ctx.out.prepare(0, ctx.headerSize);
-  ctx.out.prepare(ctx.shdrOff, ctx.fileSize - ctx.shdrOff);
-  fillGaps(ctx);
-  writeHeaders(ctx);
+  if (ctx.arg.oformatBinary) {
+    fillGaps(ctx);
+  } else {
+    ctx.out.prepare(0, ctx.headerSize);
+    ctx.out.prepare(ctx.shdrOff, ctx.fileSize - ctx.shdrOff);
+    fillGaps(ctx);
+    writeHeaders(ctx);
+  }
 
   auto copy = [&](Synthetic synthetic, const void *data, size_t size) {
     if (size && synOut(ctx, synthetic))
@@ -1539,7 +1547,7 @@ static void checkFileSize(Ctx &ctx) {
 
 // Moves local symbols to where the order of lld has them.
 static void reorderLocals(Ctx &ctx) {
-  if (ctx.localOrder.empty())
+  if (ctx.localOrder.empty() || !synOut(ctx, SynSymtab))
     return;
   auto reorder = [&](auto *entries) {
     const std::vector old(entries, entries + ctx.localOrder.size());

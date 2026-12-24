@@ -28,7 +28,7 @@ void yauld::writeBuildId(Ctx &ctx) {
   parallelFor(ctx, numChunks, [&](size_t i) {
     const u8 *data = ctx.out.buf + i * chunkSize;
     const u64 size = std::min(chunkSize, ctx.fileSize - i * chunkSize);
-    if (i == 0) {
+    if (i == 0 && !ctx.arg.oformatBinary) {
       // The magic is still missing: OutputFile::close() writes it.
       u8 *copy = alloc<u8>(size);
       memcpy(copy, data, size);

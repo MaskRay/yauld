@@ -578,13 +578,14 @@ void yauld::layoutOutput(Ctx &ctx) {
   if (synOut(ctx, SynShstrtab))
     resizeSynthetic(ctx, SynShstrtab, ctx.shstrtab.data.size());
   linkSyntheticSections(ctx);
-  if (!ctx.arg.relocatable) {
+  const bool hasHeaders = !ctx.arg.oformatBinary;
+  if (!ctx.arg.relocatable && hasHeaders) {
     if (ctx.script->phdrs.empty())
       createPhdrs(ctx);
     else
       createDescribedPhdrs(ctx);
   }
-  ctx.headerSize = sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr);
+  ctx.headerSize = hasHeaders ? sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr) : 0;
   // The addresses in .dynamic are not known yet, but its size and .dynstr are.
   if (ctx.hasDynsym) {
     layoutDynamic(ctx);
@@ -614,8 +615,11 @@ void yauld::layoutOutput(Ctx &ctx) {
     checkSections(ctx);
   checkErrors(ctx);
   checkSupported(ctx);
-  assignEntry(ctx);
+  if (hasHeaders)
+    assignEntry(ctx);
   if (ctx.hasDynsym)
     computeDynamic(ctx);
+  if (ctx.arg.oformatBinary)
+    dropUnallocated(ctx);
   phase(ctx, "values");
 }

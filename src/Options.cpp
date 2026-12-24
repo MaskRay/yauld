@@ -646,6 +646,11 @@ static void readOutputOptions(Ctx &ctx, const OptArgList &args) {
       {OPT_why_extract, &config.whyExtract},
       {OPT_sysroot, &config.sysroot},
   };
+  if (const OptArg *arg = args.last({OPT_oformat})) {
+    config.oformatBinary = arg->value == "binary";
+    if (!config.oformatBinary && !arg->value.starts_with("elf"))
+      error(ctx, "unknown --oformat value: " + str(arg->value));
+  }
   for (const auto &[id, string] : strings)
     if (const OptArg *arg = args.last({id}))
       *string = arg->value;

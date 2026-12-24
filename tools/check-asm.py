@@ -718,6 +718,24 @@ lc: .short 5
 li: .long 3
 """], [f"1.o --discard-none{o}" for o in ("", " -S", " -S -O0", " -T t -Map=-", " -T t -S -shared", " -T t --emit-relocs")] + ["1.o -T t --gc-sections -shared"],
         {"t": "SECTIONS { .text : { *(.text) } /DISCARD/ : { *(.eh_frame*) } }"}),
+    # Files without headers
+    "oformat-binary": ([START + """.type ifn,@gnu_indirect_function
+mov $ifn, %eax
+mov $__ehdr_start, %eax
+ifn: ret
+.section .rodata.str1.1,"aMS",@progbits,1
+.asciz "abc"
+.data
+.quad .bss, ifn
+.bss
+.zero 100
+.section .debug_info
+.quad ifn
+""", ".bss\n.zero 9\n"], [f"1.o --oformat=binary{o}" for o in (
+        "", " --build-id", " --emit-relocs -N", " -T t -Map=-", " -Ttext=0x100 --image-base=0x100", " --oformat elf-foo", " --oformat x",
+        " --compress-debug-sections=zlib --gdb-index -z separate-code --print-memory-usage")] + ["1.o f", "2.o f --gc-sections", "1.o -T n"], {
+            "t": "SECTIONS { . = 0x100000; .text : AT(0x1000) { *(.text) BYTE(1) } .data : { *(.data) } .bss : { *(.bss) } x = SIZEOF_HEADERS; }",
+            "f": "OUTPUT_FORMAT(binary)", "n": "PHDRS { n PT_NOTE; } SECTIONS { .text : { *(.text) } :n }"}),
     "section-mismatch": ([START + "".join(f'.section {name},"{flags}",@{type}{",8" if "M" in flags else ""},unique,{i}\n.quad 1\n' for i, (name, flags, type) in enumerate((
         (".b", "aw", "nobits"), (".a", "aw", "note"), (".b", "aw", "note"), (".b", "awT", "progbits"), (".a", "aw", "init_array"), (".x", "aM", "note"),
         (".x", "aw", "0x7"), (".x", "aM", "unwind"), (".got", "aw", "note")))).replace(".quad 1", ".zero 8", 1) + ".data\n.quad .data\n", ""], [

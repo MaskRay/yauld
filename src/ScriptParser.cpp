@@ -377,6 +377,10 @@ void ScriptParser::readOutputFormat() {
   if (!ctx.arg.bfdName.empty())
     return;
   ctx.arg.bfdName = name;
+  if (name == "binary") {
+    ctx.arg.oformatBinary = true;
+    return;
+  }
 
   constexpr string_view freebsdSuffix = "-freebsd";
   if (name.ends_with(freebsdSuffix)) {
@@ -385,7 +389,7 @@ void ScriptParser::readOutputFormat() {
   }
   // The names that lld knows besides those of Arch::outputFormats. (lld: parseBfdName)
   constexpr string_view otherFormats =
-      " binary elf32-i386 elf32-avr elf32-iamcu elf32-littlearm elf32-bigarm elf32-x86-64 elf64-bigaarch64 "
+      " elf32-i386 elf32-avr elf32-iamcu elf32-littlearm elf32-bigarm elf32-x86-64 elf64-bigaarch64 "
       "elf32-powerpc elf32-powerpcle elf64-powerpc elf64-powerpcle elf32-tradbigmips elf32-bigmips elf32-ntradbigmips "
       "elf32-tradlittlemips elf32-ntradlittlemips elf64-tradbigmips elf64-tradlittlemips elf32-littleriscv "
       "elf64-littleriscv elf64-sparc elf32-msp430 elf32-loongarch elf64-loongarch elf64-s390 elf32-hexagon "

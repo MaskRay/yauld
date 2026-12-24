@@ -199,6 +199,7 @@ struct Config {
   bool stripDebug = false;
   bool stripAll = false; // implies stripDebug
   bool sectionHeader = true;
+  bool oformatBinary = false; // the output is only the contents of the sections with SHF_ALLOC
   Compression debugCompression{};
   std::vector<std::pair<GlobPattern, Compression>> compressSections;
 

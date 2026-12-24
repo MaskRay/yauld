@@ -790,6 +790,8 @@ ELF/note-noalloc.s
 ELF/note-noalloc2.s
 ELF/note.s
 ELF/obj-preempt-dso.s
+ELF/oformat-binary-ttext.s
+ELF/oformat-binary.s
 ELF/output-section.s
 ELF/pack-dyn-relocs-glibc.s
 ELF/pack-dyn-relocs-ifunc.s

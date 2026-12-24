@@ -1311,8 +1311,10 @@ void yauld::allocateHeaders(Ctx &ctx) {
       minAddr = std::min(minAddr, out.addr);
   const auto firstLoad =
       std::find_if(ctx.phdrs.begin(), ctx.phdrs.end(), [](const OutPhdr &phdr) { return phdr.type == PT_LOAD; });
-  if (firstLoad == ctx.phdrs.end())
+  if (firstLoad == ctx.phdrs.end()) {
+    ctx.imageBase = 0;
     return;
+  }
 
   // PHDRS may ask for them.
   const std::vector<PhdrDesc> &descs = ctx.script->phdrs;

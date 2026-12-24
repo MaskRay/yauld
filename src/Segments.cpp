@@ -417,7 +417,23 @@ static u64 placeAllocSections(Ctx &ctx) {
   return off;
 }
 
-void yauld::assignFileOffsets(Ctx &ctx) {
+// Places the sections by their load addresses, for --oformat=binary. (lld: Writer::assignFileOffsetsBinary)
+static void assignBinaryOffsets(Ctx &ctx) {
+  auto isPlaced = [](const OutSec &out) { return isAlloc(out) && out.type != SHT_NOBITS && out.size; };
+  u64 start = UINT64_MAX;
+  for (const OutSec &out : ctx.outs)
+    if (isPlaced(out))
+      start = std::min(start, loadAddress(ctx, out));
+  ctx.fileSize = 0;
+  for (OutSec &out : ctx.outs) {
+    if (!isPlaced(out))
+      continue;
+    out.off = loadAddress(ctx, out) - start;
+    ctx.fileSize = std::max(ctx.fileSize, out.off + out.size);
+  }
+}
+
+static void assignElfOffsets(Ctx &ctx) {
   u64 off = placeAllocSections(ctx);
   u32 numHeaders = 1;
   for (OutSec &out : ctx.outs) {
@@ -428,11 +444,6 @@ void yauld::assignFileOffsets(Ctx &ctx) {
       out.off = alignTo(off, out.align);
       off = out.off + out.size;
     }
-  }
-  for (int i = 0; i < numSynthetics; ++i) {
-    SynPlace &place = ctx.syn[i];
-    if (place.out >= 0)
-      place.off = ctx.outs[place.out].off + ctx.synFile->secOff[firstSec + i];
   }
   // As in lld, there is space for the section headers even with -z nosectionheader.
   ctx.shdrOff = alignTo(off, 8);
@@ -446,6 +457,27 @@ void yauld::assignFileOffsets(Ctx &ctx) {
       error(ctx, "unable to place section " + str(out.name) + " at file offset " + rangeToString(out.off, out.size) +
                      "; check your linker script for overflows");
   }
+}
+
+void yauld::assignFileOffsets(Ctx &ctx) {
+  if (ctx.arg.oformatBinary)
+    assignBinaryOffsets(ctx);
+  else
+    assignElfOffsets(ctx);
+  for (int i = 0; i < numSynthetics; ++i) {
+    SynPlace &place = ctx.syn[i];
+    if (place.out >= 0)
+      place.off = ctx.outs[place.out].off + ctx.synFile->secOff[firstSec + i];
+  }
+}
+
+void yauld::dropUnallocated(Ctx &ctx) {
+  for (SynPlace &place : ctx.syn)
+    if (place.out >= 0 && !isAlloc(ctx.outs[place.out]))
+      place.out = -1;
+  for (OutSec &out : ctx.outs)
+    if (!isAlloc(out))
+      out.type = SHT_NOBITS;
 }
 
 // Checks of the result
@@ -492,7 +524,7 @@ void yauld::checkSections(Ctx &ctx) {
     if (!out.size)
       continue;
     const bool isNobits = out.type == SHT_NOBITS;
-    if (!isNobits)
+    if (!isNobits && (isAlloc(out) || !ctx.arg.oformatBinary))
       files.push_back({out.off, &out});
     if (!isAlloc(out) || out.flags & SHF_TLS)
       continue;

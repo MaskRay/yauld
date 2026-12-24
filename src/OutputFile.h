@@ -42,6 +42,7 @@ private:
   void prepareBlock(u64 block);
   bool openOldFile(Ctx &ctx);
   void writeBuffer(Ctx &ctx);
+  void writeMagic(Ctx &ctx);
 
   // The file has its old contents: gaps need zeros.
   bool overwriting = false;

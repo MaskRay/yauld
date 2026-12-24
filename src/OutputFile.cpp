@@ -82,6 +82,7 @@ bool OutputFile::openOldFile(Ctx &ctx) {
 void OutputFile::open(Ctx &ctx, u64 newSize) {
   const string &path = ctx.arg.output;
   size = newSize;
+  const u64 mapSize = std::max<u64>(size, 1); // The output of --oformat=binary may be empty.
   struct stat st;
   const bool exists = !stat(path.c_str(), &st);
   if (exists && S_ISDIR(st.st_mode)) {
@@ -89,7 +90,7 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
     failedTo(ctx, "failed to open");
   }
   if (path == "-" || (exists && !S_ISREG(st.st_mode))) {
-    buf = (u8 *)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    buf = (u8 *)mmap(nullptr, mapSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (buf == MAP_FAILED)
       failedTo(ctx, "cannot map");
     return;
@@ -111,7 +112,7 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
   if (reserved == MAP_FAILED)
     failedTo(ctx, "cannot map");
   void *aligned = (void *)alignTo((u64)reserved, blockSize);
-  buf = (u8 *)mmap(aligned, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+  buf = (u8 *)mmap(aligned, mapSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
   if (buf == MAP_FAILED)
     failedTo(ctx, "cannot map");
 
@@ -147,9 +148,14 @@ void OutputFile::writeBuffer(Ctx &ctx) {
   }
 }
 
+void OutputFile::writeMagic(Ctx &ctx) {
+  if (!ctx.arg.oformatBinary)
+    memcpy(buf, ElfMagic, strlen(ElfMagic));
+}
+
 void OutputFile::close(Ctx &ctx) {
   if (fd < 0) {
-    memcpy(buf, ElfMagic, strlen(ElfMagic));
+    writeMagic(ctx);
     writeBuffer(ctx);
     return;
   }
@@ -161,7 +167,7 @@ void OutputFile::close(Ctx &ctx) {
       const u64 off = block * blockSize;
       madvise(buf + off, std::min(blockSize, size - off), MADV_DONTNEED);
     });
-  memcpy(buf, ElfMagic, strlen(ElfMagic));
+  writeMagic(ctx);
   munmap(buf, size);
 
   const mode_t mask = umask(0);
