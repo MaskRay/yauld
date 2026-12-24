@@ -111,6 +111,7 @@ thread_local int yauld::threadId;
 namespace {
 struct WorkerArg {
   ThreadPool *pool;
+  Ctx *ctx;
   int id;
 };
 } // namespace
@@ -119,6 +120,7 @@ struct WorkerArg {
 void *ThreadPool::work(void *arg) {
   ThreadPool &pool = *((WorkerArg *)arg)->pool;
   threadId = ((WorkerArg *)arg)->id;
+  pool.createWorkers(*((WorkerArg *)arg)->ctx);
   auto epochOf = [](u64 state) { return u32(state >> 32); };
   u32 lastEpoch = 0;
   for (;;) {
@@ -150,12 +152,18 @@ void *ThreadPool::work(void *arg) {
 
 void ThreadPool::start(Ctx &ctx, int threads) {
   numThreads = threads;
+  createWorkers(ctx);
+}
+
+// Creates the two children of this thread in a binary tree of all threads: creating one takes 50 us.
+void ThreadPool::createWorkers(Ctx &ctx) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  for (int i = 1; i < threads; ++i) {
+  const int firstChild = 2 * threadId + 1;
+  for (int i = firstChild; i < std::min(firstChild + 2, numThreads); ++i) {
     pthread_t thread;
-    WorkerArg *arg = new (alloc<WorkerArg>()) WorkerArg{this, i};
+    WorkerArg *arg = new (alloc<WorkerArg>()) WorkerArg{this, &ctx, i};
     if (pthread_create(&thread, &attr, work, arg))
       fatal(ctx, "cannot create a thread");
   }

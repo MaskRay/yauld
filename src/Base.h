@@ -205,6 +205,7 @@ struct alignas(64) ThreadPool {
 
 private:
   static void *work(void *arg);
+  void createWorkers(Ctx &ctx);
 
   // The current job
   void (*fn)(void *) = nullptr;
