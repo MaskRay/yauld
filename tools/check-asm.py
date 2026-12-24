@@ -640,6 +640,75 @@ OPTIONS = {  # the files, and the command lines that link them
                  '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
                  ".globl shared\nshared: ret\n"],
                 [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
+    "why-live": (["""
+.globl _start, g1, unused, _Z3foov, w, abs
+.weak undefweak, __tls_get_addr, __start_named
+.hidden g1
+.comm com, 8, 8
+.comm comkept, 4, 4
+.comm comdead, 4, 4
+abs = 5
+_start: .reloc ., R_X86_64_NONE, .text.none
+call _Z3foov
+call lazy@plt
+lea com(%rip), %rax
+lea .Lin(%rip), %rax
+mov undefweak@gotpcrel(%rip), %rax
+data16 lea tls@tlsgd(%rip), %rdi
+.value 0x6666
+rex64 call __tls_get_addr@plt
+.quad __start_named
+.size _start, .-_start
+.section .text.none,"ax"; none: ret; .size none, 1; none2: ret
+.section .text.foo,"axG",@progbits,_Z3foov,comdat
+_Z3foov: lea .L1(%rip), %rax
+.long .rodata.str1.1+2-., .rodata.s2+100
+lea .text.g1+1(%rip), %rax
+.size _Z3foov, .-_Z3foov
+.section .data.foo,"awG",@progbits,_Z3foov,comdat
+foodata: .quad w, .text.dep
+.section .rodata.g,"aGMS",@progbits,1,_Z3foov,comdat
+gstr: .asciz "g"
+.section .text.g1,"ax"
+g1: nop; nop; ret; .size g1, 3
+w: ret
+.section .text.dep,"ax"; .L1: ret; dep: ret
+.section meta,"ao",@progbits,.text.dep
+metasym: .quad .text.viameta
+.section .text.viameta,"ax"; viameta: ret
+.section .rodata.str1.1,"aMS",@progbits,1
+s1: .asciz "x"
+s2: .asciz "y"
+s3: .asciz "z"
+.section .rodata.s2,"a"
+.Lin: .quad 0; ro: .quad .text.kept2; .size ro, 8
+.section .text.kept,"ax"; kept: call keptref; .section .text.keptref,"ax"; keptref: ret; .section .text.kept2,"ax"; kept2: ret
+.section named,"aw"; n1: .quad .text.named
+.section .text.named,"ax"; n2: ret
+.section .note.x,"a",@note; note: .long 0
+.section .init_array,"aw"; ia: .quad .text.ia; .section .text.ia,"ax"; iafn: ret
+.section .tdata,"awT"; .globl tls; tls: .quad 1
+.section .text.unused,"ax"; unused: ret
+.section .debug_x,""; .quad unused; .text
+.section .text.fde,"ax"; fdef: .cfi_startproc; .cfi_lsda 3, .Llsda; .cfi_personality 3, pers; ret; .cfi_endproc
+.section .gcc_except_table,"a"; .Llsda: .quad .text.lp; lsda: .quad 0; .section .text.lp,"ax"; lp: ret
+.section .text.pers,"ax"; pers: ret
+""", """
+.globl lazy, lazydead, _Z3foov
+lazy: jmp *lazytab(%rip)
+.section .text.foo,"axG",@progbits,_Z3foov,comdat
+_Z3foov: ret; lost: ret
+.data
+lazytab: .quad com, lazy, .data+4
+.comm com, 16, 8
+""", ".globl never; never: call x\n", ".globl shared\nshared: ret\n"],
+        [f"--threads=1 --gc-sections {o}" for o in (
+            "1.o --start-lib 2.o 3.o --end-lib --why-live=*", "1.o --start-lib 2.o 3.o --end-lib lib4.so -T keep.t --why-live=*",
+            "1.o 2.o -shared -Bsymbolic --why-live=*", "1.o 2.o -pie -E -s --why-live=*",
+            "1.o 2.o --emit-relocs --why-live=* --init=unused --fini=never -z nostart-stop-gc", "1.o 2.o --why-live=com* --why-live=_Z* --no-demangle",
+            "1.o 2.o -r -e _start -u none --defsym=x=g1 --why-live=*", "1.o 2.o --why-live=[ --why-live=none",
+            "1.o 2.o --no-gc-sections --why-live=*")],
+        {"keep.t": "SECTIONS { .text : { KEEP(*(.text.kept)) *(.text*) } .bss : { KEEP(*(COMMON)) } y = lazy; }"}),
     "retain-symbols": (["""
 .file "a.s"
 .globl _start, listed, unlisted, used, nonalloc, exported

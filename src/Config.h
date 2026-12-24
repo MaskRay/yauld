@@ -205,6 +205,7 @@ struct Config {
   bool warnCommon = false;
   bool warnBackrefs = false;
   std::vector<GlobPattern> warnBackrefsExclude;
+  std::vector<GlobPattern> whyLive;
   bool trace = false;
   bool cref = false;
   string mapFile;

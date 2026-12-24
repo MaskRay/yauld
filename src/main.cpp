@@ -49,6 +49,8 @@ int main(int argc, char **argv) {
   // Collect garbage and scan the relocations of what is live.
   markLive(ctx);
   phase(ctx, "mark");
+  if (ctx.arg.gcSections && !ctx.arg.whyLive.empty())
+    printWhyLive(ctx);
   if (ctx.arg.gcSections && !ctx.arg.printGcSections.empty())
     printGcSections(ctx);
 

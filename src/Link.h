@@ -1030,6 +1030,7 @@ void assignVersions(Ctx &ctx);
 void bindSymbols(Ctx &ctx);
 void markLive(Ctx &ctx);
 void printGcSections(Ctx &ctx);
+void printWhyLive(Ctx &ctx);
 // --icf
 void foldSections(Ctx &ctx);
 void layoutOutput(Ctx &ctx);

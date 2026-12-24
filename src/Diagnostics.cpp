@@ -70,9 +70,7 @@ string yauld::symbolName(Ctx &ctx, const ObjFile &file, u32 symIndex) {
 
 // Places
 
-// Returns the name of the symbol of this type whose range contains the offset, or an empty string. STT_NOTYPE: of any
-// type.
-static string_view enclosingSymbol(Ctx &ctx, const ObjFile &file, const Sec *sec, u64 offset, int type) {
+u32 yauld::enclosingSymbol(Ctx &ctx, const ObjFile &file, const Sec *sec, u64 offset, int type) {
   for (u32 i = 0; i < file.numSyms; ++i) {
     const ElfSym *sym = &file.syms[i];
     if (i >= file.firstGlobal) {
@@ -85,14 +83,14 @@ static string_view enclosingSymbol(Ctx &ctx, const ObjFile &file, const Sec *sec
     }
     const bool containsOffset = sym->value <= offset && offset - sym->value < sym->size;
     if (containsOffset && (type == STT_NOTYPE || type == sym->type()))
-      return rawName(ctx, file, i);
+      return i;
   }
-  return "";
+  return 0;
 }
 
 // lld: InputSectionBase::getLocation
 string yauld::locationOf(Ctx &ctx, const ObjFile &file, const Sec *sec, u64 offset) {
-  const string function = demangle(ctx, enclosingSymbol(ctx, file, sec, offset, STT_FUNC));
+  const string function = demangle(ctx, rawName(ctx, file, enclosingSymbol(ctx, file, sec, offset, STT_FUNC)));
   const string prefix = function.empty() ? "" : "function " + function + ": ";
   return file.name() + ":(" + prefix + file.secName(sec) + "+" + hex(offset) + ")";
 }
@@ -134,7 +132,7 @@ string yauld::sourceOf(Ctx &ctx, const ObjFile &file, const Sec *sec, u64 offset
 
 // lld: InputSectionBase::getObjMsg
 string yauld::placeOf(Ctx &ctx, const ObjFile &file, const Sec *sec, u64 offset) {
-  string symbol = demangle(ctx, enclosingSymbol(ctx, file, sec, offset, STT_NOTYPE));
+  string symbol = demangle(ctx, rawName(ctx, file, enclosingSymbol(ctx, file, sec, offset, STT_NOTYPE)));
   if (symbol.empty())
     symbol = file.secName(sec) + "+" + hex(offset);
   if (file.member.empty())
@@ -453,7 +451,8 @@ static void reportUndefinedSymbol(Ctx &ctx, const std::vector<const UndefRef *> 
   const size_t numShown = std::min(uses.size(), maxUses);
   for (const UndefRef *use : std::span(uses).first(numShown)) {
     // Without line numbers, the variable that contains the reference may have a declaration.
-    const string_view variable = enclosingSymbol(ctx, *use->file, use->sec, use->off, STT_NOTYPE);
+    const string_view variable =
+        rawName(ctx, *use->file, enclosingSymbol(ctx, *use->file, use->sec, use->off, STT_NOTYPE));
     msg += referencedBy(ctx, *use->file, use->sec, use->off, variable.empty() ? name : variable);
   }
   if (uses.size() > numShown)

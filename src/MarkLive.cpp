@@ -439,11 +439,9 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
     ctx.symFlags[id].fetch_or(flag, relaxed);
 }
 
-// Marks what the relocation refers to. An FDE keeps no code and nothing that code keeps: members of groups and
-// SHF_LINK_ORDER sections.
+// Marks what the relocation refers to.
 [[gnu::always_inline]] static inline void follow(Ctx &ctx, ObjFile &file, const Rela &rel, bool fromFde,
                                                  Vec<Sec *> &stack) {
-  auto isKeptByCode = [](const Sec &sec) { return sec.flags & (SExec | SLinkOrder) || sec.group; };
   if (rel.sym >= file.numSyms)
     fatal(ctx, file.name() + ": invalid symbol index");
 

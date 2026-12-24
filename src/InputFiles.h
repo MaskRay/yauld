@@ -69,6 +69,8 @@ void addDependentLibraries(Ctx &ctx);
 
 // Returns false if another thread has claimed the file.
 template <class T> bool digestNow(Ctx &ctx, T &file);
+// Whether --gc-sections keeps sections with this name.
+bool hasReservedName(const char *name);
 // Digests some file. Returns false if none is left.
 bool digestNext(Ctx &ctx);
 } // namespace yauld

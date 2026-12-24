@@ -19,6 +19,8 @@ Target targetOf(Ctx &ctx, u32 id);
 Target targetOf(Ctx &ctx, const ObjFile &file, u32 symIndex);
 
 u32 pieceAt(const Merge &merge, u64 offset);
+// Whether an FDE does not keep the section: it is code or something that code keeps.
+inline bool isKeptByCode(const Sec &sec) { return sec.flags & (SExec | SLinkOrder) || sec.group; }
 std::span<Dependent> dependentsOf(ObjFile &file, u32 secIndex);
 // Returns the section of the function that an FDE of the section ehFrame describes, or null if the FDE is dead.
 const Sec *functionOf(Ctx &ctx, const ObjFile &file, const Sec &ehFrame, const EhPiece &fde);
@@ -50,6 +52,8 @@ string duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &file, u32 symIndex);
 string_view rawName(Ctx &ctx, const ObjFile &file, u32 symIndex);
 string symbolName(Ctx &ctx, const ObjFile &file, u32 symIndex);
 
+// Returns the index of the first symbol of this type whose range contains the offset, or 0. STT_NOTYPE: of any type.
+u32 enclosingSymbol(Ctx &ctx, const ObjFile &file, const Sec *sec, u64 offset, int type);
 // a.o:(symbol), or a.o:(.text+0x1) if no symbol contains the offset
 string placeOf(Ctx &ctx, const ObjFile &file, const Sec *sec, u64 offset);
 // a.o:(.text+0x1), or a.o:(function f: .text+0x1)

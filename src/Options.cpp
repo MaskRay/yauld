@@ -1134,6 +1134,11 @@ static void readContentsOptions(Ctx &ctx, const OptArgList &args) {
     if (!problem.empty())
       error(ctx, arg.spelling + ": " + problem + ": " + arg.value);
   });
+  args.each(OPT_why_live, [&](const OptArg &arg) {
+    const string problem = config.whyLive.emplace_back().parse(save(arg.value));
+    if (!problem.empty())
+      error(ctx, arg.spelling + ": " + problem);
+  });
   if (const OptArg *arg = args.last({OPT_build_id}))
     parseBuildId(ctx, arg->value);
 }

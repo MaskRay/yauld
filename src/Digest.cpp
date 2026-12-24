@@ -424,6 +424,12 @@ const char *SectionDigester<CopyRelocs>::addUnusualFlags(Sec &sec, u16 &flags, u
   return nullptr;
 }
 
+static inline bool isReservedName(const char *name) {
+  return isName(name, ".init") || isName(name, ".fini") || startsWith(name, ".init_array") || isName(name, ".jcr") ||
+         startsWith(name, ".ctors") || startsWith(name, ".dtors");
+}
+bool yauld::hasReservedName(const char *name) { return isReservedName(name); }
+
 // Whether --gc-sections keeps the section because of its name or type. (lld: isReserved)
 template <bool CopyRelocs> bool SectionDigester<CopyRelocs>::isRoot(const Sec &sec, u32 type, const char *name) {
   const bool hasReservedType = type >= SHT_INIT_ARRAY && type <= SHT_PREINIT_ARRAY;
@@ -435,8 +441,7 @@ template <bool CopyRelocs> bool SectionDigester<CopyRelocs>::isRoot(const Sec &s
     file.startStop.push(numSecs);
     setFlag(ctx.hasStartStop);
   }
-  return hasReservedType || isName(name, ".init") || isName(name, ".fini") || startsWith(name, ".init_array") ||
-         isName(name, ".jcr") || startsWith(name, ".ctors") || startsWith(name, ".dtors");
+  return hasReservedType || isReservedName(name);
 }
 
 template <bool CopyRelocs>

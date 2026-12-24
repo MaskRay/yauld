@@ -998,6 +998,7 @@ ELF/weak-undef-shared2.s
 ELF/whole-archive-name.s
 ELF/whole-archive.s
 ELF/why-extract.s
+ELF/why-live.test
 ELF/wrap-chain.s
 ELF/wrap-defined.s
 ELF/wrap-drop-shared-original.s
