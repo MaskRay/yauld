@@ -362,7 +362,7 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_relax_gp, OPT_no_relax_gp},
 };
 static constexpr string_view unsupportedZ =
-    " hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi wxneeded "
+    " hazardplt memtag-heap memtag-stack nobtcfi wxneeded "
     "zicfilp zicfiss memtag-mode zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
 static constexpr struct {
@@ -680,6 +680,7 @@ static void readOutputOptions(Ctx &ctx, const OptArgList &args) {
   config.zMarkPlt = args.zFlag("mark-plt", "nomark-plt", false);
   config.zNow = args.zFlag("now", "lazy", false);
   config.zText = args.zFlag("text", "notext", true);
+  config.zIfuncNoplt = args.hasZ("ifunc-noplt");
   config.zCopyreloc = args.zFlag("copyreloc", "nocopyreloc", true);
   config.zCombreloc = args.zFlag("combreloc", "nocombreloc", true);
   if (const OptArg *arg = args.lastZ({"dynamic-undefined-weak", "nodynamic-undefined-weak"}))
@@ -733,7 +734,7 @@ static void readListOptions(Ctx &ctx, const OptArgList &args) {
   Config &config = ctx.arg;
   config.nostdlib = args.has(OPT_nostdlib);
   config.dependentLibraries = args.flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
-  config.tagAll = args.has(OPT_tag_all_sections);
+  config.tagAll = args.has(OPT_tag_all_sections) || config.zIfuncNoplt;
   config.unique = args.has(OPT_unique);
 
   const std::pair<OptId, std::vector<string> *> lists[] = {
@@ -1527,6 +1528,8 @@ void yauld::checkOptions(Ctx &ctx) {
     error(ctx, "-f may not be used without -shared");
   if (config.stripAll && config.copyRelocs)
     error(ctx, "--strip-all and --emit-relocs may not be used together");
+  if (config.zText && config.zIfuncNoplt)
+    error(ctx, "-z text and -z ifunc-noplt may not be used together");
   if (config.relocatable) {
     const std::pair<bool, const char *> conflicts[] = {
         {config.shared, "-shared"},
@@ -1549,4 +1552,7 @@ void yauld::checkOptions(Ctx &ctx) {
   // ld.lld loses relocations.
   if (config.copyRelocs && config.branchToBranch)
     unsupported(ctx, "--emit-relocs with --branch-to-branch, which -O2 implies,");
+  // Both need the relocations that ExactScanner drops.
+  if (config.zIfuncNoplt && !config.relocatable && (config.copyRelocs || config.applyDynamicRelocs))
+    unsupported(ctx, string("-z ifunc-noplt with ") + (config.copyRelocs ? "--emit-relocs" : "--apply-dynamic-relocs"));
 }

@@ -1083,6 +1083,17 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
         need(NeedLanding);
     }
 
+    // The dynamic linker applies the relocation as it is, and the writer ignores it.
+    auto isIfunc = [&] {
+      if (!target.id)
+        return file.syms[rel.sym].type() == STT_GNU_IFUNC;
+      return kindOf(ctx, target.id) != KShared && typeOf(ctx, target.id) == STT_GNU_IFUNC;
+    };
+    if (unlikely(ctx.arg.zIfuncNoplt) && isIfunc()) {
+      (*dynRelocs).push({target.id, rel.type, sec, rel.offset, rel.addend});
+      overwrite(&rel.type, 0u);
+      continue;
+    }
     if (target.ifunc && cls == CPlt) {
       need(NeedPlt);
       continue;
@@ -1293,6 +1304,9 @@ void yauld::scanExact(Ctx &ctx) {
   parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) { scanner.scanEhFrames(*ctx.liveObjs[pos]); }, 16);
   gather(ctx.relative, ctx.relativeSections);
   gather(scanner.dynRelocs, ctx.dynRelocs);
+  if (ctx.arg.zIfuncNoplt)
+    for (const DynReloc &rel : ctx.dynRelocs)
+      ctx.symState[rel.sym] |= Exported;
 
   // Merge the needs of each local symbol.
   Vec<LocalNeed> localNeeds;

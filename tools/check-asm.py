@@ -723,6 +723,41 @@ li: .long 3
                     '.section .rodata.str1.1,"aMS",@progbits,1\n.asciz "abc"\n',
                     '.data\n.quad .foo+9\n.section .foo,"aM",@progbits,8\n.quad 0\n', ""],
                    [f"{i}.o {o}" for i in (1, 2) for o in ("", "-r", "--emit-relocs -shared", "-r --noinhibit-exec")]),
+    # The dynamic linker resolves references to ifuncs in place
+    "ifunc-noplt": ([START + """.type ifn,@gnu_indirect_function
+.type hid,@gnu_indirect_function
+.type loc,@gnu_indirect_function
+.type und,@gnu_indirect_function
+.type lib,@gnu_indirect_function
+.weak und
+.globl ifn, hid
+.hidden hid
+call loc
+call ifn
+call hid
+call und
+call lib
+mov ifn@GOTPCREL(%rip), %rax
+mov loc@GOTPCREL(%rip), %rax
+mov $ifn, %eax
+nop
+ifn: ret
+hid: ret
+loc: ret
+.data
+.quad ifn, loc, hid, f
+.long ifn-.
+.section .debug_x
+.quad ifn, loc
+.text
+.globl f
+f: .cfi_startproc
+nop
+.cfi_endproc
+""", ".globl lib\n.type lib,@gnu_indirect_function\nlib: ret\n"], [f"1.o {o}" for o in (
+        "2.o -z ifunc-noplt", "2.o -z ifunc-noplt -r", *(f"{o} -z ifunc-noplt -z notext" for o in (
+            "2.o", "2.o -pie", "2.o -shared", "lib2.so", "lib2.so -pie", "lib2.so --gc-sections --icf=all", "2.o -shared -Bsymbolic",
+            "2.o -shared --pack-dyn-relocs=relr", "2.o -r", "lib2.so -z nocombreloc", "lib2.so --hash-style=sysv")))]),
     # Undefined ifunc symbols
     "undefined-ifunc": ([START + ".type u,@gnu_indirect_function\n.weak u\ncall u\nmov u@GOTPCREL(%rip), %rax\n.data\n.quad u\n",
                          ".globl u\nu: ret\n"], [f"1.o {o}" for o in ("-shared", "2.o", "lib2.so", "lib2.so -pie", "-r")]),

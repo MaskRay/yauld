@@ -114,6 +114,7 @@ struct Config {
   bool zNow = false;
   bool zMarkPlt = false; // The addend of a JUMP_SLOT relocation is the address of the PLT entry.
   bool zText = true;
+  bool zIfuncNoplt = false; // The dynamic linker resolves relocations to ifuncs in place.
   bool zCombreloc = true;
   bool zCopyreloc = true;
   bool zRodynamic = false;
