@@ -644,9 +644,10 @@ static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
     }
   }
 
+  const u32 entsize = entsizeOf(ctx, sec.entsizeCode);
   if (!desc.hasInputs) {
     desc.hasInputs = true;
-    out.entsize = sec.entsize;
+    out.entsize = entsize;
     out.flags = flags;
   } else if ((out.flags ^ flags) & SHF_TLS) {
     error(ctx, "incompatible section flags for " + str(out.name) + "\n>>> " + place() + ": " + hex(flags) +
@@ -656,7 +657,7 @@ static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
   if (desc.nonAlloc)
     out.flags &= ~u64(SHF_ALLOC);
   out.align = std::max(out.align, 1u << placedAlign(ctx, file, sec));
-  if (out.entsize != sec.entsize)
+  if (out.entsize != entsize)
     out.entsize = 0;
 }
 

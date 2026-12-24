@@ -18,7 +18,7 @@ struct ClassInfo {
   u64 first = ~0ull; // position of its first section
   u32 type = 0;
   u16 flags = 0;
-  i32 entsize = -1; // -1: there are no sections yet
+  i32 entsizeCode = -1; // -1: there are no sections yet
   u8 p2align = 0;
   bool isIncompatible = false; // types or flags
 };
@@ -47,7 +47,7 @@ static u16 mergeFlags(Ctx &ctx, u16 a, u16 b) {
 // lld: OutputSection::commitSection. Adds the attributes of some sections of the class to those of the others.
 static void commit(Ctx &ctx, ClassInfo &info, const ClassInfo &added) {
   const u64 first = std::min(info.first, added.first);
-  if (info.entsize < 0) {
+  if (info.entsizeCode < 0) {
     info = added;
     info.first = first;
     return;
@@ -63,8 +63,8 @@ static void commit(Ctx &ctx, ClassInfo &info, const ClassInfo &added) {
   if (info.flags != added.flags)
     info.flags = mergeFlags(ctx, info.flags, added.flags);
   info.p2align = std::max(info.p2align, added.p2align);
-  if (info.entsize != added.entsize)
-    info.entsize = 0;
+  if (info.entsizeCode != added.entsizeCode)
+    info.entsizeCode = 0;
 }
 
 int yauld::priority(string_view name) {
@@ -151,6 +151,7 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
   }
 
   const u32 type = secType(sec.type);
+  const u32 entsize = entsizeOf(ctx, sec.entsizeCode);
   int &outIndex = ctx.outOfClass[sec.osec];
   if (outIndex < 0) {
     if (!needed)
@@ -160,7 +161,7 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
     out.name = className(ctx, sec.osec);
     out.cls = sec.osec;
     out.type = type;
-    out.entsize = sec.entsize;
+    out.entsize = entsize;
     out.flags = outFlags(ctx, sec.flags);
   }
   OutSec &out = ctx.outs[outIndex];
@@ -169,7 +170,7 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
       failTypes(ctx, sec.osec);
     out.type = SHT_PROGBITS;
   }
-  if (out.entsize != sec.entsize)
+  if (out.entsize != entsize)
     out.entsize = 0;
   out.flags = mergeOutFlags(ctx, out.flags, outFlags(ctx, sec.flags));
   out.align = std::max(out.align, 1u << sec.p2align);
@@ -288,20 +289,21 @@ void InputLayout::summarize(u32 filePos) {
     if (!isFolded && !hasPlace(ctx, file, i))
       continue;
     const Sec &sec = file.secs[i];
+    const u32 cls = sec.osec;
     const u8 p2align = placedAlign(ctx, file, sec);
     const u64 pos = u64(filePos) << 32 | i;
-    commit(ctx, info.classes[sec.osec], {pos, secType(sec.type), sec.flags, sec.entsize, p2align, false});
+    commit(ctx, info.classes[cls], {pos, secType(sec.type), sec.flags, sec.entsizeCode, p2align, false});
     if (isFolded)
       continue;
-    if (!runOf[sec.osec]) {
-      if (isOrdered[sec.osec]) {
+    if (!runOf[cls]) {
+      if (isOrdered[cls]) {
         hasOrdered = true;
         continue;
       }
-      runs.push({sec.osec, 0, i, i, {}, 0});
-      runOf[sec.osec] = runs.size;
+      runs.push({cls, 0, i, i, {}, 0});
+      runOf[cls] = runs.size;
     }
-    Run &run = runs[runOf[sec.osec] - 1];
+    Run &run = runs[runOf[cls] - 1];
     run.last = i;
     addToRun(run, placedSize(ctx, file, sec), p2align, file);
   }
@@ -316,11 +318,11 @@ void InputLayout::createOutputs() {
   std::vector<ClassInfo> classes(numCls);
   threadInfos.each([&](ThreadInfo &info) {
     for (u32 cls = 0; cls < info.classes.size(); ++cls)
-      if (info.classes[cls].entsize >= 0)
+      if (info.classes[cls].entsizeCode >= 0)
         commit(ctx, classes[cls], info.classes[cls]);
   });
   for (u32 cls = 0; cls < numCls; ++cls)
-    if (classes[cls].entsize >= 0 && cls != OStripped)
+    if (classes[cls].entsizeCode >= 0 && cls != OStripped)
       classOrder.push_back(cls);
   std::sort(classOrder.begin(), classOrder.end(), [&](u32 a, u32 b) { return classes[a].first < classes[b].first; });
 
@@ -335,7 +337,7 @@ void InputLayout::createOutputs() {
     out.cls = cls;
     out.type = info.type;
     out.align = 1u << info.p2align;
-    out.entsize = info.entsize;
+    out.entsize = entsizeOf(ctx, info.entsizeCode);
     out.flags = outFlags(ctx, info.flags);
   }
 }
@@ -368,10 +370,13 @@ void InputLayout::setOffsets(u32 filePos) {
     runOf[runs[i].cls] = i + 1;
   for (u32 i = firstSec; i < file.numSecs; ++i) {
     const Sec &sec = file.secs[i];
-    // A class without a run is ordered.
-    if (!hasPlace(ctx, file, i) || !runOf[sec.osec])
+    if (!hasPlace(ctx, file, i))
       continue;
-    u64 &pos = runs[runOf[sec.osec] - 1].start;
+    const u32 run = runOf[sec.osec];
+    // A class without a run is ordered.
+    if (!run)
+      continue;
+    u64 &pos = runs[run - 1].start;
     pos = alignTo(pos, 1ull << placedAlign(ctx, file, sec));
     file.secOff[i] = pos;
     pos += placedSize(ctx, file, sec);

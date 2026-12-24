@@ -17,20 +17,22 @@ inline OutSec *outOf(Ctx &ctx, u32 cls) {
 inline u64 loadAddress(Ctx &ctx, const OutSec &out) {
   return out.addr + (out.load < 0 ? 0 : ctx.phdrs[out.load].lmaOffset);
 }
+// Returns what stands for one of the reserved values of st_shndx where section indices can be as large.
+constexpr u32 reservedShndx(u16 shndx) { return 0xffff0000 | shndx; }
 // Returns the section index for an index in Ctx::outs. As in lld, what -z nosectionheader leaves out has none.
 inline u32 shndxOf(Ctx &ctx, int out) {
   const bool isLeftOut = !ctx.arg.sectionHeader && out >= 0 && !(ctx.outs[out].flags & SHF_ALLOC);
-  return isLeftOut ? u32(SHN_XINDEX) : out + 1;
+  return isLeftOut ? reservedShndx(SHN_XINDEX) : out + 1;
 }
 // base: a class or a Base
 inline u32 shndxOfBase(Ctx &ctx, int base) {
   if (base == absoluteBase)
-    return SHN_ABS;
+    return reservedShndx(SHN_ABS);
   if (base == elfHeader || base == betweenSections)
     return 1;
   const u32 shndx = base < 0 ? 0 : ctx.shndxOfClass[base];
   // As in lld if there is no section
-  return shndx ? shndx : SHN_XINDEX;
+  return shndx ? shndx : reservedShndx(SHN_XINDEX);
 }
 
 // Sections of the linker

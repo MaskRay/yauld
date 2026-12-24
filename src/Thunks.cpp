@@ -697,6 +697,8 @@ void ThunkCreator::resizeSymtab() {
     return;
   numSymsInSymtab = syms.size();
   resizeSynthetic(ctx, SynSymtab, sizeof(ElfSym) * (ctx.numSymtab + syms.size()));
+  if (synOut(ctx, SynSymtabShndx))
+    resizeSynthetic(ctx, SynSymtabShndx, sizeof(u32) * (ctx.numSymtab + syms.size()));
   resizeSynthetic(ctx, SynStrtab, ctx.strtabSize + namesSize);
 }
 

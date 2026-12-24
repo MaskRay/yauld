@@ -39,10 +39,10 @@ struct Sec {
   // apply to, and for Folded the one in Ctx::folded.
   u32 relOff;
   u32 numRel;
-  u32 file;  // index in Ctx::objs
-  u32 group; // next section of the section group, a cycle; 0: none
-  u16 osec;  // OutClass, or another class
-  u16 entsize;
+  u32 file;            // index in Ctx::objs
+  u32 group;           // next section of the section group, a cycle; 0: none
+  u32 osec : 24;       // OutClass, or another class
+  u32 entsizeCode : 8; // see entsizeOf()
   u16 flags;
   u8 p2align;
   u8 type; // SHT_*, see secType()
@@ -50,6 +50,10 @@ struct Sec {
   bool isRelocs() const { return type == SHT_RELA || type == crelCode; }
 };
 static_assert(sizeof(Sec) == 32);
+
+// Sec::entsizeCode is sh_entsize or, from here on, the index in Ctx::largeEntsizes plus this.
+constexpr u32 firstLargeEntsize = 240;
+constexpr u32 maxLargeEntsizes = 256 - firstLargeEntsize;
 
 // The usual sh_flags. SectionDigester::addUnusualFlags() is for the others.
 constexpr u64 usualFlags =
@@ -112,6 +116,7 @@ struct Merge {
   u32 *out;          // offsets in the merged section, 0 for dropped pieces
   u64 key;           // sections with equal keys are merged
   u8 p2align;
+  u32 entsize;
 };
 
 constexpr u32 noRel = ~0u;
@@ -452,6 +457,7 @@ enum Synthetic {
   SynGdbIndex,
   SynGnuStack,
   SynSymtab,
+  SynSymtabShndx,
   SynShstrtab,
   SynStrtab,
   numSynthetics
@@ -806,7 +812,7 @@ struct Ctx {
   // By class, in address order. Has one section per entry if that is not the order of the input.
   std::vector<Vec<RunRef>> classRuns;
   std::vector<int> outOfClass;   // class -> index in outs
-  std::vector<u32> shndxOfClass; // class -> section index of symbols
+  std::vector<u32> shndxOfClass; // class -> section index of symbols, or reservedShndx()
   ObjFile *commonFile = nullptr; // of the sections of commonSyms
   ObjFile *synFile = nullptr;    // has the synthetic sections
   ObjFile *copyFile = nullptr;   // has the sections for copy relocations
@@ -814,6 +820,7 @@ struct Ctx {
   ThunkCreator *thunks = nullptr;
   SynPlace syn[numSynthetics];
   std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
+  atomic<u32> largeEntsizes[maxLargeEntsizes]{};   // see Sec::entsizeCode
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
   u64 tlsBase = 0;
@@ -864,6 +871,7 @@ struct Ctx {
   std::vector<u32> sectionSyms;     // with copyRelocs: the classes of the output sections that have a symbol
   std::vector<u32> sectionSymFiles; // the ids of the files that they belong to
   std::vector<u32> thunkSymFiles;   // the same for the symbols of thunkFile
+  std::vector<u32> symtabShndx;     // contents of .symtab_shndx, if it is needed
   std::vector<u32> localOrder;      // the final indices of the local symbols, if they differ
   u32 *symIndex = nullptr;          // with copyRelocs, by symbol id: index, or 0
   u32 numLocalSyms = 0;
@@ -996,11 +1004,15 @@ u32 findSymbol(Ctx &ctx, string_view name);
 inline u64 mergeKey(const Sec &sec) {
   const u64 flags = sec.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain);
   const u32 p2align = sec.flags & SStrings ? sec.p2align : 0;
-  return u64(sec.osec) << 48 | u64(sec.entsize) << 32 | flags << 8 | p2align;
+  return u64(sec.osec) << 40 | u64(sec.entsizeCode) << 32 | flags << 8 | p2align;
 }
 // Returns the SHF_* for flags of a section.
 u64 outFlags(Ctx &ctx, u16 flags);
 u64 outFlags(Ctx &ctx, const ObjFile &file, const Sec &sec);
+// code: Sec::entsizeCode
+inline u32 entsizeOf(Ctx &ctx, u32 code) {
+  return likely(code < firstLargeEntsize) ? code : ctx.largeEntsizes[code - firstLargeEntsize].load(relaxed);
+}
 // Sets the size of a section of the linker.
 inline void setSize(Ctx &ctx, Sec &sec, u64 size) {
   sec.size = std::min<u64>(size, UINT32_MAX);

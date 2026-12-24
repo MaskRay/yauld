@@ -435,7 +435,7 @@ static void addVersionString(Ctx &ctx) {
   sec.size = version.size() + 1;
   sec.file = file->id;
   sec.osec = OComment;
-  sec.entsize = 1;
+  sec.entsizeCode = 1;
   sec.flags = SMerge | SStrings | SPieces;
   sec.type = SHT_PROGBITS;
   file->merges.push({&sec, file->data, 0, 0, nullptr, nullptr, nullptr, 0, 0});

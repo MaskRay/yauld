@@ -17,7 +17,7 @@ constexpr u32 dynamicEntrySize = 16;
 void yauld::createSyntheticSections(Ctx &ctx) {
   ctx.synFile = addInternalObj(ctx, numSynthetics);
   ObjFile &file = *ctx.synFile;
-  auto create = [&](bool condition, Synthetic syn, string_view name, u32 type, u16 flags, u8 p2align, u16 entsize) {
+  auto create = [&](bool condition, Synthetic syn, string_view name, u32 type, u16 flags, u8 p2align, u8 entsize) {
     Sec &sec = synSec(ctx, syn);
     file.names[firstSec + syn] = name;
     sec.osec = internClass(ctx, name);
@@ -25,7 +25,7 @@ void yauld::createSyntheticSections(Ctx &ctx) {
     sec.type = condition ? u8(type) : 0;
     sec.flags = flags;
     sec.p2align = p2align;
-    sec.entsize = entsize;
+    sec.entsizeCode = entsize;
   };
   constexpr u16 A = SAlloc;
   constexpr u16 AW = SAlloc | SWrite;
@@ -69,6 +69,7 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   create(config.gdbIndex, SynGdbIndex, ".gdb_index", SHT_PROGBITS, 0, 0, 0);
   create(config.relocatable, SynGnuStack, ".note.GNU-stack", SHT_PROGBITS, 0, 0, 0);
   create(!config.stripAll, SynSymtab, ".symtab", SHT_SYMTAB, 0, 3, symSize);
+  create(!config.stripAll, SynSymtabShndx, ".symtab_shndx", SHT_SYMTAB_SHNDX, 0, 2, 4);
   create(config.sectionHeader, SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 0, 0);
   create(!config.stripAll, SynStrtab, ".strtab", SHT_STRTAB, 0, 0, 0);
 
@@ -103,6 +104,17 @@ static bool needsGotPltHeader(Ctx &ctx) {
   return ctx.pltSyms.size || (ctx.arch->gotBaseInGotPlt && refersToGotBase(ctx));
 }
 
+// lld: SymtabShndxSection::isNeeded. Whether there are many output sections before those that turn out to be empty are
+// removed.
+static bool needsSymtabShndx(Ctx &ctx) {
+  size_t numOuts = ctx.outs.size();
+  // SECTIONS has given the sections of the linker their places already.
+  if (!ctx.script->hasDescriptions)
+    for (u32 i = 0; i < numSynthetics; ++i)
+      numOuts += synSec(ctx, Synthetic(i)).type && ctx.outOfClass[synSec(ctx, Synthetic(i)).osec] < 0;
+  return numOuts >= SHN_LORESERVE;
+}
+
 // .relro_padding fills the last page of the sections that are read-only after relocation.
 static bool needsRelroPadding(Ctx &ctx) {
   if (ctx.script->hasDescriptions)
@@ -132,6 +144,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   if (config.pic)
     collectRelative(ctx);
   const u64 numDynRelocs = countDynRelocs(ctx);
+  const bool needsShndx = needsSymtabShndx(ctx);
 
   auto add = [&](Synthetic syn, u64 size, bool needed = true) {
     Sec &sec = synSec(ctx, syn);
@@ -179,6 +192,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynGdbIndex, sizeOfGdbIndex(ctx), sizeOfGdbIndex(ctx));
   add(SynGnuStack, 0);
   add(SynSymtab, symSize * u64(ctx.numSymtab));
+  add(SynSymtabShndx, sizeof(u32) * u64(ctx.numSymtab), needsShndx);
   add(SynShstrtab, 0);
   add(SynStrtab, ctx.strtabSize);
   add(SynRelroPadding, 0, needsRelroPadding(ctx));
@@ -204,6 +218,7 @@ void yauld::linkSyntheticSections(Ctx &ctx) {
     link(SynRelaDyn, SynDynsym);
   link(SynRelaPlt, SynDynsym);
   link(SynSymtab, SynStrtab);
+  link(SynSymtabShndx, SynSymtab);
   linkCopiedSections(ctx);
 
   setInfo(SynDynsym, 1);

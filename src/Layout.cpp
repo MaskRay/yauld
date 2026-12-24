@@ -506,7 +506,7 @@ static void sortOutputs(Ctx &ctx) {
       ctx.syn[i].out = ctx.outOfClass[synSec(ctx, Synthetic(i)).osec];
   for (int out : ctx.outOfClass)
     ctx.shndxOfClass.push_back(shndxOf(ctx, out));
-  ctx.shndxOfClass[OStripped] = SHN_ABS;
+  ctx.shndxOfClass[OStripped] = reservedShndx(SHN_ABS);
 }
 
 void yauld::layoutOutput(Ctx &ctx) {

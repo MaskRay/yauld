@@ -383,6 +383,17 @@ void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, u32 type, const
     setUnsupported(file, "the size or alignment of a section");
 }
 
+// Returns Sec::entsizeCode for an entry size from firstLargeEntsize on.
+[[gnu::noinline]] static u32 encodeLargeEntsize(Ctx &ctx, ObjFile &file, u32 entsize) {
+  for (u32 i = 0; i < maxLargeEntsizes; ++i) {
+    u32 other = 0;
+    if (ctx.largeEntsizes[i].compare_exchange_strong(other, entsize, relaxed) || other == entsize)
+      return firstLargeEntsize + i;
+  }
+  setUnsupported(file, "more than " + std::to_string(maxLargeEntsizes) + " different large values of sh_entsize");
+  return 0;
+}
+
 // Gives a section with SHF_COMPRESSED its size and alignment without compression.
 static const char *readCompressionHeader(ObjFile &file, Sec &sec, const char *name) {
   if (sec.size < sizeof(Elf64_Chdr))
@@ -452,8 +463,11 @@ const char *SectionDigester<CopyRelocs>::addSection(u32 header, u32 type, u64 sh
   sec.size = shdr.size;
   sec.file = file.id;
   // matchSections() replaces the class of relocation sections.
-  sec.osec = CopyRelocs && isRelocType(type) ? OText : classify(ctx, name);
-  sec.entsize = shdr.entsize;
+  const u32 cls = CopyRelocs && isRelocType(type) ? OText : classify(ctx, name);
+  const bool hasLargeEntsize = shdr.entsize >= firstLargeEntsize;
+  const u32 entsizeCode = unlikely(hasLargeEntsize) ? encodeLargeEntsize(ctx, file, shdr.entsize) : shdr.entsize;
+  sec.osec = cls;
+  sec.entsizeCode = entsizeCode;
   sec.p2align = shdr.addralign ? __builtin_ctzll(shdr.addralign) : 0;
   sec.type = secTypeCode(type);
   checkSection(shdr, type, name);
@@ -473,7 +487,7 @@ const char *SectionDigester<CopyRelocs>::addSection(u32 header, u32 type, u64 sh
   if (ctx.arg.stripDebug && !(shFlags & SHF_ALLOC) && startsWith(name, ".debug")) {
     flags = 0;
     sec.size = 0;
-    sec.entsize = 0;
+    sec.entsizeCode = 0;
     sec.p2align = 0;
     sec.type = SHT_PROGBITS;
     sec.osec = OStripped;

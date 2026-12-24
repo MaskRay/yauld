@@ -640,6 +640,14 @@ OPTIONS = {  # the files, and the command lines that link them
                  '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
                  ".globl shared\nshared: ret\n"],
                 [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
+    "large-entsize": ([start + "".join(f'.section .r{size},"aM",@progbits,{size}\n' + "".join(f".fill {size},1,{byte}\n" for byte in bytes)
+        for size in (239, 240, 255, 300, 4096, 65535)) for start, bytes in ((START, (65, 65, 66)), ("", (66, 67)))], [
+        "1.o 2.o", "-r 1.o 2.o", "-T t 1.o 2.o"], {"t": "SECTIONS { .r : { *(.r2*) } .text : { *(.text) } }"}),
+    # The indices of some symbols, one of a thunk among them, are in .symtab_shndx.
+    "symtab-shndx": ([A64_FAR + ".globl _start, far\n_start: bl far\n" + "".join(f'.section .s{i},"a"\n.byte 0\n' for i in range(65300)) +
+        'l: .byte 0\n.globl g\ng: .byte 0\n.section .text.far,"ax"\nfar: bl _start\n'], [
+        f"{o} 1.o" for o in ("-Ttext=0x10000000 --section-start=.text.far=0x20000000", "-T t", "-r", "-r -x", "-pie -z nosectionheader")],
+        {"t": THUNK_SCRIPT.format("0x10000000")}),
     "why-live": (["""
 .globl _start, g1, unused, _Z3foov, w, abs
 .weak undefweak, __tls_get_addr, __start_named

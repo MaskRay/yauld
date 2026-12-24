@@ -733,6 +733,8 @@ ELF/local-symbols-order.s
 ELF/local-undefined-symbol.s
 ELF/local.s
 ELF/magic-page-combo-warn.s
+ELF/many-alloc-sections.s
+ELF/many-sections.s
 ELF/map-file-copy.s
 ELF/map-file.s
 ELF/map-gc-sections.s
@@ -813,7 +815,9 @@ ELF/relocatable-eh-frame-hdr.s
 ELF/relocatable-ehframe.s
 ELF/relocatable-empty-archive.s
 ELF/relocatable-gc.s
+ELF/relocatable-many-sections.s
 ELF/relocatable-non-alloc.s
+ELF/relocatable-redundant-symtabshndx.s
 ELF/relocatable-reloc.s
 ELF/relocatable-script.s
 ELF/relocatable-sections.s

@@ -676,11 +676,27 @@ static u64 tlsBaseFor(Ctx &ctx, const ObjFile &file) {
   return ctx.tlsBase;
 }
 
+// Sets st_shndx for a section index or reservedShndx(). Returns whether it can hold that.
+static inline bool setShndx(ElfSym &sym, u32 shndx) {
+  sym.shndx = shndx;
+  if (likely(shndx < SHN_LORESERVE || shndx >= reservedShndx(SHN_LORESERVE)))
+    return true;
+  sym.shndx = SHN_XINDEX;
+  return false;
+}
+
+// Does this for an entry of .symtab.
+static inline void setSymtabShndx(Ctx &ctx, ElfSym &sym, u32 shndx) {
+  if (!setShndx(sym, shndx) && !ctx.symtabShndx.empty())
+    ctx.symtabShndx[&sym - (ElfSym *)synAt(ctx, SynSymtab)] = shndx;
+}
+
 // The address of the ifunc is its PLT entry. The dynamic linker must not call that as a resolver.
-static void setCanonical(Ctx &ctx, ElfSym &sym) {
+// Returns the section index.
+static u32 setCanonical(Ctx &ctx, ElfSym &sym) {
   sym.info = (sym.info & 0xf0) | STT_FUNC;
-  sym.shndx = ctx.syn[SynIplt].out + 1;
   sym.size = 0;
+  return ctx.syn[SynIplt].out + 1;
 }
 
 // Appends a name to .strtab at `pos` and returns its offset, 0 for an empty one.
@@ -696,31 +712,32 @@ static u32 addName(char *strtab, auto &pos, string_view name) {
 
 // Writes the local symbols of a file to .symtab and their names to .strtab.
 static void writeLocals(Ctx &ctx, const ObjFile &file) {
-  ElfSym *entry = (ElfSym *)synAt(ctx, SynSymtab) + file.localStart;
+  ElfSym *at = (ElfSym *)synAt(ctx, SynSymtab) + file.localStart;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = file.localName;
-  ctx.out.prepare((u8 *)entry - ctx.out.buf, file.numLocals * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)at - ctx.out.buf, file.numLocals * sizeof(ElfSym));
   ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, file.localNameSize);
   if (!file.fileSym.empty())
-    *entry++ = {addName(strtab, namePos, file.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
+    *at++ = {addName(strtab, namePos, file.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
 
   for (u32 i = 1; i < file.firstGlobal; ++i) {
     if (!localInSymtab(file, i))
       continue;
     ElfSym sym = file.syms[i];
+    u32 shndx = reservedShndx(SHN_ABS);
     sym.name = addName(strtab, namePos, {file.strtab + sym.name, file.localLen[i]});
     const u32 secIndex = file.secOf(file.syms[i]);
-    if (secIndex == noSec) {
-      sym.shndx = SHN_ABS;
-    } else {
-      sym.shndx = secIndex < firstSec ? u16(SHN_ABS) : ctx.shndxOfClass[file.secs[secIndex].osec];
+    if (secIndex != noSec) {
+      if (secIndex >= firstSec)
+        shndx = ctx.shndxOfClass[file.secs[secIndex].osec];
       sym.value = addressOf(file.localVA[i]);
       if (sym.type() == STT_TLS)
         sym.value -= tlsBaseFor(ctx, file);
       if (isCanonical(ctx, file, i))
-        setCanonical(ctx, sym);
+        shndx = setCanonical(ctx, sym);
     }
-    *entry++ = sym;
+    *at = sym;
+    setSymtabShndx(ctx, *at++, shndx);
   }
 }
 
@@ -733,28 +750,29 @@ static u32 bindingOf(Ctx &ctx, u32 id, bool isLocal) {
   return state & Unique && ctx.arg.gnuUnique ? STB_GNU_UNIQUE : STB_GLOBAL;
 }
 
-// Returns the entry of a symbol that the linker defines or that only options and scripts refer to.
-static ElfSym linkerSymbolEntry(Ctx &ctx, u32 id, ElfSym entry) {
+// The next two functions fill all of an entry but st_shndx, and return the section index or reservedShndx().
+
+// The symbol is one that the linker defines or that only options and scripts refer to.
+static u32 fillLinkerSymbol(Ctx &ctx, u32 id, ElfSym &entry) {
   const u32 type = typeOf(ctx, id);
   entry.info |= type;
   if (kindOf(ctx, id) != KDefined)
-    return entry;
+    return SHN_UNDEF;
   const LinkerSym &sym = ctx.linkerSyms[ctx.symDef[id].sym];
-  entry.shndx = shndxOfBase(ctx, sym.cls);
-  if (sym.kind == LinkerSym::TlsBase)
-    return entry;
-  entry.value = addressOf(ctx.symVA[id]);
-  if (type == STT_TLS)
-    entry.value -= ctx.tlsBase;
-  return entry;
+  if (sym.kind != LinkerSym::TlsBase) {
+    entry.value = addressOf(ctx.symVA[id]);
+    if (type == STT_TLS)
+      entry.value -= ctx.tlsBase;
+  }
+  return shndxOfBase(ctx, sym.cls);
 }
 
-// Returns the entry of a global symbol in .symtab or .dynsym.
-static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool isLocal) {
-  ElfSym entry{name, u8(bindingOf(ctx, id, isLocal) << 4), u8(visOf(ctx, id)), 0, 0, 0};
+// The symbol is a global one in .symtab or .dynsym.
+static u32 fillSymbol(Ctx &ctx, u32 id, u32 name, bool isLocal, ElfSym &entry) {
+  entry = {name, u8(bindingOf(ctx, id, isLocal) << 4), u8(visOf(ctx, id)), 0, 0, 0};
   const u32 defFile = ctx.symDef[id].file;
   if (!defFile)
-    return linkerSymbolEntry(ctx, id, entry);
+    return fillLinkerSymbol(ctx, id, entry);
 
   const ElfSym &def = elfSym(ctx, id);
   const bool isInDso = defFile & dsoBit;
@@ -762,33 +780,30 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool isLocal) {
   entry.info |= isInDso && def.type() == STT_GNU_IFUNC ? STT_FUNC : def.type();
   entry.other |= otherBits(ctx, id);
   if (kindOf(ctx, id) != KDefined)
-    return entry;
+    return SHN_UNDEF;
 
+  const Sec *sec = ctx.symSec[id];
   if (isOfDso(ctx, id)) {
     // The dynamic linker takes an undefined function with a value for the address of the function.
     entry.value = addressOf(ctx.symVA[id]);
     const bool isCopied = !slotsOf(ctx, id).plt;
-    if (isCopied) {
-      entry.shndx = ctx.shndxOfClass[ctx.symSec[id]->osec];
-      entry.size = def.size;
-    }
-    return entry;
+    if (!isCopied)
+      return SHN_UNDEF;
+    entry.size = def.size;
+    return ctx.shndxOfClass[sec->osec];
   }
 
-  const Sec *sec = ctx.symSec[id];
   entry.size = def.size;
   if (ctx.arg.relocatable && sec && ctx.objs[sec->file] == ctx.commonFile) {
-    entry.shndx = SHN_COMMON;
     entry.value = 1ull << sec->p2align;
-    return entry;
+    return reservedShndx(SHN_COMMON);
   }
-  entry.shndx = sec ? ctx.shndxOfClass[sec->osec] : u16(SHN_ABS);
   entry.value = addressOf(ctx.symVA[id]);
   if (def.type() == STT_TLS && sec)
     entry.value -= tlsBaseFor(ctx, *ctx.objs[sec->file]);
   if (def.type() == STT_GNU_IFUNC && ctx.symFlags[id].load(relaxed) & NeedAddress)
-    setCanonical(ctx, entry);
-  return entry;
+    return setCanonical(ctx, entry);
+  return sec ? ctx.shndxOfClass[sec->osec] : reservedShndx(SHN_ABS);
 }
 
 // Writes the global symbols of a chunk to .symtab and their names to .strtab. Those that a version script or their
@@ -818,7 +833,8 @@ static void writeGlobals(Ctx &ctx, u32 chunkIndex) {
       continue;
     const u32 name = addName(strtab, pos.name, nameInSymtab(ctx, id));
     auto &index = part == Global ? pos.global : pos.localized;
-    symtab[index++] = symbolEntry(ctx, id, name, /*isLocal=*/part == Localized);
+    ElfSym &entry = symtab[index++];
+    setSymtabShndx(ctx, entry, fillSymbol(ctx, id, name, /*isLocal=*/part == Localized, entry));
   }
 }
 
@@ -845,8 +861,20 @@ static void writeElfHeader(Ctx &ctx) {
   }
   if (ctx.arg.sectionHeader) {
     header.shoff = ctx.shdrOff;
-    header.shnum = ctx.outs.size() + 1;
-    header.shstrndx = ctx.syn[SynShstrtab].out + 1;
+    // The first section header has what is too large for these.
+    Shdr &first = *(Shdr *)(ctx.out.buf + ctx.shdrOff);
+    const u32 shnum = ctx.outs.size() + 1;
+    const u32 shstrndx = ctx.syn[SynShstrtab].out + 1;
+    if (shnum < SHN_LORESERVE)
+      header.shnum = shnum;
+    else
+      first.size = shnum;
+    if (shstrndx < SHN_LORESERVE) {
+      header.shstrndx = shstrndx;
+    } else {
+      header.shstrndx = SHN_XINDEX;
+      first.link = shstrndx;
+    }
   }
   write<Ehdr>(ctx.out.buf, header);
 }
@@ -911,7 +939,6 @@ static void writeHeaders(Ctx &ctx) {
 
   if (!ctx.arg.sectionHeader)
     return;
-  // The first section header is null.
   Shdr *shdr = (Shdr *)(ctx.out.buf + ctx.shdrOff) + 1;
   for (const OutSec &out : ctx.outs)
     *shdr++ = {out.shName, out.type, out.flags, out.addr,  out.off,
@@ -977,11 +1004,12 @@ static void writeIfuncs(Ctx &ctx, Rela *rela) {
     // The symbol has the address of the PLT entry. A second one of the same name has that of the resolver.
     const ObjFile &file = fileOfIfunc(ctx, ifunc);
     const ElfSym &def = ifunc.id ? elfSym(ctx, ifunc.id) : file.syms[ifunc.local.sym];
-    const u16 shndx = ctx.shndxOfClass[file.secs[file.secOf(def)].osec];
+    const u32 shndx = ctx.shndxOfClass[file.secs[file.secOf(def)].osec];
     const string_view name = nameOfIfunc(ctx, ifunc);
     ctx.out.prepare((u8 *)entry - ctx.out.buf, sizeof(ElfSym));
     ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, name.size() + 1);
-    *entry++ = {namePos, STT_GNU_IFUNC, 0, shndx, ifunc.resolver, def.size};
+    *entry = {namePos, STT_GNU_IFUNC, 0, 0, ifunc.resolver, def.size};
+    setSymtabShndx(ctx, *entry++, shndx);
     memcpy(strtab + namePos, name.data(), name.size());
     strtab[namePos + name.size()] = 0;
     namePos += name.size() + 1;
@@ -1138,8 +1166,10 @@ static void writeSpecialSymbols(Ctx &ctx) {
   ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
   u32 index = ctx.firstResolver - ctx.sectionSyms.size();
   ctx.out.prepare(symtabOff + index * sizeof(ElfSym), ctx.sectionSyms.size() * sizeof(ElfSym));
-  for (u32 cls : ctx.sectionSyms)
-    symtab[index++] = {0, STT_SECTION, 0, u16(ctx.shndxOfClass[cls]), ctx.outs[ctx.outOfClass[cls]].addr, 0};
+  for (u32 cls : ctx.sectionSyms) {
+    symtab[index] = {0, STT_SECTION, 0, 0, ctx.outs[ctx.outOfClass[cls]].addr, 0};
+    setSymtabShndx(ctx, symtab[index++], ctx.shndxOfClass[cls]);
+  }
 
   if (ctx.hasFileSym) {
     const u32 fileIndex = ctx.symChunks[0].localized - 1;
@@ -1154,7 +1184,7 @@ static void writeDynamicSymbols(Ctx &ctx) {
   u8 *versym = synAt(ctx, SynVersym);
   for (u32 i = 0; i < ctx.dynSyms.size; ++i) {
     const u32 id = ctx.dynSyms[i].id;
-    dynsym[i + 1] = symbolEntry(ctx, id, ctx.dynSyms[i].name, /*isLocal=*/false);
+    setShndx(dynsym[i + 1], fillSymbol(ctx, id, ctx.dynSyms[i].name, /*isLocal=*/false, dynsym[i + 1]));
     if (!versym)
       continue;
 
@@ -1452,10 +1482,14 @@ static void checkFileSize(Ctx &ctx) {
 static void reorderLocals(Ctx &ctx) {
   if (ctx.localOrder.empty())
     return;
-  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
-  const std::vector<ElfSym> old(symtab, symtab + ctx.localOrder.size());
-  for (u32 i = 0; i < old.size(); ++i)
-    symtab[ctx.localOrder[i]] = old[i];
+  auto reorder = [&](auto *entries) {
+    const std::vector old(entries, entries + ctx.localOrder.size());
+    for (u32 i = 0; i < old.size(); ++i)
+      entries[ctx.localOrder[i]] = old[i];
+  };
+  reorder((ElfSym *)synAt(ctx, SynSymtab));
+  if (!ctx.symtabShndx.empty())
+    reorder(ctx.symtabShndx.data());
 }
 
 void yauld::writeOutput(Ctx &ctx) {
@@ -1463,6 +1497,8 @@ void yauld::writeOutput(Ctx &ctx) {
   ctx.out.open(ctx, ctx.fileSize);
   if (ctx.thunkFile)
     ctx.thunks->writeContents();
+  if (synOut(ctx, SynSymtabShndx))
+    ctx.symtabShndx.resize(ctx.numSymtab);
   const Vec<Task> tasks = makeTasks(ctx);
   ctx.fdeEntries = alloc<FdeEntry>(ctx.numFdes);
 
@@ -1519,6 +1555,8 @@ void yauld::writeOutput(Ctx &ctx) {
     writeData(ctx, out);
   checkErrors(ctx);
   reorderLocals(ctx);
+  if (!ctx.symtabShndx.empty())
+    memcpy(synAt(ctx, SynSymtabShndx), ctx.symtabShndx.data(), ctx.symtabShndx.size() * sizeof(u32));
   phase(ctx, "write");
   if (ctx.arg.buildIdHash) {
     writeBuildId(ctx);

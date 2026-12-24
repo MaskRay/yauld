@@ -49,11 +49,10 @@ u32 yauld::internClass(Ctx &ctx, string_view name) {
 }
 
 u32 yauld::newClass(Ctx &ctx, string_view name) {
-  // The linker adds less than 64 output sections.
-  constexpr u32 maxClasses = SHN_LORESERVE - 64;
+  constexpr u32 maxClasses = 1 << 24; // see Sec::osec
   ctx.classNames.push_back(name);
-  if (ctx.classNames.size() >= maxClasses)
-    unsupported(ctx, "an output file with about 65280 or more sections");
+  if (ctx.classNames.size() > maxClasses)
+    unsupported(ctx, "an output file with more than 16777216 sections");
   return ctx.classNames.size() - 1;
 }
 

@@ -21,12 +21,14 @@ using namespace yauld;
 // string is not terminated.
 static bool splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets, Vec<u32> &hashes) {
   Sec &sec = *merge.sec;
+  const u32 entsize = entsizeOf(ctx, sec.entsizeCode);
+  merge.entsize = entsize;
   const DiagKey key{file.pos, file.indexOf(&sec)};
   auto where = [&] { return file.place(&sec) + ": "; };
-  if (sec.size % sec.entsize) {
+  if (sec.size % entsize) {
     diag(ctx, key,
          where() + "SHF_MERGE section size (" + std::to_string(sec.size) + ") must be a multiple of sh_entsize (" +
-             std::to_string(sec.entsize) + ")",
+             std::to_string(entsize) + ")",
          /*isWarning=*/false, /*always=*/true);
     return true;
   }
@@ -40,7 +42,6 @@ static bool splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets,
   }
 
   const u8 *data = merge.data;
-  const u32 entsize = sec.entsize;
   // Without --gc-sections, and in sections that are not allocated, all pieces are live from the start.
   const u32 isLive = !(sec.flags & SAlloc) || !ctx.arg.gcSections;
   offsets.size = 0;
@@ -94,7 +95,7 @@ static bool splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets,
 // Returns the index of the piece at an offset in the section.
 u32 yauld::pieceAt(const Merge &merge, u64 offset) {
   if (!(merge.sec->flags & SStrings))
-    return std::min<u64>(offset / merge.sec->entsize, merge.numPieces - 1);
+    return std::min<u64>(offset / merge.entsize, merge.numPieces - 1);
 
   // A binary search without branches that the CPU could mispredict
   u32 *first = merge.off;
