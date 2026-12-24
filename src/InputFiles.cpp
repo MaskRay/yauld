@@ -70,18 +70,26 @@ static string thinPath(const ObjFile &file) {
   return dir + str(file.member);
 }
 
-void yauld::mapThin(Ctx &ctx, ObjFile &file) {
+static void checkMember(Ctx &ctx, ObjFile &member);
+
+// Maps a member of a thin archive, unless it is mapped. Returns the value of errno.
+static int tryMapThin(Ctx &ctx, ObjFile &file) {
   if (!file.thin || file.data)
-    return;
+    return 0;
   Mapped member{thinPath(file)};
   mapFile(member);
   if (member.error)
-    fatal(ctx, str(file.path) + ": could not get the buffer for a child of the archive: '" + member.path +
-                   "': " + strerror(member.error));
+    return member.error;
   file.data = member.data;
   file.size = member.size;
-  if (isBitcode({(const char *)file.data, file.size}))
-    unsupported(ctx, file.name() + ": LLVM bitcode");
+  checkMember(ctx, file);
+  return 0;
+}
+
+void yauld::mapThin(Ctx &ctx, ObjFile &file) {
+  if (const int error = tryMapThin(ctx, file))
+    fatal(ctx, str(file.path) + ": could not get the buffer for a child of the archive: '" + thinPath(file) +
+                   "': " + strerror(error));
 }
 
 // Paths
@@ -199,12 +207,18 @@ static ObjFile *newObj(const u8 *data, u64 size, string_view path, string_view m
 
 // Archives
 
+static void checkMember(Ctx &ctx, ObjFile &member) {
+  const string_view contents((const char *)member.data, member.size);
+  if (isBitcode(contents))
+    unsupported(ctx, member.name() + ": LLVM bitcode");
+  member.isOther = !isObject(contents);
+}
+
 namespace {
 // Fills in Mapped::members.
 class ArchiveReader {
 public:
-  ArchiveReader(Ctx &ctx, Mapped &archive, bool wholeArchive)
-      : ctx(ctx), archive(archive), wholeArchive(wholeArchive), path(save(archive.path)) {}
+  ArchiveReader(Ctx &ctx, Mapped &archive) : ctx(ctx), archive(archive), path(save(archive.path)) {}
   void run();
 
 private:
@@ -216,11 +230,9 @@ private:
   }
   string_view memberName(string_view field);
   string_view takeLongName(string_view field, string_view &contents, u64 headerPos);
-  void addMember(string_view name, string_view contents);
 
   Ctx &ctx;
   Mapped &archive;
-  const bool wholeArchive;
   const string_view path;
   string_view longNames; // the contents of the member "//"
 };
@@ -258,20 +270,6 @@ string_view ArchiveReader::takeLongName(string_view field, string_view &contents
   return name.substr(0, name.find_last_not_of('\0') + 1);
 }
 
-void ArchiveReader::addMember(string_view name, string_view contents) {
-  const string fullName = archive.path + "(" + str(name) + ")";
-  if (isBitcode(contents))
-    unsupported(ctx, fullName + ": LLVM bitcode");
-  const u8 *data = (const u8 *)contents.data();
-  const bool isObj = isObject(contents);
-  if (wholeArchive && !isObj) {
-    const bool isOtherElf = isElf(ctx, fullName, data, contents.size());
-    fatal(ctx, fullName + (isOtherElf ? ": unknown file type" : ": not an ELF file"));
-  }
-  // addArchive() recognizes a member that is no object file by the size of 0.
-  archive.members.push_back(newObj(data, isObj ? contents.size() : 0, path, name));
-}
-
 void ArchiveReader::run() {
   const char *base = (const char *)archive.data;
   const bool thin = isThin(archive);
@@ -290,9 +288,11 @@ void ArchiveReader::run() {
     // A thin archive has the contents of these only.
     string_view contents;
     if (hasLongNames || isSymbolTable || !thin) {
-      if (size > archive.size - pos)
-        failMalformed("offset to next archive member past the end of the archive after member " +
-                      str(nameField.substr(0, nameField.find('/'))));
+      if (size > archive.size - pos) {
+        const string_view name = isSymbolTable ? nameField.substr(0, nameField.find(' ')) : memberName(nameField);
+        failMalformed("offset to next archive member (" + hex(pos + alignTo(size, 2)) +
+                      ") past the end of the archive (size " + hex(archive.size) + ") after member " + str(name));
+      }
       contents = string_view(base + pos, size);
       pos += alignTo(size, 2);
     }
@@ -305,13 +305,11 @@ void ArchiveReader::run() {
     const string_view name = startsWithName ? takeLongName(nameField, contents, headerPos) : memberName(nameField);
     if (startsWithName && headerPos == magicSize && name.starts_with("__.SYMDEF")) // the symbol table
       continue;
-    if (thin) {
-      ObjFile *member = newObj(nullptr, size, path, name);
-      member->thin = true;
-      archive.members.push_back(member);
-    } else {
-      addMember(name, contents);
-    }
+    ObjFile *member = newObj((const u8 *)contents.data(), contents.size(), path, name);
+    member->thin = thin;
+    if (!thin)
+      checkMember(ctx, *member);
+    archive.members.push_back(member);
   }
 }
 
@@ -391,7 +389,7 @@ static void openArg(Ctx &ctx, Arg &arg) {
   arg.file.path = redirected(ctx, path);
   mapFile(arg.file);
   if (!arg.file.error && !arg.state.isBinary && !arg.isScript() && isArchive(arg.file))
-    ArchiveReader(ctx, arg.file, arg.state.wholeArchive).run();
+    ArchiveReader(ctx, arg.file).run();
 }
 
 // Reports a file that could not be opened, or records it for --dependency-file and --reproduce.
@@ -457,21 +455,30 @@ static void addArchive(Ctx &ctx, const Arg &arg) {
   // An archive that is listed again has the same members, unless all of them are to be linked.
   std::vector<u32> &shared = ctx.archives[archive.path];
   std::vector<u32> members;
-  if (shared.empty() || wholeArchive) {
+  const bool isNew = shared.empty() || wholeArchive;
+  if (isNew)
     ctx.inputBytes += archive.size;
-    for (ObjFile *member : archive.members) {
-      if (ctx.tar && member->thin)
-        ctx.thinMembers.push_back(member);
-      if (member->size)
-        members.push_back(addObj(ctx, member, order));
-      else
-        warn(ctx, archive.path + ": archive member '" + str(member->member) + "' is neither ET_REL nor LLVM bitcode");
-    }
-    if (!wholeArchive)
-      shared = members;
-  } else {
+  else
     members = shared;
+  for (ObjFile *member : archive.members)
+    mapThin(ctx, *member);
+  for (ObjFile *member : archive.members) {
+    if (member->isOther && wholeArchive) {
+      const bool isOtherElf = isElf(ctx, member->name(), member->data, member->size);
+      fatal(ctx, member->name() + (isOtherElf ? ": unknown file type" : ": not an ELF file"));
+    }
+    if (ctx.tar && member->thin)
+      ctx.thinMembers.push_back(member);
+    if (member->isOther)
+      warn(ctx, archive.path + ": archive member '" + str(member->member) + "' is neither ET_REL nor LLVM bitcode");
+    if (member->isOther || !isNew)
+      continue;
+    if (member->thin)
+      ctx.inputBytes += member->size;
+    members.push_back(addObj(ctx, member, order));
   }
+  if (isNew && !wholeArchive)
+    shared = members;
   ctx.archiveUses.push_back({archive.path, members.size()});
   for (u32 id : members)
     ctx.items.push_back({wholeArchive ? InputItem::Obj : InputItem::Lazy, id});
@@ -479,10 +486,8 @@ static void addArchive(Ctx &ctx, const Arg &arg) {
 
 // Adds the members of thin archives since the last call to the archive of --reproduce.
 static void reproduceThinMembers(Ctx &ctx) {
-  for (ObjFile *member : std::exchange(ctx.thinMembers, {})) {
-    mapThin(ctx, *member);
+  for (const ObjFile *member : std::exchange(ctx.thinMembers, {}))
     ctx.tar->append(relativeToRoot(thinPath(*member)), {(const char *)member->data, member->size});
-  }
 }
 
 // lld: LinkerDriver::addFile
@@ -652,6 +657,12 @@ static void openArgs(Ctx &ctx, std::vector<Arg> &args) {
     if (sameAs[i] == i)
       openArg(ctx, args[i]);
   });
+  std::vector<ObjFile *> thinMembers;
+  for (const Arg &arg : args)
+    if (!arg.file.members.empty() && arg.file.members[0]->thin)
+      thinMembers.insert(thinMembers.end(), arg.file.members.begin(), arg.file.members.end());
+  // addArchive() reports those that are missing.
+  parallelFor(ctx, thinMembers.size(), [&](size_t i) { tryMapThin(ctx, *thinMembers[i]); }, 16);
   for (u32 i = 0; i < args.size(); ++i) {
     if (sameAs[i] == i)
       continue;

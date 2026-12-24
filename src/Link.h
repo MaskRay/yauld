@@ -191,7 +191,8 @@ struct ObjFile {
   bool extracted;
   bool justSymbols;  // from --just-symbols: no sections, so all symbols are absolute
   bool isBinary;     // made of a file for --format=binary
-  bool thin;         // a member of a thin archive; digest() maps it
+  bool thin;         // a member of a thin archive, which mapThin() maps
+  bool isOther;      // an archive member that is no object file
   bool checkGlobals; // bindFile() checks the type and binding of each global symbol
   bool definesTls;   // a global STT_TLS symbol
   bool hasBadHeader; // a section type or alignment that lld rejects

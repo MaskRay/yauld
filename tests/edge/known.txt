@@ -41,12 +41,7 @@ aarch64-unsorted-relocs | 5 refused
 aarch64-unsorted-relocs | errs.o -o %o | messages
 android-undef | 5 refused
 archive-twice | 1 refused
-archive-twice | main.o symtabcut.a -o %o -z undefs | messages
-archive-twice | main.o junk.a junk.a a.a -o %o -t | messages
 archive-twice | main.o cut.a cut.a a.a -o %o -t | messages
-archive-twice | main.o junkmid.a junkmid.a -o %o -t --print-archive-stats=- | messages
-archive-twice | main.o junk.a junkcut.a junkcut.a a.a -o %o -t | messages
-archive-twice | main.o junk.a corrupt.a junk.a -o %o | messages
 archive-twice | dep.o main.o junk.a -o %o -t --print-archive-stats=- --why-extract=- | messages
 archive-twice | junkmid.a dep.o main.o junkmid.a -o %o -t --print-archive-stats=- | messages
 arm-attrs | 42 refused
@@ -210,19 +205,6 @@ split-stack | 42 refused
 strip-debug-merge | a.o -o %o --strip-debug | output
 strip-debug-merge | a.o -o %o --strip-all | output
 strip-debug-merge | a.o -o %o --strip-debug -O2 | output
-thin-archive | a.o mix.a -o %o | exit status, messages, output
-thin-archive | a.o mix.a b.o mix.a -o %o --trace | exit status, messages, output
-thin-archive | a.o --whole-archive mix.a -o %o | messages
-thin-archive | a.o em.a b.o em.a -o %o | messages
-thin-archive | a.o --whole-archive em.a -o %o | exit status, messages, output
-thin-archive | a.o so.a b.o so.a n.o -o %o | exit status, messages, output
-thin-archive | a.o mix.a b.o mix.a ok.a -o %o --print-archive-stats=- | exit status, messages, output
-thin-archive | a.o mix.a b.o mix.a -o %o --warn-backrefs --why-extract=- | exit status, messages, output
-thin-archive | a.o cut.o miss.a -o %o | messages
-thin-archive | a.o miss.a nofile.o -o %o | messages
-thin-archive | a.o cut.a miss.a -o %o | messages
-thin-archive | a.o --whole-archive mix.a miss.a -o %o | messages
-thin-archive | dep.o -o %o --print-archive-stats=- --trace | exit status, messages, output
 undefweak-strip | 3 refused
 unsorted-relocs | 2 refused
 unsorted-relocs | errs.o -o %o | messages
