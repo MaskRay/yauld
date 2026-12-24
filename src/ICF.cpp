@@ -357,14 +357,15 @@ void Folder::run() {
         printf("  removing identical section %s\n", f.place(&s).c_str());
       kept.p2align = std::max(kept.p2align, s.p2align);
       f.state[f.indexOf(&s)].fetch_or(Folded, relaxed);
-      for (Dependent d : dependentsOf(f, f.indexOf(&s)))
+      for (Dependent d : dependentsOf(f, f.indexOf(&s))) {
         f.state[d.sec].store(Folded, relaxed);
+        ctx.rescan = true; // References to it are errors now.
+      }
       s.relOff = ctx.folded.n;
-      s.numRel = 0;
+      s.numRel = 0; // spares scanExact() the section
       ctx.folded.push({&s, &kept});
     }
   }
-  ctx.rescan |= ctx.folded.n;
 }
 
 void yauld::foldSections(Ctx &ctx) {

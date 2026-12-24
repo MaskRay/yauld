@@ -383,6 +383,8 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *s, Vec<
         } else if (cls == CGotRelaxed || cls == CGot) {
           if (cls == CGotRelaxed && relaxesGot())
             setFlag(ctx.gotRelaxed);
+          else if (ctx.arg.icf)
+            tag = true; // An equal section may load the address of another, equal function.
           else
             need(ctx, id, fl, NeedGot);
           continue;
@@ -648,7 +650,6 @@ void yauld::markLive(Ctx &ctx) {
         dsoOf(ctx, id).needed.store(true, relaxed);
     withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
   }
-  gather(ctx.relative, ctx.relativeSections);
   if (ctx.arg.copyRelocs)
     keepUsedSymbols(ctx);
 }
@@ -947,10 +948,9 @@ void yauld::scanExact(Ctx &ctx) {
   if (ctx.arg.tagAll || ctx.rescan) { // Forget what the fast loop has found. --tag-all-sections checks it.
     for (u32 id : ctx.symVector)
       ctx.symFlags[id].fetch_and(~NeedMask, relaxed);
-    ctx.relativeSections.n = 0;
+    ctx.relative.each([](Vec<Sec *> &v) { v.n = 0; });
     ctx.gotRelaxed = false;
   }
-  ctx.relative.each([](Vec<Sec *> &v) { v.n = 0; });
   Vec<Sec *> secs;
   gather(ctx.tagged, secs);
   ExactScanner x{ctx, {}, {}, {}};
