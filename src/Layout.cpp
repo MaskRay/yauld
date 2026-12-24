@@ -849,7 +849,7 @@ static void countSymbols(Ctx &ctx) {
       ++(part == Global ? s.global : s.localized);
       u32 len = nameInSymtab(ctx, id).size();
       s.name += len ? len + 1 : 0;
-      if (part == Global && (ctx.symState[id] & Exported || fl & Preempt))
+      if (ctx.hasDynsym && part == Global && (ctx.symState[id] & Exported || fl & Preempt))
         dyn[c].push(id);
     }
     ctx.symChunks[c] = s;
