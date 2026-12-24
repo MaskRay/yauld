@@ -64,7 +64,7 @@ struct Arch {
   // Stores an unsigned 32-bit address.
   u32 abs32Rel;
 
-  // The SHF_* for SMachine
+  // The SHF_* for SMachine, which no other target supports
   u64 machineFlag;
   // Whether an output section has the flag only if all of its input sections do
   bool machineFlagIsCommon;
@@ -148,7 +148,7 @@ inline bool mergesToProgbits(Ctx &ctx, u32 type) {
   case SHT_PREINIT_ARRAY:
   case SHT_FINI_ARRAY:
   case SHT_NOTE:
-  case shtLlvmCfiJumpTable:
+  case SHT_LLVM_CFI_JUMP_TABLE:
     return true;
   default:
     return type && type == ctx.arch->unwindType;

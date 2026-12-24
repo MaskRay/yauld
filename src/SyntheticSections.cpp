@@ -9,12 +9,6 @@
 
 using namespace yauld;
 
-// Not in every elf.h
-constexpr u32 shtRelr = 19;
-constexpr i64 dtRelrsz = 35;
-constexpr i64 dtRelr = 36;
-constexpr i64 dtRelrent = 37;
-
 constexpr u32 symSize = sizeof(ElfSym);
 constexpr u32 relaSize = sizeof(Rela);
 constexpr u32 dynamicEntrySize = 16;
@@ -59,7 +53,7 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   create(isDynamic, SynDynamic, ".dynamic", SHT_DYNAMIC, config.zRodynamic ? A : AW, 3, dynamicEntrySize);
   create(isDynamic, SynDynstr, ".dynstr", SHT_STRTAB, A, 0, 0);
   create(!config.relocatable, SynRelaDyn, ".rela.dyn", SHT_RELA, A, 3, relaSize);
-  create(config.relrPack, SynRelrDyn, ".relr.dyn", shtRelr, A, 3, 8);
+  create(config.relrPack, SynRelrDyn, ".relr.dyn", SHT_RELR, A, 3, 8);
   create(config.ehFrameHdr, SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 2, 0);
   create(!config.relocatable, SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 0, 0);
   create(!config.packageMetadata.empty(), SynPackageNote, ".note.package", SHT_NOTE, A, 2, 0);
@@ -279,9 +273,9 @@ void yauld::computeDynamic(Ctx &ctx) {
       add(DT_RELACOUNT, ctx.numRelative);
   }
   if (ctx.hasRelr && synOut(ctx, SynRelrDyn)) {
-    add(dtRelr, synAddr(ctx, SynRelrDyn));
-    add(dtRelrsz, synSec(ctx, SynRelrDyn).size);
-    add(dtRelrent, 8);
+    add(DT_RELR, synAddr(ctx, SynRelrDyn));
+    add(DT_RELRSZ, synSec(ctx, SynRelrDyn).size);
+    add(DT_RELRENT, 8);
   }
   if (addRange(SynRelaPlt, DT_JMPREL, DT_PLTRELSZ, 0)) {
     auto isVariantPcs = [&](u32 id) { return otherBits(ctx, id) & STO_AARCH64_VARIANT_PCS; };

@@ -301,7 +301,7 @@ static std::vector<u32> getProfileSymbols(Ctx &ctx, const ObjFile &file) {
       continue;
     if (shdr.offset > file.size || shdr.size > file.size - shdr.offset)
       failFile(ctx, file, "a section extends past the end of the file");
-    if (shdr.type == shtCrel) {
+    if (shdr.type == SHT_CREL) {
       const std::span contents(file.data + shdr.offset, shdr.size);
       const u64 count = countCrel(contents);
       std::vector<Rela> rels(count == malformedCrel ? 0 : count);

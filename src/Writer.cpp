@@ -381,7 +381,7 @@ static void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at)
 // (lld: OutputSection::finalizeNonAllocCrel)
 void yauld::encodeCrels(Ctx &ctx) {
   for (OutSec &out : ctx.outs) {
-    if (out.type != shtCrel)
+    if (out.type != SHT_CREL)
       continue;
     if (out.desc->commands.size() != 1)
       unsupported(ctx, "commands in the output section " + str(out.name));

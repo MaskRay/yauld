@@ -35,7 +35,7 @@ struct AArch64 final : Arch {
     copyRel = R_AARCH64_COPY;
     irelativeRel = R_AARCH64_IRELATIVE;
     abs32Rel = R_AARCH64_ABS32;
-    machineFlag = shfPureCode;
+    machineFlag = SHF_AARCH64_PURECODE;
     machineFlagIsCommon = true;
     maxPageSize = 65536;
     commonPageSize = 4096;
@@ -159,11 +159,9 @@ static bool readAttributes(ObjFile &file, std::span<const u8> contents) {
 }
 
 bool AArch64::readSection(ObjFile &file, u32 type, std::span<const u8> contents) const {
-  constexpr u32 attributes = 0x70000003;          // SHT_AARCH64_ATTRIBUTES
-  constexpr u32 memtagGlobalsStatic = 0x70000007; // SHT_AARCH64_MEMTAG_GLOBALS_STATIC, for an option
-  if (type == attributes && !readAttributes(file, contents))
+  if (type == SHT_AARCH64_ATTRIBUTES && !readAttributes(file, contents))
     setUnsupported(file, "a malformed .ARM.attributes section");
-  return type == attributes || type == memtagGlobalsStatic;
+  return type == SHT_AARCH64_ATTRIBUTES || type == SHT_AARCH64_MEMTAG_GLOBALS_STATIC;
 }
 
 // Instructions

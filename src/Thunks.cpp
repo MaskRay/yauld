@@ -10,7 +10,6 @@
 #include "LinkerScript.h"
 #include "MarkLive.h"
 #include <algorithm>
-#include <elf.h>
 
 using namespace yauld;
 
@@ -215,7 +214,7 @@ Thunk *ThunkCreator::createThunk(const OutSec &out, const Destination &destinati
   if (ctx.arg.pic || ctx.arg.picVeneer)
     thunk.kind = Thunk::Adrp;
   else
-    thunk.kind = out.flags & shfPureCode ? Thunk::AbsXOLong : Thunk::AbsLong;
+    thunk.kind = out.flags & SHF_AARCH64_PURECODE ? Thunk::AbsXOLong : Thunk::AbsLong;
   thunk.mayNeedLandingPad = ctx.features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI && !isLandingPad(destination);
 
   const ObjFile &file = *destination.file;

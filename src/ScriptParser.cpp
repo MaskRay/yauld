@@ -1356,15 +1356,21 @@ SortBy ScriptParser::readSort() {
 
 // SHF_ALLOC & !SHF_WRITE
 void ScriptParser::readInputFlags(InputDesc &in) {
-  constexpr u64 purecode = 0x20000000;
   static constexpr std::pair<string_view, u64> flags[] = {
-      {"SHF_WRITE", SHF_WRITE},           {"SHF_ALLOC", SHF_ALLOC},
-      {"SHF_EXECINSTR", SHF_EXECINSTR},   {"SHF_MERGE", SHF_MERGE},
-      {"SHF_STRINGS", SHF_STRINGS},       {"SHF_INFO_LINK", SHF_INFO_LINK},
-      {"SHF_LINK_ORDER", SHF_LINK_ORDER}, {"SHF_OS_NONCONFORMING", SHF_OS_NONCONFORMING},
-      {"SHF_GROUP", SHF_GROUP},           {"SHF_TLS", SHF_TLS},
-      {"SHF_COMPRESSED", SHF_COMPRESSED}, {"SHF_EXCLUDE", SHF_EXCLUDE},
-      {"SHF_ARM_PURECODE", purecode},     {"SHF_AARCH64_PURECODE", purecode},
+      {"SHF_WRITE", SHF_WRITE},
+      {"SHF_ALLOC", SHF_ALLOC},
+      {"SHF_EXECINSTR", SHF_EXECINSTR},
+      {"SHF_MERGE", SHF_MERGE},
+      {"SHF_STRINGS", SHF_STRINGS},
+      {"SHF_INFO_LINK", SHF_INFO_LINK},
+      {"SHF_LINK_ORDER", SHF_LINK_ORDER},
+      {"SHF_OS_NONCONFORMING", SHF_OS_NONCONFORMING},
+      {"SHF_GROUP", SHF_GROUP},
+      {"SHF_TLS", SHF_TLS},
+      {"SHF_COMPRESSED", SHF_COMPRESSED},
+      {"SHF_EXCLUDE", SHF_EXCLUDE},
+      {"SHF_ARM_PURECODE", SHF_ARM_PURECODE},
+      {"SHF_AARCH64_PURECODE", SHF_AARCH64_PURECODE},
   };
   expect("(");
   while (!ctx.e.count) {

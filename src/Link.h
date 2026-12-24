@@ -51,20 +51,9 @@ struct Sec {
 };
 static_assert(sizeof(Sec) == 32);
 
-// Arch::machineFlag of the targets. No target supports the flag of another one.
-constexpr u64 shfLarge = 0x10000000;    // SHF_X86_64_LARGE
-constexpr u64 shfPureCode = 0x20000000; // SHF_AARCH64_PURECODE: not readable
 // The usual sh_flags. SectionDigester::addUnusualFlags() is for the others.
 constexpr u64 usualFlags =
     SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS;
-// Section types that elf.h lacks
-constexpr u32 shtCrel = 0x40000014;
-constexpr u32 shtLlvmAddrsig = 0x6fff4c03;
-constexpr u32 shtLlvmDependentLibraries = 0x6fff4c04;
-constexpr u32 shtLlvmCallGraphProfile = 0x6fff4c09;
-constexpr u32 shtLlvmLto = 0x6fff4c0c;
-constexpr u32 shtLlvmCfiJumpTable = 0x6fff4c0e;
-constexpr u32 shtLlvmDyndbg = 0x6fff4c10;
 
 // Sec::type is the type, or crelCode, 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types and 0xf0 | n for
 // SHT_GNU_*.
@@ -72,7 +61,7 @@ inline u32 secType(u8 code) {
   if (likely(code < 0xc0))
     return code;
   if (code == crelCode)
-    return shtCrel;
+    return SHT_CREL;
   if (code >= 0xf0)
     return 0x6fffff00 | code;
   if (code >= 0xe0)
@@ -80,15 +69,15 @@ inline u32 secType(u8 code) {
   return 0x6fff4c00 | (code & 31);
 }
 inline u8 secTypeCode(u32 type) {
-  if (likely(type < shtCrel))
+  if (likely(type < SHT_CREL))
     return type;
-  if (type == shtCrel)
+  if (type == SHT_CREL)
     return crelCode;
   if (type >= SHT_LOPROC)
     return type | 0xe0;
   return type >> 8 == 0x6fff4c ? type | 0xc0 : type;
 }
-inline bool isRelocType(u32 type) { return type == SHT_RELA || type == shtCrel; }
+inline bool isRelocType(u32 type) { return type == SHT_RELA || type == SHT_CREL; }
 
 // ObjFile::state bits
 enum : u8 {

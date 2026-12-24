@@ -31,7 +31,8 @@ target_compile_options(blake3 PRIVATE -w)
 
 file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/Arch/*.cpp)
 add_executable(yauld ${SOURCES} ${DEMANGLE})
-target_include_directories(yauld SYSTEM PRIVATE third_party/llvm/include third_party/xxhash)
+# llvm/BinaryFormat/ELF.h has the ELF constants, not <elf.h>, which differs between systems.
+target_include_directories(yauld SYSTEM PRIVATE third_party/llvm/include third_party/llvm-stubs third_party/xxhash)
 find_package(ZLIB REQUIRED)
 find_library(ZSTD_LIBRARY zstd REQUIRED)
 find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)

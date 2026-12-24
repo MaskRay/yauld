@@ -589,7 +589,6 @@ std::vector<Merge *> yauld::mergesInOrder(Ctx &ctx) {
 
 // Returns the name of a section type for messages. (lld: getELFSectionTypeName)
 static string typeName(u32 type) {
-  constexpr u32 shtRelr = 19; // SHT_RELR
   switch (type) {
 #define CASE(name)                                                                                                     \
   case name:                                                                                                           \
@@ -605,8 +604,7 @@ static string typeName(u32 type) {
     CASE(SHT_SYMTAB)
     CASE(SHT_DYNSYM)
     CASE(SHT_RELA)
-  case shtCrel:
-    return "SHT_CREL";
+    CASE(SHT_CREL)
     CASE(SHT_HASH)
     CASE(SHT_GROUP)
     CASE(SHT_X86_64_UNWIND)
@@ -614,9 +612,8 @@ static string typeName(u32 type) {
     CASE(SHT_GNU_versym)
     CASE(SHT_GNU_verdef)
     CASE(SHT_GNU_verneed)
+    CASE(SHT_RELR)
 #undef CASE
-  case shtRelr:
-    return "SHT_RELR";
   default:
     return "Unknown";
   }
@@ -633,7 +630,7 @@ static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
     if (!desc.hasInputs && !desc.type) {
       out.type = type;
     } else if (isRelocType(out.type) && isRelocType(type)) {
-      out.type = shtCrel;
+      out.type = SHT_CREL;
       if (out.name.starts_with(".rela"))
         out.name = save(".crel" + str(out.name.substr(strlen(".rela"))));
     } else {

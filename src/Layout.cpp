@@ -107,7 +107,7 @@ static void placeLinkerSyms(Ctx &ctx) {
   }
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
     const OutSec &out = ctx.outs[i];
-    if (out.flags & shfLarge)
+    if (out.flags & SHF_X86_64_LARGE)
       continue;
     if (out.load >= 0 && !(ctx.phdrs[out.load].flags & PF_W))
       lastReadOnly = out.cls;

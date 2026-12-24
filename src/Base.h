@@ -4,11 +4,11 @@
 
 #pragma once
 
+#include "llvm/BinaryFormat/ELF.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <elf.h>
 #include <emmintrin.h>
 #include <new>
 #include <sched.h>
@@ -28,6 +28,7 @@
 #endif
 
 namespace yauld {
+using namespace llvm::ELF;
 using u8 = uint8_t;
 using u16 = uint16_t;
 using u32 = uint32_t;
@@ -93,6 +94,23 @@ struct [[gnu::packed]] Rela {
   u64 offset;
   u32 type, sym;
   i64 addend;
+};
+// llvm/BinaryFormat/ELF.h has all other Elf64_* structures.
+struct Elf64_Verdef {
+  u16 vd_version, vd_flags, vd_ndx, vd_cnt;
+  u32 vd_hash, vd_aux, vd_next;
+};
+struct Elf64_Verdaux {
+  u32 vda_name, vda_next;
+};
+struct Elf64_Verneed {
+  u16 vn_version, vn_cnt;
+  u32 vn_file, vn_aux, vn_next;
+};
+struct Elf64_Vernaux {
+  u32 vna_hash;
+  u16 vna_flags, vna_other;
+  u32 vna_name, vna_next;
 };
 static_assert(sizeof(Ehdr) == 64 && sizeof(Shdr) == 64 && sizeof(Phdr) == 56 && sizeof(ElfSym) == 24 &&
               sizeof(Rela) == 24);

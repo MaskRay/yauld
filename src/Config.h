@@ -3,7 +3,6 @@
 #pragma once
 #include "Base.h"
 #include "Glob.h"
-#include <elf.h>
 #include <optional>
 
 namespace yauld {

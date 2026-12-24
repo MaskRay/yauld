@@ -147,7 +147,6 @@ static const char *propertyProblem(const u8 *base, const u8 *at, const char *wha
 template <class T>
 static const char *readProperties(Ctx &ctx, T &file, std::span<const u8> properties, const u8 *base) {
   constexpr u32 headerSize = 8;
-  constexpr u32 aarch64Pauth = 0xc0000001; // GNU_PROPERTY_AARCH64_FEATURE_PAUTH
   while (!properties.empty()) {
     const u8 *property = properties.data();
     if (properties.size() < headerSize)
@@ -163,7 +162,7 @@ static const char *readProperties(Ctx &ctx, T &file, std::span<const u8> propert
       file.features |= read<u32>(property + headerSize);
     }
     if constexpr (std::is_same_v<T, ObjFile>)
-      if (type == aarch64Pauth && ctx.arch->machine == EM_AARCH64)
+      if (type == GNU_PROPERTY_AARCH64_FEATURE_PAUTH && ctx.arch->machine == EM_AARCH64)
         setUnsupported(file, "the PAuth ABI");
     properties = properties.subspan(size);
   }
@@ -313,7 +312,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
   case SHT_SYMTAB_SHNDX:
     return readSymtabShndx(shdr);
   case SHT_RELA:
-  case shtCrel:
+  case SHT_CREL:
     if (!CopyRelocs)
       return nullptr;
     break;
@@ -327,13 +326,13 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
     break;
   case SHT_REL:
     // readCallGraphSections() reads these.
-    if (!relocatable && shdr.info < file.numShdrs && file.shdrs[shdr.info].type == shtLlvmCallGraphProfile &&
+    if (!relocatable && shdr.info < file.numShdrs && file.shdrs[shdr.info].type == SHT_LLVM_CALL_GRAPH_PROFILE &&
         isInFile(shdr))
       discard(header);
     else
       setUnsupported(file, "SHT_REL");
     return nullptr;
-  case shtLlvmDependentLibraries:
+  case SHT_LLVM_DEPENDENT_LIBRARIES:
     if (relocatable)
       break;
     file.hasDependentLibraries = true;
@@ -346,10 +345,10 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
     type = SHT_PROGBITS;
   const bool isGroup = CopyRelocs && type == SHT_GROUP;
   const u64 shFlags = isGroup ? 0 : shdr.flags;
-  if ((shFlags & SHF_EXCLUDE && !relocatable) || (type == shtLlvmLto && relocatable)) {
-    if (type == shtLlvmCallGraphProfile && isInFile(shdr))
+  if ((shFlags & SHF_EXCLUDE && !relocatable) || (type == SHT_LLVM_LTO && relocatable)) {
+    if (type == SHT_LLVM_CALL_GRAPH_PROFILE && isInFile(shdr))
       file.callGraph = header;
-    if (type == shtLlvmAddrsig && isInFile(shdr))
+    if (type == SHT_LLVM_ADDRSIG && isInFile(shdr))
       file.addrsig = header;
     discard(header);
     return nullptr;
@@ -374,10 +373,10 @@ void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, u32 type, const
   const bool isOrdinary = type == SHT_PROGBITS || mergesToProgbits(ctx, type) || isRelocType(type) || type == SHT_GROUP;
   if (!isOrdinary) {
     const bool isEncodable = type >= SHT_LOOS && secType(secTypeCode(type)) == type;
-    if (!isEncodable || (type == shtLlvmDyndbg && !strcmp(name, ".debug_llvm_dyndbg")))
+    if (!isEncodable || (type == SHT_LLVM_DYNDBG_ELF && !strcmp(name, ".debug_llvm_dyndbg")))
       setUnsupported(file, "section type " + hex(type) + " of " + name);
   }
-  if (type == shtLlvmCfiJumpTable && ctx.arg.branchToBranch)
+  if (type == SHT_LLVM_CFI_JUMP_TABLE && ctx.arg.branchToBranch)
     setUnsupported(file, "--branch-to-branch with a CFI jump table");
   if (shdr.size >= UINT32_MAX || shdr.entsize > UINT16_MAX || (shdr.addralign & (shdr.addralign - 1)) ||
       shdr.addralign > UINT32_MAX)
@@ -546,7 +545,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::linkRelocs(u
   }
   target.relOff = shdr.offset;
   target.numRel = shdr.size / sizeof(Rela);
-  if (shdr.type == shtCrel) {
+  if (shdr.type == SHT_CREL) {
     const u64 count = countCrel({file.data + shdr.offset, shdr.size});
     if (count == malformedCrel)
       return "malformed SHT_CREL section";

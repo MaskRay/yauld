@@ -18,7 +18,7 @@ struct X86_64 final : Arch {
     machine = EM_X86_64;
     emulations = {"elf_x86_64", "elf_amd64"};
     outputFormats = {"elf64-x86-64"};
-    machineFlag = shfLarge;
+    machineFlag = SHF_X86_64_LARGE;
     gotBaseInGotPlt = true;
     classes = X86_64Scan::classes.data();
     numClasses = X86_64Scan::classes.size();

@@ -147,7 +147,7 @@ string yauld::findLibrary(Ctx &ctx, const Arg &arg) {
 
 // Whether the file has the magic number. Checks what follows it.
 static bool isElf(Ctx &ctx, const string &name, const u8 *data, u64 size) {
-  if (size < SELFMAG || memcmp(data, ELFMAG, SELFMAG))
+  if (size < strlen(ElfMagic) || memcmp(data, ElfMagic, strlen(ElfMagic)))
     return false;
   if (size < EI_NIDENT || (data[EI_DATA] != ELFDATA2LSB && data[EI_DATA] != ELFDATA2MSB))
     fatal(ctx, name + ": corrupted ELF file: invalid data encoding");
@@ -168,7 +168,7 @@ static u16 elfType(const u8 *data) {
 
 static bool isObject(string_view contents) {
   constexpr u32 minSize = 20; // up to e_machine
-  return contents.size() >= minSize && contents.starts_with(ELFMAG) && elfType((const u8 *)contents.data()) == ET_REL;
+  return contents.size() >= minSize && contents.starts_with(ElfMagic) && elfType((const u8 *)contents.data()) == ET_REL;
 }
 
 static bool hasMagic(const Mapped &file, string_view magic) {
@@ -321,7 +321,7 @@ static ObjFile *wrapBinary(const Mapped &file) {
   shdrs[SymtabHeader] = {symtabName, SHT_SYMTAB, 0, 0, symOff, sizeof(syms), StrtabHeader, 1, 8, sizeof(ElfSym)};
   shdrs[StrtabHeader] = {strtabName, SHT_STRTAB, 0, 0, strOff, strtab.size(), 0, 0, 1, 0};
   Ehdr ehdr = {};
-  memcpy(ehdr.ident, ELFMAG "\2\1\1", 7);
+  memcpy(ehdr.ident, "\177ELF\2\1\1", 7);
   ehdr.shoff = shdrOff;
   ehdr.shentsize = sizeof(Shdr);
   ehdr.shnum = numHeaders;
@@ -555,7 +555,7 @@ static Arg openDependentLibrary(Ctx &ctx, const char *specifier) {
 void yauld::findDependentLibraries(Ctx &ctx, const ObjFile &file) {
   for (u32 header = 1; header < file.numShdrs; ++header) {
     const Shdr &shdr = file.shdrs[header];
-    if (shdr.type != shtLlvmDependentLibraries || !shdr.size)
+    if (shdr.type != SHT_LLVM_DEPENDENT_LIBRARIES || !shdr.size)
       continue;
     const char *specifier = (const char *)file.data + shdr.offset;
     const char *end = specifier + shdr.size;

@@ -145,7 +145,7 @@ void OutputFile::writeBuffer(Ctx &ctx) {
 
 void OutputFile::close(Ctx &ctx) {
   if (fd < 0) {
-    memcpy(buf, ELFMAG, SELFMAG);
+    memcpy(buf, ElfMagic, strlen(ElfMagic));
     writeBuffer(ctx);
     return;
   }
@@ -157,7 +157,7 @@ void OutputFile::close(Ctx &ctx) {
       const u64 off = block * blockSize;
       madvise(buf + off, std::min(blockSize, size - off), MADV_DONTNEED);
     });
-  memcpy(buf, ELFMAG, SELFMAG);
+  memcpy(buf, ElfMagic, strlen(ElfMagic));
   munmap(buf, size);
 
   const mode_t mask = umask(0);

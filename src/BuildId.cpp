@@ -32,7 +32,7 @@ void yauld::writeBuildId(Ctx &ctx) {
       // The magic is still missing: OutputFile::close() writes it.
       u8 *copy = alloc<u8>(size);
       memcpy(copy, data, size);
-      memcpy(copy, ELFMAG, SELFMAG);
+      memcpy(copy, ElfMagic, strlen(ElfMagic));
       data = copy;
     }
     computeHash(ctx, hashes + i * hashSize, data, size);

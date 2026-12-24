@@ -78,7 +78,7 @@ u32 yauld::rankOf(Ctx &ctx, OutSec &out) {
 
   const bool isExec = out.flags & SHF_EXECINSTR;
   const bool isWritable = out.flags & SHF_WRITE;
-  const bool isLarge = out.flags & shfLarge;
+  const bool isLarge = out.flags & SHF_X86_64_LARGE;
   const bool largeAfterBss = ctx.arg.zLrodataAfterBss;
   u32 rank = RankNoStart;
   if (isExec) {
@@ -128,7 +128,7 @@ bool yauld::precedes(const OutSec &a, const OutSec &b) {
 // Program headers
 
 u32 yauld::phdrFlags(const OutSec &out) {
-  u32 flags = out.flags & shfPureCode ? 0 : PF_R;
+  u32 flags = out.flags & SHF_AARCH64_PURECODE ? 0 : PF_R;
   if (out.flags & SHF_WRITE)
     flags |= PF_W;
   if (out.flags & SHF_EXECINSTR)
