@@ -715,7 +715,7 @@ struct Ctx {
   u32 numVerneed = 0, features = 0;
   // .relr.dyn, and R_*_RELATIVE relocations in .rela.dyn
   std::unordered_map<const Sec *, std::vector<Redirect>> redirects; // sorted
-  std::vector<RelativeWords> relativeWords;                         // by class and start
+  Vec<RelativeWords> relativeWords;                                 // by class and start
   std::vector<RelativePart> relativeParts;
   atomic<bool> hasRelr{false};
   atomic<u32> numRelative{0}; // in .rela.dyn

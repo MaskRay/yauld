@@ -1154,8 +1154,6 @@ static u8 fdeEncoding(Ctx &ctx, const ObjFile &f, const Sec &s, const EhPiece &c
   return ehAbs;
 }
 
-static void sortRelative(Ctx &ctx);
-
 // Returns the size of the output section.
 static u64 layoutEhFrame(Ctx &ctx) {
   struct Key {
@@ -1171,33 +1169,30 @@ static u64 layoutEhFrame(Ctx &ctx) {
   std::unordered_map<Key, u32, Hash> cies;
   u32 off = 0;
   u8 p2align = 0;
-  auto layoutCies = [&] {
-    for (ObjFile *f : ctx.liveObjs)
-      for (EhSec &eh : f->ehs) {
-        if (!(f->stateOf(eh.sec) & Live))
-          continue;
-        p2align = std::max(p2align, eh.sec->p2align);
-        for (EhPiece &c : eh.cies) {
-          string_view bytes((const char *)f->data + eh.sec->off + c.off, c.size);
-          u64 personality = 0;
-          if (c.rel != noRel) {
-            u32 sym = f->rels(eh.sec)[c.rel].sym;
-            personality = sym >= f->firstGlobal ? f->symId[sym - f->firstGlobal] : u64(f->id) << 32 | sym;
-          }
-          auto [it, inserted] = cies.try_emplace({bytes, personality}, off);
-          // cie holds the offset of the first equal CIE; only that one is written.
-          c.cie = it->second;
-          if (inserted) {
-            c.out = off;
-            off += c.size;
-            u8 enc = ctx.fdeEncodings[c.out] = fdeEncoding(ctx, *f, *eh.sec, c);
-            if (enc &= 0x70; enc && enc != ehPcRel)
-              errorOrWarn(ctx, "unknown FDE size encoding");
-          }
+  for (ObjFile *f : ctx.liveObjs)
+    for (EhSec &eh : f->ehs) {
+      if (!(f->stateOf(eh.sec) & Live))
+        continue;
+      p2align = std::max(p2align, eh.sec->p2align);
+      for (EhPiece &c : eh.cies) {
+        string_view bytes((const char *)f->data + eh.sec->off + c.off, c.size);
+        u64 personality = 0;
+        if (c.rel != noRel) {
+          u32 sym = f->rels(eh.sec)[c.rel].sym;
+          personality = sym >= f->firstGlobal ? f->symId[sym - f->firstGlobal] : u64(f->id) << 32 | sym;
+        }
+        auto [it, inserted] = cies.try_emplace({bytes, personality}, off);
+        // cie holds the offset of the first equal CIE; only that one is written.
+        c.cie = it->second;
+        if (inserted) {
+          c.out = off;
+          off += c.size;
+          u8 enc = ctx.fdeEncodings[c.out] = fdeEncoding(ctx, *f, *eh.sec, c);
+          if (enc &= 0x70; enc && enc != ehPcRel)
+            errorOrWarn(ctx, "unknown FDE size encoding");
         }
       }
-  };
-  parallelFor(ctx, 2, [&](size_t i) { i ? layoutCies() : sortRelative(ctx); });
+    }
   if (!ctx.script->hasDescriptions) // which may have SUBALIGN
     synSec(ctx, SynEhFrame).p2align = p2align;
   u64 at = off;
@@ -1627,18 +1622,36 @@ static void assignFileOffsets(Ctx &ctx) {
 // Relative relocations
 
 static void sortRelative(Ctx &ctx) {
-  std::vector<std::tuple<int, u64, const Sec *>> order;
-  order.reserve(ctx.relativeSections.n);
-  for (Sec *s : ctx.relativeSections)
-    order.push_back({s->osec, offsetOf(ctx, *s), s});
-  std::sort(order.begin(), order.end());
-  ctx.relativeWords.reserve(order.size() + 1);
-  for (auto [cls, start, s] : order) {
-    u32 i = ctx.relativeWords.size();
-    ctx.relativeWords.push_back({s, {}, {}, 0});
-    if (ctx.relativeParts.empty() || ctx.relativeParts.back().cls != cls)
-      ctx.relativeParts.push_back({cls, 0, i, i, 0});
-    ctx.relativeParts.back().last = i + 1;
+  struct Item {
+    u64 key; // class and offset
+    const Sec *sec;
+    bool operator<(const Item &o) const { return key < o.key; }
+  };
+  constexpr u32 offsetBits = 40, numRuns = 8;
+  const u32 n = ctx.relativeSections.n;
+  Item *items = alloc<Item>(n), *merged = alloc<Item>(n);
+  auto start = [&](u64 run) { return n * run / numRuns; };
+  parallelFor(ctx, numRuns, [&](size_t r) {
+    for (u32 i = start(r); i < start(r + 1); ++i) {
+      const Sec *s = ctx.relativeSections[i];
+      items[i] = {u64(s->osec) << offsetBits | offsetOf(ctx, *s), s};
+    }
+    std::sort(items + start(r), items + start(r + 1));
+  });
+  for (u32 width = 1; width < numRuns; width *= 2) {
+    parallelFor(ctx, numRuns / width / 2, [&](size_t i) {
+      const u64 first = start(2 * i * width), mid = start((2 * i + 1) * width), last = start((2 * i + 2) * width);
+      std::merge(items + first, items + mid, items + mid, items + last, merged + first);
+    });
+    std::swap(items, merged);
+  }
+  ctx.relativeWords.reserve(n + 1);
+  ctx.relativeWords.n = n;
+  parallelFor(ctx, n, [&](size_t i) { ctx.relativeWords[i].sec = items[i].sec; }, 1024);
+  for (u32 i = 0; i < n;) {
+    const u32 first = i, cls = items[i].key >> offsetBits;
+    i = std::partition_point(items + i, items + n, [&](const Item &x) { return x.key >> offsetBits == cls; }) - items;
+    ctx.relativeParts.push_back({int(cls), 0, first, i, 0});
   }
 }
 
@@ -1676,7 +1689,8 @@ u32 yauld::gotRelType(Ctx &ctx, const GotEntry &g) {
 }
 
 static void collectRelative(Ctx &ctx) {
-  std::vector<RelativeWords> &all = ctx.relativeWords;
+  sortRelative(ctx);
+  Vec<RelativeWords> &all = ctx.relativeWords;
   auto count = [&](const RelativeWords &w) {
     if (w.relr.n)
       setFlag(ctx.hasRelr);
@@ -1684,7 +1698,7 @@ static void collectRelative(Ctx &ctx) {
       ctx.numRelative.fetch_add(w.rela.n, relaxed);
   };
   parallelFor(
-      ctx, all.size(),
+      ctx, all.n,
       [&](size_t i) {
         RelativeWords &w = all[i];
         const ObjFile &f = *ctx.objs[w.sec->file];
@@ -1714,9 +1728,8 @@ static void collectRelative(Ctx &ctx) {
     }
   if (got.relr.n || got.rela.n) {
     count(got);
-    all.push_back(got);
-    u32 n = all.size();
-    ctx.relativeParts.push_back({got.sec->osec, 0, n - 1, n, 0});
+    all.push(got);
+    ctx.relativeParts.push_back({got.sec->osec, 0, all.n - 1, all.n, 0});
   }
 }
 

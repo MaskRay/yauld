@@ -899,9 +899,9 @@ static Vec<Task> makeTasks(Ctx &ctx) {
     for (u32 c = 0; c < ctx.symChunks.n; ++c)
       v.push({off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
   }
-  for (u32 i = 0; i < ctx.relativeWords.size() && ctx.numRelative;) {
+  for (u32 i = 0; i < ctx.relativeWords.n && ctx.numRelative;) {
     u32 n = 0, first = i;
-    while (i < ctx.relativeWords.size() && n < small / sizeof(Rela))
+    while (i < ctx.relativeWords.n && n < small / sizeof(Rela))
       n += ctx.relativeWords[i++].rela.n;
     if (n)
       v.push({ctx.syn[SynRelaDyn].off, Task::Relative, 0, first, i});
