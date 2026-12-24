@@ -339,8 +339,12 @@ FILE *yauld::openReport(Ctx &ctx, const string &path, const char *cannotOpen) {
     error(ctx, cannotOpen + path + ": " + strerror(errno));
   return f;
 }
+bool yauld::isWritten(FILE *f) {
+  const bool failed = ferror(f); // fclose() does not tell.
+  return !(f == stdout ? fflush : fclose)(f) && !failed;
+}
 void yauld::closeReport(Ctx &ctx, FILE *f, const string &path) {
-  if ((f == stdout ? fflush : fclose)(f))
+  if (!isWritten(f))
     error(ctx, "cannot write " + path + ": " + strerror(errno));
 }
 

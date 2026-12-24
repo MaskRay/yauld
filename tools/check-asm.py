@@ -430,6 +430,7 @@ abs3 = 0
 """
 DEFINE = ".globl {0}\n.section .text.{0},\"ax\",@progbits\n{0}: call {1}\n"
 WEAK = ".weak {0}\n.section .text.{0},\"axG\",@progbits,g,comdat\n{0}: ret\n"
+LONG_NAMES = [f"{i:0200}" for i in range(20)]
 OPTIONS = {  # the files, and the command lines that link them
     "pick": ([START + ".weak a\n.quad a\n", DEFINE.format("a", "b"), DEFINE.format("b", "c") + DEFINE.format("d", "a"),
               DEFINE.format("c", "a") + DEFINE.format("a", "c")], [
@@ -1108,6 +1109,9 @@ x2: .byte 255,255,1,0
             "", "--gc-sections", "--gc-sections -z nostart-stop-gc", "-z nopack-relative-relocs", "--section-start=meta=0x900000")),
         "-pie --gc-sections 1.o 3.o lib2.so", "-u __start_foo --gc-sections 1.o", "6.o",
         *(f"-shared -z start-stop-visibility={v} 2.o" for v in ("default", "internal", "hidden", "protected", "x"))]),
+    # The text is longer than the buffer of a FILE.
+    "disk-full": ([START, ""], ["--dependency-file=/dev/full 1.o " + " ".join(LONG_NAMES), "-Map=/dev/full 1.o"],
+                  {name: "SECTIONS {}" for name in LONG_NAMES}),
     # What sections that are kept without a reference keep: by SHF_ALLOC, SHF_GNU_RETAIN, type and group
     "roots": ([START + "".join(f'.section {n},"{f}",@{t}\n.quad .text.{i}\n.section .text.{i},"ax",@progbits\nret\n'
                                for i, (n, f, t) in enumerate((
@@ -2246,7 +2250,8 @@ def check(a, name, files, lines, scripts={}):
                     with open(d + "/out", "rb") as f:
                         output = f.read()
                     os.unlink(d + "/out")
-                messages = r.stderr.replace(os.path.basename(ld) + ": ", "")
+                messages = r.stderr.replace(os.path.basename(ld) + ": ", "").replace(
+                    "LLVM ERROR: IO failure on output stream", "error: cannot write /dev/full")
                 if "backward reference detected" in messages:  # ld.lld orders them by address
                     messages = sorted(messages.splitlines())
                 elif "-T" in cmd or "--defsym" in cmd:  # ld.lld repeats those of each pass
