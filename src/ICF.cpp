@@ -1,4 +1,8 @@
-// Identical code folding: of equal read-only sections, only the first one has a place in the output. (lld: ICF.cpp)
+//===- ICF.cpp - identical code folding ------------------------------------===//
+
+// --icf: folds equal read-only sections into the first one in input order. Starts with the classes of sections that
+// have one hash, and splits them until the references of equal sections lead to equal ones. (lld: ICF.cpp)
+
 #include "Arch.h"
 #include "DWARF.h"
 #include "Layout.h"
@@ -10,150 +14,239 @@
 using namespace yauld;
 
 namespace {
-// What a relocation refers to, in its canonical form: equal ones go to the same address. So do those in equal sections.
+// What a relocation refers to. Equal places have the same address in the output.
 struct Place {
-  enum Kind : u32 { Symbol, Absolute, Merged, Section } kind;
-  u64 base; // depends on the kind; a Sec * for a section
-  u64 off;
+  enum Kind : u32 {
+    // Not a final definition, or one in a section that is not placed as is: equal only to the same symbol.
+    Symbol,
+    Absolute,
+    // An offset in a merged section.
+    Merged,
+    // An offset in a section, which may be a candidate for folding.
+    Section,
+  } kind;
+  // Symbol: the id of a global symbol, or a number for a local one. Merged: the index in Ctx::mergedSecs.
+  // Section: the Sec.
+  u64 base;
+  // Symbol: the addend. Otherwise the value or the offset, including the addend.
+  u64 offset;
+
   bool operator==(const Place &) const = default;
 };
-struct Range { // of Folder::order
+
+// Tells which of many hashes have been added more than once. A few that have not may pass for shared.
+class DuplicateFilter {
+public:
+  // Has at least four slots for each hash.
+  DuplicateFilter(size_t numHashes)
+      : words(std::bit_ceil(numHashes * 4 / slotsPerWord + 1)), slotMask(words.size() * slotsPerWord - 1) {}
+
+  void add(u64 hash) {
+    atomic<u64> &word = wordOf(hash);
+    const u64 once = onceBit(hash), twice = once * 2;
+    // Load first: most words of large inputs are not contended, and a read-modify-write is slow.
+    u64 old = word.load(relaxed);
+    if (!(old & once))
+      old = word.fetch_or(once, relaxed);
+    if ((old & (once | twice)) == once)
+      word.fetch_or(twice, relaxed);
+  }
+  bool isShared(u64 hash) { return wordOf(hash).load(relaxed) & onceBit(hash) * 2; }
+
+private:
+  static constexpr u32 slotsPerWord = 32;
+  atomic<u64> &wordOf(u64 hash) { return words[(hash & slotMask) / slotsPerWord]; }
+  static u64 onceBit(u64 hash) { return 1ull << hash % slotsPerWord * 2; }
+
+  // Two bits for each slot: whether it has a hash, and whether it has several.
+  std::vector<atomic<u64>> words;
+  u64 slotMask;
+};
+
+// Whether the name of a section allows folding it.
+struct NameRule {
+  bool mayFold;
+  // Only these writable sections are read-only at run time.
+  bool isRelRo;
+};
+
+// A class with more than one section: the positions [begin, end) of Folder::order.
+struct Range {
   u32 begin, end;
 };
-// Tells which of many hashes are there more than once, with some false positives.
-class Filter {
-  std::vector<atomic<u64>> words; // two bits for each slot: once, more than once
-  u64 mask;
 
-public:
-  Filter(size_t n) : words(std::bit_ceil(n / 8 + 1)), mask(words.size() * 32 - 1) {} // at least four slots for each
-  void add(u64 h) {
-    atomic<u64> &w = words[(h & mask) / 32];
-    const u64 once = 1ull << h % 32 * 2, twice = once * 2;
-    u64 old = w.load(relaxed);
-    if (!(old & once))
-      old = w.fetch_or(once, relaxed);
-    if ((old & (once | twice)) == once)
-      w.fetch_or(twice, relaxed);
-  }
-  bool isShared(u64 h) const { return words[(h & mask) / 32].load(relaxed) & 2ull << h % 32 * 2; }
-};
 class Folder {
-  Ctx &ctx;
-  Vec<Sec *> secs;           // the candidates that may have an equal, in input order
-  std::vector<u64> hashes;   // by index into secs
-  std::vector<u32> order;    // the candidates by class. Indices into secs, increasing within a class
-  std::vector<u32> classes;  // by index into secs: the position in order where the class starts
-  std::vector<Range> ranges; // the classes with more than one section
-  const Rela *rels(const Sec &s) const { return ctx.objs[s.file]->rels(&s); }
-  void collect();
-  void hash();
-  bool equalContents(const Sec &a, const Sec &b) const;
-  bool equalTargets(const Sec &a, const Sec &b) const;
-  bool split(bool comparesContents);
-  void apply();
-
 public:
   Folder(Ctx &ctx) : ctx(ctx) {}
   void run();
+
+private:
+  void collectCandidates();
+  void hashRelocations();
+  void sortByHash();
+  bool splitClasses(bool comparesContents);
+  void printClasses() const;
+  void fold();
+
+  bool haveEqualContents(const Sec &a, const Sec &b) const;
+  bool haveEqualPlaces(const Sec &a, const Sec &b) const;
+  std::span<const Rela> relocationsOf(const Sec &sec) const { return {ctx.objs[sec.file]->rels(&sec), sec.numRel}; }
+
+  Ctx &ctx;
+  // The sections that may have an equal one, in input order.
+  Vec<Sec *> candidates;
+  // By candidate.
+  std::vector<u64> hashes;
+  // By candidate: its class, which is the position in `order` where the class begins.
+  std::vector<u32> classes;
+  // The candidates by class, and in input order within a class.
+  std::vector<u32> order;
+  std::vector<Range> ranges;
 };
 } // namespace
 
-// Sections that have to stay unique
-
-static bool hasLsda(const ObjFile &f, const Sec &s, const EhPiece &cie) {
-  const char *p = (const char *)f.data + s.off + cie.off;
-  string_view aug = cie.size > 9 ? string_view(p + 9, strnlen(p + 9, cie.size - 9)) : "";
-  return aug.substr(0, aug.find_first_not_of("zRPLBSG")).find('L') != aug.npos;
+// Until there is a layout, ObjFile::secOff has 1 + the index of a candidate, and 0 for other sections.
+static u64 &candidateId(Ctx &ctx, const Sec &sec) {
+  ObjFile &file = *ctx.objs[sec.file];
+  return file.secOff[file.indexOf(&sec)];
 }
 
-// lld: findKeepUniqueSections, iterateFDEWithLSDA
-static void findUnique(Ctx &ctx) {
-  auto keep = [&](const Sec *s) {
-    const ObjFile &f = *ctx.objs[s->file];
-    if (!(f.stateOf(s) & KeepUnique))
-      f.state[f.indexOf(s)].fetch_or(KeepUnique, relaxed);
-  };
-  for (const string &name : ctx.arg.keepUnique)
-    if (u32 id = findSymbol(ctx, name); id && kindOf(ctx, id) == KDefined && ctx.symSec[id])
-      keep(ctx.symSec[id]);
+// Sections that have to stay unique
+
+static void keepUnique(Ctx &ctx, const Sec *sec) {
+  ObjFile &file = *ctx.objs[sec->file];
+  if (!(file.stateOf(sec) & KeepUnique))
+    file.state[file.indexOf(sec)].fetch_or(KeepUnique, relaxed);
+}
+
+// Returns whether the augmentation string of the CIE has an L: its FDEs refer to exception tables.
+static bool hasLsda(const ObjFile &file, const Sec &ehFrame, const EhPiece &cie) {
+  // Before it are the length, the CIE id and the version.
+  constexpr u32 augmentationOffset = 9;
+  if (cie.size <= augmentationOffset)
+    return false;
+  const char *begin = (const char *)file.data + ehFrame.off + cie.off + augmentationOffset;
+  const string_view augmentation(begin, strnlen(begin, cie.size - augmentationOffset));
+  // As in lld, a character that is not known ends the string.
+  const string_view known = augmentation.substr(0, augmentation.find_first_not_of("zRPLBSG"));
+  return known.find('L') != string_view::npos;
+}
+
+// Two functions may be equal except for their exception tables, which only .eh_frame refers to. (lld:
+// iterateFDEWithLSDA)
+static void keepFunctionsWithLsda(Ctx &ctx, const ObjFile &file) {
+  for (const EhSec &eh : file.ehs)
+    for (const EhPiece &fde : eh.fdes) {
+      if (!hasLsda(file, *eh.sec, eh.cies[fde.cie]))
+        continue;
+      if (const Sec *function = functionOf(ctx, file, *eh.sec, fde))
+        keepUnique(ctx, function);
+    }
+}
+
+// Calls fn with the index of each symbol whose address matters according to SHT_LLVM_ADDRSIG.
+template <class F> static void forEachAddressSignificant(Ctx &ctx, const ObjFile &file, F &&fn) {
+  const Shdr *addrsig = file.addrsig ? &file.shdrs[file.addrsig] : nullptr;
+  // Without the section, all addresses may matter. Without sh_link, a tool that does not know the section has changed
+  // the symbol table, so the indices are out of date.
+  if (!addrsig || !addrsig->link) {
+    for (u32 symIndex = 1; symIndex < file.numSyms; ++symIndex)
+      fn(symIndex);
+    return;
+  }
+
+  const u8 *cur = file.data + addrsig->offset, *end = cur + addrsig->size;
+  while (cur != end) {
+    unsigned size;
+    const char *problem = nullptr;
+    const u64 symIndex = dwarf::decodeULEB128(cur, &size, end, &problem);
+    if (problem) {
+      diag(ctx, {file.pos}, file.name() + ": could not decode addrsig section: " + problem);
+      return;
+    }
+    if (symIndex >= file.numSyms) {
+      diag(ctx, {file.pos},
+           file.name() + ": out of range symbol index " + std::to_string(symIndex) + " in addrsig section");
+      return;
+    }
+    fn(symIndex);
+    cur += size;
+  }
+}
+
+// lld: findKeepUniqueSections
+static void findUniqueSections(Ctx &ctx) {
+  for (const string &name : ctx.arg.keepUnique) {
+    const u32 id = findSymbol(ctx, name);
+    if (id && kindOf(ctx, id) == KDefined && ctx.symSec[id])
+      keepUnique(ctx, ctx.symSec[id]);
     else
       warn(ctx, "could not find symbol " + name + " to keep unique");
+  }
 
-  const bool all = ctx.arg.icf == Config::FoldAll, ignoresAddresses = all && ctx.arg.ignoreDataAddress;
-  // The address of the section may matter.
-  auto keepAddress = [&](const Sec *s) {
-    if (s && !(all && s->flags & SExec))
-      keep(s);
+  const bool foldsAll = ctx.arg.icf == Config::FoldAll;
+  const bool ignoresAddresses = foldsAll && ctx.arg.ignoreDataAddress;
+  // --icf=all assumes that no program compares the addresses of functions.
+  auto keepAddress = [&](const Sec *sec) {
+    if (sec && !(foldsAll && sec->flags & SExec))
+      keepUnique(ctx, sec);
   };
-  parallelForSymbols(ctx, [&](u32 id) {
-    if (!ignoresAddresses && ctx.symState[id] & Exported)
-      keepAddress(ctx.symSec[id]);
-  });
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
-    ObjFile &f = *ctx.liveObjs[i];
-    // Two functions may be equal except for their exception tables.
-    for (const EhSec &eh : f.ehs)
-      for (const EhPiece &fde : eh.fdes)
-        if (hasLsda(f, *eh.sec, eh.cies[fde.cie]))
-          if (const Sec *s = functionOf(ctx, f, *eh.sec, fde))
-            keep(s);
-    if (ignoresAddresses || !f.isObject())
+
+  // Other modules may compare the addresses of exported symbols.
+  if (!ignoresAddresses)
+    parallelForSymbols(ctx, [&](u32 id) {
+      if (ctx.symState[id] & Exported)
+        keepAddress(ctx.symSec[id]);
+    });
+
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+    const ObjFile &file = *ctx.liveObjs[pos];
+    keepFunctionsWithLsda(ctx, file);
+    if (ignoresAddresses || !file.isObject())
       return;
-    auto keepSymbol = [&](u32 sym) {
-      if (sym >= f.firstGlobal)
-        keepAddress(ctx.symSec[f.symId[sym - f.firstGlobal]]);
-      else if (u32 s = f.secOf(f.syms[sym]); s >= firstSec)
-        keepAddress(&f.secs[s]);
-    };
-    const Shdr *addrsig = f.addrsig ? &f.shdrs[f.addrsig] : nullptr;
-    if (!addrsig || !addrsig->link) { // The indices of symbols are out of date without sh_link.
-      for (u32 sym = 1; sym < f.numSyms; ++sym)
-        keepSymbol(sym);
-      return;
-    }
-    const u8 *p = f.data + addrsig->offset, *end = p + addrsig->size;
-    for (unsigned n; p != end; p += n) {
-      const char *problem = nullptr;
-      const u64 sym = dwarf::decodeULEB128(p, &n, end, &problem);
-      if (problem || sym >= f.numSyms) {
-        diag(ctx, {i},
-             f.name() + (problem ? ": could not decode addrsig section: " + str(problem)
-                                 : ": out of range symbol index " + std::to_string(sym) + " in addrsig section"));
-        break;
+    forEachAddressSignificant(ctx, file, [&](u32 symIndex) {
+      if (symIndex >= file.firstGlobal) {
+        keepAddress(ctx.symSec[file.symId[symIndex - file.firstGlobal]]);
+        return;
       }
-      keepSymbol(sym);
-    }
+      const u32 secIndex = file.secOf(file.syms[symIndex]);
+      if (secIndex >= firstSec)
+        keepAddress(&file.secs[secIndex]);
+    });
   });
   reportDiags(ctx);
 }
 
-namespace {
-struct Rule { // for the sections with a name, or those of a class
-  bool mayFold, isRelRo;
-};
-} // namespace
+// Candidates
 
-static Rule ruleFor(string_view name) {
-  // __start_ and __stop_ symbols may enumerate sections with the name of a C identifier.
-  return {name != ".init" && name != ".fini" && !isCIdentifier(name),
-          name == ".data.rel.ro" || name.starts_with(".data.rel.ro.")};
+static NameRule ruleFor(string_view name) {
+  NameRule rule;
+  rule.isRelRo = name == ".data.rel.ro" || name.starts_with(".data.rel.ro.");
+  // The instructions in .init and .fini all have to run. __start_ and __stop_ symbols may enumerate sections with the
+  // name of a C identifier.
+  rule.mayFold = name != ".init" && name != ".fini" && !isCIdentifier(name);
+  return rule;
 }
 
-static bool isEligible(const ObjFile &f, u32 i, Rule rule) {
-  const Sec &s = f.secs[i];
-  return rule.mayFold && (!(s.flags & SWrite) || rule.isRelRo) &&
-         (s.flags & (SAlloc | SPieces | SEh | SLinkOrder)) == SAlloc && !(s.flags & SNobits && s.size) &&
-         (f.state[i].load(relaxed) & (Live | KeepUnique)) == Live;
+static bool isEligible(const ObjFile &file, u32 secIndex, NameRule rule) {
+  const Sec &sec = file.secs[secIndex];
+  if (!rule.mayFold || (sec.flags & SWrite && !rule.isRelRo))
+    return false;
+  // Sections with SHF_LINK_ORDER are folded along with the section that they depend on.
+  if ((sec.flags & (SAlloc | SPieces | SEh | SLinkOrder)) != SAlloc)
+    return false;
+  if (sec.flags & SNobits && sec.size)
+    return false;
+  return (file.state[secIndex].load(relaxed) & (Live | KeepUnique)) == Live;
 }
 
-static u64 mix(u64 h, u64 v) { return std::rotl((h ^ v) * 0x9e3779b97f4a7c15, 29); }
+static u64 mix(u64 hash, u64 value) { return std::rotl((hash ^ value) * 0x9e3779b97f4a7c15, 29); }
 
-// Until there is a layout, ObjFile::secOff has the index of a candidate + 1. The sections without one, which are equal
-// only to themselves, include those with a size or contents that no other section has.
-void Folder::collect() {
+// Finds the eligible sections that share their size and contents with another one. Most do not, and need no further
+// work: they are equal only to themselves.
+void Folder::collectCandidates() {
   struct Candidate {
-    u32 sec;
+    u32 secIndex;
     u64 hash;
   };
   std::vector<std::vector<Candidate>> found(ctx.liveObjs.n);
@@ -161,248 +254,376 @@ void Folder::collect() {
     parallelFor(ctx, found.size(), [&](size_t pos) { fn(*ctx.liveObjs[pos], found[pos]); });
   };
   auto dropUnique = [&] {
-    size_t n = 0;
-    for (const auto &v : found)
-      n += v.size();
-    Filter filter(n);
-    forEachFile([&](ObjFile &, auto &v) {
-      for (const Candidate &c : v)
-        filter.add(c.hash);
+    size_t numFound = 0;
+    for (const std::vector<Candidate> &list : found)
+      numFound += list.size();
+    DuplicateFilter filter(numFound);
+    forEachFile([&](ObjFile &, std::vector<Candidate> &list) {
+      for (const Candidate &candidate : list)
+        filter.add(candidate.hash);
     });
-    forEachFile([&](ObjFile &, auto &v) { std::erase_if(v, [&](auto &c) { return !filter.isShared(c.hash); }); });
+    forEachFile([&](ObjFile &, std::vector<Candidate> &list) {
+      std::erase_if(list, [&](const Candidate &candidate) { return !filter.isShared(candidate.hash); });
+    });
   };
-  std::vector<Rule> rules; // by class, unless a linker script decides about the classes
-  for (u32 c = 0; !ctx.script->hasDescriptions && c < numClasses(ctx); ++c)
-    rules.push_back(ruleFor(className(ctx, c)));
-  forEachFile([&](ObjFile &f, auto &v) {
-    for (u32 h = 1; f.shdrs && h < f.numShdrs; ++h)
-      if (u32 i = f.secIdx[h];
-          i >= firstSec &&
-          isEligible(f, i, rules.empty() ? ruleFor(f.shstrtab + f.shdrs[h].name) : rules[f.secs[i].osec]))
-        v.push_back({i, mix(mix(0, f.secs[i].size), u64(f.secs[i].osec) << 32 | f.secs[i].numRel)});
+
+  // The class of a section tells enough about its name, and spares reading that from the file. A linker script puts
+  // sections with any names into one class, though.
+  const bool usesClasses = !ctx.script->hasDescriptions;
+  std::vector<NameRule> classRules;
+  for (u32 cls = 0; usesClasses && cls < numClasses(ctx); ++cls)
+    classRules.push_back(ruleFor(className(ctx, cls)));
+
+  forEachFile([&](ObjFile &file, std::vector<Candidate> &list) {
+    // The files of the linker have no section headers.
+    if (!file.shdrs)
+      return;
+    for (u32 h = 1; h < file.numShdrs; ++h) {
+      const u32 secIndex = file.secIdx[h];
+      if (secIndex < firstSec)
+        continue;
+      const Sec &sec = file.secs[secIndex];
+      const NameRule rule = usesClasses ? classRules[sec.osec] : ruleFor(file.shstrtab + file.shdrs[h].name);
+      if (isEligible(file, secIndex, rule))
+        list.push_back({secIndex, mix(mix(0, sec.size), u64(sec.osec) << 32 | sec.numRel)});
+    }
   });
   dropUnique();
-  forEachFile([](ObjFile &f, auto &v) {
-    for (Candidate &c : v)
-      if (const Sec &s = f.secs[c.sec]; !(s.flags & SNobits))
-        c.hash = mix(c.hash, XXH3_64bits(f.data + s.off, s.size));
+
+  forEachFile([](ObjFile &file, std::vector<Candidate> &list) {
+    for (Candidate &candidate : list) {
+      const Sec &sec = file.secs[candidate.secIndex];
+      if (!(sec.flags & SNobits))
+        candidate.hash = mix(candidate.hash, XXH3_64bits(file.data + sec.off, sec.size));
+    }
   });
   dropUnique();
-  std::vector<u32> first; // by file: into secs
-  for (const auto &v : found) {
-    first.push_back(secs.n);
-    secs.n += v.size();
+
+  // Number the candidates in input order.
+  std::vector<u32> firstOfFile;
+  u32 numCandidates = 0;
+  for (const std::vector<Candidate> &list : found) {
+    firstOfFile.push_back(numCandidates);
+    numCandidates += list.size();
   }
-  secs.p = alloc<Sec *>(secs.n);
-  hashes.resize(secs.n);
+  candidates.p = alloc<Sec *>(numCandidates);
+  candidates.n = numCandidates;
+  hashes.resize(numCandidates);
   parallelFor(ctx, found.size(), [&](size_t pos) {
-    ObjFile &f = *ctx.liveObjs[pos];
-    for (u32 k = first[pos]; auto [i, h] : found[pos]) {
-      secs[k] = &f.secs[i];
-      hashes[k] = h;
-      f.secOff[i] = ++k;
+    ObjFile &file = *ctx.liveObjs[pos];
+    u32 index = firstOfFile[pos];
+    for (const Candidate &candidate : found[pos]) {
+      candidates[index] = &file.secs[candidate.secIndex];
+      hashes[index] = candidate.hash;
+      ++index;
+      file.secOff[candidate.secIndex] = index;
     }
   });
 }
 
-static u64 &indexOf(Ctx &ctx, const Sec &s) { return ctx.objs[s.file]->secOff[ctx.objs[s.file]->indexOf(&s)]; }
+// Relocations
 
-static Place resolve(Ctx &ctx, const ObjFile &f, const Rela &r) {
-  const u64 addend = r.addend;
-  Place self{Place::Symbol, 1ull << 63 | u64(f.id) << 32 | r.sym, addend};
-  const ElfSym *sym;
-  const Sec *s = nullptr;
-  if (r.sym >= f.firstGlobal) {
-    const u32 id = f.symId[r.sym - f.firstGlobal];
-    self.base = id;
-    if (kindOf(ctx, id) != KDefined || !ctx.symDef[id].file || ctx.symFlags[id].load(relaxed) & Preempt ||
-        std::any_of(ctx.wrapped.begin(), ctx.wrapped.end(), [&](auto &w) { return id == w.sym || id == w.real; }))
-      return self;
-    sym = &elfSym(ctx, id);
-    s = ctx.symSec[id];
-  } else {
-    sym = &f.syms[r.sym];
-    const u32 i = f.secOf(*sym);
-    if (i == discardedSec || sym->shndx == SHN_UNDEF)
-      return self;
-    if (i >= firstSec)
-      s = &f.secs[i];
-  }
-  if (!s)
-    return {Place::Absolute, 0, sym->value + addend};
-  const ObjFile &g = *ctx.objs[s->file];
-  if (s->flags & SEh || s->osec == OStripped)
-    return self;
-  if (!(s->flags & SPieces))
-    return {Place::Section, u64(s), (&g == ctx.commonFile ? 0 : sym->value) + addend};
-  const Merge &m = g.merges[s->relOff];
-  const bool isSection = sym->type() == STT_SECTION;
-  const u64 off = isSection ? addend : sym->value;
-  if (!m.numPieces || !(g.stateOf(s) & Live) || (isSection && off >= s->size))
-    return self;
-  const u32 k = pieceAt(m, off);
-  return {Place::Merged, m.parent, m.out[k] + (off - m.off[k]) + (isSection ? 0 : addend)};
+static bool isWrapped(Ctx &ctx, u32 id) {
+  for (const auto &wrapped : ctx.wrapped)
+    if (id == wrapped.sym || id == wrapped.real)
+      return true;
+  return false;
 }
 
-// Adds what the relocations refer to. Equal sections have equal hashes.
-void Folder::hash() {
+static Place resolve(Ctx &ctx, const ObjFile &file, const Rela &rel) {
+  const u64 addend = rel.addend;
+  Place symbolic{Place::Symbol, 0, addend};
+  const ElfSym *sym;
+  const Sec *sec = nullptr;
+  if (rel.sym >= file.firstGlobal) {
+    const u32 id = file.symId[rel.sym - file.firstGlobal];
+    symbolic.base = id;
+    // Only the values of definitions in objects that cannot be preempted are final. The linker defines its symbols
+    // later, and --wrap changes what references go to.
+    const bool isFinal =
+        kindOf(ctx, id) == KDefined && ctx.symDef[id].file && !(ctx.symFlags[id].load(relaxed) & Preempt);
+    if (!isFinal || isWrapped(ctx, id))
+      return symbolic;
+    sym = &elfSym(ctx, id);
+    sec = ctx.symSec[id];
+  } else {
+    // Differs from the ids of all global symbols.
+    symbolic.base = 1ull << 63 | u64(file.id) << 32 | rel.sym;
+    sym = &file.syms[rel.sym];
+    const u32 secIndex = file.secOf(*sym);
+    if (secIndex == discardedSec || sym->shndx == SHN_UNDEF)
+      return symbolic;
+    if (secIndex >= firstSec)
+      sec = &file.secs[secIndex];
+  }
+
+  if (!sec)
+    return {Place::Absolute, 0, sym->value + addend};
+  if (sec->flags & SEh || sec->osec == OStripped)
+    return symbolic;
+
+  const ObjFile &target = *ctx.objs[sec->file];
+  if (!(sec->flags & SPieces)) {
+    // The value of a common symbol is its alignment.
+    const u64 value = &target == ctx.commonFile ? 0 : sym->value;
+    return {Place::Section, u64(sec), value + addend};
+  }
+
+  // With a section symbol, the addend selects the piece. An offset outside of the section is an error later.
+  const Merge &merge = target.merges[sec->relOff];
+  const bool isSection = sym->type() == STT_SECTION;
+  const u64 inputOffset = isSection ? addend : sym->value;
+  if (!merge.numPieces || !(target.stateOf(sec) & Live) || (isSection && inputOffset >= sec->size))
+    return symbolic;
+  const u32 piece = pieceAt(merge, inputOffset);
+  const u64 outputOffset = merge.out[piece] + (inputOffset - merge.off[piece]);
+  return {Place::Merged, merge.parent, outputOffset + (isSection ? 0 : addend)};
+}
+
+// Adds to the hashes what the relocations refer to. Equal sections have equal hashes.
+void Folder::hashRelocations() {
   constexpr u32 chunkSize = 1024;
-  const u32 numChunks = (secs.n + chunkSize - 1) / chunkSize;
-  std::vector<u64> next(secs.n);
-  std::vector<std::vector<u32>> edges(numChunks); // the candidates that those of a chunk refer to
-  std::vector<u32> edgeEnd(secs.n);
-  auto forEach = [&](auto fn) {
-    parallelFor(ctx, numChunks, [&](size_t c) {
-      for (u32 i = c * chunkSize, end = std::min(secs.n, i + chunkSize); i < end; ++i)
-        fn(c, i);
+  const u32 numChunks = divCeil(candidates.n, chunkSize);
+  auto forEachCandidate = [&](auto fn) {
+    parallelFor(ctx, numChunks, [&](size_t chunk) {
+      const u32 begin = chunk * chunkSize;
+      const u32 end = std::min(candidates.n, begin + chunkSize);
+      for (u32 i = begin; i < end; ++i)
+        fn(chunk, i);
     });
   };
-  forEach([&](u32 c, u32 i) {
-    const Sec &s = *secs[i];
-    const ObjFile &f = *ctx.objs[s.file];
-    u64 h = hashes[i];
-    for (const Rela &r : std::span(rels(s), s.numRel)) {
-      const Place p = resolve(ctx, f, r);
-      h = mix(mix(h, r.offset << 32 | r.type), p.off);
-      if (const u64 to = p.kind == Place::Section ? indexOf(ctx, *(const Sec *)p.base) : 0)
-        edges[c].push_back(to - 1);
+
+  // By chunk: the candidates that its sections refer to. edgeEnds has the end of the part of each section.
+  std::vector<std::vector<u32>> edges(numChunks);
+  std::vector<u32> edgeEnds(candidates.n);
+  forEachCandidate([&](u32 chunk, u32 i) {
+    const Sec &sec = *candidates[i];
+    const ObjFile &file = *ctx.objs[sec.file];
+    u64 hash = hashes[i];
+    for (const Rela &rel : relocationsOf(sec)) {
+      const Place place = resolve(ctx, file, rel);
+      hash = mix(hash, rel.offset << 32 | rel.type);
+      hash = mix(hash, place.offset);
+
+      // Two different candidates may turn out to be equal, so their identity must not matter.
+      u64 targetId = 0;
+      if (place.kind == Place::Section)
+        targetId = candidateId(ctx, *(const Sec *)place.base);
+      if (targetId)
+        edges[chunk].push_back(targetId - 1);
       else
-        h = mix(h, p.base);
+        hash = mix(hash, place.base);
     }
-    hashes[i] = h;
-    edgeEnd[i] = edges[c].size();
+    hashes[i] = hash;
+    edgeEnds[i] = edges[chunk].size();
   });
-  // Each round takes references one step further into account, which spares split() one.
-  for (int round = 0; round < 7; ++round) {
-    forEach([&](u32 c, u32 i) {
-      u64 h = hashes[i];
-      for (u32 e = i % chunkSize ? edgeEnd[i - 1] : 0; e < edgeEnd[i]; ++e)
-        h = mix(h, hashes[edges[c][e]]);
-      next[i] = h;
+
+  // Each round follows the references one step further, which spares splitClasses() a round.
+  constexpr int numRounds = 7;
+  std::vector<u64> nextHashes(candidates.n);
+  for (int round = 0; round < numRounds; ++round) {
+    forEachCandidate([&](u32 chunk, u32 i) {
+      const bool isFirst = i % chunkSize == 0;
+      u64 hash = hashes[i];
+      for (u32 edge = isFirst ? 0 : edgeEnds[i - 1]; edge < edgeEnds[i]; ++edge)
+        hash = mix(hash, hashes[edges[chunk][edge]]);
+      nextHashes[i] = hash;
     });
-    hashes.swap(next);
+    hashes.swap(nextHashes);
   }
 }
 
-// Except for what relocations refer to
-bool Folder::equalContents(const Sec &a, const Sec &b) const {
-  constexpr u16 mask = SAlloc | SWrite | SExec | STls | SMerge | SStrings | SRetain | SLarge; // SHF_*
-  if (a.size != b.size || a.numRel != b.numRel || a.osec != b.osec || (a.flags ^ b.flags) & mask ||
-      memcmp(ctx.objs[a.file]->data + a.off, ctx.objs[b.file]->data + b.off, a.size))
+// Compares everything except for what the relocations refer to.
+bool Folder::haveEqualContents(const Sec &a, const Sec &b) const {
+  // The flags that stand for SHF_*.
+  constexpr u16 mask = SAlloc | SWrite | SExec | STls | SMerge | SStrings | SRetain | SLarge;
+  if (a.size != b.size || a.numRel != b.numRel || a.osec != b.osec || (a.flags ^ b.flags) & mask)
     return false;
-  return std::equal(rels(a), rels(a) + a.numRel, rels(b),
-                    [](const Rela &x, const Rela &y) { return x.offset == y.offset && x.type == y.type; });
-}
-
-bool Folder::equalTargets(const Sec &a, const Sec &b) const {
-  return std::equal(rels(a), rels(a) + a.numRel, rels(b), [&](const Rela &x, const Rela &y) {
-    const Place p = resolve(ctx, *ctx.objs[a.file], x), q = resolve(ctx, *ctx.objs[b.file], y);
-    if (p == q)
-      return true;
-    if (p.kind != Place::Section || q.kind != Place::Section || p.off != q.off)
-      return false;
-    const u64 i = indexOf(ctx, *(const Sec *)p.base), k = indexOf(ctx, *(const Sec *)q.base);
-    return i && k && classes[i - 1] == classes[k - 1];
+  if (memcmp(ctx.objs[a.file]->data + a.off, ctx.objs[b.file]->data + b.off, a.size))
+    return false;
+  const std::span<const Rela> relsA = relocationsOf(a), relsB = relocationsOf(b);
+  return std::equal(relsA.begin(), relsA.end(), relsB.begin(), [](const Rela &relA, const Rela &relB) {
+    return relA.offset == relB.offset && relA.type == relB.type;
   });
 }
 
-// Splits the classes whose sections differ. Returns whether there were any, so that sections that refer to them may
-// differ now.
-bool Folder::split(bool comparesContents) {
-  PerThread<Vec<Range>> remaining;
-  PerThread<Vec<std::pair<u32, u32>>> changes; // of classes
-  parallelFor(ctx, ranges.size(), [&](size_t i) {
-    for (auto [begin, end] = ranges[i]; begin < end;) {
-      const Sec &first = *secs[order[begin]];
-      const u32 mid = std::stable_partition(order.begin() + begin + 1, order.begin() + end,
-                                            [&](u32 k) {
-                                              return (!comparesContents || equalContents(first, *secs[k])) &&
-                                                     equalTargets(first, *secs[k]);
-                                            }) -
-                      order.begin();
-      if (mid - begin > 1)
-        (*remaining).push({begin, mid});
-      for (u32 k = begin; begin != ranges[i].begin && k < mid; ++k)
-        (*changes).push({order[k], begin});
-      begin = mid;
+// Compares what the relocations refer to. Sections of one class count as equal.
+bool Folder::haveEqualPlaces(const Sec &a, const Sec &b) const {
+  const ObjFile &fileA = *ctx.objs[a.file], &fileB = *ctx.objs[b.file];
+  const std::span<const Rela> relsA = relocationsOf(a), relsB = relocationsOf(b);
+  return std::equal(relsA.begin(), relsA.end(), relsB.begin(), [&](const Rela &relA, const Rela &relB) {
+    const Place placeA = resolve(ctx, fileA, relA), placeB = resolve(ctx, fileB, relB);
+    if (placeA == placeB)
+      return true;
+    if (placeA.kind != Place::Section || placeB.kind != Place::Section || placeA.offset != placeB.offset)
+      return false;
+    const u64 idA = candidateId(ctx, *(const Sec *)placeA.base);
+    const u64 idB = candidateId(ctx, *(const Sec *)placeB.base);
+    return idA && idB && classes[idA - 1] == classes[idB - 1];
+  });
+}
+
+// Classes
+
+// Makes a class of the sections with each hash. This is a bucket sort by the top byte of the hash, followed by a sort
+// of each bucket.
+void Folder::sortByHash() {
+  constexpr u32 numBuckets = 256;
+  constexpr u32 bucketShift = 56;
+  std::vector<u32> bucketBegin(numBuckets + 1);
+  for (u64 hash : hashes)
+    ++bucketBegin[(hash >> bucketShift) + 1];
+  for (u32 bucket = 0; bucket < numBuckets; ++bucket)
+    bucketBegin[bucket + 1] += bucketBegin[bucket];
+
+  order.resize(candidates.n);
+  std::vector<u32> nextPos(bucketBegin.begin(), bucketBegin.end() - 1);
+  for (u32 i = 0; i < candidates.n; ++i)
+    order[nextPos[hashes[i] >> bucketShift]++] = i;
+
+  classes.resize(candidates.n);
+  PerThread<Vec<Range>> found;
+  parallelFor(ctx, numBuckets, [&](size_t bucket) {
+    const u32 bucketEnd = bucketBegin[bucket + 1];
+    std::sort(order.begin() + bucketBegin[bucket], order.begin() + bucketEnd, [&](u32 a, u32 b) {
+      if (hashes[a] != hashes[b])
+        return hashes[a] < hashes[b];
+      return a < b;
+    });
+
+    u32 begin = bucketBegin[bucket];
+    while (begin < bucketEnd) {
+      u32 end = begin;
+      while (end < bucketEnd && hashes[order[end]] == hashes[order[begin]])
+        classes[order[end++]] = begin;
+      if (end - begin > 1)
+        (*found).push({begin, end});
+      begin = end;
     }
+  });
+  found.each([&](Vec<Range> &list) { ranges.insert(ranges.end(), list.begin(), list.end()); });
+}
+
+// Splits the classes whose sections are not all equal. Returns whether there were any: then, sections that refer to
+// these may no longer be equal.
+bool Folder::splitClasses(bool comparesContents) {
+  struct Change {
+    u32 candidate, newClass;
+  };
+  PerThread<Vec<Range>> newRanges;
+  PerThread<Vec<Change>> changes;
+  parallelFor(ctx, ranges.size(), [&](size_t i) {
+    const Range old = ranges[i];
+    // Gather the sections that are equal to the first one, and go on with the rest.
+    u32 begin = old.begin;
+    while (begin < old.end) {
+      const Sec &first = *candidates[order[begin]];
+      auto isEqual = [&](u32 candidate) {
+        const Sec &sec = *candidates[candidate];
+        if (comparesContents && !haveEqualContents(first, sec))
+          return false;
+        return haveEqualPlaces(first, sec);
+      };
+      const auto rest = std::stable_partition(order.begin() + begin + 1, order.begin() + old.end, isEqual);
+      const u32 end = rest - order.begin();
+
+      if (end - begin > 1)
+        (*newRanges).push({begin, end});
+      // The first class keeps its number.
+      if (begin != old.begin)
+        for (u32 pos = begin; pos < end; ++pos)
+          (*changes).push({order[pos], begin});
+      begin = end;
+    }
+  });
+
+  // Change the classes only now, so that the result does not depend on the order in which threads compare sections.
+  bool hasChanged = false;
+  changes.each([&](Vec<Change> &list) {
+    hasChanged |= list.n != 0;
+    for (const Change &change : list)
+      classes[change.candidate] = change.newClass;
   });
   ranges.clear();
-  remaining.each([&](Vec<Range> &v) { ranges.insert(ranges.end(), v.begin(), v.end()); });
-  bool changed = false;
-  changes.each([&](auto &v) {
-    changed |= v.n;
-    for (auto [k, cls] : v)
-      classes[k] = cls;
-  });
-  return changed;
+  newRanges.each([&](Vec<Range> &list) { ranges.insert(ranges.end(), list.begin(), list.end()); });
+  return hasChanged;
 }
 
-void Folder::run() {
-  collect();
-  hash();
-  order.resize(secs.n);
-  classes.resize(secs.n);
-  std::vector<u32> starts(257);
-  for (u64 h : hashes)
-    ++starts[(h >> 56) + 1];
-  for (u32 b = 0; b < 256; ++b)
-    starts[b + 1] += starts[b];
-  std::vector<u32> at(starts.begin(), starts.end() - 1);
-  for (u32 i = 0; i < secs.n; ++i)
-    order[at[hashes[i] >> 56]++] = i;
-  PerThread<Vec<Range>> found;
-  parallelFor(ctx, 256, [&](size_t b) {
-    std::sort(order.begin() + starts[b], order.begin() + starts[b + 1],
-              [&](u32 x, u32 y) { return hashes[x] != hashes[y] ? hashes[x] < hashes[y] : x < y; });
-    for (u32 begin = starts[b], k = begin; k < starts[b + 1]; ++k) {
-      if (hashes[order[k]] != hashes[order[begin]])
-        begin = k;
-      classes[order[k]] = begin;
-      if (k != begin && (k + 1 == starts[b + 1] || hashes[order[k + 1]] != hashes[order[k]]))
-        (*found).push({begin, k + 1});
-    }
-  });
-  found.each([&](Vec<Range> &v) { ranges.insert(ranges.end(), v.begin(), v.end()); });
-  for (bool changed = split(true); changed;)
-    changed = split(false);
-  parallelFor(ctx, secs.n, [&](size_t i) { indexOf(ctx, *secs[i]) = 0; }, 1024);
-  apply();
-}
+// Folding
 
-void Folder::apply() {
-  std::sort(ranges.begin(), ranges.end(), [&](Range a, Range b) { return order[a.begin] < order[b.begin]; });
-  std::vector<u32> first; // by range: into Ctx::folded
-  for (auto [begin, end] : ranges) {
-    first.push_back(ctx.folded.n);
-    ctx.folded.n += end - begin - 1;
-    for (u32 k = begin; ctx.arg.printIcfSections && k < end; ++k)
-      printf("%s section %s\n", k == begin ? "selected" : "  removing identical",
-             ctx.objs[secs[order[k]]->file]->place(secs[order[k]]).c_str());
+// --print-icf-sections
+void Folder::printClasses() const {
+  auto placeOf = [&](u32 pos) {
+    const Sec *sec = candidates[order[pos]];
+    return ctx.objs[sec->file]->place(sec);
+  };
+  for (Range range : ranges) {
+    printf("selected section %s\n", placeOf(range.begin).c_str());
+    for (u32 pos = range.begin + 1; pos < range.end; ++pos)
+      printf("  removing identical section %s\n", placeOf(pos).c_str());
   }
-  ctx.folded.p = alloc<Ctx::FoldedSec>(ctx.folded.n);
+}
+
+// Folds the sections of each class into the first one.
+void Folder::fold() {
+  // Ctx::folded is in the order of the kept sections. Give each class a part of it.
+  std::vector<u32> firstFolded;
+  u32 numFolded = 0;
+  for (Range range : ranges) {
+    firstFolded.push_back(numFolded);
+    numFolded += range.end - range.begin - 1;
+  }
+  ctx.folded.p = alloc<Ctx::FoldedSec>(numFolded);
+  ctx.folded.n = numFolded;
+
   auto foldRange = [&](size_t i) {
-    auto [begin, end] = ranges[i];
-    Sec &kept = *secs[order[begin]];
-    for (u32 k = begin + 1; k < end; ++k) {
-      Sec &s = *secs[order[k]];
-      ObjFile &f = *ctx.objs[s.file];
-      kept.p2align = std::max(kept.p2align, s.p2align);
-      f.state[f.indexOf(&s)].fetch_or(Folded, relaxed);
-      for (Dependent d : dependentsOf(f, f.indexOf(&s))) {
-        f.state[d.sec].store(Folded, relaxed);
-        setFlag(ctx.rescan); // References to it are errors now.
+    const Range range = ranges[i];
+    Sec &kept = *candidates[order[range.begin]];
+    u32 foldedIndex = firstFolded[i];
+    for (u32 pos = range.begin + 1; pos < range.end; ++pos) {
+      Sec &sec = *candidates[order[pos]];
+      ObjFile &file = *ctx.objs[sec.file];
+      const u32 secIndex = file.indexOf(&sec);
+      kept.p2align = std::max(kept.p2align, sec.p2align);
+      file.state[secIndex].fetch_or(Folded, relaxed);
+
+      // Sections with SHF_LINK_ORDER that depend on this one go away. References to them are errors, which only a new
+      // scan finds.
+      for (Dependent dependent : dependentsOf(file, secIndex)) {
+        file.state[dependent.sec].store(Folded, relaxed);
+        setFlag(ctx.rescan);
       }
-      s.relOff = first[i] + (k - begin - 1);
-      s.numRel = 0; // spares scanExact() the section
-      ctx.folded[s.relOff] = {&s, &kept};
+
+      // Without relocations, scanExact() has nothing to do for the section.
+      sec.numRel = 0;
+      sec.relOff = foldedIndex;
+      ctx.folded[foldedIndex] = {&sec, &kept};
+      ++foldedIndex;
     }
   };
   parallelFor(ctx, ranges.size(), foldRange, 16);
 }
 
+void Folder::run() {
+  collectCandidates();
+  hashRelocations();
+  sortByHash();
+
+  bool hasChanged = splitClasses(/*comparesContents=*/true);
+  while (hasChanged)
+    hasChanged = splitClasses(/*comparesContents=*/false);
+
+  parallelFor(ctx, candidates.n, [&](size_t i) { candidateId(ctx, *candidates[i]) = 0; }, 1024);
+
+  // So far, the order depends on the hashes.
+  std::sort(ranges.begin(), ranges.end(), [&](Range a, Range b) { return order[a.begin] < order[b.begin]; });
+  if (ctx.arg.printIcfSections)
+    printClasses();
+  fold();
+}
+
 void yauld::foldSections(Ctx &ctx) {
-  findUnique(ctx);
+  findUniqueSections(ctx);
   Folder(ctx).run();
   phase(ctx, "icf");
 }
