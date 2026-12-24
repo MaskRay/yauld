@@ -76,6 +76,9 @@ t.o -o thin
 --reproduce=r.tar t.o none
 --reproduce=none/r.tar t.o
 --reproduce=r.tar --remap-inputs-file=map x.o yy.o --remap-inputs 'z*=a b.o' zz -z muldefs
+--reproduce=r.tar x/../t.o ./thin/./t.a ../../../../../../../../nofile
+-plugin-opt=mcpu=x -plugin-opt=O3 -plugin-opt=-data-sections=1 -mllvm -crel --thinlto-jobs=all --fat-lto-objects t.o -o x
+--lto-O4 --lto-CGO-1 --lto-partitions=0 --lto=x --thinlto-jobs=0x4 --lto-basic-block-sections=all t.o -o x
 --remap-inputs=x= --remap-inputs=[=b --remap-inputs a=b=c --remap-inputs-file=s.t --remap-inputs-file=none t.o
 """
 

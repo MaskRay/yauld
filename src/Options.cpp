@@ -357,7 +357,6 @@ private:
 
 // An option that is not supported yet, and the default that cancels it. The last one of the two wins.
 static constexpr OptId unsupportedOr[][2] = {
-    {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_relax_gp, OPT_no_relax_gp},
 };
@@ -387,6 +386,57 @@ static constexpr OptId noEffect[] = {
     OPT_no_android_memtag_note,
     OPT_warn_ifunc_textrel,
     OPT_no_warn_ifunc_textrel,
+    // LTO, which is not supported
+    OPT_disable_verify,
+    OPT_lto_aa_pipeline,
+    OPT_lto_basic_block_address_map,
+    OPT_no_lto_basic_block_address_map,
+    OPT_lto_cs_profile_file,
+    OPT_lto_cs_profile_generate,
+    OPT_lto_debug_pass_manager,
+    OPT_lto_newpm_passes,
+    OPT_lto_partitions_use_thinlto_cache,
+    OPT_no_lto_partitions_use_thinlto_cache,
+    OPT_lto_pgo_warn_mismatch,
+    OPT_no_lto_pgo_warn_mismatch,
+    OPT_lto_unique_basic_block_section_names,
+    OPT_no_lto_unique_basic_block_section_names,
+    OPT_lto_whole_program_visibility,
+    OPT_no_lto_whole_program_visibility,
+    OPT_opt_remarks_filename,
+    OPT_opt_remarks_format,
+    OPT_opt_remarks_passes,
+    OPT_opt_remarks_with_hotness,
+    OPT_plugin_opt_dwo_dir_eq,
+    OPT_plugin_opt_mcpu_eq,
+    OPT_plugin_opt_stats_file,
+};
+// The options of LLVM that Clang passes for LTO. Others may be misspelled.
+static constexpr string_view llvmOptions[] = {
+    "-call-graph-section",
+    "-code-model=kernel",
+    "-code-model=large",
+    "-code-model=medium",
+    "-code-model=small",
+    "-code-model=tiny",
+    "-crel",
+    "-data-sections=0",
+    "-data-sections=1",
+    "-emulated-tls",
+    "-enable-machine-outliner",
+    "-enable-machine-outliner=never",
+    "-enable-matrix",
+    "-enable-tlsdesc",
+    "-function-sections=0",
+    "-function-sections=1",
+    "-function-splitting=all",
+    "-generate-arange-section",
+    "-global-isel=0",
+    "-global-isel=1",
+    "-implicit-mapsyms",
+    "-partition-static-data-sections",
+    "-stack-size-section",
+    "-strict-dwarf=true",
 };
 
 // Values
@@ -733,11 +783,48 @@ static u64 integerOf(Ctx &ctx, const OptArgList &args, OptId id, u64 byDefault) 
   if (!arg)
     return byDefault;
   u64 value = 0;
-  if (!toInteger(arg->value, value, 10)) {
+  const bool isNegative = arg->value.starts_with('-');
+  if (!toInteger(arg->value.substr(isNegative), value, 10)) {
     const string option = arg->text.substr(0, arg->text.find(' '));
     error(ctx, option + ": number expected, but got '" + arg->value + "'");
   }
-  return value;
+  return isNegative ? -value : value;
+}
+
+// Checks the values of options for LTO, and marks those as handled that have no effect on a link without bitcode.
+static void readLtoOptions(Ctx &ctx, const OptArgList &args) {
+  const u32 level = integerOf(ctx, args, OPT_lto_O, 2);
+  if (level > 3)
+    error(ctx, "invalid optimization level for LTO: " + std::to_string(level));
+  const u32 codegenLevel = integerOf(ctx, args, OPT_lto_CGO, 2);
+  if (codegenLevel > 3)
+    error(ctx, "invalid codegen optimization level for LTO: " + std::to_string(codegenLevel));
+  if (const OptArg *arg = args.last({OPT_lto}))
+    if (arg->value != "thin" && arg->value != "full" && arg->value != "default")
+      error(ctx, "unknown LTO mode: " + arg->value);
+  if (integerOf(ctx, args, OPT_lto_partitions, 1) == 0)
+    error(ctx, "--lto-partitions: number of threads must be > 0");
+  if (OptArg *arg = args.last({OPT_lto_basic_block_sections}))
+    arg->handled = arg->value == "all" || arg->value == "none";
+
+  // It would belong in the archive.
+  if (OptArg *arg = args.last({OPT_lto_sample_profile}))
+    arg->handled = !ctx.tar;
+
+  // --threads is the default.
+  u64 numJobs;
+  const OptArg *jobs = args.last({OPT_thinlto_jobs_eq});
+  if (!jobs)
+    jobs = args.last({OPT_threads});
+  if (jobs && !jobs->value.empty() && jobs->value != "all" && !toInteger(jobs->value, numJobs, 10))
+    error(ctx, "--thinlto-jobs: invalid job count: " + jobs->value);
+
+  for (OptArg *arg : args) {
+    const bool lacksDash = arg->id == OPT_plugin_opt_eq_minus;
+    if (lacksDash || arg->id == OPT_mllvm)
+      arg->handled = std::count(std::begin(llvmOptions), std::end(llvmOptions), (lacksDash ? "-" : "") + arg->value);
+  }
+  ctx.arg.fatLtoObjects = args.flag(OPT_fat_lto_objects, OPT_no_fat_lto_objects, false);
 }
 
 // lld: getMemtagMode
@@ -953,9 +1040,6 @@ static void readThreads(Ctx &ctx, const OptArgList &args) {
   u64 threads = 0;
   if (!toInteger(arg->value, threads) || threads == 0 || threads > UINT32_MAX)
     error(ctx, arg->spelling + ": expected a positive integer, but got '" + arg->value + "'");
-  // --threads is the default of --thinlto-jobs, which takes no other base.
-  if (arg->value != "all" && !toInteger(arg->value, threads, 10))
-    error(ctx, "--thinlto-jobs: invalid job count: " + arg->value);
   ctx.arg.threads = std::min<u64>(threads, INT32_MAX);
 }
 
@@ -1403,6 +1487,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   readReportOptions(ctx, args);
   readListOptions(ctx, args);
   readThreads(ctx, args);
+  readLtoOptions(ctx, args);
   readEmulation(ctx, args);
   readLayoutOptions(ctx, args);
   readContentsOptions(ctx, args);

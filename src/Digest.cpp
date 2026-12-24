@@ -346,6 +346,8 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
     type = SHT_PROGBITS;
   const bool isGroup = CopyRelocs && type == SHT_GROUP;
   const u64 shFlags = isGroup ? 0 : shdr.flags;
+  if (unlikely(ctx.arg.fatLtoObjects) && !strcmp(name, ".llvm.lto") && shdr.size > 1)
+    setUnsupported(file, "LLVM bitcode in .llvm.lto");
   if ((shFlags & SHF_EXCLUDE && !relocatable) || (type == SHT_LLVM_LTO && relocatable)) {
     if (type == SHT_LLVM_CALL_GRAPH_PROFILE && isInFile(shdr))
       file.callGraph = header;

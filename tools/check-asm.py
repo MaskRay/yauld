@@ -1460,7 +1460,7 @@ fn: _ZN1a1bEi: ret
                '.section .debug_str,"MS",@progbits,1\n'
                + "".join(f'.asciz "{i * 7919 % 10007:x}{"_suffix_of_many" * (i % 3 // 2)}{i % 100}"\n' for i in range(20000))
                + '.section .debug_x,"",@progbits\n.long ' + ", ".join(f".debug_str+{i * 97}" for i in range(1500)) + "\n"], [
-        *(f"{o} 1.o 2.o 3.o {p}" for o in ("-O0", "-O1", "-O2", "-O2 --gc-sections -M") for p in ("", "-pie")),
+        *(f"{o} 1.o 2.o 3.o {p}" for o in ("-O0", "-O-1", "-O1", "-O2", "-O2 --gc-sections -M") for p in ("", "-pie")),
         "-O3 -s 2.o 1.o 3.o 1.o --allow-multiple-definition", "-O2 --compress-debug-sections=zlib 3.o 1.o --threads=1",
         "-Ox 1.o", "-O 1.o"]),
     # c0 to c9 form a chain; circle1 and circle2 jump to each other; self to itself.
