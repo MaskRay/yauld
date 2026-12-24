@@ -203,7 +203,12 @@ static void defineSharedSymbols(Ctx &ctx) {
 namespace {
 // What a pass over symVector finds. Each has one element for each chunk of symVector.
 struct FoundSymbols {
+  explicit FoundSymbols(u32 numChunks)
+      : dynamic(numChunks), dynamicNames(numChunks), shared(numChunks), needy(numChunks) {}
+
   std::vector<Vec<u32>> dynamic; // ids of the symbols for .dynsym
+  std::vector<u64> dynamicNames; // the size of their names in .dynstr
+  std::vector<Vec<u32>> shared;  // ids of those that a shared library defines
   std::vector<Vec<u32>> needy;   // ids of the symbols with one of the flags Need*
 };
 } // namespace
@@ -242,8 +247,12 @@ static void countChunk(Ctx &ctx, u32 chunkIndex, FoundSymbols &found) {
     const SymtabPart part = unfilteredPart(ctx, id);
     if (part == NotInSymtab)
       continue;
-    if (ctx.hasDynsym && part == Global && (ctx.symState[id] & Exported || flags & Preempt))
+    if (ctx.hasDynsym && part == Global && (ctx.symState[id] & Exported || flags & Preempt)) {
       found.dynamic[chunkIndex].push(id);
+      found.dynamicNames[chunkIndex] += symName(ctx, id).size() + 1;
+      if (isOfDso(ctx, id))
+        found.shared[chunkIndex].push(id);
+    }
     if (!isRetained(ctx, id))
       continue;
     ++(part == Global ? sizes.global : sizes.localized);
@@ -256,7 +265,7 @@ static FoundSymbols countSymbols(Ctx &ctx) {
   const u32 numChunks = divCeil(ctx.symVector.size, symChunkSize);
   ctx.symChunks.reserve(numChunks);
   ctx.symChunks.size = numChunks;
-  FoundSymbols found{std::vector<Vec<u32>>(numChunks), std::vector<Vec<u32>>(numChunks)};
+  FoundSymbols found(numChunks);
   parallelFor(ctx, numChunks + ctx.liveObjs.size, [&](size_t i) {
     if (i < numChunks)
       countChunk(ctx, i, found);
@@ -533,16 +542,36 @@ static u32 hashSysV(string_view s) {
   return hash & 0x0fffffff;
 }
 
-// lastVersion: the last identifier of a version so far
-static NeededVersions addDynamicSymbols(Ctx &ctx, const FoundSymbols &found, u32 &lastVersion) {
+// Fills dynSyms, and adds the names to .dynstr in the same order.
+static void addDynamicSymbols(Ctx &ctx, const FoundSymbols &found) {
+  const u32 numChunks = found.dynamic.size();
+  std::vector<std::pair<u32, u64>> starts(numChunks); // in dynSyms and in .dynstr
+  u32 numSyms = 0;
+  u64 nameEnd = ctx.dynstr.data.size();
+  for (u32 i = 0; i < numChunks; ++i) {
+    starts[i] = {numSyms, nameEnd};
+    numSyms += found.dynamic[i].size;
+    nameEnd += found.dynamicNames[i];
+  }
+  ctx.dynSyms.reserve(numSyms);
+  ctx.dynSyms.size = numSyms;
+  ctx.dynstr.data.resize(nameEnd);
+  parallelFor(ctx, numChunks, [&](size_t i) {
+    auto [symIndex, nameOff] = starts[i];
+    for (u32 id : found.dynamic[i]) {
+      const string_view name = symName(ctx, id);
+      ctx.dynSyms[symIndex++] = {id, u32(nameOff)};
+      memcpy(ctx.dynstr.data.data() + nameOff, name.data(), name.size());
+      nameOff += name.size() + 1;
+    }
+  });
+}
+
+// Finds the versions of the symbols of shared libraries. lastVersion: the last identifier of a version so far
+static NeededVersions findNeededVersions(Ctx &ctx, const FoundSymbols &found, u32 &lastVersion) {
   NeededVersions needed(ctx.dsos.size());
-  for (const Vec<u32> &ids : found.dynamic)
+  for (const Vec<u32> &ids : found.shared)
     for (u32 id : ids) {
-      ctx.dynSyms.push({id, u32(ctx.dynstr.data.size())});
-      ctx.dynstr.data.append(symName(ctx, id));
-      ctx.dynstr.data += '\0';
-      if (!isOfDso(ctx, id))
-        continue;
       const DsoFile &dso = dsoOf(ctx, id);
       const u32 versionIndex = dso.versionOf(ctx.symDef[id].sym) & versionMask;
       if (versionIndex == VER_NDX_GLOBAL)
@@ -652,12 +681,6 @@ static bool hasNoDynsym(Ctx &ctx) { return ctx.synFile->stateOf(&synSec(ctx, Syn
 // has a header, a Bloom filter, the index of the first symbol of each bucket, and the hashes, where the lowest bit
 // marks the last one of a bucket.
 static void buildGnuHash(Ctx &ctx) {
-  struct Entry {
-    u32 bucket;
-    u32 name;
-    u32 hash;
-    u32 id;
-  };
   constexpr u32 headerWords = 4;
   constexpr u32 bloomShift = 26;
   DynSym *hashed = std::stable_partition(ctx.dynSyms.begin(), ctx.dynSyms.end(),
@@ -666,17 +689,17 @@ static void buildGnuHash(Ctx &ctx) {
   const bool isDiscarded = hasNoDynsym(ctx);
   const u32 numHashed = isDiscarded ? 0 : ctx.dynSyms.end() - hashed;
   const u32 numBuckets = isDiscarded ? 0 : std::max(numHashed / 4, 1u);
-  std::vector<Entry> entries;
-  for (const DynSym &sym : std::span(hashed, numHashed)) {
-    u32 hash = 5381;
-    for (char c : symName(ctx, sym.id))
-      hash = hash * 33 + u8(c);
-    entries.push_back({hash % numBuckets, sym.name, hash, sym.id});
-  }
-  std::sort(entries.begin(), entries.end(),
-            [](const Entry &a, const Entry &b) { return std::tie(a.bucket, a.name) < std::tie(b.bucket, b.name); });
-  for (u32 i = 0; i < numHashed; ++i)
-    hashed[i] = {entries[i].id, entries[i].name};
+  const std::vector<DynSym> unsorted(hashed, hashed + numHashed);
+  std::vector<u32> symHashes(numHashed);
+  parallelFor(
+      ctx, numHashed,
+      [&](size_t i) {
+        u32 hash = 5381;
+        for (char c : symName(ctx, unsorted[i].id))
+          hash = hash * 33 + u8(c);
+        symHashes[i] = hash;
+      },
+      symChunkSize);
 
   // The size of the filter, in words of 64 bits, is the next power of 2 from which each symbol has 12 bits.
   const u32 bloomSize = std::bit_ceil(numHashed * 12 / 64 + 1);
@@ -692,15 +715,29 @@ static void buildGnuHash(Ctx &ctx) {
   header[1] = firstHashed;
   header[2] = bloomSize;
   header[3] = bloomShift;
+
+  // Sort by bucket. Within one, the symbols stay in their order.
+  std::vector<u32> bucketEnds(numBuckets);
+  for (u32 hash : symHashes)
+    ++bucketEnds[hash % numBuckets];
+  u32 end = 0;
+  for (u32 bucket = 0; bucket < numBuckets; ++bucket) {
+    const u32 numInBucket = bucketEnds[bucket];
+    buckets[bucket] = numInBucket ? firstHashed + end : 0;
+    bucketEnds[bucket] = end;
+    end += numInBucket;
+  }
   for (u32 i = 0; i < numHashed; ++i) {
-    const auto [bucket, name, hash, id] = entries[i];
+    const u32 hash = symHashes[i];
+    const u32 pos = bucketEnds[hash % numBuckets]++;
+    hashed[pos] = unsorted[i];
+    hashes[pos] = hash & ~1u;
     u8 *word = bloom + 8 * (hash / 64 & (bloomSize - 1));
     write<u64>(word, read<u64>(word) | 1ull << hash % 64 | 1ull << (hash >> bloomShift) % 64);
-    const bool isLast = i + 1 == numHashed || entries[i + 1].bucket != bucket;
-    hashes[i] = isLast ? hash | 1 : hash & ~1u;
-    if (!buckets[bucket])
-      buckets[bucket] = firstHashed + i;
   }
+  for (u32 bucket = 0; bucket < numBuckets; ++bucket)
+    if (buckets[bucket])
+      hashes[bucketEnds[bucket] - 1] |= 1;
 }
 
 // .hash has the numbers of buckets and symbols, the first symbol of each bucket, and the next one for each symbol.
@@ -728,6 +765,27 @@ void yauld::finishLocalSymbols(Ctx &ctx) {
     indexSymbols(ctx);
 }
 
+// Sets Slots::dynsym. The order of dynSyms is final now.
+static void indexDynamicSymbols(Ctx &ctx) {
+  // Without .dynsym, relocations have no symbols.
+  if (hasNoDynsym(ctx))
+    return;
+  const u32 numSyms = ctx.dynSyms.size;
+  const u32 firstNew = ctx.slots.size;
+  ctx.slots.reserve(firstNew + numSyms);
+  ctx.slots.size = firstNew + numSyms;
+  parallelFor(
+      ctx, numSyms,
+      [&](size_t i) {
+        u32 &index = ctx.slotsOfSym[ctx.dynSyms[i].id];
+        ctx.slots[firstNew + i] = {};
+        if (!index)
+          index = firstNew + i;
+        ctx.slots[index].dynsym = i + 1;
+      },
+      symChunkSize);
+}
+
 void yauld::layoutSymbolTables(Ctx &ctx) {
   if (ctx.definesShared)
     defineSharedSymbols(ctx);
@@ -740,14 +798,13 @@ void yauld::layoutSymbolTables(Ctx &ctx) {
     finishLocalSymbols(ctx);
 
   u32 lastVersion = ctx.arg.versions.size() - 1;
-  const NeededVersions needed = addDynamicSymbols(ctx, found, lastVersion);
+  addDynamicSymbols(ctx, found);
+  const NeededVersions needed = findNeededVersions(ctx, found, lastVersion);
   createVerdef(ctx);
   createVerneed(ctx, needed, lastVersion);
   if (ctx.hasDynsym && ctx.arg.gnuHash)
     buildGnuHash(ctx);
   if (ctx.hasDynsym && ctx.arg.sysvHash)
     buildSysvHash(ctx);
-  // The order is final now. Without .dynsym, relocations have no symbols.
-  for (u32 i = 0; i < ctx.dynSyms.size && !hasNoDynsym(ctx); ++i)
-    addSlots(ctx, ctx.dynSyms[i].id).dynsym = i + 1;
+  indexDynamicSymbols(ctx);
 }
