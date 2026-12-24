@@ -245,7 +245,11 @@ static bool isEligible(const ObjFile &file, u32 secIndex, NameRule rule) {
   return (file.state[secIndex].load(relaxed) & (Live | KeepUnique)) == Live;
 }
 
-static u64 mix(u64 hash, u64 value) { return std::rotl((hash ^ value) * 0x9e3779b97f4a7c15, 29); }
+static u64 mix(u64 hash, u64 value) {
+  // Without the rotation, all sections that refer to themselves would get the same hash.
+  const auto product = (unsigned __int128)(std::rotl(hash, 23) ^ value ^ 0x9e3779b97f4a7c15) * 0xd6e8feb86659fd93;
+  return u64(product) ^ u64(product >> 64);
+}
 
 // Finds the eligible sections that share their size and contents with another one. Most do not, and need no further
 // work: they are equal only to themselves.
