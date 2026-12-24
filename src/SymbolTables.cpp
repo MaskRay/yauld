@@ -121,9 +121,16 @@ struct CopySection {
 };
 } // namespace
 
+// lld: replaceWithDefined
+static void becomeDefined(Ctx &ctx, u32 id) {
+  traceSymbol(ctx, id, ctx.symState[id], ctx.symDef[id].file, "definition of");
+  ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined;
+}
+
 // Defines a symbol of a shared library in the section that has been added last.
 static void defineCopied(Ctx &ctx, u32 id, u32 numSections, bool isAlias) {
-  ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined | UsedInObj;
+  becomeDefined(ctx, id);
+  ctx.symState[id] |= UsedInObj;
   if (ctx.symFlags[id].load(relaxed) & NeedPlt)
     unsupported(ctx, "a call to " + str(symName(ctx, id)) + ", which has a copy relocation");
   ctx.copiedSyms.push({id, firstSec + numSections - 1, isAlias});
@@ -173,7 +180,7 @@ static void defineSharedSymbols(Ctx &ctx) {
     if (flags & NeedCopy)
       copySymbol(ctx, id, sections);
     else
-      ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined;
+      becomeDefined(ctx, id);
   }
 
   ctx.copyFile = addInternalObj(ctx, sections.size);

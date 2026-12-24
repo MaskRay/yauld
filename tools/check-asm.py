@@ -2827,7 +2827,7 @@ for name, *lines in [
         ("aarch64-tls-debug", "1.o --gc-sections -S --emit-relocs"),
         ("aarch64-got", "-shared 1.o -z retpolineplt"),
         ("aarch64-thunk", "1.o 2.o lib2.so -z nosectionheader -T insert.t"),
-        ("copy-version", "1.o lib2.so --emit-relocs --retain-symbols-file=/dev/null"),
+        ("copy-version", "1.o lib2.so --emit-relocs --retain-symbols-file=/dev/null", "1.o lib2.so --trace-symbol=foo"),
         ("memtag", "-z memtag-mode=sync 1.o --dynamic-linker=/x"),
         ("aarch64-execute-only", "-r 2.o -z memtag-mode=async --android-memtag-note"),
         ("phdrs-memory", "phdrs.t 2.o -z stack-size=4096", "phdrs.t 2.o -N --gc-sections"),
