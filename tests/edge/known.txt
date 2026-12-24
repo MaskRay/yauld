@@ -34,42 +34,8 @@ aarch64-memtag | noload.o -o %o -shared -z memtag-mode=sync --android-memtag-not
 aarch64-memtag | noload.o -o %o -shared -z memtag-mode=sync --android-memtag-note -T noload2.lds -M | output
 aarch64-pauth | 69 refused
 aarch64-pauth-ties | 8 refused
-aarch64-plt | a.o so.so -o %o | output
-aarch64-plt | a.o so.so -o %o -pie | output
-aarch64-plt | a.o so.so -o %o -z force-bti | output
-aarch64-plt | a.o so.so -o %o -z force-bti -pie | output
-aarch64-plt | a.o so.so -o %o -z pac-plt | output
-aarch64-plt | a.o so.so -o %o -z pac-plt -z force-bti -pie | output
-aarch64-plt | a.o so.so -o %o --execute-only -z force-bti | output
-aarch64-plt | a.o so.so -o %o -z execute-only-report=warning | output
-aarch64-plt | a.o so.so -o %o -z bti-report=warning -z pauth-report=warning -z gcs-report=warning | output
-aarch64-plt | a.o so.so -o %o -z gcs=always | output
-aarch64-plt | a.o so.so -o %o --pack-dyn-relocs=android -pie | output
-aarch64-plt | a.o so.so -o %o --pack-dyn-relocs=android+relr -pie -z force-bti | output
-aarch64-plt | a.o so.so -o %o -z pack-relative-relocs -pie | output
-aarch64-plt | a.o so.so -o %o -z nocombreloc -pie | output
-aarch64-plt | a.o so.so -o %o -z notext | output
-aarch64-plt | a.o -o %o --unresolved-symbols=ignore-all | output
-aarch64-plt | a.o -o %o --unresolved-symbols=ignore-all -pie -z force-bti | output
-aarch64-plt | xo.o a.o so.so -o %o | output
-aarch64-plt | xo.o a.o so.so -o %o --execute-only | output
-aarch64-plt | xo.o a.o so.so -o %o -z execute-only-report=warning | output
 aarch64-rel | 34 refused
 aarch64-relax | 5 refused
-aarch64-shared | a.o so.so -o %o -shared | output
-aarch64-shared | a.o so.so -o %o -shared -z force-bti -z pac-plt | output
-aarch64-shared | a.o so.so -o %o -shared -z pack-relative-relocs | output
-aarch64-shared | a.o so.so -o %o -shared --pack-dyn-relocs=android+relr | output
-aarch64-shared | a.o so.so -o %o -shared --pack-dyn-relocs=android | output
-aarch64-shared | a.o so.so -o %o -shared --apply-dynamic-relocs | output
-aarch64-shared | a.o so.so -o %o -shared -Bsymbolic -z now | output
-aarch64-shared | a.o so.so -o %o -shared -z nocombreloc --hash-style=both | output
-aarch64-shared | a.o so.so -o %o -pie | output
-aarch64-shared | a.o so.so -o %o -pie -z pack-relative-relocs -z force-bti | output
-aarch64-shared | a.o so.so -o %o | output
-aarch64-shared | a.o so.so -o %o --execute-only -shared | output
-aarch64-shared | a.o so.so -o %o -shared --gc-sections | output
-aarch64-shared | a.o so.so -o %o -pie --icf=all | output
 aarch64-thunk | stt2.o reuse.o -o %o -Ttext=0x210000 --section-start=.far=0x20000000 --defsym hid=far | output
 aarch64-thunk-map | call.o jump.o abs.o -o %o -pie -M --noinhibit-exec | output
 aarch64-thunk-map | undef.o abs.o -o %o -M -pie --section-start=.far=0x40000000 --noinhibit-exec | output

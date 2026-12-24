@@ -494,7 +494,10 @@ bool Relocator::canRelaxGot(const Rela &adrp, const Rela &ldr) const {
   if (ldr.type != R_AARCH64_LD64_GOT_LO12_NC || !isPair(adrp, ldr) || isRedirected(ldr))
     return false;
   const Target target = targetOf(ctx, file, adrp.sym);
-  if (target.undef || target.preempt || target.ifunc || (ctx.arg.pic && target.absolute))
+  if (target.undef || target.preempt || (ctx.arg.pic && target.absolute))
+    return false;
+  // The address of a canonical ifunc is that of its PLT entry.
+  if (target.ifunc && !isCanonical(ctx, file, adrp.sym))
     return false;
   if (target.id && kindOf(ctx, target.id) != KDefined)
     return false;
