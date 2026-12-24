@@ -19,6 +19,9 @@ static bool define(Ctx &ctx, string_view name, u32 visibility, LinkerSym::Kind k
   const u32 id = findSymbol(ctx, name);
   if (!id || !(ctx.symState[id] & Inserted) || kindOf(ctx, id) == KDefined)
     return false;
+  // The scan has treated it as a symbol of a shared library.
+  if (kindOf(ctx, id) == KShared)
+    ctx.rescan = true;
   u32 state = mergeVisibility(ctx.symState[id], visibility);
   state = (state & ~(KindMask | BindingMask | TypeMask)) | KDefined | UsedInObj;
   if (ctx.arg.exportDynamic && !isLocalized(state))

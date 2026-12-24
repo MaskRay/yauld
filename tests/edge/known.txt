@@ -110,15 +110,6 @@ eh-frame-hdr-sort | 1 refused
 errorloc-dwarf | 3 refused
 errorloc-dwarf | a.o -o %o | messages
 errorloc-dwarf | a.o -o %o -pie | messages
-gc-scan | a.o b.so -o %o --gc-sections | output
-gc-scan | a.o b.so -o %o --gc-sections -pie | output
-gc-scan | a.o b.so -o %o --gc-sections -u dead -u abs --as-needed | output
-gc-scan | a.o b.so -o %o --gc-sections -u dead -pie -z pack-relative-relocs | output
-gc-scan | a.o b.so -o %o --gc-sections --icf=all --export-dynamic | output
-gc-scan | a.o b.so -o %o --gc-sections -shared | output
-gc-scan | a.o b.so -o %o --gc-sections --no-relax -z now | output
-gc-scan | crel.o b.so -o %o --gc-sections -u dead -pie | output
-gc-scan | a.o b.so -o %o --gc-sections --defsym=f=_start | output
 group-invalid | stname.o -o %o | messages
 group-invalid | entsize.o -o %o | exit status, messages, output
 group-invalid | size.o -o %o | exit status, messages, output
