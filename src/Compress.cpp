@@ -1,104 +1,135 @@
-// SHF_COMPRESSED (lld: InputSection::decompress, OutputSection::maybeCompress)
+//===- Compress.cpp - SHF_COMPRESSED --------------------------------------===//
+
+// lld: InputSection::decompress, OutputSection::maybeCompress
+
 #include "Compress.h"
 #include <zlib.h>
 #include <zstd.h>
 
 using namespace yauld;
 
-u64 yauld::decompressedSize(const ObjFile &f, u32 header) {
-  return read<Elf64_Chdr>(f.data + f.shdrs[header].offset).ch_size;
+u64 yauld::decompressedSize(const ObjFile &file, u32 header) {
+  return read<Elf64_Chdr>(file.data + file.shdrs[header].offset).ch_size;
 }
 
-const char *yauld::decompress(const ObjFile &f, u32 header, u8 *out) {
-  const Shdr &sh = f.shdrs[header];
-  const Elf64_Chdr h = read<Elf64_Chdr>(f.data + sh.offset);
-  const u8 *in = f.data + sh.offset + sizeof h;
-  size_t size = sh.size - sizeof h;
-  uLongf n = h.ch_size;
-  if (h.ch_type == ELFCOMPRESS_ZSTD) {
-    n = ZSTD_decompress(out, n, in, size);
-    if (ZSTD_isError(n))
-      return ZSTD_getErrorName(n);
-  } else if (int e = uncompress(out, &n, in, size))
-    return e == Z_MEM_ERROR    ? "zlib error: Z_MEM_ERROR"
-           : e == Z_BUF_ERROR  ? "zlib error: Z_BUF_ERROR"
-           : e == Z_DATA_ERROR ? "zlib error: Z_DATA_ERROR"
-                               : "zlib error";
-  memset(out + n, 0, h.ch_size - n);
+const char *yauld::decompress(const ObjFile &file, u32 header, u8 *out) {
+  const Shdr &shdr = file.shdrs[header];
+  const Elf64_Chdr chdr = read<Elf64_Chdr>(file.data + shdr.offset);
+  const u8 *in = file.data + shdr.offset + sizeof chdr;
+  const size_t inSize = shdr.size - sizeof chdr;
+  uLongf outSize = chdr.ch_size;
+  if (chdr.ch_type == ELFCOMPRESS_ZSTD) {
+    outSize = ZSTD_decompress(out, outSize, in, inSize);
+    if (ZSTD_isError(outSize))
+      return ZSTD_getErrorName(outSize);
+  } else {
+    switch (uncompress(out, &outSize, in, inSize)) {
+    case Z_OK:
+      break;
+    case Z_MEM_ERROR:
+      return "zlib error: Z_MEM_ERROR";
+    case Z_BUF_ERROR:
+      return "zlib error: Z_BUF_ERROR";
+    case Z_DATA_ERROR:
+      return "zlib error: Z_DATA_ERROR";
+    default:
+      return "zlib error";
+    }
+  }
+  // The data may be shorter than ch_size says.
+  memset(out + outSize, 0, chdr.ch_size - outSize);
   return nullptr;
 }
 
+// Compression. Threads compress shards of this size, whose concatenation is the result.
 constexpr size_t shardSize = 1 << 20;
-
 // More than any compressed shard needs
+constexpr size_t shardBufferSize = 2 * shardSize;
+
 static u8 *shardBuffer() {
-  static thread_local u8 *buf = alloc<u8>(2 * shardSize);
+  static thread_local u8 *buf = alloc<u8>(shardBufferSize);
   return buf;
 }
 
 static string_view deflateShard(Ctx &ctx, string_view in, int level, int flush) {
-  static thread_local z_stream s;
-  static thread_local int readyLevel = -1;
-  if (readyLevel == level)
-    deflateReset(&s);
-  else if (int e = deflateInit2(&s, level, Z_DEFLATED, -15 /* no header or checksum */, 8, Z_DEFAULT_STRATEGY)) {
-    error(ctx, "--compress-sections: deflateInit2 returned " + std::to_string(e));
-    return {};
-  } else
-    readyLevel = level;
-  s.next_in = (Bytef *)in.data();
-  s.avail_in = in.size();
-  s.next_out = shardBuffer();
-  s.avail_out = 2 * shardSize;
-  deflate(&s, flush);
-  return save({(char *)shardBuffer(), size_t(s.next_out - shardBuffer())});
+  // Initializing a stream is slow, so each thread has one that it resets.
+  static thread_local z_stream stream;
+  static thread_local int streamLevel = -1;
+  if (streamLevel == level) {
+    deflateReset(&stream);
+  } else {
+    // The negative number of window bits means neither a header nor a checksum.
+    const int status = deflateInit2(&stream, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+    if (status != Z_OK) {
+      error(ctx, "--compress-sections: deflateInit2 returned " + std::to_string(status));
+      return {};
+    }
+    streamLevel = level;
+  }
+  stream.next_in = (Bytef *)in.data();
+  stream.avail_in = in.size();
+  stream.next_out = shardBuffer();
+  stream.avail_out = shardBufferSize;
+  deflate(&stream, flush);
+  return save({(char *)shardBuffer(), size_t(stream.next_out - shardBuffer())});
 }
 
-static string_view zstdShard(string_view in, int level) {
-  static thread_local ZSTD_CCtx *c = ZSTD_createCCtx();
-  ZSTD_CCtx_reset(c, ZSTD_reset_session_and_parameters);
-  ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, level);
-  ZSTD_inBuffer from{in.data(), in.size(), 0};
-  // With space for the largest possible output, ZSTD_compressStream2 would produce other bytes than in several steps.
-  ZSTD_outBuffer to{shardBuffer(), std::max<size_t>(in.size() / 4, 64), 0};
-  while (ZSTD_compressStream2(c, &to, &from, ZSTD_e_end))
-    if (to.pos == to.size)
-      to.size = to.size * 3 / 2;
-  return save({(char *)shardBuffer(), to.pos});
+static string_view zstdShard(string_view data, int level) {
+  static thread_local ZSTD_CCtx *cctx = ZSTD_createCCtx();
+  ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+  ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
+
+  // As in lld, start with a small output buffer. With space for the largest possible output, ZSTD_compressStream2()
+  // would produce other bytes than in several steps.
+  ZSTD_inBuffer in{data.data(), data.size(), 0};
+  ZSTD_outBuffer out{shardBuffer(), std::max<size_t>(data.size() / 4, 64), 0};
+  while (ZSTD_compressStream2(cctx, &out, &in, ZSTD_e_end))
+    if (out.pos == out.size)
+      out.size = out.size * 3 / 2;
+  return save({(char *)shardBuffer(), out.pos});
 }
 
-std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression c) {
-  const size_t n = divCeil(data.size(), shardSize);
-  std::vector<string_view> parts(n + 1);
-  std::vector<u32> sums(n);
-  const bool zlib = c.type == ELFCOMPRESS_ZLIB;
-  if (zlib && !c.level)
-    c.level = Z_BEST_SPEED;
-  parallelFor(ctx, n, [&](size_t i) {
-    string_view in = data.substr(i * shardSize, shardSize);
+std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression compression) {
+  const bool isZlib = compression.type == ELFCOMPRESS_ZLIB;
+  if (isZlib && !compression.level)
+    compression.level = Z_BEST_SPEED;
+
+  // The first part is the header.
+  const size_t numShards = divCeil(data.size(), shardSize);
+  std::vector<string_view> parts(numShards + 1);
+  std::vector<u32> checksums(numShards);
+  parallelFor(ctx, numShards, [&](size_t i) {
+    const string_view in = data.substr(i * shardSize, shardSize);
+    if (!isZlib) {
+      parts[i + 1] = zstdShard(in, compression.level);
+      return;
+    }
     // Z_SYNC_FLUSH ends at a byte boundary, so that the shards can be concatenated.
-    parts[i + 1] = zlib ? deflateShard(ctx, in, c.level, i + 1 < n ? Z_SYNC_FLUSH : Z_FINISH) : zstdShard(in, c.level);
-    if (zlib)
-      sums[i] = adler32(1, (const Bytef *)in.data(), in.size());
+    const bool isLast = i + 1 == numShards;
+    parts[i + 1] = deflateShard(ctx, in, compression.level, isLast ? Z_FINISH : Z_SYNC_FLUSH);
+    checksums[i] = adler32(1, (const Bytef *)in.data(), in.size());
   });
 
   struct Header {
     Elf64_Chdr chdr;
     u8 zlib[2]; // CMF and FLG
-  } &h = *alloc<Header>();
-  h = {{c.type, 0, data.size(), 1}, {0x78, 1}};
-  parts[0] = {(char *)&h, sizeof h.chdr + (zlib ? 2 : 0)};
-  if (zlib) {
-    uLong sum = 1;
-    for (size_t i = 0; i < n; ++i)
-      sum = adler32_combine(sum, sums[i], std::min(shardSize, data.size() - i * shardSize));
+  };
+  Header &header = *alloc<Header>();
+  header = {{compression.type, 0, data.size(), 1}, {0x78, 1}};
+  parts[0] = {(char *)&header, sizeof header.chdr + (isZlib ? sizeof header.zlib : 0)};
+  if (isZlib) {
+    uLong checksum = 1;
+    for (size_t i = 0; i < numShards; ++i)
+      checksum = adler32_combine(checksum, checksums[i], std::min(shardSize, data.size() - i * shardSize));
     u32 *bigEndian = alloc<u32>();
-    *bigEndian = __builtin_bswap32(sum);
-    parts.push_back({(char *)bigEndian, 4});
+    *bigEndian = __builtin_bswap32(checksum);
+    parts.push_back({(char *)bigEndian, sizeof *bigEndian});
   }
+
+  // Without a gain, the section remains as it is.
   size_t size = 0;
-  for (string_view p : parts)
-    size += p.size();
+  for (string_view part : parts)
+    size += part.size();
   if (size >= data.size())
     parts.clear();
   return parts;

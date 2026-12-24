@@ -1,5 +1,8 @@
-// --branch-to-branch: a call of a function that starts with a jump goes to the target of the jump.
-// (lld: applyBranchToBranchOptImpl)
+//===- BranchToBranch.cpp - calls of functions that only jump -------------===//
+
+// --branch-to-branch: a call or jump to a jump goes to the target of the latter. The relocations of the input stay as
+// they are; Ctx::redirects has the ones that replace them. (lld: applyBranchToBranchOptImpl)
+
 #include "Arch.h"
 #include "Layout.h"
 #include "MarkLive.h"
@@ -9,100 +12,127 @@ using namespace yauld;
 
 namespace {
 struct Jump {
+  // Null if there is no jump.
   Sec *sec;
-  u32 rel;    // of the jump
-  i64 addend; // of the address that it goes to
+  // The index of the relocation of the jump
+  u32 rel;
+  // The addend of the address that it goes to
+  i64 addend;
 };
 } // namespace
 
-// What a relocation refers to at present
-static Redirect current(Ctx &ctx, const Sec *s, u32 rel) {
-  if (s->flags & SRedirected) {
-    std::vector<Redirect> &v = ctx.redirects.find(s)->second;
-    auto it = std::lower_bound(v.begin(), v.end(), rel, [](const Redirect &r, u32 rel) { return r.index < rel; });
-    if (it != v.end() && it->index == rel)
+// Returns what a relocation refers to at present.
+static Redirect currentTarget(Ctx &ctx, const Sec *sec, u32 rel) {
+  if (sec->flags & SRedirected) {
+    std::vector<Redirect> &redirects = ctx.redirects.find(sec)->second;
+    auto it = std::lower_bound(redirects.begin(), redirects.end(), rel,
+                               [](const Redirect &redirect, u32 rel) { return redirect.index < rel; });
+    if (it != redirects.end() && it->index == rel)
       return *it;
   }
-  return {rel, s->file, ctx.objs[s->file]->rels(s)[rel]};
+  return {rel, sec->file, ctx.objs[sec->file]->rels(sec)[rel]};
 }
 
-static bool isSectionSymbol(Ctx &ctx, const Redirect &r) {
-  return ctx.objs[r.file]->syms[r.rela.sym].type() == STT_SECTION;
+static bool isSectionSymbol(Ctx &ctx, const Redirect &redirect) {
+  return ctx.objs[redirect.file]->syms[redirect.rela.sym].type() == STT_SECTION;
 }
 
-// The jump at the symbol of r plus addend, if there is one. Its sec is null if not.
-static Jump jumpAt(Ctx &ctx, const Redirect &r, i64 addend) {
-  ObjFile &f = *ctx.objs[r.file];
-  const Target t = targetOf(ctx, f, r.rela.sym);
-  if (t.preempt || t.ifunc || t.undef || t.absolute || (t.id && (kindOf(ctx, t.id) != KDefined || !ctx.symSec[t.id])))
+// Returns the jump at the symbol of a relocation plus addend, if there is one.
+static Jump jumpAt(Ctx &ctx, const Redirect &redirect, i64 addend) {
+  ObjFile &file = *ctx.objs[redirect.file];
+  const Target target = targetOf(ctx, file, redirect.rela.sym);
+  if (target.preempt || target.ifunc || target.undef || target.absolute)
     return {};
-  const ElfSym &sym = t.id ? elfSym(ctx, t.id) : f.syms[r.rela.sym];
-  Sec *s = keptOf(ctx, t.id ? ctx.symSec[t.id] : &f.secs[f.secOf(sym)]);
-  if ((s->flags & (SExec | SWrite | SPieces | SEh | SNobits)) != SExec)
+  if (target.id && (kindOf(ctx, target.id) != KDefined || !ctx.symSec[target.id]))
     return {};
-  const ObjFile &g = *ctx.objs[s->file];
-  u64 off = sym.value + addend;
-  const Rela *rels = g.rels(s);
-  if (off >= s->size || !ctx.arch->isJump(g.data + s->off + off))
+
+  const ElfSym &sym = target.id ? elfSym(ctx, target.id) : file.syms[redirect.rela.sym];
+  Sec *sec = keptOf(ctx, target.id ? ctx.symSec[target.id] : &file.secs[file.secOf(sym)]);
+  if ((sec->flags & (SExec | SWrite | SPieces | SEh | SNobits)) != SExec)
     return {};
-  const u64 field = off + ctx.arch->jumpField;
-  const Rela *j = std::partition_point(rels, rels + s->numRel, [&](const Rela &x) { return x.offset < field; });
-  while (j != rels + s->numRel && j->offset == field && ctx.arch->classOf(j->type) == CNone)
-    ++j;
-  if (j == rels + s->numRel || j->offset != field || !ctx.arch->isJumpRel(j->type))
+  const ObjFile &targetFile = *ctx.objs[sec->file];
+  const u64 offset = sym.value + addend;
+  if (offset >= sec->size || !ctx.arch->isJump(targetFile.data + sec->off + offset))
     return {};
-  return {s, u32(j - rels), current(ctx, s, j - rels).rela.addend - ctx.arch->branchAddend};
+
+  // Find the relocation of the jump.
+  const u64 field = offset + ctx.arch->jumpField;
+  const Rela *rels = targetFile.rels(sec), *end = rels + sec->numRel;
+  const Rela *rel = std::partition_point(rels, end, [&](const Rela &rel) { return rel.offset < field; });
+  while (rel != end && rel->offset == field && ctx.arch->classOf(rel->type) == CNone)
+    ++rel;
+  if (rel == end || rel->offset != field || !ctx.arch->isJumpRel(rel->type))
+    return {};
+  const u32 index = rel - rels;
+  return {sec, index, currentTarget(ctx, sec, index).rela.addend - ctx.arch->branchAddend};
 }
 
-// The addend that selects the target of a call or jump: only section symbols have one.
-static i64 targetAddend(Ctx &ctx, const Redirect &r) {
-  return isSectionSymbol(ctx, r) ? r.rela.addend - ctx.arch->branchAddend : 0;
+// Returns the addend that selects the target of a call or jump: only section symbols have one.
+static i64 targetAddend(Ctx &ctx, const Redirect &redirect) {
+  return isSectionSymbol(ctx, redirect) ? redirect.rela.addend - ctx.arch->branchAddend : 0;
+}
+
+// Redirects a relocation that refers to a jump.
+static void redirect(Ctx &ctx, Sec *sec, u32 rel) {
+  const Redirect original = currentTarget(ctx, sec, rel);
+  Jump jump = jumpAt(ctx, original, targetAddend(ctx, original));
+  // As lld, follow a chain of jumps for some steps only: it may be a circle.
+  constexpr int maxSteps = 5;
+  for (int i = 0; i < maxSteps; ++i) {
+    const Jump next = jumpAt(ctx, currentTarget(ctx, jump.sec, jump.rel), jump.addend);
+    if (!next.sec)
+      break;
+    jump = next;
+  }
+
+  Redirect last = currentTarget(ctx, jump.sec, jump.rel);
+  i64 addend = last.rela.addend;
+  if (!isSectionSymbol(ctx, original))
+    addend += original.rela.addend - ctx.arch->branchAddend;
+  last.index = rel;
+  last.rela = {original.rela.offset, last.rela.type, last.rela.sym, addend};
+  sec->flags |= SRedirected;
+  ctx.redirects[sec].push_back(last);
 }
 
 void yauld::redirectBranches(Ctx &ctx) {
   // Only relocations to a jump can change, and few are.
-  std::vector<std::vector<std::pair<Sec *, u32>>> candidates(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
-    ObjFile &f = *ctx.liveObjs[i];
-    for (u32 k = firstSec; k < f.numSecs; ++k) {
-      Sec &s = f.secs[k];
-      if (!(f.state[k].load(relaxed) & Live) || (s.flags & (SAlloc | SPieces | SEh)) != SAlloc)
+  struct Candidate {
+    Sec *sec;
+    u32 rel;
+  };
+  std::vector<std::vector<Candidate>> candidates(ctx.liveObjs.n);
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+    ObjFile &file = *ctx.liveObjs[pos];
+    for (u32 i = firstSec; i < file.numSecs; ++i) {
+      Sec &sec = file.secs[i];
+      if (!(file.state[i].load(relaxed) & Live) || (sec.flags & (SAlloc | SPieces | SEh)) != SAlloc)
         continue;
-      const Rela *rels = f.rels(&s);
-      for (u32 j = 0; j < s.numRel; ++j)
-        if (ctx.arch->isBranch(rels, j))
-          if (Redirect r{j, f.id, rels[j]}; jumpAt(ctx, r, targetAddend(ctx, r)).sec)
-            candidates[i].push_back({&s, j});
+      const Rela *rels = file.rels(&sec);
+      for (u32 rel = 0; rel < sec.numRel; ++rel) {
+        if (!ctx.arch->isBranch(rels, rel))
+          continue;
+        const Redirect current{rel, file.id, rels[rel]};
+        if (jumpAt(ctx, current, targetAddend(ctx, current)).sec)
+          candidates[pos].push_back({&sec, rel});
+      }
     }
   });
-  // In order, as a later one sees where earlier ones go now.
-  for (auto &v : candidates)
-    for (auto [s, rel] : v) {
-      Redirect r = current(ctx, s, rel);
-      Jump to = jumpAt(ctx, r, targetAddend(ctx, r));
-      // Jumps may form a circle.
-      for (int i = 0; i < 5; ++i)
-        if (Jump next = jumpAt(ctx, current(ctx, to.sec, to.rel), to.addend); next.sec)
-          to = next;
-        else
-          break;
-      Redirect last = current(ctx, to.sec, to.rel);
-      i64 addend = last.rela.addend;
-      if (!isSectionSymbol(ctx, r))
-        addend += r.rela.addend - ctx.arch->branchAddend;
-      last.index = rel;
-      last.rela = {r.rela.offset, last.rela.type, last.rela.sym, addend};
-      s->flags |= SRedirected;
-      ctx.redirects[s].push_back(last);
-    }
+
+  // One after another, because a later one sees where earlier ones go now.
+  for (const std::vector<Candidate> &list : candidates)
+    for (const Candidate &candidate : list)
+      redirect(ctx, candidate.sec, candidate.rel);
 }
 
-void yauld::relocateRedirected(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
-  const Rela *rels = f.rels(&s), *r = rels;
-  for (const Redirect &d : ctx.redirects.find(&s)->second) {
-    ctx.arch->relocate(ctx, f, s, r, rels + d.index, at, va);
-    ctx.arch->relocate(ctx, *ctx.objs[d.file], s, &d.rela, &d.rela + 1, at, va);
-    r = rels + d.index + 1;
+// Applies the relocations of a section, some of which are redirected.
+void yauld::relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) {
+  const Rela *rels = file.rels(&sec), *next = rels;
+  for (const Redirect &redirect : ctx.redirects.find(&sec)->second) {
+    ctx.arch->relocate(ctx, file, sec, next, rels + redirect.index, at, va);
+    // The symbol is one of another file.
+    ctx.arch->relocate(ctx, *ctx.objs[redirect.file], sec, &redirect.rela, &redirect.rela + 1, at, va);
+    next = rels + redirect.index + 1;
   }
-  ctx.arch->relocate(ctx, f, s, r, rels + s.numRel, at, va);
+  ctx.arch->relocate(ctx, file, sec, next, rels + sec.numRel, at, va);
 }

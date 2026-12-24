@@ -1,4 +1,7 @@
-// --Map, --print-map and --cref (lld: MapFile.cpp)
+//===- MapFile.cpp - -Map, --print-map and --cref -------------------------===//
+
+// Threads write the lines of the runs of input sections, which are then printed in order. (lld: MapFile.cpp)
+
 #include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>
@@ -8,252 +11,329 @@
 using namespace yauld;
 
 namespace {
-struct MapSym {
+// A symbol with a line below its input section.
+struct MapSymbol {
   const ObjFile *file;
-  u32 sec, sym; // in the file
+  u32 secIndex, symIndex;
   u64 va;
 };
+// By position in Ctx::liveObjs
+using SymbolsOfFiles = std::vector<std::vector<MapSymbol>>;
+
+// The order in which the objects refer to the symbols of shared libraries, by symbol id
+using CopyOrder = std::unordered_map<u32, u32>;
+
+// Some lines of the map.
 struct Text {
-  string s;
-  u64 lmaOffset = 0; // load address minus address
-  void line(u64 va, u64 size, u64 align, const char *indent, string_view what) {
+  string text;
+  // The load address minus the address
+  u64 lmaOffset = 0;
+
+  void addLine(u64 va, u64 size, u64 align, const char *indent, string_view what) {
     char buf[80];
-    s.append(buf, snprintf(buf, sizeof buf, "%16lx %16lx %8lx %5lu %s", va, va + lmaOffset, size, align, indent));
-    (s += what) += '\n';
+    const int length = snprintf(buf, sizeof buf, "%16lx %16lx %8lx %5lu %s", va, va + lmaOffset, size, align, indent);
+    text.append(buf, length);
+    text += what;
+    text += '\n';
   }
-  void section(u64 va, u64 size, u64 align, const string &file, string_view name) {
-    line(va, size, align, "        ", file + ":(" + str(name) + ")");
+  void addSection(u64 va, u64 size, u64 align, const string &file, string_view name) {
+    addLine(va, size, align, "        ", file + ":(" + str(name) + ")");
   }
-  void symbol(u64 va, u64 size, const string &name) { line(va, size, 1, "                ", name); }
+  void addSymbol(u64 va, u64 size, const string &name) { addLine(va, size, 1, "                ", name); }
 };
 } // namespace
 
-// The symbols with a line below an input section of their file, by section and address
-static std::vector<MapSym> symbolsOf(Ctx &ctx, const ObjFile &f) {
-  std::vector<MapSym> v;
-  for (u32 i = 1; i < f.numSyms && f.isObject(); ++i) { // lld lists none of those
-    const ElfSym &sym = f.syms[i];
-    u32 s = f.secOf(sym);
-    if (sym.type() == STT_SECTION || s < firstSec || !(f.state[s].load(relaxed) & Live) ||
-        f.secs[s].flags & (SPieces | SEh) || isCanonical(ctx, f, i))
+// Returns the symbols of a file by section and address.
+static std::vector<MapSymbol> collectSymbols(Ctx &ctx, const ObjFile &file) {
+  std::vector<MapSymbol> symbols;
+  // As in lld, there are none of binary files and those of the linker.
+  if (!file.isObject())
+    return symbols;
+
+  for (u32 i = 1; i < file.numSyms; ++i) {
+    const ElfSym &sym = file.syms[i];
+    const u32 secIndex = file.secOf(sym);
+    if (sym.type() == STT_SECTION || secIndex < firstSec || !(file.state[secIndex].load(relaxed) & Live))
       continue;
+    if (file.secs[secIndex].flags & (SPieces | SEh) || isCanonical(ctx, file, i))
+      continue;
+
     u64 va;
-    if (i < f.firstGlobal) {
-      va = f.localVA[i];
+    if (i < file.firstGlobal) {
+      va = file.localVA[i];
     } else {
-      u32 id = f.symId[i - f.firstGlobal];
-      if (kindOf(ctx, id) != KDefined || ctx.symDef[id].file != f.id || ctx.symDef[id].sym != i)
+      const u32 id = file.symId[i - file.firstGlobal];
+      const SymDef def = ctx.symDef[id];
+      if (kindOf(ctx, id) != KDefined || def.file != file.id || def.sym != i)
         continue;
       va = ctx.symVA[id];
     }
-    v.push_back({&f, s, i, addressOf(va) - (sym.type() == STT_TLS ? ctx.tlsBase : 0)});
+    const u64 base = sym.type() == STT_TLS ? ctx.tlsBase : 0;
+    symbols.push_back({&file, secIndex, i, addressOf(va) - base});
   }
-  std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.sec != b.sec ? a.sec < b.sec : a.va < b.va; });
-  return v;
+  std::stable_sort(symbols.begin(), symbols.end(), [](const MapSymbol &a, const MapSymbol &b) {
+    return a.secIndex != b.secIndex ? a.secIndex < b.secIndex : a.va < b.va;
+  });
+  return symbols;
 }
 
-using CopyOrder = std::unordered_map<u32, u32>; // of the symbols of shared libraries, by id
-static void writeCopy(Ctx &ctx, Text &t, u32 sec, const CopyOrder &order);
-static void writeSynthetic(Ctx &ctx, Text &t, Synthetic s, u32 align);
-
-using SymsOfFile = std::vector<std::vector<MapSym>>; // by position in liveObjs
-static std::span<const MapSym> symbolsOf(const std::vector<MapSym> &syms, u32 sec) {
-  auto [begin, end] = std::equal_range(syms.begin(), syms.end(), MapSym{nullptr, sec, 0, 0},
-                                       [](const MapSym &a, const MapSym &b) { return a.sec < b.sec; });
+// Returns the symbols of one section.
+static std::span<const MapSymbol> symbolsOf(const std::vector<MapSymbol> &symbols, u32 secIndex) {
+  auto [begin, end] = std::equal_range(symbols.begin(), symbols.end(), MapSymbol{nullptr, secIndex, 0, 0},
+                                       [](const MapSymbol &a, const MapSymbol &b) { return a.secIndex < b.secIndex; });
   return {begin, end};
 }
 
-static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, const SymsOfFile &syms,
-                     const CopyOrder &order) {
-  const ObjFile &f = *run.file;
-  if (&f == ctx.copyFile)
-    return writeCopy(ctx, t, run.first, order);
-  if (&f == ctx.synFile)
-    return writeSynthetic(ctx, t, Synthetic(run.first - firstSec), 1u << f.secs[run.first].p2align);
-  for (u32 i = run.first; i <= run.last; ++i) {
-    const Sec &s = f.secs[i];
-    if (s.osec != o.cls || !hasPlace(ctx, f, i))
-      continue;
-    u64 va = o.addr + f.secOff[i];
-    if (&f == ctx.commonFile) {
-      u32 id = ctx.commonSyms[i - firstSec];
-      const u64 size = placedSize(ctx, f, s);
-      t.section(va, size, 1u << s.p2align, fileOf(ctx, id), "COMMON");
-      t.symbol(va, size, demangleId(ctx, id));
-      continue;
-    }
-    t.section(va, placedSize(ctx, f, s), 1u << placedAlign(ctx, f, s), s.flags & SPieces ? "<internal>" : f.name(),
-              f.secName(&s));
-    std::span<const MapSym> own = symbolsOf(syms[f.pos], i);
-    std::vector<MapSym> all;
-    auto folded =
-        std::lower_bound(ctx.folded.begin(), ctx.folded.end(), &s, [&](const Ctx::FoldedSec &a, const Sec *b) {
-          return std::pair(ctx.objs[a.kept->file]->pos, a.kept) < std::pair(f.pos, (Sec *)b);
-        });
-    for (; folded != ctx.folded.end() && folded->kept == &s; ++folded) {
-      if (all.empty())
-        all.assign(own.begin(), own.end());
-      const ObjFile &g = *ctx.objs[folded->sec->file];
-      std::span<const MapSym> more = symbolsOf(syms[g.pos], g.indexOf(folded->sec));
-      all.insert(all.end(), more.begin(), more.end());
-    }
-    if (!all.empty()) {
-      std::sort(all.begin(), all.end(), [](auto &a, auto &b) {
-        return std::tuple(a.va, a.file->pos, a.sym) < std::tuple(b.va, b.file->pos, b.sym);
-      });
-      own = all;
-    }
-    for (const MapSym &m : own)
-      t.symbol(m.va, sizeOf(ctx, *m.file, m.sym), symbolName(ctx, *m.file, m.sym));
-  }
-}
-
-// A section for a copy relocation. Aliases are in the order in which the objects refer to them.
-static void writeCopy(Ctx &ctx, Text &t, u32 sec, const CopyOrder &order) {
+// Writes a section for copy relocations. Aliases are in the order in which the objects refer to them.
+static void writeCopy(Ctx &ctx, Text &text, u32 secIndex, const CopyOrder &order) {
   std::vector<std::pair<u32, u32>> ids;
-  for (const CopiedSym &c : ctx.copiedSyms)
-    if (auto it = order.find(c.id); c.sec == sec && it != order.end())
-      ids.push_back({it->second, it->first});
+  for (const CopiedSym &copied : ctx.copiedSyms) {
+    auto it = order.find(copied.id);
+    if (copied.sec == secIndex && it != order.end())
+      ids.push_back({it->second, copied.id});
+  }
   std::sort(ids.begin(), ids.end());
-  const Sec &s = ctx.copyFile->secs[sec];
-  u64 va = ctx.outs[ctx.outOfClass[s.osec]].addr + offsetOf(ctx, s);
-  t.section(va, placedSize(ctx, *ctx.copyFile, s), 1u << s.p2align, "<internal>", ctx.copyFile->secName(&s));
+
+  const Sec &sec = ctx.copyFile->secs[secIndex];
+  const u64 va = ctx.outs[ctx.outOfClass[sec.osec]].addr + offsetOf(ctx, sec);
+  text.addSection(va, placedSize(ctx, *ctx.copyFile, sec), 1u << sec.p2align, "<internal>",
+                  ctx.copyFile->secName(&sec));
   for (auto [_, id] : ids)
-    t.symbol(va, elfSym(ctx, id).size, demangleId(ctx, id));
+    text.addSymbol(va, elfSym(ctx, id).size, demangleId(ctx, id));
 }
 
-// Adjacent pieces are one line.
-static void writeEhPieces(Ctx &ctx, Text &t) {
-  const u64 addr = outOf(ctx, synSec(ctx, SynEhFrame).osec)->addr; // As in lld, that of the output section.
+// Writes the CIEs and then the FDEs. Pieces that are adjacent in the input are one line.
+static void writeEhPieces(Ctx &ctx, Text &text) {
+  // As in lld, the addresses start at that of the output section.
+  const u64 addr = outOf(ctx, synSec(ctx, SynEhFrame).osec)->addr;
   const ObjFile *file = nullptr;
-  const EhSec *sec = nullptr;
-  EhPiece last{};
+  const EhSec *section = nullptr;
+  EhPiece line{};
   auto flush = [&] {
-    if (sec)
-      t.section(addr + last.out, last.size, 1, file->name(), file->secName(sec->sec) + "+" + hex(last.off));
+    if (section)
+      text.addSection(addr + line.out, line.size, 1, file->name(), file->secName(section->sec) + "+" + hex(line.off));
   };
+
   for (auto pieces : {&EhSec::cies, &EhSec::fdes})
-    for (const ObjFile *f : ctx.liveObjs)
-      for (const EhSec &eh : f->ehs) {
-        if (!(f->stateOf(eh.sec) & Live))
+    for (const ObjFile *obj : ctx.liveObjs)
+      for (const EhSec &eh : obj->ehs) {
+        if (!(obj->stateOf(eh.sec) & Live))
           continue;
-        for (const EhPiece &p : eh.*pieces) {
-          if (p.out == dead)
+        for (const EhPiece &piece : eh.*pieces) {
+          if (piece.out == dead)
             continue;
-          if (sec == &eh && last.off + last.size == p.off) {
-            last.size += p.size;
+          if (section == &eh && line.off + line.size == piece.off) {
+            line.size += piece.size;
             continue;
           }
           flush();
-          file = f;
-          sec = &eh;
-          last = p;
+          file = obj;
+          section = &eh;
+          line = piece;
         }
       }
   flush();
 }
 
-static void writeSynthetic(Ctx &ctx, Text &t, Synthetic s, u32 align) {
-  auto section = [&](u64 off, u64 size) {
-    t.section(synAddr(ctx, s) + off, size, align, "<internal>", ctx.synFile->names[firstSec + s]);
+static void writeSynthetic(Ctx &ctx, Text &text, Synthetic syn, u32 align) {
+  auto addSection = [&](u64 offset, u64 size) {
+    text.addSection(synAddr(ctx, syn) + offset, size, align, "<internal>", ctx.synFile->names[firstSec + syn]);
   };
-  switch (s) {
-  case SynEhFrame:
-    return writeEhPieces(ctx, t);
-  case SynGotPlt: // lld has a second one for ifuncs
-    if (ctx.numGotPlt)
-      section(0, 8 * ctx.numGotPlt);
-    if (ctx.ifuncs.n)
-      section(8 * ctx.numGotPlt, 8 * ctx.ifuncs.n);
+  if (syn == SynEhFrame) {
+    writeEhPieces(ctx, text);
     return;
-  default:
-    section(0, synSec(ctx, s).size);
   }
-  // Functions whose address is a PLT entry
-  if (s == SynIplt)
-    for (const Ifunc &i : ctx.ifuncs)
-      if (i.isCanonical)
-        t.symbol(pltEntryVA(ctx, i.plt), 0,
-                 i.id ? demangleId(ctx, i.id) : symbolName(ctx, fileOfIfunc(ctx, i), i.local.sym));
-  if (s == (ctx.arch->pltSec ? SynPltSec : SynPlt))
-    for (u32 i = 0; i < ctx.pltSyms.n; ++i)
-      if (u32 id = ctx.pltSyms[i]; isOfDso(ctx, id) && kindOf(ctx, id) == KDefined)
-        t.symbol(pltEntryVA(ctx, i + 1), 0, demangleId(ctx, id));
+  if (syn == SynGotPlt) {
+    // lld has a second section for ifuncs.
+    const u64 size = 8 * ctx.numGotPlt;
+    if (ctx.numGotPlt)
+      addSection(0, size);
+    if (ctx.ifuncs.n)
+      addSection(size, 8 * ctx.ifuncs.n);
+    return;
+  }
+  addSection(0, synSec(ctx, syn).size);
+
+  // Below a PLT are the functions whose address is that of their entry.
+  if (syn == SynIplt)
+    for (const Ifunc &ifunc : ctx.ifuncs) {
+      if (!ifunc.isCanonical)
+        continue;
+      const string name =
+          ifunc.id ? demangleId(ctx, ifunc.id) : symbolName(ctx, fileOfIfunc(ctx, ifunc), ifunc.local.sym);
+      text.addSymbol(pltEntryVA(ctx, ifunc.plt), 0, name);
+    }
+  if (syn == (ctx.arch->pltSec ? SynPltSec : SynPlt))
+    for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
+      const u32 id = ctx.pltSyms[i];
+      if (isOfDso(ctx, id) && kindOf(ctx, id) == KDefined)
+        text.addSymbol(pltEntryVA(ctx, i + 1), 0, demangleId(ctx, id));
+    }
+}
+
+// Returns the symbols of a section and of those that --icf has folded into it, by address, or none if nothing has
+// been folded into it.
+static std::vector<MapSymbol> symbolsWithFolded(Ctx &ctx, const ObjFile &file, const Sec &sec,
+                                                const SymbolsOfFiles &symbols, std::span<const MapSymbol> own) {
+  std::vector<MapSymbol> all;
+  auto precedes = [&](const Ctx::FoldedSec &folded, const Sec *kept) {
+    const u32 pos = ctx.objs[folded.kept->file]->pos;
+    return pos != file.pos ? pos < file.pos : folded.kept < kept;
+  };
+  auto folded = std::lower_bound(ctx.folded.begin(), ctx.folded.end(), &sec, precedes);
+  for (; folded != ctx.folded.end() && folded->kept == &sec; ++folded) {
+    if (all.empty())
+      all.assign(own.begin(), own.end());
+    const ObjFile &foldedFile = *ctx.objs[folded->sec->file];
+    const std::span<const MapSymbol> more = symbolsOf(symbols[foldedFile.pos], foldedFile.indexOf(folded->sec));
+    all.insert(all.end(), more.begin(), more.end());
+  }
+  std::sort(all.begin(), all.end(), [](const MapSymbol &a, const MapSymbol &b) {
+    return std::tuple(a.va, a.file->pos, a.symIndex) < std::tuple(b.va, b.file->pos, b.symIndex);
+  });
+  return all;
+}
+
+// Writes the sections of a run, and their symbols.
+static void writeRun(Ctx &ctx, Text &text, const OutSec &out, const RunRef &run, const SymbolsOfFiles &symbols,
+                     const CopyOrder &order) {
+  const ObjFile &file = *run.file;
+  if (&file == ctx.copyFile) {
+    writeCopy(ctx, text, run.first, order);
+    return;
+  }
+  if (&file == ctx.synFile) {
+    writeSynthetic(ctx, text, Synthetic(run.first - firstSec), 1u << file.secs[run.first].p2align);
+    return;
+  }
+
+  for (u32 i = run.first; i <= run.last; ++i) {
+    const Sec &sec = file.secs[i];
+    if (sec.osec != out.cls || !hasPlace(ctx, file, i))
+      continue;
+    const u64 va = out.addr + file.secOff[i];
+    const u64 size = placedSize(ctx, file, sec);
+    if (&file == ctx.commonFile) {
+      const u32 id = ctx.commonSyms[i - firstSec];
+      text.addSection(va, size, 1u << sec.p2align, fileOf(ctx, id), "COMMON");
+      text.addSymbol(va, size, demangleId(ctx, id));
+      continue;
+    }
+
+    // Merged sections belong to no file.
+    const string name = sec.flags & SPieces ? "<internal>" : file.name();
+    text.addSection(va, size, 1u << placedAlign(ctx, file, sec), name, file.secName(&sec));
+    std::span<const MapSymbol> own = symbolsOf(symbols[file.pos], i);
+    const std::vector<MapSymbol> all = symbolsWithFolded(ctx, file, sec, symbols, own);
+    if (!all.empty())
+      own = all;
+    for (const MapSymbol &symbol : own)
+      text.addSymbol(symbol.va, sizeOf(ctx, *symbol.file, symbol.symIndex),
+                     symbolName(ctx, *symbol.file, symbol.symIndex));
+  }
 }
 
 static void writeMap(Ctx &ctx, FILE *file) {
-  SymsOfFile syms(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) { syms[i] = symbolsOf(ctx, *ctx.liveObjs[i]); });
-  CopyOrder order;
-  for (ObjFile *f : ctx.liveObjs)
-    for (u32 i = f->firstGlobal; ctx.copiedSyms.n && i < f->numSyms; ++i)
-      if (u32 id = f->symId[i - f->firstGlobal]; isOfDso(ctx, id))
-        order.try_emplace(id, order.size());
+  SymbolsOfFiles symbols(ctx.liveObjs.n);
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) { symbols[pos] = collectSymbols(ctx, *ctx.liveObjs[pos]); });
 
+  CopyOrder order;
+  if (ctx.copiedSyms.n)
+    for (const ObjFile *obj : ctx.liveObjs)
+      for (u32 i = obj->firstGlobal; i < obj->numSyms; ++i) {
+        const u32 id = obj->symId[i - obj->firstGlobal];
+        if (isOfDso(ctx, id))
+          order.try_emplace(id, order.size());
+      }
+
+  // The lines, in order
   struct Part {
     const OutSec *out;
-    const RunRef *run; // null: the line of the output section
+    // Null if the part is not about input sections: then the text is complete.
+    const RunRef *run;
     Text text;
   };
   std::vector<Part> parts;
-  auto add = [&](const OutSec *o, const RunRef *run, u64 addr = 0) -> Text & { // addr: used if o is null
-    parts.push_back({o, run, {"", o ? loadAddress(ctx, *o) - o->addr : -addr}});
+  auto addPart = [&](const OutSec &out, const RunRef *run) -> Text & {
+    parts.push_back({&out, run, {"", loadAddress(ctx, out) - out.addr}});
     return parts.back().text;
   };
-  const OutSec *last = nullptr;
-  auto addAssignment = [&](const Assignment &a, const char *indent) {
-    if (!a.provide || a.id)
-      add(last, nullptr, a.addr).line(a.addr, a.size, 1, indent, a.text);
+  const OutSec *lastOut = nullptr;
+  auto addAssignment = [&](const Assignment &assignment, const char *indent) {
+    // A PROVIDE that defines nothing
+    if (assignment.provide && !assignment.id)
+      return;
+    // The load address is that of the last output section, or 0 before the first one.
+    if (!lastOut)
+      parts.push_back({nullptr, nullptr, {"", -assignment.addr}});
+    Text &text = lastOut ? addPart(*lastOut, nullptr) : parts.back().text;
+    text.addLine(assignment.addr, assignment.size, 1, indent, assignment.text);
   };
-  for (Command c : ctx.script->commands) {
-    if (auto *a = getAs<Assignment>(c)) {
-      addAssignment(*a, "");
+
+  for (Command command : ctx.script->commands) {
+    if (auto *assignment = getAs<Assignment>(command)) {
+      addAssignment(*assignment, "");
       continue;
     }
-    const OutputDesc &desc = *std::get<OutputDesc *>(c);
-    const OutSec &o = *(last = outOf(ctx, desc.cls));
-    add(&o, nullptr).line(o.addr, o.size, o.align, "", o.name);
-    for (auto &command : desc.commands)
-      if (auto *in = getAs<InputDesc>(command))
-        for (u32 i = 0; i < in->num; ++i)
-          add(&o, &ctx.classRuns[o.cls][in->first + i]);
-      else if (auto *a = getAs<Assignment>(command))
-        addAssignment(*a, "        ");
-      else if (auto *d = getAs<DataCommand>(command))
-        add(&o, nullptr).line(o.addr + d->offset, d->size, 1, "        ", d->text);
+    const OutputDesc &desc = *std::get<OutputDesc *>(command);
+    const OutSec &out = *outOf(ctx, desc.cls);
+    lastOut = &out;
+    addPart(out, nullptr).addLine(out.addr, out.size, out.align, "", out.name);
+    for (const auto &inner : desc.commands) {
+      if (auto *input = getAs<InputDesc>(inner)) {
+        for (u32 i = 0; i < input->num; ++i)
+          addPart(out, &ctx.classRuns[out.cls][input->first + i]);
+      } else if (auto *assignment = getAs<Assignment>(inner)) {
+        addAssignment(*assignment, "        ");
+      } else if (auto *data = getAs<DataCommand>(inner)) {
+        addPart(out, nullptr).addLine(out.addr + data->offset, data->size, 1, "        ", data->text);
+      }
+    }
   }
-  parallelFor(
-      ctx, parts.size(),
-      [&](size_t i) {
-        if (Part &p = parts[i]; p.run)
-          writeRun(ctx, p.text, *p.out, *p.run, syms, order);
-      },
-      16);
+
+  auto writePart = [&](size_t i) {
+    Part &part = parts[i];
+    if (part.run)
+      writeRun(ctx, part.text, *part.out, *part.run, symbols, order);
+  };
+  parallelFor(ctx, parts.size(), writePart, 16);
   fputs("             VMA              LMA     Size Align Out     In      Symbol\n", file);
-  for (const Part &p : parts)
-    fwrite(p.text.s.data(), 1, p.text.s.size(), file);
+  for (const Part &part : parts)
+    fwrite(part.text.text.data(), 1, part.text.text.size(), file);
 }
 
-// For each global symbol the file that defines it and the others that refer to it
+// Writes for each global symbol the file that defines it, and the others that refer to it.
 static void writeCref(Ctx &ctx, FILE *file) {
-  std::unordered_map<u32, u32> index; // by symbol id
-  std::vector<std::pair<u32, std::vector<const ObjFile *>>> table;
-  for (const ObjFile *f : ctx.liveObjs)
-    for (u32 i = f->firstGlobal; i < f->numSyms && f->isObject(); ++i) {
-      u32 id = f->symId[i - f->firstGlobal], kind = kindOf(ctx, id);
-      if (kind == KDefined ? symtabPart(ctx, id) == Localized : kind != KShared)
+  struct Entry {
+    u32 id;
+    std::vector<const ObjFile *> references;
+  };
+  std::vector<Entry> table;
+  std::unordered_map<u32, u32> indices; // by symbol id
+  for (const ObjFile *obj : ctx.liveObjs) {
+    if (!obj->isObject())
+      continue;
+    for (u32 i = obj->firstGlobal; i < obj->numSyms; ++i) {
+      const u32 id = obj->symId[i - obj->firstGlobal];
+      const u32 kind = kindOf(ctx, id);
+      const bool isListed = kind == KShared || (kind == KDefined && symtabPart(ctx, id) != Localized);
+      if (!isListed)
         continue;
-      auto [it, inserted] = index.try_emplace(id, table.size());
-      if (inserted)
+
+      auto [it, isNew] = indices.try_emplace(id, table.size());
+      if (isNew)
         table.push_back({id, {}});
-      if (auto &files = table[it->second].second; f->id != ctx.symDef[id].file && (files.empty() || files.back() != f))
-        files.push_back(f);
+      std::vector<const ObjFile *> &references = table[it->second].references;
+      if (obj->id != ctx.symDef[id].file && (references.empty() || references.back() != obj))
+        references.push_back(obj);
     }
+  }
+
   fprintf(file, "\nCross Reference Table\n\n%-49s %s\n", "Symbol", "File");
-  for (auto &[id, files] : table) {
-    fprintf(file, "%-49s %s\n", demangleId(ctx, id).c_str(), fileOf(ctx, id).c_str());
-    for (const ObjFile *f : files)
-      fprintf(file, "%-49s %s\n", "", f->name().c_str());
+  for (const Entry &entry : table) {
+    fprintf(file, "%-49s %s\n", demangleId(ctx, entry.id).c_str(), fileOf(ctx, entry.id).c_str());
+    for (const ObjFile *obj : entry.references)
+      fprintf(file, "%-49s %s\n", "", obj->name().c_str());
   }
 }
 

@@ -66,7 +66,8 @@ inline u64 placedSize(Ctx &ctx, const ObjFile &f, const Sec &s) {
   return s.flags & SPieces ? mergedOf(ctx, f, s).size : s.size;
 }
 inline Sec *keptOf(Ctx &ctx, Sec *s) {
-  return unlikely((ctx.objs[s->file]->stateOf(s) & (Live | Folded)) == (Live | Folded)) ? ctx.folded[s->relOff].kept : s;
+  return unlikely((ctx.objs[s->file]->stateOf(s) & (Live | Folded)) == (Live | Folded)) ? ctx.folded[s->relOff].kept
+                                                                                        : s;
 }
 inline u64 offsetOf(Ctx &ctx, const Sec &sec) {
   const Sec *s = keptOf(ctx, (Sec *)&sec);

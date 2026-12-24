@@ -1,3 +1,5 @@
+//===- Arch.h - the interface of a target ----------------------------------===//
+
 #pragma once
 #include "Link.h"
 
@@ -33,56 +35,88 @@ struct Arch {
   u16 machine;
   std::vector<string_view> emulations; // values of -m
   string_view outputFormat;
-  const RelClass *classes; // by relocation type
-  u32 numClasses;
-  // Relocation types for the dynamic loader
-  u32 symbolicRel, relativeRel, gotRel, pltRel, tlsGotRel, tlsModuleRel, tlsOffsetRel, tlsDescRel, copyRel,
-      irelativeRel;
-  u32 abs32Rel;                    // stores an unsigned 32-bit address
-  u32 unwindType;                  // the section type that .eh_frame can have in addition to SHT_PROGBITS, or 0
   u32 maxPageSize, commonPageSize; // the defaults, as imageBase
   u64 imageBase;
-  bool pltSec; // Symbols have the address of an entry in .plt.sec. .plt only binds lazily.
+  u8 trap; // fills gaps in code
+
+  // The class of each relocation type
+  const RelClass *classes;
+  u32 numClasses;
+
+  // Relocation types for the dynamic loader
+  u32 symbolicRel, relativeRel, gotRel, pltRel, copyRel, irelativeRel;
+  u32 tlsGotRel, tlsModuleRel, tlsOffsetRel, tlsDescRel;
+  // Stores an unsigned 32-bit address.
+  u32 abs32Rel;
+
+  // The section type that .eh_frame can have in addition to SHT_PROGBITS, or 0
+  u32 unwindType;
+  // The type of the GNU property that is the AND of all files
+  u32 featureAnd;
+
+  // Whether symbols have the address of an entry in .plt.sec, while .plt only binds lazily.
+  bool pltSec;
   u32 pltHeaderSize, pltEntrySize;
-  u32 pltSecHeaderSize; // Not 0: entries jump to the header, also those in .iplt.
-  u32 featureAnd;       // the type of the GNU property that is the AND of all files
-  u8 trap;              // fills gaps in code
+  // If this is not 0, entries jump to the header, also those in .iplt.
+  u32 pltSecHeaderSize;
+
   // For --branch-to-branch
-  i32 branchAddend;                                         // of a relocation whose target is the symbol itself
-  u32 jumpField;                                            // offset of the relocation in a jump
-  virtual bool isBranch(const Rela *rels, u32 i) const = 0; // or another use of the symbol as code
-  virtual bool isJump(const u8 *loc) const = 0;             // reads one byte
+
+  // The addend of a relocation whose target is the symbol itself
+  i32 branchAddend;
+  // The offset of the relocation in a jump
+  u32 jumpField;
+  // Whether a relocation is that of a branch, or of another use of the symbol as code
+  virtual bool isBranch(const Rela *rels, u32 i) const = 0;
+  // Whether there is a jump. Reads one byte.
+  virtual bool isJump(const u8 *loc) const = 0;
   virtual bool isJumpRel(u32 type) const = 0;
 
-  bool accepts(const Ehdr &eh) const {
-    return eh.ident[EI_CLASS] == ELFCLASS64 && eh.ident[EI_DATA] == ELFDATA2LSB && eh.machine == machine;
+  bool accepts(const Ehdr &ehdr) const {
+    return ehdr.ident[EI_CLASS] == ELFCLASS64 && ehdr.ident[EI_DATA] == ELFDATA2LSB && ehdr.machine == machine;
   }
   RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
   bool usesPlt(u32 type) const { return classOf(type) == CPlt || classOf(type) == CGotBasePlt; }
   virtual string relocName(u32 type) const = 0;
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
-  bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &r);
+  bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &rel);
   virtual u64 threadPointer(u64 tlsAddr, u64 tlsSize, u64 tlsAlign) const = 0;
-  // Applies relocations of s to the contents at `at`, whose address is va.
-  virtual void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at,
+
+  // Applies relocations of a section to the contents at `at`, whose address is va.
+  virtual void relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *rel, const Rela *end, u8 *at,
                         u64 va) const = 0;
   // Stores the value of a relocation in a section without SHF_ALLOC.
-  virtual void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const = 0;
-  virtual void writePlt(Ctx &ctx) const = 0; // and .plt.sec, .iplt, .got.plt
-  // The one with the kind of PLT that the options and ctx.features ask for
-  virtual const Arch *withPltOf(const Config &c, u32 features) const = 0;
-  // Bits of the GNU property featureAnd: those that the options add, and those of a file. Reports what the file lacks.
-  virtual u32 addedFeatures(const Config &c) const = 0;
-  virtual u32 featuresOf(Ctx &ctx, const ObjFile &f) const = 0;
+  virtual void store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const = 0;
+  // Writes .plt, .plt.sec, .iplt and .got.plt.
+  virtual void writePlt(Ctx &ctx) const = 0;
+
+  // Returns the target with the kind of PLT that the options and Ctx::features ask for.
+  virtual const Arch *withPltOf(const Config &config, u32 features) const = 0;
+  // Returns the bits of the GNU property featureAnd that the options add.
+  virtual u32 addedFeatures(const Config &config) const = 0;
+  // Returns those of a file. Reports what it lacks.
+  virtual u32 featuresOf(Ctx &ctx, const ObjFile &file) const = 0;
 };
+
 // Input sections of these types can be mixed in an output section, which then has type SHT_PROGBITS.
-inline bool mergesToProgbits(Ctx &ctx, u32 t) {
-  return t == SHT_NOBITS || t == SHT_PROGBITS || t == SHT_INIT_ARRAY || t == SHT_PREINIT_ARRAY || t == SHT_FINI_ARRAY ||
-         t == SHT_NOTE || t == shtLlvmCfiJumpTable || (t && t == ctx.arch->unwindType);
+inline bool mergesToProgbits(Ctx &ctx, u32 type) {
+  switch (type) {
+  case SHT_NOBITS:
+  case SHT_PROGBITS:
+  case SHT_INIT_ARRAY:
+  case SHT_PREINIT_ARRAY:
+  case SHT_FINI_ARRAY:
+  case SHT_NOTE:
+  case shtLlvmCfiJumpTable:
+    return true;
+  default:
+    return type && type == ctx.arch->unwindType;
+  }
 }
 
 const Arch *getX86_64();
-const Arch *findArch(const Ehdr &eh); // null if it is not supported
+// These return null if the target is not supported.
+const Arch *findArch(const Ehdr &ehdr);
 const Arch *findArch(string_view emulation);
 const Arch *findArchOfFormat(string_view outputFormat);
 } // namespace yauld

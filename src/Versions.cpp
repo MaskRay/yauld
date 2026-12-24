@@ -1,139 +1,192 @@
-// The version of each symbol
+//===- Versions.cpp - the version of each symbol --------------------------===//
+
+// Version scripts, --dynamic-list, --exclude-libs, and versions in the names of symbols. (lld: SymbolTable.cpp)
+
 #include "Glob.h"
 #include "InputFiles.h"
 #include <algorithm>
 
 using namespace yauld;
 
-SymbolPattern::SymbolPattern(string_view s, bool isCpp, bool mayBeGlob)
-    : name(s), isCpp(isCpp), isGlob(mayBeGlob && s.find_first_of("?*[") != string_view::npos) {}
+// In .gnu.version, only references with this version see the symbol.
+constexpr u16 hiddenVersion = 0x8000;
+
+SymbolPattern::SymbolPattern(string_view name, bool isCpp, bool mayBeGlob)
+    : name(name), isCpp(isCpp), isGlob(mayBeGlob && name.find_first_of("?*[") != string_view::npos) {}
 
 namespace {
+// A pattern that may match many symbols, and the version it gives them.
 struct Matcher {
   GlobPattern glob;
   bool isCpp;
   u16 version;
 };
-struct Versioner {
-  Ctx &ctx;
-  std::unordered_map<string, std::vector<u32>> demangled;
-  Vec<u32> found;
-  bool canHaveVersion(u32 id) const { return kindOf(ctx, id) == KDefined || kindOf(ctx, id) == KLazy; }
-  void find(const SymbolPattern &p); // sets `found`
-  bool matches(const std::vector<SymbolPattern> &patterns, string_view name);
-  void assignExact(const SymbolPattern &p, const VersionDef &def, u16 version);
-  void add(std::vector<Matcher> &to, const SymbolPattern &p, u16 version);
-  template <class F> void forEachMatch(const std::vector<Matcher> &matchers, F f);
+
+class Versioner {
+public:
+  Versioner(Ctx &ctx) : ctx(ctx) {}
   void scanVersions();
   void scanDynamicList();
   void parseNames();
+
+private:
+  bool canHaveVersion(u32 id) const { return kindOf(ctx, id) == KDefined || kindOf(ctx, id) == KLazy; }
+  void find(const SymbolPattern &pattern);
+  bool matches(const std::vector<SymbolPattern> &patterns, string_view name);
+  void assignExact(const SymbolPattern &pattern, const VersionDef &def, u16 version);
+  void addMatcher(std::vector<Matcher> &matchers, const SymbolPattern &pattern, u16 version);
+  template <class F> void forEachMatch(const std::vector<Matcher> &matchers, F fn);
+
+  Ctx &ctx;
+  // Symbols by demangled name, for patterns in extern "C++". Filled by the first of these.
+  std::unordered_map<string, std::vector<u32>> demangled;
+  // The result of find()
+  Vec<u32> found;
 };
 } // namespace
 
-// Without the version, unless it is a default one
+// Demangles a name without its version. Keeps the version unless it is a default one.
 static string demangleForVersion(string_view name) {
-  size_t at = std::min(name.find('@'), name.size());
-  return demangle(name.substr(0, at)) + (name.substr(at).starts_with("@@") ? "" : str(name.substr(at)));
+  const size_t at = std::min(name.find('@'), name.size());
+  const string_view version = name.substr(at);
+  const string demangled = demangle(name.substr(0, at));
+  return version.starts_with("@@") ? demangled : demangled + str(version);
 }
 
 static u16 versionOf(Ctx &ctx, u32 id) {
-  return ctx.symState[id] & VersionLocal ? VER_NDX_LOCAL : ctx.symVersion[id] ? ctx.symVersion[id] : VER_NDX_GLOBAL;
+  if (ctx.symState[id] & VersionLocal)
+    return VER_NDX_LOCAL;
+  // 0 stands for VER_NDX_GLOBAL.
+  return ctx.symVersion[id] ? ctx.symVersion[id] : VER_NDX_GLOBAL;
 }
+
 static void setVersion(Ctx &ctx, u32 id, u16 version) {
-  ctx.symState[id] = (ctx.symState[id] & ~VersionLocal) | (version ? 0 : VersionLocal);
+  ctx.symState[id] &= ~VersionLocal;
+  if (version == VER_NDX_LOCAL)
+    ctx.symState[id] |= VersionLocal;
   ctx.symVersion[id] = version;
 }
 
-void Versioner::find(const SymbolPattern &p) {
+// Sets `found` to the symbols with the name of the pattern, which is no glob. (lld: SymbolTable::findByVersion)
+void Versioner::find(const SymbolPattern &pattern) {
   found.n = 0;
-  if (!p.isCpp) {
-    if (u32 id = findSymbol(ctx, p.name); id && ctx.symState[id] & Inserted && canHaveVersion(id))
+  if (!pattern.isCpp) {
+    const u32 id = findSymbol(ctx, pattern.name);
+    if (id && ctx.symState[id] & Inserted && canHaveVersion(id))
       found.push(id);
     return;
   }
+
   if (demangled.empty())
     for (u32 id : ctx.symVector)
       if (canHaveVersion(id))
         demangled[demangleForVersion(fullName(ctx, id))].push_back(id);
-  if (auto it = demangled.find(str(p.name)); it != demangled.end())
-    for (u32 id : it->second)
-      found.push(id);
+  auto it = demangled.find(str(pattern.name));
+  if (it == demangled.end())
+    return;
+  for (u32 id : it->second)
+    found.push(id);
 }
 
-void Versioner::assignExact(const SymbolPattern &p, const VersionDef &def, u16 version) {
-  auto nameOf = [&](u16 v) {
-    return v == VER_NDX_LOCAL    ? "VER_NDX_LOCAL"
-           : v == VER_NDX_GLOBAL ? "VER_NDX_GLOBAL"
-                                 : "version '" + str(ctx.arg.versions[v].name) + "'";
+// lld: SymbolTable::assignExactVersion
+void Versioner::assignExact(const SymbolPattern &pattern, const VersionDef &def, u16 version) {
+  auto describe = [&](u16 version) -> string {
+    if (version == VER_NDX_LOCAL)
+      return "VER_NDX_LOCAL";
+    if (version == VER_NDX_GLOBAL)
+      return "VER_NDX_GLOBAL";
+    return "version '" + str(ctx.arg.versions[version].name) + "'";
   };
-  find(p);
+
+  find(pattern);
   for (u32 id : found) {
     if (ctx.symState[id] & Versioned)
       continue;
+    // The first pattern counts.
     if (!(ctx.symState[id] & VersionAssigned)) {
       ctx.symState[id] |= VersionAssigned;
       setVersion(ctx, id, version);
     }
-    if (u16 old = versionOf(ctx, id); old != version)
-      warn(ctx, "attempt to reassign symbol '" + str(p.name) + "' of " + nameOf(old) + " to " + nameOf(version));
+    const u16 oldVersion = versionOf(ctx, id);
+    if (oldVersion != version)
+      warn(ctx, "attempt to reassign symbol '" + str(pattern.name) + "' of " + describe(oldVersion) + " to " +
+                    describe(version));
   }
+
+  // The pattern is also good for foo@v, whose version parseNames() sets.
   bool isDefined = found.n;
-  string versioned = str(p.name) + "@" + str(def.name);
-  find({versioned, p.isCpp, false}); // parseNames() sets its version
-  if (!isDefined && !found.n && !ctx.arg.undefinedVersion)
+  const string versionedName = str(pattern.name) + "@" + str(def.name);
+  find({versionedName, pattern.isCpp, /*mayBeGlob=*/false});
+  isDefined |= found.n != 0;
+  if (!isDefined && !ctx.arg.undefinedVersion)
     errorOrWarn(ctx, "version script assignment of '" + str(ctx.arg.versions[version].name) + "' to symbol '" +
-                         str(p.name) + "' failed: symbol not defined");
+                         str(pattern.name) + "' failed: symbol not defined");
 }
 
-void Versioner::add(std::vector<Matcher> &to, const SymbolPattern &p, u16 version) {
-  Matcher m{{}, p.isCpp, version};
-  if (string message = m.glob.parse(p.name); !message.empty())
-    return error(ctx, message + ": " + str(p.name));
-  to.push_back(m);
+void Versioner::addMatcher(std::vector<Matcher> &matchers, const SymbolPattern &pattern, u16 version) {
+  Matcher matcher{{}, pattern.isCpp, version};
+  const string problem = matcher.glob.parse(pattern.name);
+  if (problem.empty())
+    matchers.push_back(matcher);
+  else
+    error(ctx, problem + ": " + str(pattern.name));
 }
 
-// Calls f with each symbol that can have a version and the first pattern that matches it.
-template <class F> void Versioner::forEachMatch(const std::vector<Matcher> &matchers, F f) {
-  bool anyCpp = std::any_of(matchers.begin(), matchers.end(), [](const Matcher &m) { return m.isCpp; });
-  if (!matchers.empty())
-    parallelForSymbols(ctx, [&](u32 id) {
-      if (!canHaveVersion(id))
+// Calls fn with each symbol that can have a version, and the version of the first pattern that matches it.
+template <class F> void Versioner::forEachMatch(const std::vector<Matcher> &matchers, F fn) {
+  if (matchers.empty())
+    return;
+  // Demangling is slow.
+  const bool hasCpp = std::any_of(matchers.begin(), matchers.end(), [](const Matcher &m) { return m.isCpp; });
+  parallelForSymbols(ctx, [&](u32 id) {
+    if (!canHaveVersion(id))
+      return;
+    const string_view name = fullName(ctx, id);
+    const string cppName = hasCpp ? demangleForVersion(name) : "";
+    for (const Matcher &matcher : matchers)
+      if (matcher.glob.match(matcher.isCpp ? string_view(cppName) : name)) {
+        fn(id, matcher.version);
         return;
-      string_view name = fullName(ctx, id);
-      string cppName = anyCpp ? demangleForVersion(name) : "";
-      for (const Matcher &m : matchers)
-        if (m.glob.match(m.isCpp ? string_view(cppName) : name))
-          return f(id, m.version);
-    });
+      }
+  });
 }
 
 // lld: SymbolTable::scanVersionScript
 void Versioner::scanVersions() {
   const std::vector<VersionDef> &defs = ctx.arg.versions;
-  for (u16 v = 0; v < defs.size(); ++v)
-    for (bool isLocal : {false, true})
-      for (const SymbolPattern &p : isLocal ? defs[v].locals : defs[v].globals)
-        if (!p.isGlob)
-          assignExact(p, defs[v], isLocal ? u16(VER_NDX_LOCAL) : v);
+  auto patternsOf = [&](u16 version, bool isLocal) -> const std::vector<SymbolPattern> & {
+    return isLocal ? defs[version].locals : defs[version].globals;
+  };
 
-  // The last definition takes precedence, and "*" comes after all others.
-  std::vector<Matcher> matchers, asterisks;
-  bool inGlobal = false, inLocal = false, reported = false;
-  for (u16 v = defs.size(); v-- > 0;)
+  // Names take precedence over globs.
+  for (u16 version = 0; version < defs.size(); ++version)
     for (bool isLocal : {false, true})
-      for (const SymbolPattern &p : isLocal ? defs[v].locals : defs[v].globals) {
-        if (!p.isGlob)
+      for (const SymbolPattern &pattern : patternsOf(version, isLocal))
+        if (!pattern.isGlob)
+          assignExact(pattern, defs[version], isLocal ? u16(VER_NDX_LOCAL) : version);
+
+  // Of the globs, the last definition takes precedence, and "*" comes after all others.
+  std::vector<Matcher> matchers, asterisks;
+  bool isInGlobal = false, isInLocal = false, hasWarned = false;
+  for (u16 version = defs.size(); version-- > 0;)
+    for (bool isLocal : {false, true})
+      for (const SymbolPattern &pattern : patternsOf(version, isLocal)) {
+        if (!pattern.isGlob)
           continue;
-        add(p.name == "*" ? asterisks : matchers, p, isLocal ? u16(VER_NDX_LOCAL) : v);
-        if (p.name != "*" || reported)
+        const bool isAsterisk = pattern.name == "*";
+        addMatcher(isAsterisk ? asterisks : matchers, pattern, isLocal ? u16(VER_NDX_LOCAL) : version);
+        if (!isAsterisk || hasWarned)
           continue;
-        reported = isLocal ? inGlobal : inGlobal || inLocal;
-        if (isLocal ? inGlobal : inLocal)
+
+        if (isLocal ? isInGlobal : isInLocal) {
           warn(ctx, "wildcard pattern '*' is used for both 'local' and 'global' scopes in version script");
-        else if (reported)
+          hasWarned = true;
+        } else if (!isLocal && isInGlobal) {
           warn(ctx, "wildcard pattern '*' is used for multiple version definitions in version script");
-        inLocal = isLocal;
-        inGlobal = !isLocal;
+          hasWarned = true;
+        }
+        isInLocal = isLocal;
+        isInGlobal = !isLocal;
       }
   matchers.insert(matchers.end(), asterisks.begin(), asterisks.end());
   forEachMatch(matchers, [&](u32 id, u16 version) {
@@ -142,88 +195,107 @@ void Versioner::scanVersions() {
   });
 }
 
+// lld: SymbolTable::handleDynamicList
 void Versioner::scanDynamicList() {
   std::vector<Matcher> matchers;
-  auto list = [&](u32 id, u16) { ctx.symState[id] |= Exported | InDynamicList; };
-  for (const SymbolPattern &p : ctx.arg.dynamicList) {
-    if (p.isGlob) {
-      add(matchers, p, 0);
+  auto addToList = [&](u32 id, u16) { ctx.symState[id] |= Exported | InDynamicList; };
+  for (const SymbolPattern &pattern : ctx.arg.dynamicList) {
+    if (pattern.isGlob) {
+      addMatcher(matchers, pattern, 0);
       continue;
     }
-    find(p);
+    find(pattern);
     for (u32 id : found)
-      list(id, 0);
+      addToList(id, 0);
   }
-  forEachMatch(matchers, list);
+  forEachMatch(matchers, addToList);
 }
 
+// Returns whether any of the patterns matches a name.
 bool Versioner::matches(const std::vector<SymbolPattern> &patterns, string_view name) {
-  string cppName = demangle(name);
-  return std::any_of(patterns.begin(), patterns.end(), [&](const SymbolPattern &p) {
-    string_view s = p.isCpp ? string_view(cppName) : name;
-    if (!p.isGlob)
-      return p.name == s;
-    std::vector<Matcher> m;
-    add(m, p, 0);
-    return !m.empty() && m[0].glob.match(s);
+  const string cppName = demangle(name);
+  return std::any_of(patterns.begin(), patterns.end(), [&](const SymbolPattern &pattern) {
+    const string_view candidate = pattern.isCpp ? string_view(cppName) : name;
+    if (!pattern.isGlob)
+      return pattern.name == candidate;
+    std::vector<Matcher> matchers;
+    addMatcher(matchers, pattern, 0);
+    return !matchers.empty() && matchers[0].glob.match(candidate);
   });
 }
 
-// lld: Symbol::parseSymbolVersion. foo@v and foo@@v override the version script, except for its local patterns.
+// foo@v and foo@@v override the version script, except for its local patterns. (lld: Symbol::parseSymbolVersion)
 void Versioner::parseNames() {
+  constexpr u32 numPredefined = 2; // "local" and "global"
   const std::vector<VersionDef> &defs = ctx.arg.versions;
   for (u32 id : ctx.symVector) {
-    u32 st = ctx.symState[id];
-    if ((st & (Versioned | VersionLocal)) == (Versioned | VersionLocal)) {
-      // The output has the full name.
-      string_view name = fullName(ctx, id);
-      ctx.symKeys[id].name = (ctx.symKeys[id].name & ~0ull << 48) | u64(name.data());
-      ctx.symKeys[id].len = name.size();
+    const u32 state = ctx.symState[id];
+    if ((state & (Versioned | VersionLocal)) == (Versioned | VersionLocal)) {
+      // The output has the full name. The upper 16 bits of SymKey::name are a part of the hash.
+      const string_view name = fullName(ctx, id);
+      SymKey &key = ctx.symKeys[id];
+      key.name = (key.name & ~0ull << 48) | u64(name.data());
+      key.len = name.size();
       ctx.symState[id] &= ~Versioned;
       continue;
     }
-    if (!(st & Versioned) || st & IsCommon || kindOf(ctx, id) != KDefined)
+    if (!(state & Versioned) || state & IsCommon || kindOf(ctx, id) != KDefined)
       continue;
-    string_view full = fullName(ctx, id), name = symName(ctx, id), version = full.substr(name.size() + 1);
-    bool isDefault = version.starts_with('@');
-    if (version.empty())
+
+    const string_view full = fullName(ctx, id);
+    const string_view name = symName(ctx, id);
+    string_view versionName = full.substr(name.size() + 1);
+    if (versionName.empty())
       continue;
-    version.remove_prefix(isDefault);
-    auto def = std::find_if(defs.begin() + 2, defs.end(), [&](const VersionDef &d) { return d.name == version; });
-    if (def != defs.end())
-      setVersion(ctx, id,
-                 !matches(def->globals, name) && matches(def->locals, name)
-                     ? VER_NDX_LOCAL
-                     : u16(def - defs.begin()) | (isDefault ? 0 : 0x8000));
-    else if (ctx.arg.shared)
-      error(ctx, fileOf(ctx, id) + ": symbol " + str(full) + " has undefined version " + str(version));
+    const bool isDefault = versionName.starts_with('@');
+    versionName.remove_prefix(isDefault);
+
+    auto def = std::find_if(defs.begin() + numPredefined, defs.end(),
+                            [&](const VersionDef &def) { return def.name == versionName; });
+    if (def == defs.end()) {
+      if (ctx.arg.shared)
+        error(ctx, fileOf(ctx, id) + ": symbol " + str(full) + " has undefined version " + str(versionName));
+      continue;
+    }
+    const u16 version = def - defs.begin();
+    if (!matches(def->globals, name) && matches(def->locals, name))
+      setVersion(ctx, id, VER_NDX_LOCAL);
+    else
+      setVersion(ctx, id, isDefault ? version : version | hiddenVersion);
   }
 }
 
-// lld: excludeLibs
+// --exclude-libs (lld: excludeLibs)
 static void localizeLibs(Ctx &ctx) {
   const std::vector<string> &libs = ctx.arg.excludeLibs;
-  auto contains = [&](string_view s) { return std::find(libs.begin(), libs.end(), s) != libs.end(); };
-  bool all = contains("ALL");
-  if (!libs.empty())
-    parallelForSymbols(ctx, [&](u32 id) {
-      if (SymDef d = ctx.symDef[id]; kindOf(ctx, id) == KDefined && d.file)
-        if (const ObjFile &f = *ctx.objs[d.file];
-            !f.member.empty() && (all || contains(f.path.substr(f.path.rfind('/') + 1)))) {
-          setVersion(ctx, id, VER_NDX_LOCAL);
-          ctx.symState[id] &= ~Exported;
-        }
-    });
+  if (libs.empty())
+    return;
+  auto contains = [&](string_view lib) { return std::find(libs.begin(), libs.end(), lib) != libs.end(); };
+  const bool excludesAll = contains("ALL");
+  parallelForSymbols(ctx, [&](u32 id) {
+    const SymDef def = ctx.symDef[id];
+    if (kindOf(ctx, id) != KDefined || !def.file)
+      return;
+    const ObjFile &file = *ctx.objs[def.file];
+    if (file.member.empty())
+      return;
+    const string_view baseName = file.path.substr(file.path.rfind('/') + 1);
+    if (!excludesAll && !contains(baseName))
+      return;
+    setVersion(ctx, id, VER_NDX_LOCAL);
+    ctx.symState[id] &= ~Exported;
+  });
 }
 
 void yauld::assignVersions(Ctx &ctx) {
   ctx.symVersion = allocBound<u16>(ctx.symBound);
-  if (ctx.arg.relocatable) // foo@v remains as it is
+  // foo@v remains as it is.
+  if (ctx.arg.relocatable)
     return;
-  Versioner v{ctx, {}, {}};
-  v.scanVersions();
-  v.scanDynamicList();
+  Versioner versioner(ctx);
+  versioner.scanVersions();
+  versioner.scanDynamicList();
   localizeLibs(ctx);
   if (!ctx.versionedNames.empty())
-    v.parseNames();
+    versioner.parseNames();
 }

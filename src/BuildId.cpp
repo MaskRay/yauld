@@ -1,4 +1,5 @@
-// --build-id with a hash of the output file
+//===- BuildId.cpp - --build-id with a hash of the output file ------------===//
+
 #include "Layout.h"
 #include "OutputFile.h"
 #include <llvm-c/blake3.h>
@@ -7,32 +8,34 @@
 
 using namespace yauld;
 
-static void hash(Ctx &ctx, u8 *dest, const u8 *p, size_t n) {
+static void computeHash(Ctx &ctx, u8 *dest, const u8 *data, size_t size) {
   if (ctx.arg.buildIdHash == Config::XXH3) {
-    u64 h = XXH3_64bits(p, n);
-    memcpy(dest, &h, sizeof h);
+    write<u64>(dest, XXH3_64bits(data, size));
     return;
   }
   llvm_blake3_hasher hasher;
   llvm_blake3_hasher_init(&hasher);
-  llvm_blake3_hasher_update(&hasher, p, n);
+  llvm_blake3_hasher_update(&hasher, data, size);
   llvm_blake3_hasher_finalize(&hasher, dest, ctx.arg.buildId->size());
 }
 
-// lld: Writer::writeBuildId and computeHash. The hash of the hashes of the chunks.
+// The build ID is the hash of the hashes of the chunks. (lld: Writer::writeBuildId and computeHash)
 void yauld::writeBuildId(Ctx &ctx) {
-  constexpr u64 chunk = 1 << 20;
-  const size_t n = divCeil(ctx.fileSize, chunk), size = ctx.arg.buildId->size();
-  u8 *hashes = alloc<u8>(n * size);
-  parallelFor(ctx, n, [&](size_t i) {
-    const u8 *p = ctx.out.buf + i * chunk;
-    u64 len = std::min(chunk, ctx.fileSize - i * chunk);
-    if (!i) { // OutputFile::close() writes the magic
-      u8 *first = alloc<u8>(len);
-      memcpy(first, p, len);
-      p = (u8 *)memcpy(first, ELFMAG, SELFMAG);
+  constexpr u64 chunkSize = 1 << 20;
+  const size_t numChunks = divCeil(ctx.fileSize, chunkSize);
+  const size_t hashSize = ctx.arg.buildId->size();
+  u8 *hashes = alloc<u8>(numChunks * hashSize);
+  parallelFor(ctx, numChunks, [&](size_t i) {
+    const u8 *data = ctx.out.buf + i * chunkSize;
+    const u64 size = std::min(chunkSize, ctx.fileSize - i * chunkSize);
+    if (i == 0) {
+      // The magic is still missing: OutputFile::close() writes it.
+      u8 *copy = alloc<u8>(size);
+      memcpy(copy, data, size);
+      memcpy(copy, ELFMAG, SELFMAG);
+      data = copy;
     }
-    hash(ctx, hashes + i * size, p, len);
+    computeHash(ctx, hashes + i * hashSize, data, size);
   });
-  hash(ctx, synAt(ctx, SynBuildId) + buildIdOffset, hashes, n * size);
+  computeHash(ctx, synAt(ctx, SynBuildId) + buildIdOffset, hashes, numChunks * hashSize);
 }

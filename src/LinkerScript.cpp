@@ -1,4 +1,8 @@
-// Symbols that linker scripts and --defsym assign, and the values of expressions.
+//===- LinkerScript.cpp - symbol assignments and values of expressions ----===//
+
+// Symbols that linker scripts and --defsym assign. declareSymbols() tells which are defined, defineSymbols() what they
+// are relative to, and assign() gives them their values. (lld: LinkerScript.cpp)
+
 #include "LinkerScript.h"
 #include "Layout.h"
 #include <algorithm>
@@ -7,17 +11,25 @@ using namespace yauld;
 
 // Values
 
+// Returns the address that the values with this base are relative to. base: a class of output section, or a Base.
 static u64 baseAddress(Ctx &ctx, int base) {
   if (!ctx.script->hasAddresses || base == absoluteBase || base == betweenSections)
     return 0;
-  if (base < 0) // As in lld, with SECTIONS the headers get their addresses last.
+  if (base == elfHeader || base == programHeaders) {
+    // As in lld, with SECTIONS the headers get their addresses last.
     return ctx.script->hasSections ? 0 : ctx.imageBase;
-  const OutSec *o = outOf(ctx, base);
-  return o ? o->addr : 0;
+  }
+  const OutSec *out = outOf(ctx, base);
+  return out ? out->addr : 0;
 }
-u64 yauld::valueOf(Ctx &ctx, const ExprValue &v) { return alignTo(baseAddress(ctx, v.base) + v.offset, v.align); }
-u64 yauld::offsetIn(Ctx &ctx, const ExprValue &v) { return valueOf(ctx, v) - baseAddress(ctx, v.base); }
 
+u64 yauld::valueOf(Ctx &ctx, const ExprValue &value) {
+  return alignTo(baseAddress(ctx, value.base) + value.offset, value.align);
+}
+
+u64 yauld::offsetIn(Ctx &ctx, const ExprValue &value) { return valueOf(ctx, value) - baseAddress(ctx, value.base); }
+
+// Returns the value of a symbol in an expression at `loc`. (lld: LinkerScript::getSymbolValue)
 ExprValue yauld::symbolValue(Ctx &ctx, string_view name, string_view loc) {
   const LinkerScript &script = *ctx.script;
   if (name == ".") {
@@ -26,46 +38,56 @@ ExprValue yauld::symbolValue(Ctx &ctx, string_view name, string_view loc) {
     error(ctx, str(loc) + ": unable to get location counter value");
     return 0;
   }
-  const u32 id = ctx.symBuckets ? findSymbol(ctx, name) : 0; // Operands of FILL and TYPE are evaluated at once.
+
+  // Operands of FILL and TYPE are evaluated by the parser, before there are symbols.
+  const u32 id = ctx.symBuckets ? findSymbol(ctx, name) : 0;
   const Kind kind = id ? kindOf(ctx, id) : KNone;
   if (kind != KDefined) {
+    // A symbol of a shared library may get a copy or a PLT entry later.
     if (kind != KShared || script.hasAddresses)
       error(ctx, str(loc) + ": symbol not found: " + str(name));
     return {absoluteBase, 0, loc};
   }
-  ExprValue v{absoluteBase, 0, loc};
-  v.type = typeOf(ctx, id);
+
+  ExprValue value{absoluteBase, 0, loc};
+  value.type = typeOf(ctx, id);
   const SymDef def = ctx.symDef[id];
-  const Sec *s = ctx.symSec[id];
+  const Sec *sec = ctx.symSec[id];
   if (!def.file) {
-    const LinkerSym &l = ctx.linkerSyms[def.sym];
-    v.base = l.cls;
-    v.offset = offsetOf(ctx, l);
-  } else if (isOfDso(ctx, id)) {
-    if (slotsOf(ctx, id).plt) {
-      const Sec &plt = synSec(ctx, ctx.arch->pltSec ? SynPltSec : SynPlt);
-      v = {plt.osec, pltEntryVA(ctx, slotsOf(ctx, id).plt) - baseAddress(ctx, plt.osec), loc};
-      v.type = STT_FUNC;
-    } else {
-      v = {s->osec, offsetOf(ctx, *s), loc};
-      v.type = typeOf(ctx, id);
-    }
-  } else if (!s)
-    v.offset = elfSym(ctx, id).value;
-  else {
-    v.base = s->osec;
-    if (script.hasAddresses)
-      v.offset = offsetInOutput(ctx, *ctx.objs[s->file], *s, elfSym(ctx, id).value);
-    if (v.type == STT_GNU_IFUNC)
-      unsupported(ctx, str(loc) + ": the value of the ifunc " + str(name));
+    const LinkerSym &sym = ctx.linkerSyms[def.sym];
+    value.base = sym.cls;
+    value.offset = offsetOf(ctx, sym);
+    return value;
   }
-  return v;
+  if (isOfDso(ctx, id)) {
+    const u32 pltSlot = slotsOf(ctx, id).plt;
+    if (pltSlot) {
+      const Sec &plt = synSec(ctx, ctx.arch->pltSec ? SynPltSec : SynPlt);
+      value.base = plt.osec;
+      value.offset = pltEntryVA(ctx, pltSlot) - baseAddress(ctx, plt.osec);
+      value.type = STT_FUNC;
+    } else {
+      value.base = sec->osec;
+      value.offset = offsetOf(ctx, *sec);
+    }
+    return value;
+  }
+  if (!sec) {
+    value.offset = elfSym(ctx, id).value;
+    return value;
+  }
+  value.base = sec->osec;
+  if (script.hasAddresses)
+    value.offset = offsetInOutput(ctx, *ctx.objs[sec->file], *sec, elfSym(ctx, id).value);
+  if (value.type == STT_GNU_IFUNC)
+    unsupported(ctx, str(loc) + ": the value of the ifunc " + str(name));
+  return value;
 }
 
 // Which symbols are defined
 
-// Whether a PROVIDE defines the symbol: something refers to it, and no input file defines it. The answer must not
-// change when a definition is discarded later.
+// Returns whether a PROVIDE defines the symbol: something refers to it, and no input file defines it. The answer must
+// not change when a definition is discarded later.
 static bool isProvided(Ctx &ctx, string_view name) {
   const u32 id = findSymbol(ctx, name);
   if (!id || !(ctx.symState[id] & Inserted))
@@ -75,135 +97,171 @@ static bool isProvided(Ctx &ctx, string_view name) {
   return !ctx.script->unusedProvides.contains(id);
 }
 
-// lld: addScriptReferencedSymbolsToSymTable. References may extract members of archives.
+// Returns whether the assignment defines a symbol, rather than setting the location counter or providing nothing.
+static bool definesSymbol(Ctx &ctx, const Assignment &assignment) {
+  if (assignment.name == ".")
+    return false;
+  return !assignment.provide || isProvided(ctx, assignment.name);
+}
+
+// References in expressions may extract members of archives. Those of a PROVIDE count only if it defines its symbol,
+// which another PROVIDE may refer to. (lld: addScriptReferencedSymbolsToSymTable)
 void yauld::addReferencedSymbols(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
-  auto reference = [&](string_view name) { ctx.symState[addUndefined(ctx, name)] |= UsedInObj | Referenced; };
+  auto addReference = [&](string_view name) { ctx.symState[addUndefined(ctx, name)] |= UsedInObj | Referenced; };
   for (string_view name : script.referencedSymbols)
-    reference(name);
-  std::unordered_map<string_view, std::vector<string_view>> refs;
-  for (auto [name, ref] : script.provides)
-    refs[name].push_back(ref);
+    addReference(name);
+
+  std::unordered_map<string_view, std::vector<string_view>> referencesOf;
+  for (auto [name, reference] : script.provides)
+    referencesOf[name].push_back(reference);
+
   std::unordered_set<string_view> added;
-  std::vector<string_view> work;
-  auto add = [&](string_view name) {
-    if (refs.contains(name) && isProvided(ctx, name) && added.insert(name).second)
-      work.push_back(name);
+  std::vector<string_view> worklist;
+  auto addProvided = [&](string_view name) {
+    if (referencesOf.contains(name) && isProvided(ctx, name) && added.insert(name).second)
+      worklist.push_back(name);
   };
-  for (auto [name, ref] : script.provides)
-    add(name);
-  while (!work.empty()) {
-    string_view provided = work.back();
-    work.pop_back();
-    for (string_view name : refs[provided]) {
-      reference(name);
+  for (auto [name, reference] : script.provides)
+    addProvided(name);
+  while (!worklist.empty()) {
+    const string_view provided = worklist.back();
+    worklist.pop_back();
+    for (string_view name : referencesOf[provided]) {
+      addReference(name);
       script.referencedSymbols.push_back(name); // for --gc-sections
-      add(name);
+      addProvided(name);
     }
   }
 }
 
-static LinkerSym &linkerSymOf(Ctx &ctx, const Assignment &a) { return ctx.linkerSyms[ctx.symDef[a.id].sym]; }
+static LinkerSym &linkerSymOf(Ctx &ctx, const Assignment &assignment) {
+  return ctx.linkerSyms[ctx.symDef[assignment.id].sym];
+}
 
-static void define(Ctx &ctx, Assignment &a, u32 id) {
-  a.id = id;
-  const u32 st = ctx.symState[id];
+// Makes the assignment the definition of the symbol, in place of one in an input file.
+static void define(Ctx &ctx, Assignment &assignment, u32 id) {
+  assignment.id = id;
   const bool isDefined = kindOf(ctx, id) == KDefined;
   if (!isDefined)
-    ctx.script->definedAt.try_emplace(id, a.order);
+    ctx.script->definedAt.try_emplace(id, assignment.order);
   if (!isDefined || ctx.symDef[id].file) {
     ctx.symDef[id] = {0, u32(ctx.linkerSyms.size())};
     ctx.linkerSyms.push_back({id, LinkerSym::Assigned, absoluteBase, "", true});
   }
-  ctx.symState[id] =
-      (mergeVisibility(st, a.hidden ? STV_HIDDEN : STV_DEFAULT) & ~(KindMask | BindingMask | TypeMask | IsCommon)) |
-      KDefined | UsedInObj;
+
+  u32 state = mergeVisibility(ctx.symState[id], assignment.hidden ? STV_HIDDEN : STV_DEFAULT);
+  state &= ~(KindMask | BindingMask | TypeMask | IsCommon);
+  ctx.symState[id] = state | KDefined | UsedInObj;
   ctx.symSec[id] = nullptr;
   ctx.symFlags[id].store(0, relaxed);
 }
 
-// all: also those in the braces of an output section with ONLY_IF_RO or ONLY_IF_RW
+// Calls fn with each assignment. all: also with those in the braces of an output section that depends on ONLY_IF_RO or
+// ONLY_IF_RW.
 template <class F> static void forEachAssignment(LinkerScript &script, bool all, F fn) {
-  for (Command c : script.commands)
-    if (auto *a = getAs<Assignment>(c))
-      fn(*a);
-    else if (OutputDesc &o = *std::get<OutputDesc *>(c); all || o.when == OutputDesc::Always)
-      forEachOf<Assignment>(o.commands, fn);
+  for (Command command : script.commands) {
+    if (auto *assignment = getAs<Assignment>(command)) {
+      fn(*assignment);
+      continue;
+    }
+    OutputDesc &out = *std::get<OutputDesc *>(command);
+    if (all || out.when == OutputDesc::Always)
+      forEachOf<Assignment>(out.commands, fn);
+  }
 }
 
-// Defines the symbols, whose values are not known yet.
+// Defines the symbols, whose values are not known yet. (lld: LinkerScript::declareSymbols)
 void yauld::declareSymbols(Ctx &ctx) {
-  forEachAssignment(*ctx.script, false, [&](Assignment &a) {
-    if (a.name != "." && !(a.provide && !isProvided(ctx, a.name))) {
-      define(ctx, a, insertSymbol(ctx, a.name));
-      traceSymbol(ctx, a.id, ctx.symState[a.id], 0, "definition of");
-    }
+  forEachAssignment(*ctx.script, /*all=*/false, [&](Assignment &assignment) {
+    if (!definesSymbol(ctx, assignment))
+      return;
+    define(ctx, assignment, insertSymbol(ctx, assignment.name));
+    traceSymbol(ctx, assignment.id, ctx.symState[assignment.id], 0, "definition of");
   });
 }
 
-static void assignSymbol(Ctx &ctx, const Assignment &a) {
-  const ExprValue v = a.expr();
-  LinkerSym &s = linkerSymOf(ctx, a);
-  s.cls = v.isAbsolute() ? absoluteBase : v.base;
-  s.offset = v.isAbsolute() ? valueOf(ctx, v) : offsetIn(ctx, v);
-  ctx.symState[a.id] = withType(ctx.symState[a.id], v.type);
+static void assignSymbol(Ctx &ctx, const Assignment &assignment) {
+  const ExprValue value = assignment.expr();
+  LinkerSym &sym = linkerSymOf(ctx, assignment);
+  if (value.isAbsolute()) {
+    sym.cls = absoluteBase;
+    sym.offset = valueOf(ctx, value);
+  } else {
+    sym.cls = value.base;
+    sym.offset = offsetIn(ctx, value);
+  }
+  ctx.symState[assignment.id] = withType(ctx.symState[assignment.id], value.type);
 }
 
-// lld: LinkerScript::assignSymbol, setDot
-void yauld::assign(Ctx &ctx, Assignment &a, const OutSec *in) {
+// Runs an assignment. out: the output section whose braces contain it, or null. (lld: LinkerScript::assignSymbol,
+// setDot)
+void yauld::assign(Ctx &ctx, Assignment &assignment, const OutSec *out) {
   LinkerScript &script = *ctx.script;
-  a.addr = script.dot;
-  if (a.name == ".") {
-    const u64 v = valueOf(ctx, a.expr());
-    if (in && v < script.dot)
-      script.recordedErrors.push_back(str(a.loc) + ": unable to move location counter (" + hex(script.dot) +
-                                      ") backward to " + hex(v) + " for section '" + str(in->name) + "'");
-    script.dot = v;
-  } else if (a.id)
-    assignSymbol(ctx, a);
-  a.size = script.dot - a.addr;
+  assignment.addr = script.dot;
+  if (assignment.name == ".") {
+    const u64 value = valueOf(ctx, assignment.expr());
+    if (out && value < script.dot)
+      script.recordedErrors.push_back(str(assignment.loc) + ": unable to move location counter (" + hex(script.dot) +
+                                      ") backward to " + hex(value) + " for section '" + str(out->name) + "'");
+    script.dot = value;
+  } else if (assignment.id) {
+    assignSymbol(ctx, assignment);
+  }
+  assignment.size = script.dot - assignment.addr;
 }
 
-// lld: processSymbolAssignments
+// Finds out which section each symbol is relative to, once it is known which input sections are in which output
+// sections. (lld: LinkerScript::processSymbolAssignments)
 void yauld::defineSymbols(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
   script.dotBase = betweenSections;
-  forEachAssignment(script, true, [&](Assignment &a) {
-    if (!a.id && a.name != "." && !(a.provide && !isProvided(ctx, a.name))) { // ONLY_IF_RO or ONLY_IF_RW is true
-      define(ctx, a, insertSymbol(ctx, a.name));
+  forEachAssignment(script, /*all=*/true, [&](Assignment &assignment) {
+    // These are in an output section whose ONLY_IF_RO or ONLY_IF_RW is true.
+    if (!assignment.id && definesSymbol(ctx, assignment)) {
+      define(ctx, assignment, insertSymbol(ctx, assignment.name));
       ctx.rescan = true;
     }
-    if (!a.id)
+    if (!assignment.id)
       return;
-    if (u32 id = findSymbol(ctx, a.name); id != a.id) // as in lld, --wrap=foo changes foo to __wrap_foo
-      define(ctx, a, id);
-    assignSymbol(ctx, a);
-    LinkerSym &s = linkerSymOf(ctx, a);
-    s.script = a.loc;
-    s.isAbsolute = s.cls == absoluteBase;
-    if (!s.isAbsolute)
-      s.offset = 0; // unknown, as in lld
-    if (unlikely(ctx.symState[a.id] & Traced))
-      puts((str(a.loc) + ": definition of " + str(fullName(ctx, a.id))).c_str());
+    // As in lld, --wrap=foo changes foo to __wrap_foo.
+    const u32 id = findSymbol(ctx, assignment.name);
+    if (id != assignment.id)
+      define(ctx, assignment, id);
+
+    assignSymbol(ctx, assignment);
+    LinkerSym &sym = linkerSymOf(ctx, assignment);
+    sym.script = assignment.loc;
+    sym.isAbsolute = sym.cls == absoluteBase;
+    // As in lld, the offset is not known yet.
+    if (!sym.isAbsolute)
+      sym.offset = 0;
+    if (unlikely(ctx.symState[assignment.id] & Traced))
+      puts((str(assignment.loc) + ": definition of " + str(fullName(ctx, assignment.id))).c_str());
   });
 }
 
 SymbolValues yauld::linkerSymValues(Ctx &ctx) {
-  SymbolValues v;
-  for (const LinkerSym &s : ctx.linkerSyms)
-    v.push_back({s.cls, s.offset});
-  return v;
+  SymbolValues values;
+  for (const LinkerSym &sym : ctx.linkerSyms)
+    values.push_back({sym.cls, sym.offset});
+  return values;
 }
 
+// Returns the symbol with the first name of those whose values are not the old ones, or 0.
 u32 yauld::changedSymbol(Ctx &ctx, const SymbolValues &old) {
   u32 changed = 0;
-  for (size_t i = 0; i < old.size(); ++i)
-    if (const LinkerSym &s = ctx.linkerSyms[i];
-        old[i] != std::pair(s.cls, s.offset) && (!changed || symName(ctx, s.id) < symName(ctx, changed)))
-      changed = s.id;
+  for (size_t i = 0; i < old.size(); ++i) {
+    const LinkerSym &sym = ctx.linkerSyms[i];
+    if (old[i] == std::pair(sym.cls, sym.offset))
+      continue;
+    if (!changed || symName(ctx, sym.id) < symName(ctx, changed))
+      changed = sym.id;
+  }
   return changed;
 }
 
+// lld: LinkerScript::checkFinalScriptConditions
 void yauld::checkScriptConditions(Ctx &ctx) {
   if (ctx.e.count)
     return;

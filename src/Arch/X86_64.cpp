@@ -1,4 +1,7 @@
-// The x86-64 target.
+//===- X86_64.cpp - the x86-64 target -------------------------------------===//
+
+// lld: Arch/X86_64.cpp
+
 #include "../Layout.h"
 #include "Scan.h"
 
@@ -6,9 +9,11 @@ using namespace yauld;
 
 namespace {
 struct X86_64 final : Arch {
-  // Retpolines are indirect jumps by means of a return, which is not predicted. With -z now they never bind lazily.
+  // A retpoline is an indirect jump by means of a return, which the CPU does not predict. RetpolineNow is for -z now:
+  // it never binds lazily.
   enum PltKind { Jump, Retpoline, RetpolineNow } plt;
-  X86_64(PltKind plt, bool sec) : plt(plt) {
+
+  X86_64(PltKind plt, bool hasPltSec) : plt(plt) {
     machine = EM_X86_64;
     emulations = {"elf_x86_64", "elf_amd64"};
     outputFormat = "elf64-x86-64";
@@ -29,19 +34,39 @@ struct X86_64 final : Arch {
     unwindType = SHT_X86_64_UNWIND;
     maxPageSize = commonPageSize = 4096;
     imageBase = 0x200000;
-    pltSec = sec;
-    pltHeaderSize = sec || plt == Jump ? 16 : plt == Retpoline ? 48 : 32;
-    pltEntrySize = plt == Retpoline ? 32 : 16;
-    pltSecHeaderSize = plt == Jump ? 0 : plt == Retpoline ? 48 : 32;
+    pltSec = hasPltSec;
+    switch (plt) {
+    case Jump:
+      pltHeaderSize = 16;
+      pltEntrySize = 16;
+      pltSecHeaderSize = 0;
+      break;
+    case Retpoline:
+      pltHeaderSize = 48;
+      pltEntrySize = 32;
+      pltSecHeaderSize = 48;
+      break;
+    case RetpolineNow:
+      pltHeaderSize = 32;
+      pltEntrySize = 16;
+      pltSecHeaderSize = 32;
+      break;
+    }
+    // Then .plt only binds lazily.
+    if (hasPltSec)
+      pltHeaderSize = 16;
     featureAnd = GNU_PROPERTY_X86_FEATURE_1_AND;
     trap = 0xcc; // int3
     branchAddend = -4;
     jumpField = 1;
   }
+
   bool isBranch(const Rela *rels, u32 i) const override {
+    if (rels[i].type != R_X86_64_PLT32)
+      return false;
     // Relaxing the relocation before a call of __tls_get_addr removes the call.
-    return rels[i].type == R_X86_64_PLT32 &&
-           !(i && (rels[i - 1].type == R_X86_64_TLSGD || rels[i - 1].type == R_X86_64_TLSLD));
+    const u32 previousType = i ? rels[i - 1].type : R_X86_64_NONE;
+    return previousType != R_X86_64_TLSGD && previousType != R_X86_64_TLSLD;
   }
   bool isJump(const u8 *loc) const override { return *loc == 0xe9; }
   bool isJumpRel(u32 type) const override { return type == R_X86_64_PC32 || type == R_X86_64_PLT32; }
@@ -50,14 +75,19 @@ struct X86_64 final : Arch {
   u64 threadPointer(u64 addr, u64 size, u64 align) const override {
     return addr + size + ((-addr - size) & (align - 1));
   }
-  void relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at,
+  void relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *rel, const Rela *end, u8 *at,
                 u64 va) const override;
-  void store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const override;
+  void store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const override;
   void writePlt(Ctx &ctx) const override;
+  const Arch *withPltOf(const Config &config, u32 features) const override;
+  u32 addedFeatures(const Config &config) const override {
+    return config.zShstk ? GNU_PROPERTY_X86_FEATURE_1_SHSTK : 0;
+  }
+  u32 featuresOf(Ctx &ctx, const ObjFile &file) const override;
+
+private:
+  void writeJumps(Ctx &ctx) const;
   void writeRetpolines(Ctx &ctx) const;
-  const Arch *withPltOf(const Config &c, u32 features) const override;
-  u32 addedFeatures(const Config &c) const override { return c.zShstk ? GNU_PROPERTY_X86_FEATURE_1_SHSTK : 0; }
-  u32 featuresOf(Ctx &ctx, const ObjFile &f) const override;
 };
 } // namespace
 
@@ -66,27 +96,34 @@ const Arch *yauld::getX86_64() {
   return &arch;
 }
 
-const Arch *X86_64::withPltOf(const Config &c, u32 features) const {
-  static const X86_64 arch(!c.zRetpolineplt ? Jump
-                           : c.zNow         ? RetpolineNow
-                                            : Retpoline,
-                           features & GNU_PROPERTY_X86_FEATURE_1_IBT);
+const Arch *X86_64::withPltOf(const Config &config, u32 features) const {
+  PltKind plt = Jump;
+  if (config.zRetpolineplt)
+    plt = config.zNow ? RetpolineNow : Retpoline;
+  static const X86_64 arch(plt, features & GNU_PROPERTY_X86_FEATURE_1_IBT);
   return &arch;
 }
 
-u32 X86_64::featuresOf(Ctx &ctx, const ObjFile &f) const {
-  const Config &c = ctx.arg;
+// lld: readSecurityNotes
+u32 X86_64::featuresOf(Ctx &ctx, const ObjFile &file) const {
+  const Config &config = ctx.arg;
   auto check = [&](u32 bit, const char *property) {
-    if (!(f.features & bit) && c.zCetReport) {
-      string message = f.name() + ": -z cet-report: file does not have " + property + " property";
-      c.zCetReport == Config::Error ? error(ctx, message) : warn(ctx, message);
-    }
+    if (file.features & bit || !config.zCetReport)
+      return;
+    const string msg = file.name() + ": -z cet-report: file does not have " + property + " property";
+    if (config.zCetReport == Config::Error)
+      error(ctx, msg);
+    else
+      warn(ctx, msg);
   };
   check(GNU_PROPERTY_X86_FEATURE_1_IBT, "GNU_PROPERTY_X86_FEATURE_1_IBT");
   check(GNU_PROPERTY_X86_FEATURE_1_SHSTK, "GNU_PROPERTY_X86_FEATURE_1_SHSTK");
-  if (c.zForceIbt && !(f.features & GNU_PROPERTY_X86_FEATURE_1_IBT) && !c.zCetReport)
-    warn(ctx, f.name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
-  return f.features | (c.zForceIbt ? GNU_PROPERTY_X86_FEATURE_1_IBT : 0);
+
+  if (!config.zForceIbt)
+    return file.features;
+  if (!(file.features & GNU_PROPERTY_X86_FEATURE_1_IBT) && !config.zCetReport)
+    warn(ctx, file.name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
+  return file.features | GNU_PROPERTY_X86_FEATURE_1_IBT;
 }
 
 string X86_64::relocName(u32 type) const {
@@ -141,9 +178,12 @@ string X86_64::relocName(u32 type) const {
                                       "",
                                       "",
                                       "R_X86_64_CODE_6_GOTTPOFF"};
-  return type < std::size(names) && *names[type] ? names[type] : "Unknown (" + std::to_string(type) + ")";
+  if (type < std::size(names) && *names[type])
+    return names[type];
+  return "Unknown (" + std::to_string(type) + ")";
 }
 
+// Returns the number of bytes that a relocation of the type changes.
 static u32 fieldSize(u32 type) {
   switch (type) {
   case R_X86_64_NONE:
@@ -169,21 +209,23 @@ static u32 fieldSize(u32 type) {
   }
 }
 
-static void checkEnd(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r) {
-  if (r.offset + fieldSize(r.type) > s.size)
-    unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": a relocation past the end of the section");
+static void checkEnd(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel) {
+  if (rel.offset + fieldSize(rel.type) > sec.size)
+    unsupported(ctx, locationOf(ctx, file, &sec, rel.offset) + ": a relocation past the end of the section");
 }
 
-// Stores v in the field of a relocation that changes nothing else.
-static void storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) {
-  if (fieldSize(r.type) == 8)
-    return write<u64>(loc, v);
+// Stores a value in the field of a relocation that changes nothing else.
+static void storeValue(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) {
+  if (fieldSize(rel.type) == 8) {
+    write<u64>(loc, value);
+    return;
+  }
   auto put = [&]<class T>(T, i64 min, u64 max) {
-    if (i64(v) < min || (i64(v) > 0 && v > max))
-      rangeError(ctx, f, s, r, loc, v, min, max);
-    write<T>(loc, T(v));
+    if (i64(value) < min || (i64(value) > 0 && value > max))
+      rangeError(ctx, file, sec, rel, loc, value, min, max);
+    write<T>(loc, T(value));
   };
-  switch (r.type) {
+  switch (rel.type) {
   case R_X86_64_PC8:
     return put(u8(), INT8_MIN, INT8_MAX);
   case R_X86_64_PC16:
@@ -199,34 +241,96 @@ static void storeValue(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, 
   }
 }
 
-void X86_64::store(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 v) const {
-  checkEnd(ctx, f, s, r);
-  storeValue(ctx, f, s, r, loc, v);
+void X86_64::store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const {
+  checkEnd(ctx, file, sec, rel);
+  storeValue(ctx, file, sec, rel, loc, value);
 }
 
-// The register that was the ModRM.reg operand becomes the ModRM.rm operand.
+// Adapts a REX prefix, or the second byte of a REX2 prefix, as the register that was the ModRM.reg operand becomes the
+// ModRM.rm operand.
 static void moveRToB(u8 &rex, bool isRex2) {
-  u8 r = isRex2 ? 0x44 : 4;
-  rex = (rex & ~r) | (rex & r) >> 2;
+  const u8 bitsR = isRex2 ? 0x44 : 4;
+  rex = (rex & ~bitsR) | (rex & bitsR) >> 2;
 }
 
-// foo@GOTTPOFF(%rip) -> $foo in an instruction with a REX2 or an EVEX prefix. Returns an error message.
-static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
-  if (loc[isRex2 ? -4 : -6] != (isRex2 ? 0xd5 : 0x62))
+namespace {
+// A relocation that X86_64::relocate() leaves to relocateSlow().
+struct SlowRelocation {
+  Ctx &ctx;
+  const ObjFile &file;
+  const Sec &sec;
+  const Rela &rel;
+  u8 *loc;
+  // The address of loc
+  u64 pc;
+
+  // Stores a signed 32-bit value at a place near loc.
+  void put32(u8 *at, i64 value) const {
+    if (value != i32(value))
+      rangeError(ctx, file, sec, rel, loc, value, INT32_MIN, INT32_MAX);
+    write<u32>(at, u32(value));
+  }
+  // Returns the distance from loc to a GOT entry of the symbol.
+  i64 toGot(GotUse use) const { return gotVA(ctx, file, rel.sym, use) + rel.addend - pc; }
+  // Returns the location some bytes before the relocation, where the instruction starts.
+  string locationBefore(u32 distance) const { return locationOf(ctx, file, &sec, rel.offset - distance); }
+
+  void relaxGot(u64 value) const;
+  string relaxApxGotTpOff(bool isRex2) const;
+  void relaxGotTpOff(i64 tpOffset) const;
+  void relaxTlsDesc(bool isPreemptible, i64 tpOffset) const;
+  void relaxTlsGd(bool isPreemptible, i64 tpOffset) const;
+  void relaxTlsLd() const;
+};
+} // namespace
+
+// Replaces a load from the GOT, for which X86_64Scan::relaxesGot() is true. value: S + A. (lld: relaxGot)
+void SlowRelocation::relaxGot(u64 value) const {
+  const u8 op = loc[-2], modRm = loc[-1];
+  if (op == 0x8b) {
+    // mov foo@GOTPCREL(%rip), %reg -> lea foo(%rip), %reg
+    loc[-2] = 0x8d;
+    put32(loc, value - pc);
+  } else if (op == 0xff && modRm == 0x15) {
+    // call *foo@GOTPCREL(%rip) -> addr32 call foo
+    write<u16>(loc - 2, 0xe867);
+    put32(loc, value - pc);
+  } else if (op == 0xff && modRm == 0x25) {
+    // jmp *foo@GOTPCREL(%rip) -> jmp foo; nop
+    loc[-2] = 0xe9;
+    loc[3] = 0x90;
+    put32(loc - 1, value - pc + 1);
+  } else {
+    // test or a binary operation with a memory operand -> with an immediate operand
+    const bool isTest = op == 0x85;
+    const u8 reg = (modRm & 0x38) >> 3;
+    loc[-1] = 0xc0 | reg | (isTest ? 0 : op & 0x3c);
+    loc[-2] = isTest ? 0xf7 : 0x81;
+    moveRToB(loc[-3], rel.type == R_X86_64_CODE_4_GOTPCRELX);
+    put32(loc, value + 4);
+  }
+}
+
+// foo@GOTTPOFF(%rip) -> $foo in an instruction with a REX2 or an EVEX prefix, except for the immediate operand. Returns
+// an error message or an empty string.
+string SlowRelocation::relaxApxGotTpOff(bool isRex2) const {
+  const u8 prefix = loc[isRex2 ? -4 : -6];
+  if (prefix != (isRex2 ? 0xd5 : 0x62))
     return string("invalid prefix with R_X86_64_CODE_") + (isRex2 ? "4" : "6") + "_GOTTPOFF!";
+
   u8 &op = loc[-2];
   if (isRex2) {
     if (op != 0x8b && op != 3)
       return "R_X86_64_CODE_4_GOTTPOFF must be used in MOVQ or ADDQ instructions only";
-    moveRToB(loc[-3], true);
+    moveRToB(loc[-3], /*isRex2=*/true);
     op = op == 3 ? 0x81 : 0xc7;
   } else {
-    u8 evex = loc[-5];
+    const u8 evex = loc[-5];
     if ((evex & 0x47) != 0x44 || (loc[-4] & 0x87) != 0x84 || !(loc[-3] & 0x14) || (op != 1 && op != 3) ||
         (loc[-1] & 0xc7) != 5)
       return "R_X86_64_CODE_6_GOTTPOFF must be used in ADDQ instructions with NDD/NF/NDD+NF only";
     op = 0x81;
-    // The inverted bits of the register, as lld for a register with both
+    // The bits of the register are inverted. If both are clear, the second statement undoes the first one, as in lld.
     if (!(evex & 0x80))
       loc[-5] = (evex | 0x80) & ~0x20;
     if (!(evex & 0x10))
@@ -236,309 +340,386 @@ static string relaxApxGotTpOff(u8 *loc, bool isRex2) {
   return "";
 }
 
-// Everything that relocate() leaves open. Returns whether it has handled the next relocation, too.
-[[gnu::noinline]] static bool relocateSlow(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, u8 *loc, u64 p,
-                                           u64 sva) {
-  if (r.type == R_X86_64_NONE)
+// Initial-exec to local-exec. tpOffset: S + A minus the thread pointer. (lld: relaxTlsIeToLe)
+void SlowRelocation::relaxGotTpOff(i64 tpOffset) const {
+  if (rel.type != R_X86_64_GOTTPOFF) {
+    const bool isRex2 = rel.type == R_X86_64_CODE_4_GOTTPOFF;
+    const u32 numBytesBefore = isRex2 ? 4 : 6;
+    const string problem = rel.offset < numBytesBefore ? "no instruction" : relaxApxGotTpOff(isRex2);
+    if (problem.empty())
+      put32(loc, tpOffset + 4);
+    else
+      diag(ctx, {u64(loc - ctx.out.buf)}, locationBefore(numBytesBefore) + ": " + problem);
+    return;
+  }
+
+  // The REX prefix and the opcode, without the bit that selects %r8 to %r15.
+  const u16 rexAndOp = rel.offset >= 3 ? read<u16>(loc - 3) : 0;
+  const bool isExtended = rexAndOp & 4;
+  const bool isAdd = (rexAndOp & 0xfffb) == 0x0348;
+  const bool isMov = (rexAndOp & 0xfffb) == 0x8b48;
+  const u8 reg = loc[-1] >> 3;
+  if (isAdd && loc[-1] == 0x25) {
+    // add foo@GOTTPOFF(%rip), %rsp or %r12 -> add $foo, %reg. An lea would need a SIB byte.
+    memcpy(loc - 3, isExtended ? "\x49\x81\xc4" : "\x48\x81\xc4", 3);
+  } else if (isAdd) {
+    // add foo@GOTTPOFF(%rip), %reg -> lea foo(%reg), %reg
+    memcpy(loc - 3, isExtended ? "\x4d\x8d" : "\x48\x8d", 2);
+    loc[-1] = 0x80 | reg << 3 | reg;
+  } else if (isMov) {
+    // mov foo@GOTTPOFF(%rip), %reg -> mov $foo, %reg
+    memcpy(loc - 3, isExtended ? "\x49\xc7" : "\x48\xc7", 2);
+    loc[-1] = 0xc0 | reg;
+  } else {
+    fatal(ctx, withoutRecovery(ctx, locationBefore(0) +
+                                        ": R_X86_64_GOTTPOFF must be used in MOVQ or ADDQ instructions only"));
+  }
+  put32(loc, tpOffset + 4);
+}
+
+// TLS descriptors to initial-exec or local-exec (lld: relaxTlsGdToIe, relaxTlsGdToLe)
+void SlowRelocation::relaxTlsDesc(bool isPreemptible, i64 tpOffset) const {
+  if (rel.offset < 3 || (loc[-3] & 0xfb) != 0x48 || loc[-2] != 0x8d || (loc[-1] & 0xc7) != 5) {
+    diag(ctx, {u64(loc - ctx.out.buf)},
+         locationBefore(rel.type == R_X86_64_GOTPC32_TLSDESC ? 3 : 4) +
+             ": R_X86_64_GOTPC32_TLSDESC/R_X86_64_CODE_4_GOTPC32_TLSDESC must be used in leaq x@tlsdesc(%rip), %REG");
+    return;
+  }
+  if (isPreemptible) {
+    // lea foo@TLSDESC(%rip), %reg -> mov foo@GOTTPOFF(%rip), %reg
+    loc[-2] = 0x8b;
+    put32(loc, toGot(GotTlsIe));
+  } else {
+    // lea foo@TLSDESC(%rip), %reg -> mov $foo, %reg
+    moveRToB(loc[-3], rel.type == R_X86_64_CODE_4_GOTPC32_TLSDESC);
+    loc[-2] = 0xc7;
+    loc[-1] = 0xc0 | (loc[-1] >> 3 & 7);
+    write<u32>(loc, u32(tpOffset + 4));
+  }
+}
+
+// The start of movabsq $__tls_get_addr@pltoff, %rax, which the large code model has instead of a call.
+constexpr u16 movabsRax = 0xb848;
+
+// General-dynamic to initial-exec or local-exec. The input is leaq x@tlsgd(%rip), %rdi, followed by a call of
+// __tls_get_addr with padding, or by: movabsq $__tls_get_addr@pltoff, %rax; addq %reg, %rax; callq *%rax.
+void SlowRelocation::relaxTlsGd(bool isPreemptible, i64 tpOffset) const {
+  const bool fits = rel.offset >= 4 && rel.offset + 12 <= sec.size;
+  const bool isLarge = fits && read<u16>(loc + 4) == movabsRax;
+  if (!fits || (isLarge && rel.offset + 19 > sec.size))
+    unsupported(ctx, locationBefore(0) + ": this R_X86_64_TLSGD sequence");
+
+  // The sequence of the large code model starts one byte later, and the rest of it becomes a nop.
+  u8 *begin = loc - 4;
+  if (isLarge) {
+    ++begin;
+    memcpy(begin + 16, "\x66\x0f\x1f\x44\0", 6);
+  }
+  if (isPreemptible) {
+    // mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
+    memcpy(begin, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
+    u8 *field = begin + 12;
+    put32(field, toGot(GotTlsIe) - (field - loc));
+  } else {
+    // mov %fs:0, %rax; lea foo@TPOFF(%rax), %rax
+    memcpy(begin, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x8d\x80", 12);
+    put32(begin + 12, tpOffset + 4);
+  }
+}
+
+// Local-dynamic to local-exec: the sequence becomes mov %fs:0, %rax with padding. (lld: relaxTlsLdToLe)
+void SlowRelocation::relaxTlsLd() const {
+  const bool fits = rel.offset >= 3 && rel.offset + 10 <= sec.size;
+  const bool isLarge = fits && read<u16>(loc + 4) == movabsRax;
+  if (!fits || (isLarge && rel.offset + 19 > sec.size))
+    unsupported(ctx, locationBefore(0) + ": this R_X86_64_TLSLD sequence");
+  if (isLarge) {
+    memcpy(loc - 3, "\x66\x66\x66\x66\x2e\x0f\x1f\x84\0\0\0\0\0\x64\x48\x8b\x04\x25\0\0\0", 22);
+    return;
+  }
+
+  // The next instruction is call __tls_get_addr@PLT, or call *__tls_get_addr@GOTPCREL(%rip), which has one more byte.
+  const bool isCall = loc[4] == 0xe8;
+  const bool isIndirectCall = read<u16>(loc + 4) == 0x15ff;
+  if (!isCall && !isIndirectCall) {
+    diag(ctx, {u64(loc - ctx.out.buf)},
+         locationBefore(3) + ": expected R_X86_64_PLT32 or R_X86_64_GOTPCRELX after R_X86_64_TLSLD");
+    return;
+  }
+  u8 *begin = loc - 3;
+  if (isIndirectCall)
+    *begin++ = 0x66;
+  memcpy(begin, "\x66\x66\x66\x64\x48\x8b\x04\x25\0\0\0", 12);
+}
+
+// Applies relocations that relocate() leaves open. Returns whether it has handled the next relocation, too: that of a
+// call of __tls_get_addr. symVA: as in Ctx::symVA.
+[[gnu::noinline]] static bool relocateSlow(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc,
+                                           u64 pc, u64 symVA) {
+  if (rel.type == R_X86_64_NONE)
     return false;
-  Target t = targetOf(ctx, f, r.sym);
-  // Has the word a relocation in .rela.dyn, which stores the addend?
-  const bool isSize = r.type == R_X86_64_SIZE32 || r.type == R_X86_64_SIZE64;
-  bool hasDynRel = (r.type == R_X86_64_64 || (isSize && t.preempt)) &&
-                   (t.preempt ? mayHaveDynRel(ctx, s) && (!t.undef || ctx.arg.pic)
-                              : ctx.arg.pic && t.inImage() && !usesRelr(ctx, s, r.offset));
+
+  // Find out whether the word has a relocation in .rela.dyn, which stores the addend.
+  const Target target = targetOf(ctx, file, rel.sym);
+  const bool isSize = rel.type == R_X86_64_SIZE32 || rel.type == R_X86_64_SIZE64;
+  bool hasDynRel = false;
+  if (rel.type == R_X86_64_64 || (isSize && target.preempt)) {
+    if (target.preempt)
+      hasDynRel = mayHaveDynRel(ctx, sec) && (!target.undef || ctx.arg.pic);
+    else
+      hasDynRel = ctx.arg.pic && target.inImage() && !usesRelr(ctx, sec, rel.offset);
+  }
   if (hasDynRel && !ctx.arg.applyDynamicRelocs)
     return false;
-  u64 sa = targetVA(ctx, f, r, sva);
-  auto put32 = [&](u8 *at, i64 v) {
-    if (v != i32(v))
-      rangeError(ctx, f, s, r, loc, v, INT32_MIN, INT32_MAX);
-    write<u32>(at, u32(v));
-  };
+
+  // S + A. For the relocation types that are not for TLS, the value of a TLS symbol is its offset in the segment.
+  u64 value = targetVA(ctx, file, rel, symVA);
+  i64 tpOffset = rel.addend;
+  if (!target.undef) {
+    tpOffset = value - ctx.threadPointer;
+    // As in lld, the value of a script's symbol that is not STT_TLS is an offset in the TLS segment.
+    if (!target.tls)
+      tpOffset += ctx.tlsBase;
+  }
+  if (target.tls && !target.undef)
+    value -= ctx.tlsBase;
+
   const bool shared = ctx.arg.shared;
-  // As in lld, the value of a script's symbol that is not STT_TLS is an offset in the TLS segment.
-  u64 tp = t.undef ? r.addend : sa - ctx.threadPointer + (t.tls ? 0 : ctx.tlsBase);
-  if (t.tls && !t.undef)
-    sa -= ctx.tlsBase; // for relocation types that are not for TLS
-  switch (r.type) {
+  const SlowRelocation slow{ctx, file, sec, rel, loc, pc};
+  auto storeField = [&](u64 value) { storeValue(ctx, file, sec, rel, loc, value); };
+  switch (rel.type) {
   case R_X86_64_PC8:
   case R_X86_64_PC16:
   case R_X86_64_PC32:
   case R_X86_64_PLT32:
   case R_X86_64_PC64:
-    storeValue(ctx, f, s, r, loc, sa - p);
+    storeField(value - pc);
     break;
   case R_X86_64_8:
   case R_X86_64_16:
   case R_X86_64_32:
   case R_X86_64_32S:
-    storeValue(ctx, f, s, r, loc, sa);
+    storeField(value);
     break;
   case R_X86_64_64:
-    write<u64>(loc, hasDynRel && t.preempt ? r.addend : sa);
+    write<u64>(loc, hasDynRel && target.preempt ? rel.addend : value);
     break;
   case R_X86_64_SIZE32:
   case R_X86_64_SIZE64:
-    storeValue(ctx, f, s, r, loc, r.addend + (hasDynRel ? 0 : sizeOf(ctx, f, r.sym)));
+    storeField(rel.addend + (hasDynRel ? 0 : sizeOf(ctx, file, rel.sym)));
     break;
+  // _GLOBAL_OFFSET_TABLE_ is the start of .got.plt.
   case R_X86_64_GOTPC32:
   case R_X86_64_GOTPC64:
-    storeValue(ctx, f, s, r, loc, synAddr(ctx, SynGotPlt) + r.addend - p);
+    storeField(synAddr(ctx, SynGotPlt) + rel.addend - pc);
     break;
   case R_X86_64_GOT32:
   case R_X86_64_GOT64:
-    storeValue(ctx, f, s, r, loc, gotVA(ctx, f, r.sym, GotAddress) + r.addend - synAddr(ctx, SynGotPlt));
+    storeField(gotVA(ctx, file, rel.sym, GotAddress) + rel.addend - synAddr(ctx, SynGotPlt));
     break;
   case R_X86_64_GOTOFF64:
   case R_X86_64_PLTOFF64:
-    storeValue(ctx, f, s, r, loc, sa - synAddr(ctx, SynGotPlt));
+    storeField(value - synAddr(ctx, SynGotPlt));
     break;
   case R_X86_64_GOTPCRELX:
   case R_X86_64_REX_GOTPCRELX:
   case R_X86_64_CODE_4_GOTPCRELX:
-    if (t.inImage() && !t.ifunc && ctx.arg.relax && X86_64Scan::relaxesGot(ctx.arg.pic, loc, r)) {
-      u8 op = loc[-2], modRm = loc[-1];
-      if (op == 0x8b) { // mov foo@GOTPCREL(%rip), %reg -> lea foo(%rip), %reg
-        loc[-2] = 0x8d;
-        put32(loc, sa - p);
-      } else if (op == 0xff && modRm == 0x15) { // call *foo@GOTPCREL(%rip) -> addr32 call foo
-        write<u16>(loc - 2, 0xe867);
-        put32(loc, sa - p);
-      } else if (op == 0xff && modRm == 0x25) { // jmp *foo@GOTPCREL(%rip) -> jmp foo; nop
-        loc[-2] = 0xe9;
-        loc[3] = 0x90;
-        put32(loc - 1, sa - p + 1);
-      } else { // test or a binary operation -> with an immediate operand
-        u8 reg = (modRm & 0x38) >> 3;
-        loc[-1] = 0xc0 | reg | (op == 0x85 ? 0 : op & 0x3c);
-        loc[-2] = op == 0x85 ? 0xf7 : 0x81;
-        moveRToB(loc[-3], r.type == R_X86_64_CODE_4_GOTPCRELX);
-        put32(loc, sa + 4);
-      }
+    if (target.inImage() && !target.ifunc && ctx.arg.relax && X86_64Scan::relaxesGot(ctx.arg.pic, loc, rel)) {
+      slow.relaxGot(value);
       break;
     }
     [[fallthrough]];
   case R_X86_64_GOTPCREL:
-    put32(loc, gotVA(ctx, f, r.sym, GotAddress) + r.addend - p);
+    slow.put32(loc, slow.toGot(GotAddress));
     break;
   case R_X86_64_TPOFF32:
   case R_X86_64_TPOFF64:
   case R_X86_64_DTPOFF32:
   case R_X86_64_DTPOFF64:
-    storeValue(ctx, f, s, r, loc, shared ? sa : tp);
+    storeField(shared ? value : tpOffset);
     break;
   case R_X86_64_GOTTPOFF:
   case R_X86_64_CODE_4_GOTTPOFF:
-  case R_X86_64_CODE_6_GOTTPOFF: {
-    if (t.preempt || shared) {
-      put32(loc, gotVA(ctx, f, r.sym, GotTlsIe) + r.addend - p);
-      break;
-    }
-    if (r.type != R_X86_64_GOTTPOFF) {
-      bool isRex2 = r.type == R_X86_64_CODE_4_GOTTPOFF;
-      u32 before = isRex2 ? 4 : 6;
-      if (string problem = r.offset < before ? "no instruction" : relaxApxGotTpOff(loc, isRex2); !problem.empty())
-        diag(ctx, {u64(loc - ctx.out.buf)}, locationOf(ctx, f, &s, r.offset - before) + ": " + problem);
-      else
-        put32(loc, tp + 4);
-      break;
-    }
-    u16 op = r.offset >= 3 ? read<u16>(loc - 3) : 0;
-    u8 reg = loc[-1] >> 3;
-    bool rsp = loc[-1] == 0x25, r8 = op & 4;
-    if ((op & 0xfffb) == 0x0348 && rsp) // add foo@GOTTPOFF(%rip), %rsp or %r12 -> add $foo, %reg
-      memcpy(loc - 3, r8 ? "\x49\x81\xc4" : "\x48\x81\xc4", 3);
-    else if ((op & 0xfffb) == 0x0348) { // add foo@GOTTPOFF(%rip), %reg -> lea foo(%reg), %reg
-      memcpy(loc - 3, r8 ? "\x4d\x8d" : "\x48\x8d", 2);
-      loc[-1] = 0x80 | reg << 3 | reg;
-    } else if ((op & 0xfffb) == 0x8b48) { // mov foo@GOTTPOFF(%rip), %reg -> mov $foo, %reg
-      memcpy(loc - 3, r8 ? "\x49\xc7" : "\x48\xc7", 2);
-      loc[-1] = 0xc0 | reg;
-    } else
-      fatal(ctx, withoutRecovery(ctx, locationOf(ctx, f, &s, r.offset) +
-                                          ": R_X86_64_GOTTPOFF must be used in MOVQ or ADDQ instructions only"));
-    put32(loc, tp + 4);
+  case R_X86_64_CODE_6_GOTTPOFF:
+    if (target.preempt || shared)
+      slow.put32(loc, slow.toGot(GotTlsIe));
+    else
+      slow.relaxGotTpOff(tpOffset);
     break;
-  }
   case R_X86_64_GOTPC32_TLSDESC:
   case R_X86_64_CODE_4_GOTPC32_TLSDESC:
-    if (shared) {
-      put32(loc, gotVA(ctx, f, r.sym, GotTlsDesc) + r.addend - p);
-      break;
-    }
-    if (r.offset < 3 || (loc[-3] & 0xfb) != 0x48 || loc[-2] != 0x8d || (loc[-1] & 0xc7) != 5) {
-      diag(ctx, {u64(loc - ctx.out.buf)},
-           locationOf(ctx, f, &s, r.offset - (r.type == R_X86_64_GOTPC32_TLSDESC ? 3 : 4)) +
-               ": R_X86_64_GOTPC32_TLSDESC/R_X86_64_CODE_4_GOTPC32_TLSDESC must be " +
-               "used in leaq x@tlsdesc(%rip), %REG");
-      break;
-    }
-    if (t.preempt) { // lea foo@TLSDESC(%rip), %reg -> mov foo@GOTTPOFF(%rip), %reg
-      loc[-2] = 0x8b;
-      put32(loc, gotVA(ctx, f, r.sym, GotTlsIe) + r.addend - p);
-    } else { // -> mov $foo, %reg
-      moveRToB(loc[-3], r.type == R_X86_64_CODE_4_GOTPC32_TLSDESC);
-      loc[-2] = 0xc7;
-      loc[-1] = 0xc0 | (loc[-1] >> 3 & 7);
-      write<u32>(loc, u32(tp + 4));
-    }
+    if (shared)
+      slow.put32(loc, slow.toGot(GotTlsDesc));
+    else
+      slow.relaxTlsDesc(target.preempt, tpOffset);
     break;
-  case R_X86_64_TLSDESC_CALL: // call *(%rax) -> xchg %ax, %ax
+  case R_X86_64_TLSDESC_CALL:
+    // call *(%rax) -> xchg %ax, %ax
     if (!shared)
       write<u16>(loc, 0x9066);
     break;
-  case R_X86_64_TLSGD: {
+  case R_X86_64_TLSGD:
     if (shared) {
-      put32(loc, gotVA(ctx, f, r.sym, GotTlsGd) + r.addend - p);
+      slow.put32(loc, slow.toGot(GotTlsGd));
       break;
     }
-    // leaq x@tlsgd(%rip), %rdi; then with padding: call __tls_get_addr, or: movabsq $__tls_get_addr@pltoff, %rax;
-    // addq %reg, %rax; callq *%rax
-    if (r.offset < 4 || r.offset + 12 > s.size || (read<u16>(loc + 4) == 0xb848 && r.offset + 19 > s.size))
-      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSGD sequence");
-    u8 *field = loc;
-    if (read<u16>(loc + 4) == 0xb848)
-      memcpy(++loc + 12, "\x66\x0f\x1f\x44\0", 6);
-    if (t.preempt) { // -> mov %fs:0, %rax; add foo@GOTTPOFF(%rip), %rax
-      memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x03\x05", 12);
-      put32(loc + 8, gotVA(ctx, f, r.sym, GotTlsIe) + r.addend - (p + (loc - field) + 8));
-    } else { // -> mov %fs:0, %rax; lea foo@TPOFF(%rax), %rax
-      memcpy(loc - 4, "\x64\x48\x8b\x04\x25\0\0\0\0\x48\x8d\x80", 12);
-      put32(loc + 8, tp + 4);
-    }
+    slow.relaxTlsGd(target.preempt, tpOffset);
     return true;
-  }
   case R_X86_64_TLSLD:
     if (shared) {
-      put32(loc, gotEntryVA(ctx, 1) + r.addend - p);
+      // The first entry of .got is for the module.
+      slow.put32(loc, gotEntryVA(ctx, 1) + rel.addend - pc);
       break;
     }
-    // -> mov %fs:0, %rax with padding
-    if (r.offset < 3 || r.offset + 10 > s.size || (read<u16>(loc + 4) == 0xb848 && r.offset + 19 > s.size))
-      unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": this R_X86_64_TLSLD sequence");
-    if (read<u16>(loc + 4) == 0xb848) {
-      memcpy(loc - 3, "\x66\x66\x66\x66\x2e\x0f\x1f\x84\0\0\0\0\0\x64\x48\x8b\x04\x25\0\0\0", 22);
-      return true;
-    }
-    if (loc[4] != 0xe8 && read<u16>(loc + 4) != 0x15ff) {
-      diag(ctx, {u64(loc - ctx.out.buf)},
-           locationOf(ctx, f, &s, r.offset - 3) +
-               ": expected R_X86_64_PLT32 or R_X86_64_GOTPCRELX after R_X86_64_TLSLD");
-      return true;
-    }
-    if (loc[4] == 0xff)
-      *(loc++ - 3) = 0x66;
-    memcpy(loc - 3, "\x66\x66\x66\x64\x48\x8b\x04\x25\0\0\0", 12);
+    slow.relaxTlsLd();
     return true;
   }
   return false;
 }
 
-void X86_64::relocate(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela *r, const Rela *end, u8 *at, u64 va) const {
-  // The words that the loop writes: those without a relocation in .rela.dyn.
-  const bool pic = ctx.arg.pic, writesWords = !pic || usesRelr(ctx, s, 0);
-  for (; r < end; ++r) {
-    u8 *loc = at + r->offset;
-    u64 p = va + r->offset;
-    u64 sva = r->sym >= f.firstGlobal ? ctx.symVA[f.symId[r->sym - f.firstGlobal]] : f.localVA[r->sym];
-    if ((r->type == R_X86_64_PC32 || r->type == R_X86_64_PLT32) && likely(!(sva & slowVA) && r->offset + 4 <= s.size)) {
-      i64 v = addressOf(sva) + r->addend - p;
-      if (unlikely(v != i32(v)))
-        rangeError(ctx, f, s, *r, loc, v, INT32_MIN, INT32_MAX);
-      write<u32>(loc, u32(v));
-    } else if (r->type == R_X86_64_64 &&
-               likely(!(sva >> 62) && r->offset + 8 <= s.size && writesWords && !(pic && r->offset & 1))) {
-      write<u64>(loc, sva + r->addend);
+// Applies the most frequent relocations at once, and leaves the others to relocateSlow().
+void X86_64::relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *rel, const Rela *end, u8 *at,
+                      u64 va) const {
+  const bool pic = ctx.arg.pic;
+  // Whether the loop stores words: not those with a relocation in .rela.dyn.
+  const bool storesWords = !pic || usesRelr(ctx, sec, 0);
+  for (; rel < end; ++rel) {
+    u8 *loc = at + rel->offset;
+    const u64 pc = va + rel->offset;
+    const u64 symVA =
+        rel->sym >= file.firstGlobal ? ctx.symVA[file.symId[rel->sym - file.firstGlobal]] : file.localVA[rel->sym];
+    if ((rel->type == R_X86_64_PC32 || rel->type == R_X86_64_PLT32) &&
+        likely(!(symVA & slowVA) && rel->offset + 4 <= sec.size)) {
+      const i64 value = addressOf(symVA) + rel->addend - pc;
+      if (unlikely(value != i32(value)))
+        rangeError(ctx, file, sec, *rel, loc, value, INT32_MIN, INT32_MAX);
+      write<u32>(loc, u32(value));
+    } else if (rel->type == R_X86_64_64 &&
+               likely(!(symVA >> 62) && rel->offset + 8 <= sec.size && storesWords && !(pic && rel->offset & 1))) {
+      write<u64>(loc, symVA + rel->addend);
     } else {
-      checkEnd(ctx, f, s, *r);
-      r += relocateSlow(ctx, f, s, *r, loc, p, sva);
+      checkEnd(ctx, file, sec, *rel);
+      rel += relocateSlow(ctx, file, sec, *rel, loc, pc, symVA);
     }
   }
 }
 
+// PLT entries. Each pc-relative field is the target minus the address of the next instruction.
+
+// The number of words of .got.plt before those of the entries
+constexpr u64 gotPltHeaderEntries = 3;
+
+// -z retpolineplt (lld: Retpoline, RetpolineZNow)
 void X86_64::writeRetpolines(Ctx &ctx) const {
-  const Synthetic syn = pltSec ? SynPltSec : SynPlt; // As in lld, .plt remains empty next to .plt.sec.
+  // As in lld, .plt remains empty next to .plt.sec.
+  const Synthetic syn = pltSec ? SynPltSec : SynPlt;
   u8 *header = synAt(ctx, syn);
   if (!header)
     return;
-  const u64 start = synAddr(ctx, syn);
+  const u64 headerVA = synAddr(ctx, syn);
   if (plt == Retpoline) {
-    // pushq GOTPLT+8(%rip); mov GOTPLT+16(%rip), %r11; call next; loop: pause; lfence; jmp loop; .balign 16, 0xcc;
+    //   pushq GOTPLT+8(%rip); mov GOTPLT+16(%rip), %r11; call next
+    // loop: pause; lfence; jmp loop; .balign 16, 0xcc
     // next: mov %r11, (%rsp); ret
     memcpy(header,
            "\xff\x35\0\0\0\0\x4c\x8b\x1d\0\0\0\0\xe8\x0e\0\0\0\xf3\x90\x0f\xae\xe8\xeb\xf9\xcc\xcc\xcc\xcc\xcc\xcc\xcc"
            "\x4c\x89\x1c\x24\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc",
            48);
-    const u64 gp = synAddr(ctx, SynGotPlt);
-    write<u32>(header + 2, u32(gp - start + 2));
-    write<u32>(header + 9, u32(gp - start + 3));
-  } else // The same from the call on
+    const u64 gotPlt = synAddr(ctx, SynGotPlt);
+    write<u32>(header + 2, u32(gotPlt + 8 - (headerVA + 6)));
+    write<u32>(header + 9, u32(gotPlt + 16 - (headerVA + 13)));
+  } else {
+    // The same from the call on
     memcpy(header,
            "\xe8\x0b\0\0\0\xf3\x90\x0f\xae\xe8\xeb\xf9\xcc\xcc\xcc\xcc"
            "\x4c\x89\x1c\x24\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc",
            32);
-  auto writeEntry = [&](u8 *p, u32 slot, u32 index) {
-    const u64 entry = pltEntryVA(ctx, slot), off = entry - start;
-    memcpy(p, "\x4c\x8b\x1d", 3); // mov foo@GOTPLT(%rip), %r11
-    write<u32>(p + 3, u32(gotPltEntryVA(ctx, slot) - entry - 7));
-    if (plt == RetpolineNow) { // jmp header
-      memcpy(p + 7, "\xe9\0\0\0\0\xcc\xcc\xcc\xcc", 9);
-      write<u32>(p + 8, u32(-off - 12));
+  }
+
+  // Offsets in the header of its labels
+  constexpr u64 loopOffset = 18, nextOffset = 32;
+  auto writeEntry = [&](u8 *entry, u32 slot, u32 index) {
+    const u64 entryVA = pltEntryVA(ctx, slot);
+    // mov foo@GOTPLT(%rip), %r11
+    memcpy(entry, "\x4c\x8b\x1d", 3);
+    write<u32>(entry + 3, u32(gotPltEntryVA(ctx, slot) - (entryVA + 7)));
+    if (plt == RetpolineNow) {
+      // jmp header
+      memcpy(entry + 7, "\xe9\0\0\0\0\xcc\xcc\xcc\xcc", 9);
+      write<u32>(entry + 8, u32(headerVA - (entryVA + 12)));
       return;
     }
     // call next; jmp loop; pushq index; jmp header
-    memcpy(p + 7, "\xe8\0\0\0\0\xe9\0\0\0\0\x68\0\0\0\0\xe9\0\0\0\0\xcc\xcc\xcc\xcc\xcc", 25);
-    write<u32>(p + 8, u32(-off - 12 + 32));
-    write<u32>(p + 13, u32(-off - 17 + 18));
-    write<u32>(p + 18, index);
-    write<u32>(p + 23, u32(-off - 27));
+    memcpy(entry + 7, "\xe8\0\0\0\0\xe9\0\0\0\0\x68\0\0\0\0\xe9\0\0\0\0\xcc\xcc\xcc\xcc\xcc", 25);
+    write<u32>(entry + 8, u32(headerVA + nextOffset - (entryVA + 12)));
+    write<u32>(entry + 13, u32(headerVA + loopOffset - (entryVA + 17)));
+    write<u32>(entry + 18, index);
+    write<u32>(entry + 23, u32(headerVA - (entryVA + 27)));
   };
   for (u32 i = 0; i < ctx.ifuncs.n; ++i)
     writeEntry(synAt(ctx, SynIplt) + pltEntrySize * u64(i), ctx.ifuncs[i].plt, i);
   for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
     writeEntry(header + pltSecHeaderSize + pltEntrySize * u64(i), i + 1, i);
+    // Lazy binding starts at the pushq.
     if (plt == Retpoline)
-      write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), pltEntryVA(ctx, i + 1) + 17);
+      write<u64>(synAt(ctx, SynGotPlt) + 8 * (gotPltHeaderEntries + i), pltEntryVA(ctx, i + 1) + 17);
+  }
+}
+
+// PLT entries that jump through a slot of .got.plt, with IBT also those of .plt that .plt.sec needs (lld:
+// X86_64::writePlt, IntelIBT)
+void X86_64::writeJumps(Ctx &ctx) const {
+  constexpr u32 size = 16; // of an entry and of the header
+  const u64 pltVA = synAddr(ctx, SynPlt), gotPlt = synAddr(ctx, SynGotPlt);
+  auto writeEntry = [&](u8 *entry, u32 slot, u32 index) {
+    const u64 entryVA = pltEntryVA(ctx, slot), target = gotPltEntryVA(ctx, slot);
+    if (pltSec) {
+      // endbr64; jmpq *foo@GOTPLT(%rip); nopw
+      memcpy(entry, "\xf3\x0f\x1e\xfa\xff\x25\0\0\0\0\x66\x0f\x1f\x44\0", size);
+      write<u32>(entry + 6, u32(target - (entryVA + 10)));
+    } else {
+      // jmpq *foo@GOTPLT(%rip); pushq index; jmpq .plt
+      memcpy(entry, "\xff\x25\0\0\0\0\x68\0\0\0\0\xe9\0\0\0", size);
+      write<u32>(entry + 2, u32(target - (entryVA + 6)));
+      write<u32>(entry + 7, index);
+      write<u32>(entry + 12, u32(pltVA - (entryVA + 16)));
+    }
+  };
+  for (u32 i = 0; i < ctx.ifuncs.n; ++i)
+    writeEntry(synAt(ctx, SynIplt) + size * u64(i), ctx.ifuncs[i].plt, i);
+  if (!ctx.pltSyms.n)
+    return;
+
+  // pushq GOTPLT+8(%rip); jmp *GOTPLT+16(%rip); nop
+  u8 *header = synAt(ctx, SynPlt);
+  memcpy(header, "\xff\x35\0\0\0\0\xff\x25\0\0\0\0\x0f\x1f\x40", size);
+  write<u32>(header + 2, u32(gotPlt + 8 - (pltVA + 6)));
+  write<u32>(header + 8, u32(gotPlt + 16 - (pltVA + 12)));
+
+  for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
+    const u64 offset = size + size * u64(i);
+    // Lazy binding starts at the pushq.
+    u64 lazyVA = pltVA + offset + 6;
+    if (pltSec) {
+      // endbr64; pushq index; jmpq .plt; nop
+      u8 *entry = header + offset;
+      lazyVA = pltVA + offset;
+      memcpy(entry, "\xf3\x0f\x1e\xfa\x68\0\0\0\0\xe9\0\0\0\0\x66\x90", size);
+      write<u32>(entry + 5, i);
+      write<u32>(entry + 10, u32(pltVA - (lazyVA + 14)));
+      writeEntry(synAt(ctx, SynPltSec) + size * u64(i), i + 1, i);
+    } else {
+      writeEntry(header + offset, i + 1, i);
+    }
+    write<u64>(synAt(ctx, SynGotPlt) + 8 * (gotPltHeaderEntries + i), lazyVA);
   }
 }
 
 void X86_64::writePlt(Ctx &ctx) const {
   if (ctx.numGotPlt)
     write<u64>(synAt(ctx, SynGotPlt), synAddr(ctx, SynDynamic));
-  if (plt != Jump)
-    return writeRetpolines(ctx);
-  u64 lazy = synAddr(ctx, SynPlt), gp = synAddr(ctx, SynGotPlt);
-  u8 *header = synAt(ctx, SynPlt);
-  // Jumps through a slot of .got.plt.
-  auto writeJump = [&](u8 *p, u32 slot, u32 index) {
-    u64 entry = pltEntryVA(ctx, slot), got = gotPltEntryVA(ctx, slot);
-    if (pltSec) {
-      memcpy(p, "\xf3\x0f\x1e\xfa\xff\x25\0\0\0\0\x66\x0f\x1f\x44\0", 16);
-      write<u32>(p + 6, u32(got - entry - 10));
-    } else {
-      memcpy(p, "\xff\x25\0\0\0\0\x68\0\0\0\0\xe9\0\0\0", 16);
-      write<u32>(p + 2, u32(got - entry - 6));
-      write<u32>(p + 7, index);
-      write<u32>(p + 12, u32(lazy - entry - 16));
-    }
-  };
-  for (u32 i = 0; i < ctx.ifuncs.n; ++i)
-    writeJump(synAt(ctx, SynIplt) + 16 * u64(i), ctx.ifuncs[i].plt, i);
-  if (!ctx.pltSyms.n)
-    return;
-  memcpy(header, "\xff\x35\0\0\0\0\xff\x25\0\0\0\0\x0f\x1f\x40", 16);
-  write<u32>(header + 2, u32(gp - lazy + 2));
-  write<u32>(header + 8, u32(gp - lazy + 4));
-  for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
-    u64 lazyEntry = lazy + 16 + 16 * u64(i);
-    u8 *p = header + 16 + 16 * u64(i);
-    if (pltSec) {
-      memcpy(p, "\xf3\x0f\x1e\xfa\x68\0\0\0\0\xe9\0\0\0\0\x66\x90", 16);
-      write<u32>(p + 5, i);
-      write<u32>(p + 10, u32(lazy - lazyEntry - 14));
-      p = synAt(ctx, SynPltSec) + 16 * u64(i);
-    }
-    writeJump(p, i + 1, i);
-    write<u64>(synAt(ctx, SynGotPlt) + 8 * (3 + u64(i)), lazyEntry + (pltSec ? 0 : 6));
-  }
+  if (plt == Jump)
+    writeJumps(ctx);
+  else
+    writeRetpolines(ctx);
 }

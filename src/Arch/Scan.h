@@ -1,3 +1,5 @@
+//===- Scan.h - relocation types for the marking loop ---------------------===//
+
 // What the marking loop needs of a target, so that it is compiled for each: a call per relocation would cost 2%.
 #pragma once
 #include "../Arch.h"
@@ -34,16 +36,22 @@ struct X86_64Scan {
     c[R_X86_64_PLTOFF64] = CGotBasePlt;
     return c;
   }();
-  static bool relaxesGot(bool pic, const u8 *loc, const Rela &r) {
-    if (r.addend != -4 || r.offset < (r.type == R_X86_64_GOTPCRELX ? 2 : 3))
+
+  // See Arch::relaxesGot. SlowRelocation::relaxGot() does it. (lld: X86_64::adjustGotPcExpr)
+  static bool relaxesGot(bool pic, const u8 *loc, const Rela &rel) {
+    const u32 numBytesBefore = rel.type == R_X86_64_GOTPCRELX ? 2 : 3;
+    if (rel.addend != -4 || rel.offset < numBytesBefore)
       return false;
-    u8 op = loc[-2], modRm = loc[-1];
-    if (op == 0x8b || (op == 0xff && (modRm == 0x15 || modRm == 0x25)))
+    const u8 op = loc[-2], modRm = loc[-1];
+    const bool isMov = op == 0x8b;
+    const bool isCallOrJump = op == 0xff && (modRm == 0x15 || modRm == 0x25);
+    if (isMov || isCallOrJump)
       return true;
-    return !pic && r.type != R_X86_64_GOTPCRELX;
+    // The others get an immediate operand, which needs a REX prefix here.
+    return !pic && rel.type != R_X86_64_GOTPCRELX;
   }
 };
 
-// Calls f with the Scan struct of the target.
-template <class F> void withScan(const Arch &arch, F f) { f(X86_64Scan()); }
+// Calls fn with the Scan struct of the target.
+template <class F> void withScan(const Arch &arch, F fn) { fn(X86_64Scan()); }
 } // namespace yauld

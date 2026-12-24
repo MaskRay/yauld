@@ -1,21 +1,27 @@
+//===- Arch.cpp - the list of targets -------------------------------------===//
+
 #include "Arch.h"
 #include <algorithm>
 
 using namespace yauld;
 
-template <class Pred> static const Arch *find(Pred pred) {
-  static const Arch *const all[] = {getX86_64()};
-  auto it = std::find_if(std::begin(all), std::end(all), pred);
-  return it == std::end(all) ? nullptr : *it;
+template <class Pred> static const Arch *findIf(Pred pred) {
+  static const Arch *const arches[] = {getX86_64()};
+  auto it = std::find_if(std::begin(arches), std::end(arches), pred);
+  return it == std::end(arches) ? nullptr : *it;
 }
-const Arch *yauld::findArch(const Ehdr &eh) {
-  return find([&](const Arch *a) { return a->accepts(eh); });
+
+const Arch *yauld::findArch(const Ehdr &ehdr) {
+  return findIf([&](const Arch *arch) { return arch->accepts(ehdr); });
 }
+
 const Arch *yauld::findArch(string_view emulation) {
-  return find([&](const Arch *a) {
-    return std::find(a->emulations.begin(), a->emulations.end(), emulation) != a->emulations.end();
+  return findIf([&](const Arch *arch) {
+    const std::vector<string_view> &names = arch->emulations;
+    return std::find(names.begin(), names.end(), emulation) != names.end();
   });
 }
+
 const Arch *yauld::findArchOfFormat(string_view outputFormat) {
-  return find([&](const Arch *a) { return a->outputFormat == outputFormat; });
+  return findIf([&](const Arch *arch) { return arch->outputFormat == outputFormat; });
 }
