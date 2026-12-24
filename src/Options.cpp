@@ -1631,22 +1631,22 @@ void yauld::checkOptions(Ctx &ctx) {
     config.output = "a.out";
 
   const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
-  const bool isX86 = !isAArch64;
+  const bool isX86 = ctx.arch->machine == EM_X86_64;
   const std::pair<bool, const char *> wrongOptions[] = {
       {config.cmseImplib, "--cmse-implib is only supported on ARM targets"},
       {config.outImplib, "--out-implib is only supported on ARM targets"},
       {config.fixCortexA8, "--fix-cortex-a8 is only supported on ARM targets"},
       {config.be8, "--be8 is only supported on ARM targets"},
-      {isX86 && config.executeOnly, "--execute-only is only supported on AArch64 targets"},
-      {isX86 && config.fixCortexA53Errata843419, "--fix-cortex-a53-843419 is only supported on AArch64"},
-      {isX86 && config.zPacPlt, "-z pac-plt only supported on AArch64"},
-      {isX86 && config.zForceBti, "-z force-bti only supported on AArch64"},
-      {isX86 && config.zBtiReport, "-z bti-report only supported on AArch64"},
-      {isX86 && config.zPauthReport, "-z pauth-report only supported on AArch64"},
-      {isX86 && config.zGcsReport, "-z gcs-report only supported on AArch64"},
-      {isX86 && config.zGcsReportDynamic, "-z gcs-report-dynamic only supported on AArch64"},
-      {isX86 && config.zGcs != Config::GcsImplicit, "-z gcs only supported on AArch64"},
-      {isX86 && config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
+      {!isAArch64 && config.executeOnly, "--execute-only is only supported on AArch64 targets"},
+      {!isAArch64 && config.fixCortexA53Errata843419, "--fix-cortex-a53-843419 is only supported on AArch64"},
+      {!isAArch64 && config.zPacPlt, "-z pac-plt only supported on AArch64"},
+      {!isAArch64 && config.zForceBti, "-z force-bti only supported on AArch64"},
+      {!isAArch64 && config.zBtiReport, "-z bti-report only supported on AArch64"},
+      {!isAArch64 && config.zPauthReport, "-z pauth-report only supported on AArch64"},
+      {!isAArch64 && config.zGcsReport, "-z gcs-report only supported on AArch64"},
+      {!isAArch64 && config.zGcsReportDynamic, "-z gcs-report-dynamic only supported on AArch64"},
+      {!isAArch64 && config.zGcs != Config::GcsImplicit, "-z gcs only supported on AArch64"},
+      {!isAArch64 && config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
       {config.tocOptimize, "--toc-optimize is only supported on PowerPC64 targets"},
       {config.pcrelOptimize, "--pcrel-optimize is only supported on PowerPC64 targets"},
       {config.relaxGp, "--relax-gp is only supported on RISC-V targets"},
@@ -1655,8 +1655,8 @@ void yauld::checkOptions(Ctx &ctx) {
       {config.zZicfissReport, "-z zicfiss-report is only supported on RISC-V targets"},
       {config.hasZicfilp, "-z zicfilp is only supported on RISC-V targets"},
       {config.hasZicfiss, "-z zicfiss is only supported on RISC-V targets"},
-      {isAArch64 && config.zCetReport, "-z cet-report only supported on X86 and X86_64"},
-      {isAArch64 && config.zMarkPlt, "-z mark-plt only supported on X86_64"},
+      {!isX86 && config.zCetReport, "-z cet-report only supported on X86 and X86_64"},
+      {!isX86 && config.zMarkPlt, "-z mark-plt only supported on X86_64"},
       {isX86 && config.zMarkPlt && !config.isRela, "-z mark-plt requires -z rela"},
   };
   for (const auto &[isGiven, message] : wrongOptions)
