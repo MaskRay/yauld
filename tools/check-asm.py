@@ -1417,6 +1417,8 @@ fn: _ZN1a1bEi: ret
                                "-z retpolineplt -z now -M", "-z retpolineplt -z shstk -M")
           for f in ("1.o 2.o 3.o", "-pie 2.o 1.o -z undefs", "-shared 2.o 1.o -z undefs", "2.o 3.o",
                     "-shared 4.o 2.o 3.o", "-shared 4.o -z undefs")),
+        *(f"-z mark-plt {o}" for o in ("1.o 2.o 3.o -shared", "2.o 3.o -shared", "4.o 2.o 3.o -z force-ibt -shared",
+                                       "1.o -z rel", "1.o 2.o 3.o -z nomark-plt")),
         "-z cet-report=error --noinhibit-exec 1.o 2.o 3.o", "-z cet-report=error -z cet-report=none 1.o 2.o 3.o",
         "-z cet-report=warning -z force-ibt 1.o 2.o 3.o", "-z cet-report 1.o 2.o 3.o", "-z cet-report=x 1.o",
         "-z cet-report=x --noinhibit-exec 1.o 2.o 3.o", "-z force-ibt -z retpolineplt 1.o 2.o 3.o",

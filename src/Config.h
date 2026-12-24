@@ -112,6 +112,7 @@ struct Config {
   bool gnuHash = true;
   bool sysvHash = true;
   bool zNow = false;
+  bool zMarkPlt = false; // The addend of a JUMP_SLOT relocation is the address of the PLT entry.
   bool zText = true;
   bool zCombreloc = true;
   bool zCopyreloc = true;

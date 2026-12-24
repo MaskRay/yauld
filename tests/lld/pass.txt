@@ -1050,6 +1050,7 @@ ELF/x86-64-gotpc-relax.s
 ELF/x86-64-pc32-overflow-large.s
 ELF/x86-64-pcrel.s
 ELF/x86-64-plt-high-addr.s
+ELF/x86-64-plt.s
 ELF/x86-64-relax-got-abs.s
 ELF/x86-64-relax-offset.s
 ELF/x86-64-reloc-32.s

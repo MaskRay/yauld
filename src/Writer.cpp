@@ -1107,8 +1107,10 @@ static void writeDynRelocs(Ctx &ctx) {
 
 static void writeRelaPlt(Ctx &ctx) {
   Vec<Rela> rela;
-  for (u32 i = 0; i < ctx.pltSyms.size; ++i)
-    rela.push({gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0});
+  for (u32 i = 0; i < ctx.pltSyms.size; ++i) {
+    const i64 addend = ctx.arg.zMarkPlt ? pltEntryVA(ctx, i + 1) : 0;
+    rela.push({gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, addend});
+  }
   if (sectionOfIrelative(ctx) == SynRelaPlt)
     for (const Ifunc &ifunc : ctx.ifuncs)
       rela.push(irelativeOf(ctx, ifunc));

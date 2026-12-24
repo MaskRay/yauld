@@ -361,10 +361,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_relax_gp, OPT_no_relax_gp},
 };
-// The same for the keywords of -z.
-static constexpr const char *unsupportedZOr[][2] = {
-    {"mark-plt", "nomark-plt"},
-};
 static constexpr string_view unsupportedZ =
     " hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi wxneeded "
     "zicfilp zicfiss memtag-mode zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
@@ -678,6 +674,7 @@ static void readOutputOptions(Ctx &ctx, const OptArgList &args) {
   config.gnuUnique = args.flag(OPT_gnu_unique, OPT_no_gnu_unique, true);
   config.isRela = args.zFlag("rela", "rel", true);
   config.applyDynamicRelocs = args.flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false) || !config.isRela;
+  config.zMarkPlt = args.zFlag("mark-plt", "nomark-plt", false);
   config.zNow = args.zFlag("now", "lazy", false);
   config.zText = args.zFlag("text", "notext", true);
   config.zCopyreloc = args.zFlag("copyreloc", "nocopyreloc", true);
@@ -1198,18 +1195,12 @@ static void ignoreOptions(Ctx &ctx, const OptArgList &args) {
   for (const auto &[option, byDefault] : unsupportedOr)
     if (OptArg *arg = args.last({option, byDefault}))
       arg->handled = arg->id == byDefault;
-  for (const auto &[option, byDefault] : unsupportedZOr)
-    if (OptArg *arg = args.lastZ({option, byDefault}))
-      arg->handled = arg->value == byDefault;
   for (OptId id : noEffect)
     args.last({id});
   if (OptArg *arg = args.last({OPT_rsp_quoting}))
     arg->handled = arg->value == "posix";
 
   auto isUnsupportedZ = [](const string &value) {
-    for (const auto &[option, byDefault] : unsupportedZOr)
-      if (value == option)
-        return true;
     const string key = value.substr(0, value.find('='));
     return unsupportedZ.find(" " + key + " ") != string_view::npos;
   };
@@ -1505,6 +1496,10 @@ void yauld::checkOptions(Ctx &ctx) {
       {config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
   };
   const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
+  if (config.zMarkPlt && isAArch64)
+    error(ctx, "-z mark-plt only supported on X86_64");
+  else if (config.zMarkPlt && !config.isRela)
+    error(ctx, "-z mark-plt requires -z rela");
   if (!isAArch64)
     for (const auto &[isGiven, message] : aarch64Options)
       if (isGiven)

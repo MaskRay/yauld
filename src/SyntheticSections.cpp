@@ -313,6 +313,8 @@ void yauld::computeDynamic(Ctx &ctx) {
     add(DT_PLTGOT, synAddr(ctx, SynGotPlt));
     add(DT_PLTREL, tag);
   }
+  if (config.zMarkPlt && addRange(ctx.arch->pltSec ? SynPltSec : SynPlt, DT_X86_64_PLT, DT_X86_64_PLTSZ, 0))
+    add(DT_X86_64_PLTENT, ctx.arch->pltEntrySize);
   if (isAArch64 && ctx.features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI)
     add(DT_AARCH64_BTI_PLT, 0);
   if (config.zPacPlt)
