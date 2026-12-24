@@ -612,6 +612,9 @@ static void createVerneed(Ctx &ctx, const NeededVersions &needed, u32 &lastVersi
 
 // Hash tables
 
+// Whether a linker script discards .dynsym. The other dynamic sections stay.
+static bool hasNoDynsym(Ctx &ctx) { return ctx.synFile->stateOf(&synSec(ctx, SynDynsym)) & Discarded; }
+
 // lld: GnuHashTableSection. Symbols that are defined are sorted by bucket and follow the others in .dynsym. The table
 // has a header, a Bloom filter, the index of the first symbol of each bucket, and the hashes, where the lowest bit
 // marks the last one of a bucket.
@@ -626,8 +629,10 @@ static void buildGnuHash(Ctx &ctx) {
   constexpr u32 bloomShift = 26;
   DynSym *hashed = std::stable_partition(ctx.dynSyms.begin(), ctx.dynSyms.end(),
                                          [&](const DynSym &sym) { return kindOf(ctx, sym.id) != KDefined; });
-  const u32 numHashed = ctx.dynSyms.end() - hashed;
-  const u32 numBuckets = std::max(numHashed / 4, 1u);
+  // As in lld, the table is empty if a script discards .dynsym.
+  const bool isDiscarded = hasNoDynsym(ctx);
+  const u32 numHashed = isDiscarded ? 0 : ctx.dynSyms.end() - hashed;
+  const u32 numBuckets = isDiscarded ? 0 : std::max(numHashed / 4, 1u);
   std::vector<Entry> entries;
   for (const DynSym &sym : std::span(hashed, numHashed)) {
     u32 hash = 5381;
@@ -674,6 +679,8 @@ static void buildSysvHash(Ctx &ctx) {
   ctx.sysvHash[1] = numSyms;
   u32 *buckets = ctx.sysvHash.data + 2;
   u32 *chains = buckets + numSyms;
+  if (hasNoDynsym(ctx))
+    return;
   for (u32 i = 1; i < numSyms; ++i) {
     u32 &bucket = buckets[hashSysV(symName(ctx, ctx.dynSyms[i - 1].id)) % numSyms];
     chains[i] = bucket;
@@ -701,7 +708,7 @@ void yauld::layoutSymbolTables(Ctx &ctx) {
     buildGnuHash(ctx);
   if (ctx.hasDynsym && ctx.arg.sysvHash)
     buildSysvHash(ctx);
-  // The order is final now.
-  for (u32 i = 0; i < ctx.dynSyms.size; ++i)
+  // The order is final now. Without .dynsym, relocations have no symbols.
+  for (u32 i = 0; i < ctx.dynSyms.size && !hasNoDynsym(ctx); ++i)
     addSlots(ctx, ctx.dynSyms[i].id).dynsym = i + 1;
 }

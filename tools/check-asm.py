@@ -445,6 +445,8 @@ OPTIONS = {  # the files, and the command lines that link them
         "1.o --start-lib 2.o --start-lib 3.o", "1.o 2.o 3.o 4.o --allow-multiple-definition -z muldefs"]),
     "bsymbolic-ifunc": ([START + ".globl f, g\n.type f,@gnu_indirect_function\n.type g,@function\nf: ret\ng: call f@plt\ncall g@plt\n"], [
         f"-shared {o} 1.o" for o in ("-Bsymbolic", "-Bsymbolic-functions", "-Bsymbolic-non-weak-functions", "-Bsymbolic-non-weak")]),
+    "discard-dynsym": ([START + "mov und@gotpcrel(%rip), %rax\ncall und@plt\n.globl g\ng: ret\n.data\n.quad _start, und\n"], [
+        f"-shared 1.o -T d --hash-style={style}" for style in ("gnu", "sysv", "both")], {"d": "SECTIONS { /DISCARD/ : { *(.dynsym) } }"}),
     "trace": ([START + "call a\n" + WEAK.format("a"), WEAK.format("a") + ".data\n.quad a\n", ".globl a\na: ret\n"], [
         "-y a 1.o 2.o", "-y a 1.o 2.o 3.o", "-y a lib2.so 1.o 2.o", "-y a --start-lib 3.o --end-lib 1.o",
         "-y _start --gc-sections -e a -y a 1.o 2.o", "-y a --start-lib 3.o", "-y a --as-needed lib2.so 3.o"]),
