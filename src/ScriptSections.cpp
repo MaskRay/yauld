@@ -325,6 +325,11 @@ void Matcher::assign(const Match &match) {
     state.fetch_or(Orphan, relaxed);
 }
 
+// Whether an earlier /DISCARD/ has dropped a section. Relocation sections tell where others are.
+static bool isDropped(const Match &match) {
+  return !match.file->state[match.secIndex].load(relaxed) && !isRelocs(*match.file, match.section());
+}
+
 // Gives the sections that match an output section to it. This clears isOrphan unless the description has no effect.
 void Matcher::processOutput(OutputDesc &out) {
   const u32 firstPattern = nextPattern;
@@ -332,7 +337,8 @@ void Matcher::processOutput(OutputDesc &out) {
   auto forEachMatch = [&](auto fn) {
     for (u32 i = firstPattern; i < nextPattern; ++i)
       for (Match &match : matchesOfPattern[i])
-        fn(match);
+        if (!isDropped(match))
+          fn(match);
   };
 
   if (out.name == "/DISCARD/") {
@@ -369,6 +375,8 @@ void Matcher::processOutput(OutputDesc &out) {
   const std::vector<Match> *matches = matchesOfPattern.data() + firstPattern;
   forEachOf<InputDesc>(out.commands, [&](InputDesc &in) {
     for (const Match &match : orderMatches(ctx, in, matches)) {
+      if (isDropped(match))
+        continue;
       match.section().osec = out.cls;
       in.sections.push_back({match.file, 0, match.secIndex, match.secIndex});
     }
@@ -691,9 +699,17 @@ void yauld::commitSection(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec 
 void yauld::commitSections(Ctx &ctx) {
   for (OutSec &out : ctx.outs)
     forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
-      for (const RunRef &run : in.sections)
-        if (hasPlace(ctx, *run.file, run.first))
-          commitSection(ctx, out, *run.file, run.file->secs[run.first]);
+      for (const RunRef &run : in.sections) {
+        const ObjFile &file = *run.file;
+        const Sec &sec = file.secs[run.first];
+        if (hasPlace(ctx, file, run.first)) {
+          commitSection(ctx, out, file, sec);
+        } else if (sec.flags & SLinkOrder && !file.stateOf(&sec)) {
+          // A later /DISCARD/ has dropped the other section, and this one with it.
+          const u32 linked = file.secIdx[file.shdrs[file.headerOf(&sec)].link];
+          error(ctx, file.place(&sec) + ": sh_link points to discarded section " + file.place(&file.secs[linked]));
+        }
+      }
     });
   // The needed sections of the linker become live again when their sizes are known.
   for (u32 i = firstSec; i < ctx.synFile->numSecs; ++i)

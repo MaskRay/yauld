@@ -81,17 +81,7 @@ crel-x86 | bad3.o -o %o | messages
 debug-index-locals | gia.o -o %o --gdb-index | exit status, messages, output
 debug-index-locals | dnalloc.o dnb.o -o %o --debug-names | exit status, messages, output
 discard-constraint | 1 refused
-discard-constraint | a.o -T ro-after.lds -o %o | output
-discard-constraint | a.o -T rw-after.lds -o %o | output
-discard-constraint | a.o -T rw-before.lds -o %o | exit status, messages, output
-discard-constraint | a.o -T two.lds -o %o | exit status, messages, output
-discard-constraint | a.o -T chain.lds -o %o | output
-discard-constraint | a.o -T ro-after.lds -o %o -r | output
-discard-diag | b.o -T b.lds -o %o | exit status, messages, output
-discard-diag | b.o -T b.lds -o %o -r | exit status, messages, output
-discard-diag | b.o -T b.lds -o %o --emit-relocs | exit status, messages, output
-discard-diag | b.o -T b.lds -o %o --noinhibit-exec | exit status, messages, output
-discard-diag | b.o -T b2.lds -o %o | exit status, messages, output
+discard-constraint | a.o -T rw-before.lds -o %o | messages
 discard-dynsym | -shared -T sym.lds a.o c.so -o %o | output
 discard-dynsym | -shared -T both.lds a.o c.so -o %o | output
 discard-dynsym | -pie --export-dynamic -T sym.lds a.o c.so -o %o | output
