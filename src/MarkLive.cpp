@@ -700,10 +700,7 @@ template <class T> static void gather(PerThread<Vec<T>> &from, Vec<T> &to) {
 // lld: computeIsPreemptible, for an exported definition with default visibility in a shared library
 static bool isInterposable(Ctx &ctx, u32 id) {
   const bool isWeak = ctx.symState[id] & Weak;
-  auto isFunction = [&] {
-    const u32 type = typeOf(ctx, id);
-    return type == STT_FUNC || type == STT_GNU_IFUNC;
-  };
+  auto isFunction = [&] { return typeOf(ctx, id) == STT_FUNC; }; // not an ifunc
   if (ctx.symState[id] & InDynamicList)
     return true;
   switch (ctx.arg.symbolicList ? Config::All : ctx.arg.symbolic) {
