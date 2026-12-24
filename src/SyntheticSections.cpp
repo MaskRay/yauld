@@ -52,8 +52,9 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   create(isDynamic && config.sysvHash, SynHash, ".hash", SHT_HASH, A, 2, 4);
   create(isDynamic, SynDynamic, ".dynamic", SHT_DYNAMIC, config.zRodynamic ? A : AW, 3, dynamicEntrySize);
   create(isDynamic, SynDynstr, ".dynstr", SHT_STRTAB, A, 0, 0);
-  create(!config.relocatable, SynRelaDyn, ".rela.dyn", SHT_RELA, A, 3, relaSize);
-  create(config.relrPack, SynRelrDyn, ".relr.dyn", SHT_RELR, A, 3, 8);
+  create(!config.relocatable, SynRelaDyn, ".rela.dyn", config.androidPack ? androidRelaCode : SHT_RELA, A, 3,
+         config.androidPack ? 1 : relaSize);
+  create(config.relrPack, SynRelrDyn, ".relr.dyn", config.androidRelrTags ? androidRelrCode : SHT_RELR, A, 3, 8);
   create(config.ehFrameHdr, SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 2, 0);
   create(!config.relocatable, SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 0, 0);
   create(!config.packageMetadata.empty(), SynPackageNote, ".note.package", SHT_NOTE, A, 2, 0);
@@ -78,9 +79,9 @@ void yauld::createSyntheticSections(Ctx &ctx) {
     file.names[firstSec + SynBssRelRo] = ".data.rel.ro.bss";
 }
 
-// Returns the number of dynamic relocations for .rela.dyn.
+// Returns the number of dynamic relocations for .rela.dyn without those of ifuncs.
 static u64 countDynRelocs(Ctx &ctx) {
-  u64 count = ctx.numRelative + ctx.dynRelocs.size + ctx.ifuncs.size;
+  u64 count = ctx.numRelative + ctx.dynRelocs.size;
   for (const GotEntry &entry : ctx.gotEntries) {
     const u32 type = gotRelType(ctx, entry);
     if (type && type != ctx.arch->relativeRel)
@@ -143,7 +144,9 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
     ctx.arg.dtFlags |= DF_STATIC_TLS;
   if (config.pic)
     collectRelative(ctx);
-  const u64 numDynRelocs = countDynRelocs(ctx);
+  const bool hasIrelativeInPlt = sectionOfIrelative(ctx) == SynRelaPlt;
+  const u64 numDynRelocs = countDynRelocs(ctx) + (hasIrelativeInPlt ? 0 : numIfuncs);
+  const u64 numPltRelocs = numPlt + (hasIrelativeInPlt ? numIfuncs : 0);
   const bool needsShndx = needsSymtabShndx(ctx);
 
   auto add = [&](Synthetic syn, u64 size, bool needed = true) {
@@ -173,7 +176,9 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynHash, 4 * u64(ctx.sysvHash.size));
   add(SynDynamic, 0);
   add(SynDynstr, 0);
-  add(SynRelaDyn, relaSize * numDynRelocs, numDynRelocs || (config.pic && !config.relrPack && ctx.gotRelaxed));
+  // encodeAndroidRelocs() finds the size of packed relocations.
+  add(SynRelaDyn, config.androidPack ? 0 : relaSize * numDynRelocs,
+      numDynRelocs || (config.pic && !config.relrPack && ctx.gotRelaxed));
   add(SynRelrDyn, 0, config.pic && (ctx.hasRelr || ctx.gotRelaxed));
   add(SynEhFrameHdr, 12 + 8 * u64(ctx.numFdes), hasEhFrame);
   add(SynEhFrame, ehFrameSize, hasEhFrame);
@@ -181,7 +186,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   const bool hasGotBase = !arch.gotBaseInGotPlt && refersToGotBase(ctx);
   add(SynGot, 8 * u64(ctx.gotEntries.size), ctx.gotEntries.size || ctx.gotRelaxed || hasGotBase);
   add(SynGotPlt, 8 * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
-  add(SynRelaPlt, relaSize * numPlt, numPlt);
+  add(SynRelaPlt, relaSize * numPltRelocs, numPltRelocs);
   // The header of .plt or, with .plt.sec, that of the latter
   const bool usesHeader = numPlt || (arch.pltSecHeaderSize && numIfuncs);
   add(SynPlt, arch.pltHeaderSize + arch.pltEntrySize * numPlt, arch.pltSec ? numPlt : usesHeader);
@@ -214,7 +219,7 @@ void yauld::linkSyntheticSections(Ctx &ctx) {
   link(SynGnuHash, SynDynsym);
   link(SynHash, SynDynsym);
   link(SynDynamic, SynDynstr);
-  if (synSec(ctx, SynRelaDyn).size)
+  if (synSec(ctx, SynRelaDyn).size || ctx.arg.androidPack)
     link(SynRelaDyn, SynDynsym);
   link(SynRelaPlt, SynDynsym);
   link(SynSymtab, SynStrtab);
@@ -274,7 +279,9 @@ void yauld::computeDynamic(Ctx &ctx) {
   // Relocations. Returns false if there is no such section. One that SECTIONS discards counts.
   auto addRange = [&](Synthetic syn, i64 tag, i64 sizeTag, u64 extraSize) {
     const bool exists = synOut(ctx, syn) || ctx.syn[syn].discarded;
-    if (!exists || !synSec(ctx, syn).size)
+    // The size of packed relocations is not known at first.
+    const bool isPacked = syn == SynRelaDyn && config.androidPack;
+    if (!exists || (!synSec(ctx, syn).size && !isPacked))
       return false;
     add(tag, synAddr(ctx, syn));
     add(sizeTag, synSec(ctx, syn).size + extraSize);
@@ -282,15 +289,16 @@ void yauld::computeDynamic(Ctx &ctx) {
   };
   const OutSec *relaDyn = synOut(ctx, SynRelaDyn);
   const bool sharesOutput = relaDyn && relaDyn == synOut(ctx, SynRelaPlt);
-  if (addRange(SynRelaDyn, DT_RELA, DT_RELASZ, sharesOutput ? synSec(ctx, SynRelaPlt).size : 0)) {
+  if (addRange(SynRelaDyn, config.androidPack ? DT_ANDROID_RELA : DT_RELA,
+               config.androidPack ? DT_ANDROID_RELASZ : DT_RELASZ, sharesOutput ? synSec(ctx, SynRelaPlt).size : 0)) {
     add(DT_RELAENT, relaSize);
-    if (config.zCombreloc && ctx.numRelative && relaDyn)
+    if (config.zCombreloc && ctx.numRelative && relaDyn && !config.androidPack)
       add(DT_RELACOUNT, ctx.numRelative);
   }
   if (ctx.hasRelr && synOut(ctx, SynRelrDyn)) {
-    add(DT_RELR, synAddr(ctx, SynRelrDyn));
-    add(DT_RELRSZ, synSec(ctx, SynRelrDyn).size);
-    add(DT_RELRENT, 8);
+    add(config.androidRelrTags ? DT_ANDROID_RELR : DT_RELR, synAddr(ctx, SynRelrDyn));
+    add(config.androidRelrTags ? DT_ANDROID_RELRSZ : DT_RELRSZ, synSec(ctx, SynRelrDyn).size);
+    add(config.androidRelrTags ? DT_ANDROID_RELRENT : DT_RELRENT, 8);
   }
   if (addRange(SynRelaPlt, DT_JMPREL, DT_PLTRELSZ, 0)) {
     auto isVariantPcs = [&](u32 id) { return otherBits(ctx, id) & STO_AARCH64_VARIANT_PCS; };

@@ -150,7 +150,7 @@ static void placeLinkerSyms(Ctx &ctx) {
       break;
     case LinkerSym::RelaDyn:
     case LinkerSym::RelaDynEnd:
-      placeIn(SynRelaDyn);
+      placeIn(sectionOfIrelative(ctx));
       sym.end = sym.syn >= 0 && sym.kind == LinkerSym::RelaDynEnd;
       break;
     case LinkerSym::ClassStart:
@@ -242,6 +242,13 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
     }
     if (hasDescriptions)
       orderRelative(ctx);
+    if (ctx.arg.androidPack && synOut(ctx, SynRelaDyn)) {
+      assignValues(ctx);
+      if (encodeAndroidRelocs(ctx)) {
+        isResized = true;
+        resizeSynthetic(ctx, SynRelaDyn, ctx.androidRelocs.size());
+      }
+    }
     if (synOut(ctx, SynRelrDyn) && encodeRelr(ctx)) {
       isResized = true;
       resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.size);

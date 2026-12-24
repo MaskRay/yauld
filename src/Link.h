@@ -28,7 +28,10 @@ enum : u16 {
   SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
-constexpr u8 crelCode = 0xdf; // Sec::type of SHT_CREL
+// Values of Sec::type, see secType()
+constexpr u8 androidRelaCode = 0xdd;
+constexpr u8 androidRelrCode = 0xde;
+constexpr u8 crelCode = 0xdf;
 
 // An input section, or one of the linker
 struct Sec {
@@ -59,13 +62,17 @@ constexpr u32 maxLargeEntsizes = 256 - firstLargeEntsize;
 constexpr u64 usualFlags =
     SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS;
 
-// Sec::type is the type, or crelCode, 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types and 0xf0 | n for
-// SHT_GNU_*.
+// Sec::type is the type, or one of the constants above, 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types
+// and 0xf0 | n for SHT_GNU_*.
 inline u32 secType(u8 code) {
   if (likely(code < 0xc0))
     return code;
   if (code == crelCode)
     return SHT_CREL;
+  if (code == androidRelaCode)
+    return SHT_ANDROID_RELA;
+  if (code == androidRelrCode)
+    return SHT_ANDROID_RELR;
   if (code >= 0xf0)
     return 0x6fffff00 | code;
   if (code >= 0xe0)
@@ -861,6 +868,7 @@ struct Ctx {
   atomic<bool> hasRelr{false};
   atomic<u32> numRelative{0}; // in .rela.dyn
   Vec<u64> relr;
+  string androidRelocs; // contents of .rela.dyn with --pack-dyn-relocs=android
   // .eh_frame
   u32 numFdes = 0;
   Vec<u32> firstFde; // by position in liveObjs

@@ -640,6 +640,43 @@ OPTIONS = {  # the files, and the command lines that link them
                  '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
                  ".globl shared\nshared: ret\n"],
                 [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
+    # Adjacent words, equal relocations, and others for the different groups of --pack-dyn-relocs=android
+    "android-relocs": (["""call pre@plt
+call ifn@plt
+mov preobj@gotpcrel(%rip), %rax
+mov ifn2@gotpcrel(%rip), %rax
+lea ifn3(%rip), %rax
+data16 lea tls@tlsgd(%rip), %rdi
+.value 0x6666
+rex64 call __tls_get_addr@plt
+.irp name, ifn, ifn2, ifn3
+.globl \\name
+.hidden \\name
+.type \\name,@gnu_indirect_function
+\\name: ret
+.endr
+.data
+.p2align 3
+.rept 9
+.quad l
+.endr
+.quad 0
+.rept 7
+.quad l
+.endr
+.quad pre, l+8, pre, pre, preobj, preobj+1, preobj+1, preobj+1, 0, l+5
+l: .quad ifn3
+.byte 0
+.quad l
+.section .tdata,"awT",@progbits
+.globl tls
+tls: .quad 5
+""", ".globl pre, preobj, __tls_get_addr\n.type pre,@function\n.type __tls_get_addr,@function\npre: __tls_get_addr: ret\n"
+         ".data\n.type preobj,@object\npreobj: .quad 0\n.size preobj, 8\n"], [
+        f"{pic} -z nopack-relative-relocs --pack-dyn-relocs=android{o}" for pic in ("-shared 1.o lib2.so", "-pie 1.o lib2.so", "1.o lib2.so", "1.o 2.o", "-r 1.o")
+        for o in ("", "+relr", "+relr --use-android-relr-tags --apply-dynamic-relocs -z norelro -Map=-", " -T t --defsym=__rela_iplt_start=1")] + [
+        "-shared 1.o lib2.so --use-android-relr-tags --no-use-android-relr-tags", "-shared 1.o lib2.so --pack-dyn-relocs=android"],
+        {"t": "SECTIONS { .text : { *(.text) } .data : { *(.data) } }"}),
     "large-entsize": ([start + "".join(f'.section .r{size},"aM",@progbits,{size}\n' + "".join(f".fill {size},1,{byte}\n" for byte in bytes)
         for size in (239, 240, 255, 300, 4096, 65535)) for start, bytes in ((START, (65, 65, 66)), ("", (66, 67)))], [
         "1.o 2.o", "-r 1.o 2.o", "-T t 1.o 2.o"], {"t": "SECTIONS { .r : { *(.r2*) } .text : { *(.text) } }"}),

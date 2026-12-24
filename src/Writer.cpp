@@ -966,10 +966,7 @@ static u64 gotValue(Ctx &ctx, const GotEntry &entry) {
   return entry.use == GotAddress || isUndefined ? va : va - ctx.tlsBase;
 }
 
-// Writes the R_*_RELATIVE relocations in .rela.dyn for the words of one section.
-static void writeRelative(Ctx &ctx, const RelativeWords &words) {
-  Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + words.firstRela;
-  ctx.out.prepare((u8 *)out - ctx.out.buf, words.rela.size * sizeof(Rela));
+void yauld::computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out) {
   const u32 type = ctx.arch->relativeRel;
   if (words.sec == &synSec(ctx, SynGot)) {
     for (u32 i : words.rela)
@@ -987,17 +984,24 @@ static void writeRelative(Ctx &ctx, const RelativeWords &words) {
   }
 }
 
-// Writes what the ifuncs have in .rela.dyn, .got.plt, .symtab and .strtab. `rela`: their first relocation
-static void writeIfuncs(Ctx &ctx, Rela *rela) {
-  ctx.out.prepare((u8 *)rela - ctx.out.buf, ctx.ifuncs.size * sizeof(Rela));
+static void writeRelative(Ctx &ctx, const RelativeWords &words) {
+  Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + words.firstRela;
+  ctx.out.prepare((u8 *)out - ctx.out.buf, words.rela.size * sizeof(Rela));
+  computeRelative(ctx, words, out);
+}
+
+static Rela irelativeOf(Ctx &ctx, const Ifunc &ifunc) {
+  return {gotPltEntryVA(ctx, ifunc.plt), ctx.arch->irelativeRel, 0, i64(ifunc.resolver)};
+}
+
+// Writes what the ifuncs have in .got.plt, .symtab and .strtab.
+static void writeIfuncs(Ctx &ctx) {
   ElfSym *entry = ctx.arg.stripAll ? nullptr : (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = ctx.resolverNames;
   for (const Ifunc &ifunc : ctx.ifuncs) {
-    const u64 slot = gotPltEntryVA(ctx, ifunc.plt);
-    *rela++ = {slot, ctx.arch->irelativeRel, 0, i64(ifunc.resolver)};
     if (ctx.arg.applyDynamicRelocs)
-      write<u64>(synAt(ctx, SynGotPlt) + (slot - synAddr(ctx, SynGotPlt)), ifunc.resolver);
+      write<u64>(synAt(ctx, SynGotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynGotPlt)), ifunc.resolver);
     if (!ifunc.isCanonical || ctx.arg.stripAll)
       continue;
 
@@ -1016,8 +1020,7 @@ static void writeIfuncs(Ctx &ctx, Rela *rela) {
   }
 }
 
-// Writes .got and the relocations of .rela.dyn that are not R_*_RELATIVE.
-static void writeGotAndDynRelocs(Ctx &ctx) {
+Vec<Rela> yauld::computeOtherDynRelocs(Ctx &ctx) {
   Vec<Rela> rela;
   for (const DynReloc &rel : ctx.dynRelocs) {
     const u64 secVA = ctx.outs[ctx.outOfClass[rel.sec->osec]].addr + offsetOf(ctx, *rel.sec);
@@ -1026,34 +1029,63 @@ static void writeGotAndDynRelocs(Ctx &ctx) {
   for (const CopiedSym &copied : ctx.copiedSyms)
     if (!copied.alias)
       rela.push({addressOf(ctx.symVA[copied.id]), ctx.arch->copyRel, slotsOf(ctx, copied.id).dynsym, 0});
+  for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
+    const GotEntry &entry = ctx.gotEntries[i];
+    const u32 type = gotRelType(ctx, entry);
+    const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
+    if (type && type != ctx.arch->relativeRel)
+      rela.push(
+          {gotEntryVA(ctx, i + 1), type, isPreemptible ? slotsOf(ctx, entry.id).dynsym : 0, i64(gotValue(ctx, entry))});
+  }
+  return rela;
+}
 
+static void writeGot(Ctx &ctx) {
   u8 *got = synAt(ctx, SynGot);
   for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
     const GotEntry &entry = ctx.gotEntries[i];
     const u32 type = gotRelType(ctx, entry);
-    const u64 value = gotValue(ctx, entry);
     const bool isRelative = type == ctx.arch->relativeRel;
-    const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
-    if (type && !isRelative)
-      rela.push({gotEntryVA(ctx, i + 1), type, isPreemptible ? slotsOf(ctx, entry.id).dynsym : 0, i64(value)});
-
     bool hasContents;
     if (entry.use == GotTlsDesc) // The second entry of a TLS descriptor stores the addend.
       hasContents = entry.second && ctx.arg.applyDynamicRelocs;
     else
       hasContents = !type || ctx.arg.applyDynamicRelocs || (isRelative && ctx.arg.relrPack);
     if (hasContents)
-      write<u64>(got + 8 * i, value);
+      write<u64>(got + 8 * i, gotValue(ctx, entry));
   }
+}
+
+// Writes the relocations of .rela.dyn that are not R_*_RELATIVE, or with --pack-dyn-relocs=android all.
+static void writeDynRelocs(Ctx &ctx) {
+  u8 *at = synAt(ctx, SynRelaDyn);
+  if (ctx.arg.androidPack) {
+    if (at) {
+      ctx.out.prepare(at - ctx.out.buf, ctx.androidRelocs.size());
+      memcpy(at, ctx.androidRelocs.data(), ctx.androidRelocs.size());
+    }
+    return;
+  }
+  Vec<Rela> rela = computeOtherDynRelocs(ctx);
 
   std::sort(rela.begin(), rela.end(),
             [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
+  for (const Ifunc &ifunc : ctx.ifuncs)
+    rela.push(irelativeOf(ctx, ifunc));
   if (rela.size) {
-    u8 *at = synAt(ctx, SynRelaDyn) + sizeof(Rela) * ctx.numRelative;
+    at += sizeof(Rela) * ctx.numRelative;
     ctx.out.prepare(at - ctx.out.buf, sizeof(Rela) * rela.size);
     memcpy(at, rela.data, sizeof(Rela) * rela.size);
   }
-  writeIfuncs(ctx, (Rela *)synAt(ctx, SynRelaDyn) + ctx.numRelative + rela.size);
+}
+
+static void writeRelaPlt(Ctx &ctx) {
+  Rela *rela = (Rela *)synAt(ctx, SynRelaPlt);
+  for (u32 i = 0; i < ctx.pltSyms.size; ++i)
+    *rela++ = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0};
+  if (sectionOfIrelative(ctx) == SynRelaPlt)
+    for (const Ifunc &ifunc : ctx.ifuncs)
+      *rela++ = irelativeOf(ctx, ifunc);
 }
 
 // Gaps and small sections
@@ -1224,12 +1256,12 @@ static void writeSmall(Ctx &ctx) {
   copy(SynDynamic, ctx.dynamicEntries.data, 16 * ctx.dynamicEntries.size);
   writeSpecialSymbols(ctx);
   writeDynamicSymbols(ctx);
-  writeGotAndDynRelocs(ctx);
+  writeGot(ctx);
+  writeDynRelocs(ctx);
+  writeIfuncs(ctx);
 
   ctx.arch->writePlt(ctx);
-  Rela *relaPlt = (Rela *)synAt(ctx, SynRelaPlt);
-  for (u32 i = 0; i < ctx.pltSyms.size; ++i)
-    relaPlt[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0};
+  writeRelaPlt(ctx);
 }
 
 // Tasks
@@ -1362,7 +1394,7 @@ static Vec<Task> makeTasks(Ctx &ctx) {
 
   // Without --pack-dyn-relocs=relr, all relative relocations are in .rela.dyn.
   u32 first = 0;
-  while (first < ctx.relativeWords.size && ctx.numRelative) {
+  while (first < ctx.relativeWords.size && ctx.numRelative && !ctx.arg.androidPack) {
     u32 end = first;
     u32 numRelocs = 0;
     while (end < ctx.relativeWords.size && numRelocs < small / sizeof(Rela))

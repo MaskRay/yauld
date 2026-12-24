@@ -15,6 +15,7 @@ u64 countCrel(std::span<const u8> contents);
 // Decodes the countCrel() relocations of a section. Returns false if it is malformed.
 bool decodeCrel(std::span<const u8> contents, Rela *out);
 
+void appendSLEB(string &s, i64 value);
 // What precedes the relocations in a section
 string crelHeader(u64 count);
 

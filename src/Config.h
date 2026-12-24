@@ -117,6 +117,8 @@ struct Config {
   bool zCopyreloc = true;
   bool zRodynamic = false;
   bool relrPack = false;
+  bool androidPack = false;
+  bool androidRelrTags = false;
   bool relrGlibc = false;
   bool applyDynamicRelocs = false;
 

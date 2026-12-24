@@ -42,6 +42,9 @@ inline OutSec *synOut(Ctx &ctx, Synthetic syn) {
   const int out = ctx.syn[syn].out;
   return out < 0 ? nullptr : &ctx.outs[out];
 }
+// Before Android 15, relocations in .relr.dyn are applied after packed ones, so that resolvers among the latter would
+// run too early. (lld: getIRelativeSection)
+inline Synthetic sectionOfIrelative(Ctx &ctx) { return ctx.arg.androidPack ? SynRelaPlt : SynRelaDyn; }
 inline u64 synAddr(Ctx &ctx, Synthetic syn) { return ctx.syn[syn].va; }
 // Returns where to write the section.
 inline u8 *synAt(Ctx &ctx, Synthetic syn) {
@@ -337,6 +340,18 @@ void collectRelative(Ctx &ctx);
 void orderRelative(Ctx &ctx);
 // Computes .relr.dyn. Returns whether its size has changed.
 bool encodeRelr(Ctx &ctx);
+
+// Writer.cpp
+
+// Computes the R_*_RELATIVE relocations in .rela.dyn for the words of one section.
+void computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out);
+// Returns the other relocations of .rela.dyn, but not those of ifuncs. They have no order.
+Vec<Rela> computeOtherDynRelocs(Ctx &ctx);
+
+// AndroidRelocs.cpp
+
+// Computes .rela.dyn for --pack-dyn-relocs=android. Returns whether its size has changed.
+bool encodeAndroidRelocs(Ctx &ctx);
 
 // SyntheticSections.cpp
 void createSyntheticSections(Ctx &ctx);

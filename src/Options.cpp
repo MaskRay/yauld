@@ -360,7 +360,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_relax_gp, OPT_no_relax_gp},
-    {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
 };
 // The same for the keywords of -z.
 static constexpr const char *unsupportedZOr[][2] = {
@@ -1164,11 +1163,12 @@ static void readAddressOptions(Ctx &ctx, const OptArgList &args) {
 
   config.relrGlibc = args.zFlag("pack-relative-relocs", "nopack-relative-relocs", false);
   config.relrPack = config.relrGlibc;
-  OptArg *pack = args.last({OPT_pack_dyn_relocs});
+  config.androidRelrTags = args.flag(OPT_use_android_relr_tags, OPT_no_use_android_relr_tags, false);
+  const OptArg *pack = args.last({OPT_pack_dyn_relocs});
   if (pack && !config.relrPack) {
     const string &format = pack->value;
-    config.relrPack = format == "relr";
-    pack->handled = !format.starts_with("android");
+    config.androidPack = format.starts_with("android");
+    config.relrPack = format.ends_with("relr");
     if (format != "relr" && format != "none" && format != "android" && format != "android+relr")
       error(ctx, "unknown --pack-dyn-relocs format: " + format);
   }

@@ -74,7 +74,7 @@ string yauld::crelHeader(u64 count) {
   return header;
 }
 
-static void appendSLEB(string &s, i64 value) {
+void yauld::appendSLEB(string &s, i64 value) {
   for (; value < -64 || value > 63; value >>= 7)
     s += char(value | 0x80);
   s += char(value & 0x7f);
