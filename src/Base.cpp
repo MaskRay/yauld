@@ -280,15 +280,14 @@ static bool reportDuplicateTwice(Ctx &ctx, const string &msg) {
 
 // Diagnostics
 
-static void print(Ctx &ctx, const char *color, const char *kind, const string &msg) {
+// kind: may be empty
+static void print(Ctx &ctx, const char *color, const string &kind, const string &msg) {
   string text;
   if (ctx.e.separate)
     text += "\n";
   text += locationOf(ctx, msg) + ": ";
-  if (ctx.e.color)
-    text += string(color) + kind + ": \033[0m";
-  else
-    text += string(kind) + ": ";
+  if (!kind.empty())
+    text += ctx.e.color ? color + kind + ": \033[0m" : kind + ": ";
   text += msg + "\n";
   ctx.e.separate = msg.find('\n') != string::npos;
   fwrite(text.data(), 1, text.size(), stderr);
@@ -312,6 +311,11 @@ void yauld::error(Ctx &ctx, const string &msg) {
     quit(ctx);
   }
   print(ctx, red, "error", msg);
+}
+
+void yauld::log(Ctx &ctx, const string &msg) {
+  if (ctx.e.verbose)
+    print(ctx, "", "", msg);
 }
 
 void yauld::warn(Ctx &ctx, const string &msg) {

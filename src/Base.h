@@ -264,6 +264,7 @@ struct ErrorHandler {
   bool suppressWarnings = false;
   bool vsDiagnostics = false; // print the location of an error in the source as Visual Studio wants it
   bool noinhibitExec = false; // errorOrWarn() and diag() warn
+  bool verbose = false;       // log() prints
   u64 limit = 20;             // the number of errors to print, or 0: all
   string program = "yauld";   // the name in messages
 
@@ -288,6 +289,8 @@ struct ErrorHandler {
 // Prints an error. checkErrors() or fatal() ends the link later.
 void error(Ctx &ctx, const string &msg);
 void warn(Ctx &ctx, const string &msg);
+// Prints a message for --verbose.
+void log(Ctx &ctx, const string &msg);
 void errorOrWarn(Ctx &ctx, const string &msg);
 // Ends the link or, with --noinhibit-exec, prints a warning. It may be called from any thread.
 void fatalOrWarn(Ctx &ctx, const string &msg);

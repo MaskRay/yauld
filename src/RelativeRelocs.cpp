@@ -253,6 +253,8 @@ bool yauld::encodeRelr(Ctx &ctx) {
     }
   encoder.finish();
   // It must not shrink, or the addresses might never settle. Bitmaps without bits have no effect.
+  if (ctx.relr.size < oldSize)
+    log(ctx, ".relr.dyn needs " + std::to_string(oldSize - ctx.relr.size) + " padding word(s)");
   while (ctx.relr.size < oldSize)
     ctx.relr.push(1);
   return ctx.relr.size != oldSize;

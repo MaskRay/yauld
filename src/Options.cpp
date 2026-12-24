@@ -575,6 +575,7 @@ static void readDiagnosticOptions(Ctx &ctx, const OptArgList &args, const std::v
   ctx.e.suppressWarnings = args.has(OPT_no_warnings);
   ctx.e.fatalWarnings = args.flag(OPT_fatal_warnings, OPT_no_fatal_warnings, false) && !ctx.e.suppressWarnings;
   ctx.e.noinhibitExec = args.has(OPT_noinhibit_exec);
+  ctx.e.verbose = args.has(OPT_verbose);
 }
 
 // lld: setUnresolvedSymbolPolicy
@@ -776,7 +777,12 @@ static void readListOptions(Ctx &ctx, const OptArgList &args) {
 static void readThreads(Ctx &ctx, const OptArgList &args) {
   const OptArg *arg = args.last({OPT_threads});
   if (!arg) {
-    ctx.arg.threads = std::min(16u, std::thread::hardware_concurrency());
+    constexpr u32 defaultMaxThreads = 16;
+    ctx.arg.threads = std::thread::hardware_concurrency();
+    if (ctx.arg.threads > defaultMaxThreads) {
+      log(ctx, "set maximum concurrency to 16, specify --threads= to change");
+      ctx.arg.threads = defaultMaxThreads;
+    }
     return;
   }
   u64 threads = 0;

@@ -616,8 +616,10 @@ void Folder::run() {
   sortByHash();
 
   bool hasChanged = splitClasses(/*comparesContents=*/true);
-  while (hasChanged)
+  int numPasses = 2; // The first one does what takes ld.lld two.
+  for (; hasChanged; ++numPasses)
     hasChanged = splitClasses(/*comparesContents=*/false);
+  log(ctx, "ICF needed " + std::to_string(numPasses) + " iterations");
 
   parallelFor(ctx, candidates.size, [&](size_t i) { candidateId(ctx, *candidates[i]) = 0; }, 1024);
 

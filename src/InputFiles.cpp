@@ -365,6 +365,7 @@ static void openArg(Ctx &ctx, Arg &arg) {
 
 // Reports a file that could not be opened, or records it for --dependency-file.
 static bool checkInput(Ctx &ctx, const Mapped &file) {
+  log(ctx, file.path);
   if (file.error) {
     error(ctx, "cannot open " + file.path + ": " + strerror(file.error));
     return false;

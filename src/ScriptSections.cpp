@@ -402,6 +402,7 @@ void Matcher::processCommands() {
     for (OutputDesc *overwrite : overwrites) {
       if (overwrite->name != out->name)
         continue;
+      log(ctx, str(overwrite->loc) + " overwrites " + str(out->name));
       command = overwrite;
       overwrite->isOrphan = false;
     }
