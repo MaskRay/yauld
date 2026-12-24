@@ -870,6 +870,26 @@ tls: .quad 5
         f"{pic} -z rel{o}" for pic in ("-shared 1.o lib2.so", "-pie 1.o lib2.so", "1.o 2.o")
         for o in ("", " -z nopack-relative-relocs", " -z nopack-relative-relocs --pack-dyn-relocs=android", " -z nocombreloc --no-apply-dynamic-relocs -T t")],
         {"t": "SECTIONS { .text : { *(.text) } .data : { *(.data) } }"}),
+    # Sections of 4 GiB and more without contents
+    "large-nobits": ([START + """movabsq $big, %rax
+movabsq $after, %rax
+movabsq $l2, %rax
+movq %fs:t2@tpoff, %rax
+.globl big, after
+.section .lbss,"awl",@nobits
+.balign 64
+big: .zero 0x140000000
+.size big, 0x140000000
+after: .quad 0
+.section .lbss.b,"awl",@nobits
+l2: .zero 0xffffffff
+.section .ldata,"awl"
+.quad after, big+0x100000008
+.section .tbss,"awT",@nobits
+.zero 0x100000000
+t2: .quad 0
+""", ".bss\nx: .zero 0x180000000\ny: .quad 0\n.data\n.quad x, y\n"], [
+        "1.o", "1.o -Map=-", "1.o --gc-sections --sort-section=alignment", "1.o -r", "1.o --emit-relocs", "2.o -shared", "1.o 2.o -r"]),
     "large-entsize": ([start + "".join(f'.section .r{size},"aM",@progbits,{size}\n' + "".join(f".fill {size},1,{byte}\n" for byte in bytes)
         for size in (239, 240, 255, 300, 4096, 65535)) for start, bytes in ((START, (65, 65, 66)), ("", (66, 67)))], [
         "1.o 2.o", "-r 1.o 2.o", "-T t 1.o 2.o"], {"t": "SECTIONS { .r : { *(.r2*) } .text : { *(.text) } }"}),

@@ -722,16 +722,25 @@ static void resolveItems(Ctx &ctx, size_t first, size_t last) {
   });
 }
 
-// Reports sections of unknown types, unless their groups are discarded. (lld: ObjFile::initializeSections)
-static void checkSectionTypes(Ctx &ctx) {
+// Reports sections of unknown types and with invalid alignments, unless their groups are discarded. (lld:
+// ObjFile::initializeSections)
+static void checkSectionHeaders(Ctx &ctx) {
   for (const ObjFile *file : ctx.objs) {
-    if (!file || !file->extracted || !file->hasUnknownType)
+    if (!file || !file->extracted || !file->hasBadHeader)
       continue;
     for (u32 header = 1; header < file->numShdrs; ++header) {
       const Shdr &shdr = file->shdrs[header];
       const u32 sec = file->secIdx[header];
-      if (sec >= firstSec && !(file->state[sec] & Discarded) && !isKnownType(shdr.type, shdr.flags))
-        errorOrWarn(ctx, file->place(&file->secs[sec]) + ": unknown section type " + hex(shdr.type));
+      if (sec < firstSec || file->state[sec] & Discarded)
+        continue;
+      const string place = file->place(&file->secs[sec]);
+      const u32 align = shdr.addralign;
+      if (align & (align - 1))
+        errorOrWarn(ctx, place + ": sh_addralign is not a power of 2");
+      if (shdr.addralign > UINT32_MAX)
+        errorOrWarn(ctx, file->name() + ": section sh_addralign is too large");
+      if (ctx.arg.rejectMismatch && !isKnownType(shdr.type, shdr.flags))
+        errorOrWarn(ctx, place + ": unknown section type " + hex(shdr.type));
     }
   }
 }
@@ -757,7 +766,7 @@ void yauld::resolveSymbols(Ctx &ctx) {
     require(ctx, entry, "--entry");
   for (const string &pattern : ctx.arg.undefinedGlobs)
     requireGlob(ctx, pattern);
-  checkSectionTypes(ctx);
+  checkSectionHeaders(ctx);
   addReferencedSymbols(ctx);
   addWrappedSymbols(ctx);
   if (ctx.hasBinary)

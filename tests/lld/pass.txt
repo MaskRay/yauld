@@ -60,6 +60,8 @@ ELF/aarch64-mapsyms-implicit.s
 ELF/aarch64-memtag-abi.s
 ELF/aarch64-memtag-android-abi.s
 ELF/aarch64-memtag-globals.s
+ELF/aarch64-movw-error.s
+ELF/aarch64-movw-tprel.s
 ELF/aarch64-nopic-plt.s
 ELF/aarch64-plt.s
 ELF/aarch64-property-relocatable.s
@@ -444,6 +446,8 @@ ELF/invalid/merge-writable.s
 ELF/invalid/merge-zero-size.test
 ELF/invalid/multiple-relocations-sections.test
 ELF/invalid/non-terminated-string.test
+ELF/invalid/section-alignment.test
+ELF/invalid/section-alignment2.s
 ELF/invalid/sht-group-merge.test
 ELF/invalid/sht-group.test
 ELF/invalid/symbol-name.test

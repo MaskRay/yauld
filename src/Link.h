@@ -189,13 +189,13 @@ struct ObjFile {
   u32 id;             // index in Ctx::objs
   u32 order;          // files in one group have the same number
   bool extracted;
-  bool justSymbols;    // from --just-symbols: no sections, so all symbols are absolute
-  bool isBinary;       // made of a file for --format=binary
-  bool thin;           // a member of a thin archive; digest() maps it
-  bool checkGlobals;   // bindFile() checks the type and binding of each global symbol
-  bool definesTls;     // a global STT_TLS symbol
-  bool hasUnknownType; // a section type that lld rejects
-  bool definesIfunc;   // a global STT_GNU_IFUNC symbol
+  bool justSymbols;  // from --just-symbols: no sections, so all symbols are absolute
+  bool isBinary;     // made of a file for --format=binary
+  bool thin;         // a member of a thin archive; digest() maps it
+  bool checkGlobals; // bindFile() checks the type and binding of each global symbol
+  bool definesTls;   // a global STT_TLS symbol
+  bool hasBadHeader; // a section type or alignment that lld rejects
+  bool definesIfunc; // a global STT_GNU_IFUNC symbol
   atomic<u8> digestState;
   const char *problem; // what makes the file unsupported
   u32 features;        // Arch::featureAnd

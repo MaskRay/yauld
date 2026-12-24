@@ -410,13 +410,23 @@ void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, Sec &sec, u32 t
     sec.type = encodeRareType(ctx, file, type);
     if (type == SHT_LLVM_DYNDBG_ELF && !strcmp(name, ".debug_llvm_dyndbg"))
       setUnsupported(file, "section type " + hex(type) + " of " + name);
-    file.hasUnknownType |= ctx.arg.rejectMismatch && !isKnownType(type, shdr.flags);
+    file.hasBadHeader |= ctx.arg.rejectMismatch && !isKnownType(type, shdr.flags);
   }
   if (type == SHT_LLVM_CFI_JUMP_TABLE && ctx.arg.branchToBranch)
     setUnsupported(file, "--branch-to-branch with a CFI jump table");
-  if (shdr.size >= UINT32_MAX || shdr.entsize > UINT16_MAX || (shdr.addralign & (shdr.addralign - 1)) ||
-      shdr.addralign > UINT32_MAX)
-    setUnsupported(file, "the size or alignment of a section");
+  if (unlikely(shdr.addralign > UINT32_MAX || shdr.addralign & (shdr.addralign - 1))) {
+    file.hasBadHeader = true;
+    sec.p2align = 0;
+  }
+  if (unlikely(shdr.size >= UINT32_MAX)) {
+    if (type != SHT_NOBITS)
+      setUnsupported(file, "a section of 4 GiB or more with contents");
+    ctx.e.mutex.lock();
+    setSize(ctx, sec, shdr.size);
+    ctx.e.mutex.unlock();
+  }
+  if (shdr.entsize > UINT16_MAX)
+    setUnsupported(file, "sh_entsize of 65536 or more");
 }
 
 // Returns Sec::entsizeCode for an entry size from firstLargeEntsize on.
@@ -449,7 +459,7 @@ static const char *readCompressionHeader(ObjFile &file, Sec &sec, const char *na
 template <bool CopyRelocs>
 const char *SectionDigester<CopyRelocs>::addUnusualFlags(Sec &sec, u16 &flags, u64 shFlags, const char *name) {
   constexpr u64 commonFlags = SHF_GNU_RETAIN | SHF_LINK_ORDER | SHF_COMPRESSED | SHF_EXCLUDE;
-  if (shFlags & ~(usualFlags | ctx.arch->machineFlag | commonFlags) && !(file.hasUnknownType && !ctx.e.noinhibitExec))
+  if (shFlags & ~(usualFlags | ctx.arch->machineFlag | commonFlags) && !(file.hasBadHeader && !ctx.e.noinhibitExec))
     setUnsupported(file, "a section flag");
   if (shFlags & SHF_GNU_RETAIN)
     flags |= SRetain | SRoot;

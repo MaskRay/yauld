@@ -461,7 +461,7 @@ void yauld::encodeCrels(Ctx &ctx) {
 // Writes a section that is not just copied and relocated.
 [[gnu::noinline]] static void writeUnusual(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) {
   if (sec.flags & SNobits) {
-    memset(at, 0, sec.size);
+    memset(at, 0, placedSize(ctx, file, sec));
     return;
   }
   if (sec.type == SHT_RELA) {
