@@ -603,6 +603,12 @@ OPTIONS = {  # the files, and the command lines that link them
     # Not even a thunk reaches these.
     "aarch64-thunk-range": ([A64_FAR + ".globl _start\n_start: bl far\nb far+4\n.word %pltpcrel(far)\n" + '.section .text.far,"ax"\nfar: bl _start\n.data\n.word %pltpcrel(far)\n'],
         [f"--threads=1 {o} -T t 1.o" for o in ("", "-pie")], {"t": THUNK_SCRIPT.format("0x200000000")}),
+    # Small outputs in which one branch goes far beyond the sections
+    "aarch64-far-branch": ([A64 + f".globl _start, g\n_start: {text}\n.section .text.g,\"ax\"\ng: nop\nl: ret\n" for text in (
+        "bl g+0x10000000", "b l-0x9000000", "bl far\n.globl far\n.set far, g+0x9000000", "bl far\nbl far\n.globl far\n.set far, g-0x9000000",
+        "nop\n.reloc _start, R_AARCH64_CALL26, far\n.set far, g+0x9000000", "bl abs")] + [A64 + ".globl abs\nabs = 0x20000000\n"],
+        [f"{o} {i}.o" for o in ("", "-pie") for i in range(1, 6)] + [
+        f"{o} 6.o" for o in ("--defsym abs=0x20000000", "-pie --defsym abs=g+0x9000000", "-T t", "7.o", "-pie 7.o")], {"t": "SECTIONS { .text : { *(.text*) } abs = . + 0x10000000; }"}),
     # What the output has if files lack a property, which files those are, and the PLT. The shared library lib2.so has all.
     "aarch64-features": ([A64_DEFS + "bl sofn\nbl ifn\nadrp x0, sofn\n.data\n.quad ifn\n"] + [A64_PROPERTY.format(bits) for bits in (7, 1, 4)] + [A64_SO + A64_PROPERTY.format(7)], [
         *(f"{o} {f}" for o in ("-z force-bti", "-z pac-plt", "-z pac-plt -z force-bti", "-z pac-plt -z nopac-plt", "-z gcs=always", "-z gcs=never", "-z gcs=never -z gcs=implicit",

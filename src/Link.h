@@ -824,6 +824,7 @@ struct Ctx {
   atomic<bool> needsTlsLd{false};
   atomic<bool> definesShared{false}; // the scan needs a copy relocation or a canonical PLT entry
   atomic<bool> needsGotBase{false};
+  atomic<bool> hasFarBranch{false}; // A branch may leave the output sections: it needs thunks at any image size.
   atomic<bool> gotRelaxed{false};   // some CGotRelaxed relocation does not use its GOT slot
   atomic<bool> hasStartStop{false}; // some file has ObjFile::startStop
   atomic<bool> hasLinkOrder{false}; // some section has SHF_LINK_ORDER
@@ -976,6 +977,9 @@ template <class F> void parallelFor(Ctx &ctx, size_t n, F &&fn, size_t grain = 1
     }
   });
 }
+// A branch may leave the output sections if its addend, in either direction, or the value of a symbol beyond the end of
+// its section is this large.
+constexpr u64 farAddend = 1 << 20;
 constexpr u32 symChunkSize = 4096;
 template <class F> void parallelForSymbols(Ctx &ctx, F &&fn) {
   parallelFor(ctx, ctx.symVector.size, [&](size_t i) { fn(ctx.symVector[i]); }, symChunkSize);

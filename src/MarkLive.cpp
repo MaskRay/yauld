@@ -348,6 +348,9 @@ void Binder::bindFile(u32 pos) {
       if (!secIndex)
         continue;
       ctx.symSec[id] = &file.secs[secIndex];
+      const u64 value = globals[i].value;
+      if (unlikely(value >= farAddend) && value > file.secs[secIndex].size)
+        setFlag(ctx.hasFarBranch);
       const bool isIfunc = file.definesIfunc && globals[i].type() == STT_GNU_IFUNC;
       if (!(info & ITls) && !isIfunc)
         ctx.symFlags[id].store(Plain, relaxed);
@@ -533,7 +536,10 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
   constexpr RelClass lastTrivial = Pic ? CPlt : CWord;
   bool isTagged = ctx.arg.tagAll;
   bool hasRelative = false;
+  u64 farAddends = 0; // has a bit above the lower ones if an addend is far
   for (; rel != end; ++rel) {
+    if constexpr (Scan::usesThunks)
+      farAddends |= u64(rel->addend) + farAddend;
     const RelClass cls = rel->type < Scan::classes.size() ? Scan::classes[rel->type] : CUnknown;
     if (cls == CNone) {
       if (Gc)
@@ -582,6 +588,8 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
       }
     } else {
       const ElfSym &sym = file.syms[rel->sym];
+      if constexpr (Scan::usesThunks)
+        farAddends |= sym.value + farAddend;
       const u32 target = file.secOf(sym);
       if (target >= firstSec) {
         const u8 state = file.state[target].load(relaxed);
@@ -618,7 +626,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
   }
 
   // scanExact() finds relative relocations in tagged sections again.
-  if (isTagged)
+  if (isTagged || farAddends >= 2 * farAddend)
     (*ctx.tagged).push(sec);
   else if (hasRelative)
     (*ctx.relative).push(sec);
@@ -996,6 +1004,20 @@ struct ExactScanner {
 };
 } // namespace
 
+// Whether a branch may go to an address that is not in an output section. Binder has seen the values of global symbols.
+static bool leavesSections(Ctx &ctx, const ObjFile &file, const Rela &rel, const Target &target) {
+  if (u64(rel.addend) + farAddend >= 2 * farAddend)
+    return true;
+  if (target.preempt || target.undef)
+    return false;
+  if (target.absolute || target.tls)
+    return true;
+  if (target.id)
+    return !ctx.symDef[target.id].file; // The linker or a script defines it.
+  const ElfSym &sym = file.syms[rel.sym];
+  return sym.value > file.secs[file.secOf(sym)].size;
+}
+
 void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
   ObjFile &file = *ctx.objs[sec->file];
   const bool pic = ctx.arg.pic;
@@ -1120,6 +1142,9 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       if (target.preempt)
         need(NeedLanding);
     }
+
+    if (cls == CPlt && ctx.arch->thunkSpacing && leavesSections(ctx, file, rel, target))
+      setFlag(ctx.hasFarBranch);
 
     // The dynamic linker applies the relocation as it is, and the writer ignores it.
     auto isIfunc = [&] {

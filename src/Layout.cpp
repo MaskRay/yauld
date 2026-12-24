@@ -231,6 +231,19 @@ void yauld::layoutDynamic(Ctx &ctx) {
   resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
 }
 
+// Whether a branch from one output section to another may be out of range
+static bool isWide(Ctx &ctx) {
+  u64 start = ctx.imageBase;
+  u64 end = start;
+  for (const OutSec &out : ctx.outs)
+    if (out.flags & SHF_ALLOC) {
+      start = std::min(start, out.addr);
+      end = std::max(end, out.addr + out.size);
+    }
+  constexpr u64 reach = 128 << 20;
+  return end - start >= reach - 2 * farAddend;
+}
+
 // Creates thunks and assigns addresses until neither they nor the values of symbols nor the size of .relr.dyn change.
 static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
   constexpr int maxPasses = 5;
@@ -244,7 +257,9 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
   int numThunkPasses = 0;
   do {
     bool isResized = false;
-    if (ctx.arch->thunkSpacing) {
+    const bool mayNeedThunks =
+        ctx.arch->thunkSpacing && (ctx.hasFarBranch || ctx.arg.fixCortexA53Errata843419 || isWide(ctx));
+    if (mayNeedThunks || numThunkPasses) {
       assignValues(ctx);
       isResized = thunks.run();
       if (++numThunkPasses >= maxThunkPasses && isResized) {

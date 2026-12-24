@@ -7,6 +7,7 @@
 
 namespace yauld {
 struct X86_64Scan {
+  static constexpr bool usesThunks = false;
   static constexpr auto classes = [] {
     std::array<RelClass, 51> c;
     c.fill(CUnknown);
@@ -49,6 +50,7 @@ struct X86_64Scan {
 };
 
 struct AArch64Scan {
+  static constexpr bool usesThunks = true;
   static constexpr auto classes = [] {
     std::array<RelClass, R_AARCH64_TLS_DTPREL64 + 1> c;
     c.fill(CUnknown);
