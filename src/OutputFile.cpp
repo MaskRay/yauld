@@ -6,6 +6,8 @@
 #include "Link.h"
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
@@ -48,6 +50,41 @@ void OutputFile::prepareBlock(u64 block) {
       stopCollapsing.store(true, relaxed);
   }
   blockState[block].store(Prepared, release);
+}
+
+// The link whose output file is incomplete, for the signal handler
+static atomic<Ctx *> writingCtx;
+
+// Removes the incomplete output file. The kernel sends SIGBUS if there is no space for a page of it.
+static void removeOutput(int sig, siginfo_t *info, void *) {
+  static std::atomic_flag isHandled;
+  // Another thread is about to end the process.
+  while (isHandled.test_and_set())
+    pause();
+  if (Ctx *ctx = writingCtx.load()) {
+    unlink(ctx->e.tempFile.c_str());
+    if (sig == SIGBUS && ctx->out.contains(info->si_addr)) {
+      // fatal() allocates memory, which a signal handler may not do.
+      dprintf(STDERR_FILENO, "%s: error: failed to write output '%s': No space left on device\n",
+              ctx->e.program.c_str(), ctx->arg.output.c_str());
+      _exit(1);
+    }
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+static void handleSignals(Ctx &ctx) {
+  writingCtx = &ctx;
+  struct sigaction action{};
+  action.sa_sigaction = removeOutput;
+  action.sa_flags = SA_SIGINFO;
+  for (int sig : {SIGHUP, SIGINT, SIGTERM, SIGBUS}) {
+    struct sigaction old;
+    // nohup makes the process ignore SIGHUP.
+    if (!sigaction(sig, nullptr, &old) && old.sa_handler != SIG_IGN)
+      sigaction(sig, &action, nullptr);
+  }
 }
 
 [[noreturn]] static void failedTo(Ctx &ctx, const char *what) {
@@ -104,6 +141,7 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
       failedTo(ctx, "failed to open");
   }
   ctx.e.tempFile = tempPath;
+  handleSignals(ctx);
   if (ftruncate(fd, size))
     failedTo(ctx, "cannot set the size of");
 
@@ -177,6 +215,7 @@ void OutputFile::close(Ctx &ctx) {
     failedToWrite(ctx);
   if (overwriting ? futimens(fd, nullptr) : rename(tempPath.c_str(), ctx.arg.output.c_str()))
     failedToWrite(ctx);
+  writingCtx = nullptr;
   // Otherwise the helper of exitFast() would have it open for writing, and running the file would fail.
   ::close(fd);
 }

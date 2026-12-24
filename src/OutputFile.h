@@ -34,6 +34,8 @@ public:
     memset(buf + off, byte, end - off);
   }
 
+  bool contains(const void *at) const { return at >= buf && at < buf + size; }
+
   u8 *buf = nullptr;
 
 private:

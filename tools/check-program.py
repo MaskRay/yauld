@@ -99,6 +99,16 @@ def check(a, d, name):
         return f"programs differ or fail: {outputs}"
 
 
+def check_full_disk(a, d):
+    """Links to a file system without enough space: LINKER must say so and leave no temporary file."""
+    subprocess.run([a.cc, "-xc", "-", "-c", "-o", d + "/large.o"], input=b"char x[1 << 22] = {1};", check=True)
+    os.mkdir(d + "/full")
+    r = run("unshare", "-Urm", "sh", "-c", 'mount -t tmpfs -o size=1m none "$0" && { "$1" -shared "$2" -o "$0/out"; ls -A "$0"; }',
+            d + "/full", os.path.abspath(a.linker), d + "/large.o")
+    if r.stdout or "No space left on device" not in r.stderr:
+        return f"left {r.stdout.split()}: {r.stderr}"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--linker", default="build/yauld")
@@ -113,7 +123,8 @@ def main():
                            check=True)
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             results = list(pool.map(lambda n: check(a, d, n), MUST_LINK | MATRIX))
-    for name, error in zip(MUST_LINK | MATRIX, results):
+        results.append(check_full_disk(a, d))
+    for name, error in zip([*(MUST_LINK | MATRIX), "full-disk"], results):
         print(f"{name:20} {error or 'identical'}")
     raise SystemExit(any(r not in (None, "refused", "rejected by both") for r in results))
 
