@@ -81,8 +81,12 @@ static void addSymbolsOfSections(Ctx &ctx) {
   }
   // Only for IRELATIVE relocations: a position-dependent static executable has no others.
   if (!ctx.arg.pic) {
-    define(ctx, ctx.arg.isRela ? "__rela_iplt_start" : "__rel_iplt_start", STV_HIDDEN, LinkerSym::RelaDyn);
-    define(ctx, ctx.arg.isRela ? "__rela_iplt_end" : "__rel_iplt_end", STV_HIDDEN, LinkerSym::RelaDynEnd);
+    const bool isRela = ctx.arg.isRela;
+    const bool hasStart =
+        define(ctx, isRela ? "__rela_iplt_start" : "__rel_iplt_start", STV_HIDDEN, LinkerSym::RelaDyn);
+    // As in lld, the end alone is that of no relocations.
+    define(ctx, isRela ? "__rela_iplt_end" : "__rel_iplt_end", STV_HIDDEN,
+           hasStart ? LinkerSym::RelaDynEnd : LinkerSym::Header);
   }
   const char *tlsName = "_TLS_MODULE_BASE_";
   const u32 tlsSym = findSymbol(ctx, tlsName);
@@ -295,6 +299,9 @@ static void finalizeAddresses(Ctx &ctx) {
   if (ctx.hasLinkOrder)
     resolveLinkOrder(ctx);
   if (ctx.arg.relocatable) {
+    // In lld, a symbol keeps the input section of the expression.
+    if (ctx.script->hasDescriptions && assignAddresses(ctx).second)
+      unsupported(ctx, "-r with an assignment that needs the addresses of later sections");
     finalizeRelocatable(ctx);
     return;
   }
@@ -528,9 +535,6 @@ static void layoutInputSections(Ctx &ctx) {
 // Brings the output sections into their order.
 static void sortOutputs(Ctx &ctx) {
   for (OutSec &out : ctx.outs) {
-    // What -z nosectionheader leaves out takes no space.
-    if (!ctx.arg.sectionHeader && !(out.flags & SHF_ALLOC))
-      out.type = SHT_NOBITS;
     out.startVA = startOption(ctx, out.name);
     out.rank = rankOf(ctx, out);
   }
@@ -540,6 +544,9 @@ static void sortOutputs(Ctx &ctx) {
     describeOutputs(ctx);
 
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
+    // What -z nosectionheader leaves out takes no space.
+    if (!ctx.arg.sectionHeader && !(ctx.outs[i].flags & SHF_ALLOC))
+      ctx.outs[i].type = SHT_NOBITS;
     ctx.outOfClass[ctx.outs[i].cls] = i;
     ctx.outs[i].shName = ctx.shstrtab.add(ctx.outs[i].name);
   }

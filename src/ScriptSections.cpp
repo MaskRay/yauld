@@ -518,11 +518,17 @@ void Matcher::addOrphans() {
           addOrphan(file, dependent.sec);
     }
   }
-  // What is left is linked to nothing.
+  // What is left is linked to nothing, or to a section that --gc-sections removes.
   for (const std::vector<Match> &matches : matchesOfFile) {
     for (const Match &match : matches) {
-      atomic<u8> &state = match.file->state[match.secIndex];
-      if (state.load(relaxed) & Orphan)
+      ObjFile &file = *match.file;
+      atomic<u8> &state = file.state[match.secIndex];
+      if (!(state.load(relaxed) & Orphan))
+        continue;
+      const u32 linked = file.secIdx[file.shdrs[file.headerOf(&file.secs[match.secIndex])].link];
+      if (linked >= firstSec && !(file.state[linked].load(relaxed) & (Live | Discarded)))
+        addOrphan(file, match.secIndex); // resolveLinkOrder() reports it.
+      else
         state.store(0, relaxed);
     }
   }
@@ -1073,7 +1079,7 @@ void yauld::createDescribedPhdrs(Ctx &ctx) {
       phdr.align = 8;
     }
     if (desc.type == PT_LOAD)
-      phdr.align = ctx.maxPageSize;
+      phdr.align = std::max<u64>(phdr.align, ctx.maxPageSize);
     if (desc.lma)
       phdr.lma = valueOf(ctx, desc.lma());
   }

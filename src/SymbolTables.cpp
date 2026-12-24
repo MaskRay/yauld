@@ -21,7 +21,9 @@ void yauld::readRetainedSymbols(Ctx &ctx) {
 }
 
 bool yauld::isListedOrUsed(Ctx &ctx, u32 id) {
-  const bool isUsed = ctx.arg.copyRelocs && ctx.symFlags[id].load(relaxed) & Marked;
+  // lld forgets the use of a symbol of a shared library when it defines the symbol for a copy relocation.
+  const bool isReplaced = isOfDso(ctx, id) && kindOf(ctx, id) == KDefined;
+  const bool isUsed = ctx.arg.copyRelocs && ctx.symFlags[id].load(relaxed) & Marked && !isReplaced;
   return isUsed || ctx.retainedSymbols->contains(nameInSymtab(ctx, id));
 }
 
@@ -59,8 +61,11 @@ static void demoteSymbol(Ctx &ctx, u32 id) {
   if (kind == KDefined || state & VisMask)
     return;
   const bool isPreemptible = kind == KShared || ctx.dynamicUndefined;
-  if (isPreemptible && !(ctx.symFlags[id].load(relaxed) & Preempt))
+  const bool wasPreemptible = ctx.symFlags[id].load(relaxed) & Preempt;
+  if (isPreemptible && !wasPreemptible)
     ctx.symFlags[id].fetch_or(Preempt, relaxed);
+  else if (!isPreemptible && wasPreemptible) // It was a symbol of a shared library that is not needed.
+    ctx.symFlags[id].fetch_and(~Preempt, relaxed);
 }
 
 void yauld::demoteSymbols(Ctx &ctx) {
@@ -310,6 +315,9 @@ static void allocateGotAndPlt(Ctx &ctx, const FoundSymbols &found) {
     allocateSlots(ctx, 0, need.local, sym.type() == STT_GNU_IFUNC, need.flags, need.slots);
   }
 
+  // lld has a .got.plt for them that is not merged with the other one, nor RELRO with -z now.
+  if (ctx.arg.unique && ctx.ifuncs.size && (ctx.pltSyms.size || ctx.arg.zNow))
+    unsupported(ctx, "--unique with ifuncs and other symbols in .got.plt, or -z now");
   // The PLT entries of ifuncs follow the others.
   for (u32 i = 0; i < ctx.ifuncs.size; ++i) {
     Ifunc &ifunc = ctx.ifuncs[i];
@@ -426,9 +434,14 @@ static void orderLocals(Ctx &ctx) {
     if (ifunc.isCanonical)
       add(fileOfIfunc(ctx, ifunc).id, 1);
   if (!ctx.hasFileSym)
-    for (u32 id : ctx.symVector)
-      if (symtabPart(ctx, id) == Localized)
-        add(ctx.symDef[id].file, 1);
+    for (u32 id : ctx.symVector) {
+      if (symtabPart(ctx, id) != Localized)
+        continue;
+      // In lld, each symbol that a script or --defsym assigns has a file of its own.
+      const SymDef def = ctx.symDef[id];
+      const bool isAssigned = !def.file && ctx.linkerSyms[def.sym].kind == LinkerSym::Assigned;
+      add(isAssigned ? ~id : def.file, 1);
+    }
   if (!ctx.hasFileSym)
     for (u32 file : ctx.thunkSymFiles)
       add(file, 1);

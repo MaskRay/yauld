@@ -374,6 +374,7 @@ ELF/gnu-ifunc-dso.s
 ELF/gnu-ifunc-dyntags.s
 ELF/gnu-ifunc-empty.s
 ELF/gnu-ifunc-nonpreemptible.s
+ELF/gnu-ifunc-noplt.s
 ELF/gnu-ifunc-nosym.s
 ELF/gnu-ifunc-shared.s
 ELF/gnu-property-align.s

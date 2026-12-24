@@ -221,17 +221,22 @@ struct Binder {
 // Discards the members of lost groups and splits sections. Needs nothing from other files.
 void Binder::splitFile(ObjFile &file) {
   for (Group &group : file.groups) {
-    if (group.kept)
+    if (group.kept && !ctx.arg.stripDebug)
       continue;
     for (u32 i = 0; i < group.numMembers; ++i) {
       const u32 header = read<u32>(file.data + group.off + 4 * i);
       if (header >= file.numShdrs) {
-        diag(ctx, {file.pos, i}, file.name() + ": invalid section index in group: " + std::to_string(header));
+        if (!group.kept)
+          diag(ctx, {file.pos, i}, file.name() + ": invalid section index in group: " + std::to_string(header));
         continue;
       }
       const u32 secIndex = file.secIdx[header];
-      if (secIndex >= firstSec)
+      if (secIndex < firstSec)
+        continue;
+      if (!group.kept)
         file.state[secIndex].store(Discarded, relaxed);
+      else if (file.secs[secIndex].osec == OStripped) // As in lld, --gc-sections does not go on to the next member.
+        file.state[secIndex].store(Live, relaxed);
     }
   }
 
@@ -769,7 +774,7 @@ static void keepUsedSymbols(Ctx &ctx) {
     ObjFile &file = *ctx.liveObjs[pos];
     for (u32 i = firstSec; i < file.numSecs; ++i) {
       const Sec &sec = file.secs[i];
-      if (!(file.state[i].load(relaxed) & Live) || sec.flags & SPieces)
+      if (!(file.state[i].load(relaxed) & Live) || sec.flags & SPieces || sec.osec == OStripped)
         continue;
 
       const bool isUnscanned = !(sec.flags & (SAlloc | SLinkOrder)) && ctx.arg.discard != Config::DiscardNone;

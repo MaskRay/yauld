@@ -136,6 +136,9 @@ static bool hasLsda(const ObjFile &file, const Sec &ehFrame, const EhPiece &cie)
 // Two functions may be equal except for their exception tables, which only .eh_frame refers to. (lld:
 // iterateFDEWithLSDA)
 static void keepFunctionsWithLsda(Ctx &ctx, const ObjFile &file) {
+  // SECTIONS may discard .eh_frame.
+  if (!synSec(ctx, SynEhFrame).type)
+    return;
   for (const EhSec &eh : file.ehs)
     for (const EhPiece &fde : eh.fdes) {
       if (!hasLsda(file, *eh.sec, eh.cies[fde.cie]))

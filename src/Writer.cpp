@@ -992,7 +992,7 @@ static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
       phdr.memsz = phdr.filesz;
     }
   }
-  if (out.type == PT_GNU_STACK)
+  if (out.type == PT_GNU_STACK && ctx.script->phdrs.empty())
     phdr.memsz = ctx.arg.stackSize;
 
   // The load address follows from that of the PT_LOAD that the segment is in.
@@ -1585,7 +1585,8 @@ void yauld::compressSections(Ctx &ctx) {
     if (!compression.type)
       continue;
     if (out.flags & SHF_ALLOC) {
-      error(ctx, "--compress-sections: section '" + str(out.name) + "' with the SHF_ALLOC flag cannot be compressed");
+      errorOrWarn(ctx,
+                  "--compress-sections: section '" + str(out.name) + "' with the SHF_ALLOC flag cannot be compressed");
       continue;
     }
     if (ctx.e.count)

@@ -1552,7 +1552,13 @@ void yauld::checkOptions(Ctx &ctx) {
   // ld.lld loses relocations.
   if (config.copyRelocs && config.branchToBranch)
     unsupported(ctx, "--emit-relocs with --branch-to-branch, which -O2 implies,");
-  // Both need the relocations that ExactScanner drops.
-  if (config.zIfuncNoplt && !config.relocatable && (config.copyRelocs || config.applyDynamicRelocs))
-    unsupported(ctx, string("-z ifunc-noplt with ") + (config.copyRelocs ? "--emit-relocs" : "--apply-dynamic-relocs"));
+  // These need the relocations that ExactScanner drops.
+  const std::pair<bool, const char *> readers[] = {
+      {config.copyRelocs, "--emit-relocs"},
+      {config.applyDynamicRelocs, "--apply-dynamic-relocs"},
+      {config.branchToBranch, "--branch-to-branch, which -O2 implies,"},
+  };
+  for (const auto &[isGiven, option] : readers)
+    if (isGiven && config.zIfuncNoplt && !config.relocatable)
+      unsupported(ctx, string("-z ifunc-noplt with ") + option);
 }

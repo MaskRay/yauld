@@ -188,7 +188,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynGotPlt, 8 * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
   add(SynRelaPlt, dynRelSize(ctx) * numPltRelocs, numPltRelocs);
   // The header of .plt or, with .plt.sec, that of the latter
-  const bool usesHeader = numPlt || (arch.pltSecHeaderSize && numIfuncs);
+  const bool usesHeader = numPlt || (config.zRetpolineplt && numIfuncs);
   add(SynPlt, arch.pltHeaderSize + arch.pltEntrySize * numPlt, arch.pltSec ? numPlt : usesHeader);
   add(SynPltSec, arch.pltSecHeaderSize + arch.pltEntrySize * numPlt, usesHeader);
   add(SynIplt, arch.pltEntrySize * numIfuncs, numIfuncs);

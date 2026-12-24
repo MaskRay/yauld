@@ -780,10 +780,9 @@ void AArch64::writeEntry(Ctx &ctx, u8 *entry, u32 slot, bool isLanding) const {
 void AArch64::writePlt(Ctx &ctx) const {
   for (u32 i = 0; i < ctx.ifuncs.size; ++i)
     writeEntry(ctx, synAt(ctx, SynIplt) + pltEntrySize * u64(i), ctx.ifuncs[i].plt, /*isLanding=*/true);
-  if (!ctx.pltSyms.size)
-    return;
-
   u8 *header = synAt(ctx, SynPlt);
+  if (!header)
+    return;
   const u64 headerVA = synAddr(ctx, SynPlt);
   u8 *at = header;
   if (hasBti) {

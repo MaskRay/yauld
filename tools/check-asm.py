@@ -2768,9 +2768,26 @@ SECTIONS {
         "1.o --sysroot=root s1"]),
 }
 
+# More lines for the cases above: combinations of options that once differed
+for name, *lines in [
+        ("nonalloc-group", "--gc-sections 1.o -S", "--gc-sections 1.o -z nosectionheader"),
+        ("aarch64-tls-debug", "1.o --gc-sections -S --emit-relocs"),
+        ("aarch64-got", "-shared 1.o -z retpolineplt"),
+        ("aarch64-thunk", "1.o 2.o lib2.so -z nosectionheader -T insert.t"),
+        ("copy-version", "1.o lib2.so --emit-relocs --retain-symbols-file=/dev/null"),
+        ("phdrs-memory", "phdrs.t 2.o -z stack-size=4096", "phdrs.t 2.o -N --gc-sections"),
+        ("defsym", "-pie --version-script=v.ver --defsym f=abs --defsym a1=0x10 --defsym high=0 --defsym t2=t --defsym r1=var --defsym r2=r1 1.o 3.o -x"),
+        ("demoted", "-pie 2.o --as-needed lib2.so -z nodynamic-undefined-weak"),
+        ("link-order", "--gc-sections 1.o -r"),
+        ("ifunc", "5.o 2.o -z undefs"),
+        ("icf", "--icf=all 1.o -shared -z notext -T no-eh-frame.t")]:
+    OPTIONS[name][1].extend(lines)
+
 
 # Files next to the objects.
-SCRIPTS = {"extracted": "INPUT(1.o)", "archive-group": "GROUP(root/lib/liba.a 5.o)",
+SCRIPTS = {"no-eh-frame.t": "SECTIONS { .text : { *(.text .text.*) } /DISCARD/ : { *(.eh_frame) } }",
+           "insert.t": "SECTIONS { .mine : { m0 = .; *(.data.*) QUAD(m0) } } INSERT AFTER .data;",
+           "extracted": "INPUT(1.o)", "archive-group": "GROUP(root/lib/liba.a 5.o)",
            "group": "INPUT(3.o) GROUP(2.o 1.o)",
            "root/lib/s1": "INPUT(/lib/liba.a)", "root/lib/s2": "INPUT(=/none)", "s1": "INPUT(=lib/liba.a)",
            "format": FORMAT, "endian": "OUTPUT_FORMAT(elf64-big, elf64-x86-64, elf64-x86-64-freebsd)", "exit1": "#!/bin/sh\necho $*\nexit 1\n", "exit0": "#!/bin/sh\necho $*\n",
