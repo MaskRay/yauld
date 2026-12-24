@@ -949,6 +949,7 @@ ELF/synthetic-got.s
 ELF/sysroot.s
 ELF/sysv-hash-no-rosegment.s
 ELF/tail-merge-string-align.s
+ELF/target-specific-options.s
 ELF/text-section-prefix.s
 ELF/threads.s
 ELF/time-trace.s

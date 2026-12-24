@@ -355,14 +355,6 @@ private:
 };
 } // namespace
 
-// An option that is not supported yet, and the default that cancels it. The last one of the two wins.
-static constexpr OptId unsupportedOr[][2] = {
-    {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
-    {OPT_relax_gp, OPT_no_relax_gp},
-};
-static constexpr string_view unsupportedZ =
-    " hazardplt "
-    "zicfilp zicfiss zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
 static constexpr struct {
   const char *name;
@@ -386,6 +378,10 @@ static constexpr OptId noEffect[] = {
     OPT_no_android_memtag_note,
     OPT_warn_ifunc_textrel,
     OPT_no_warn_ifunc_textrel,
+    // For other machines
+    OPT_power10_stubs_eq,
+    OPT_target1_abs,
+    OPT_target1_rel,
     // LTO, which is not supported
     OPT_disable_verify,
     OPT_lto_aa_pipeline,
@@ -827,6 +823,26 @@ static void readLtoOptions(Ctx &ctx, const OptArgList &args) {
   ctx.arg.fatLtoObjects = args.flag(OPT_fat_lto_objects, OPT_no_fat_lto_objects, false);
 }
 
+// Reads the options of machines that are not supported, which checkOptions() reports.
+static void readOtherTargetOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  config.cmseImplib = args.has(OPT_cmse_implib);
+  config.outImplib = args.has(OPT_out_implib);
+  config.fixCortexA8 = args.has(OPT_fix_cortex_a8);
+  config.be8 = args.has(OPT_be8);
+  config.tocOptimize = args.flag(OPT_toc_optimize, OPT_no_toc_optimize, false);
+  config.pcrelOptimize = args.flag(OPT_pcrel_optimize, OPT_no_pcrel_optimize, false);
+  config.relaxGp = args.flag(OPT_relax_gp, OPT_no_relax_gp, false);
+  readZEnum(ctx, args, "zicfilp", config.hasZicfilp,
+            {{"unlabeled", 1}, {"func-sig", 1}, {"never", 1}, {"implicit", 0}});
+  readZEnum(ctx, args, "zicfiss", config.hasZicfiss, {{"always", 1}, {"never", 1}, {"implicit", 0}});
+  integerOf(ctx, args, OPT_mips_got_size, 0);
+  args.hasZ("hazardplt");
+  const OptArg *target2 = args.last({OPT_target2});
+  if (target2 && target2->value != "rel" && target2->value != "abs" && target2->value != "got-rel")
+    error(ctx, "unknown --target2 option: " + target2->value);
+}
+
 // lld: getMemtagMode
 static void readMemtag(Ctx &ctx, const OptArgList &args) {
   Config &config = ctx.arg;
@@ -1191,6 +1207,9 @@ static void readReports(Ctx &ctx, const OptArgList &args) {
       {"gcs-report", &config.zGcsReport},
       {"gcs-report-dynamic", &config.zGcsReportDynamic},
       {"pauth-report", &config.zPauthReport},
+      {"zicfilp-unlabeled-report", &config.zZicfilpUnlabeledReport},
+      {"zicfilp-func-sig-report", &config.zZicfilpFuncSigReport},
+      {"zicfiss-report", &config.zZicfissReport},
   };
   constexpr string_view names[] = {"none", "warning", "error"}; // by Config::Report
   bool hasGcsReportDynamic = false;
@@ -1321,20 +1340,15 @@ static void adjustForRelocatable(Config &config) {
 
 // Marks the options that have no effect, and the keywords of -z that lld does not know, as handled.
 static void ignoreOptions(Ctx &ctx, const OptArgList &args) {
-  for (const auto &[option, byDefault] : unsupportedOr)
-    if (OptArg *arg = args.last({option, byDefault}))
-      arg->handled = arg->id == byDefault;
+  if (OptArg *arg = args.last({OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps}))
+    arg->handled = arg->id == OPT_no_optimize_bb_jumps;
   for (OptId id : noEffect)
     args.last({id});
   if (OptArg *arg = args.last({OPT_rsp_quoting}))
     arg->handled = arg->value == "posix";
 
-  auto isUnsupportedZ = [](const string &value) {
-    const string key = value.substr(0, value.find('='));
-    return unsupportedZ.find(" " + key + " ") != string_view::npos;
-  };
   for (OptArg *arg : args) {
-    if (arg->id != OPT_z || arg->handled || isUnsupportedZ(arg->value))
+    if (arg->id != OPT_z || arg->handled)
       continue;
     arg->handled = true;
     warn(ctx, "unknown -z value '" + arg->value + "'");
@@ -1488,6 +1502,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   readListOptions(ctx, args);
   readThreads(ctx, args);
   readLtoOptions(ctx, args);
+  readOtherTargetOptions(ctx, args);
   readEmulation(ctx, args);
   readLayoutOptions(ctx, args);
   readContentsOptions(ctx, args);
@@ -1613,29 +1628,38 @@ void yauld::checkOptions(Ctx &ctx) {
   if (config.output.empty())
     config.output = "a.out";
 
-  const std::pair<bool, const char *> aarch64Options[] = {
-      {config.executeOnly, "--execute-only is only supported on AArch64 targets"},
-      {config.fixCortexA53Errata843419, "--fix-cortex-a53-843419 is only supported on AArch64"},
-      {config.zPacPlt, "-z pac-plt only supported on AArch64"},
-      {config.zForceBti, "-z force-bti only supported on AArch64"},
-      {config.zBtiReport, "-z bti-report only supported on AArch64"},
-      {config.zPauthReport, "-z pauth-report only supported on AArch64"},
-      {config.zGcsReport, "-z gcs-report only supported on AArch64"},
-      {config.zGcsReportDynamic, "-z gcs-report-dynamic only supported on AArch64"},
-      {config.zGcs != Config::GcsImplicit, "-z gcs only supported on AArch64"},
-      {config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
-  };
   const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
-  if (config.zMarkPlt && isAArch64)
-    error(ctx, "-z mark-plt only supported on X86_64");
-  else if (config.zMarkPlt && !config.isRela)
-    error(ctx, "-z mark-plt requires -z rela");
-  if (!isAArch64)
-    for (const auto &[isGiven, message] : aarch64Options)
-      if (isGiven)
-        error(ctx, message);
-  if (isAArch64 && config.zCetReport)
-    error(ctx, "-z cet-report only supported on X86 and X86_64");
+  const bool isX86 = !isAArch64;
+  const std::pair<bool, const char *> wrongOptions[] = {
+      {config.cmseImplib, "--cmse-implib is only supported on ARM targets"},
+      {config.outImplib, "--out-implib is only supported on ARM targets"},
+      {config.fixCortexA8, "--fix-cortex-a8 is only supported on ARM targets"},
+      {config.be8, "--be8 is only supported on ARM targets"},
+      {isX86 && config.executeOnly, "--execute-only is only supported on AArch64 targets"},
+      {isX86 && config.fixCortexA53Errata843419, "--fix-cortex-a53-843419 is only supported on AArch64"},
+      {isX86 && config.zPacPlt, "-z pac-plt only supported on AArch64"},
+      {isX86 && config.zForceBti, "-z force-bti only supported on AArch64"},
+      {isX86 && config.zBtiReport, "-z bti-report only supported on AArch64"},
+      {isX86 && config.zPauthReport, "-z pauth-report only supported on AArch64"},
+      {isX86 && config.zGcsReport, "-z gcs-report only supported on AArch64"},
+      {isX86 && config.zGcsReportDynamic, "-z gcs-report-dynamic only supported on AArch64"},
+      {isX86 && config.zGcs != Config::GcsImplicit, "-z gcs only supported on AArch64"},
+      {isX86 && config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
+      {config.tocOptimize, "--toc-optimize is only supported on PowerPC64 targets"},
+      {config.pcrelOptimize, "--pcrel-optimize is only supported on PowerPC64 targets"},
+      {config.relaxGp, "--relax-gp is only supported on RISC-V targets"},
+      {config.zZicfilpUnlabeledReport, "-z zicfilip-unlabeled-report is only supported on RISC-V targets"},
+      {config.zZicfilpFuncSigReport, "-z zicfilip-func-sig-report is only supported on RISC-V targets"},
+      {config.zZicfissReport, "-z zicfiss-report is only supported on RISC-V targets"},
+      {config.hasZicfilp, "-z zicfilp is only supported on RISC-V targets"},
+      {config.hasZicfiss, "-z zicfiss is only supported on RISC-V targets"},
+      {isAArch64 && config.zCetReport, "-z cet-report only supported on X86 and X86_64"},
+      {isAArch64 && config.zMarkPlt, "-z mark-plt only supported on X86_64"},
+      {isX86 && config.zMarkPlt && !config.isRela, "-z mark-plt requires -z rela"},
+  };
+  for (const auto &[isGiven, message] : wrongOptions)
+    if (isGiven)
+      error(ctx, message);
   if (config.pie && config.shared)
     error(ctx, "-shared and -pie may not be used together");
   if (!config.shared && !config.filters.empty())

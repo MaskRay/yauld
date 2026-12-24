@@ -185,6 +185,19 @@ struct Config {
   // What to do about files without a feature
   enum Report { NoReport, Warning, Error };
   Report zCetReport = NoReport;
+  // For machines that are not supported
+  bool cmseImplib = false;
+  bool outImplib = false;
+  bool fixCortexA8 = false;
+  bool be8 = false;
+  bool tocOptimize = false;
+  bool pcrelOptimize = false;
+  bool relaxGp = false;
+  bool hasZicfilp = false;
+  bool hasZicfiss = false;
+  Report zZicfilpUnlabeledReport = NoReport;
+  Report zZicfilpFuncSigReport = NoReport;
+  Report zZicfissReport = NoReport;
   Report zBtiReport = NoReport;
   Report zGcsReport = NoReport;
   Report zGcsReportDynamic = NoReport; // for shared libraries

@@ -79,6 +79,11 @@ t.o -o thin
 --reproduce=r.tar x/../t.o ./thin/./t.a ../../../../../../../../nofile
 -plugin-opt=mcpu=x -plugin-opt=O3 -plugin-opt=-data-sections=1 -mllvm -crel --thinlto-jobs=all --fat-lto-objects t.o -o x
 --lto-O4 --lto-CGO-1 --lto-partitions=0 --lto=x --thinlto-jobs=0x4 --lto-basic-block-sections=all t.o -o x
+-m elf_x86_64 --fix-cortex-a8 --be8 --cmse-implib --out-implib=x --toc-optimize --pcrel-optimize --relax-gp -z pac-plt t.o
+-z zicfilp-unlabeled-report=error -z zicfilp-func-sig-report=x -z zicfiss-report=warning -z zicfilp=never -z zicfiss=x t.o
+--target1-rel --target2=abs --no-toc-optimize --no-relax-gp --power10-stubs=no --mips-got-size=1 -z hazardplt t.o -o x
+--target2=x --mips-got-size=x t.o
+-z mark-plt -z rel -m aarch64linux -z cet-report=error -shared -pie
 --remap-inputs=x= --remap-inputs=[=b --remap-inputs a=b=c --remap-inputs-file=s.t --remap-inputs-file=none t.o
 """
 
