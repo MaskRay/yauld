@@ -87,6 +87,7 @@ static void resolveCommon(Ctx &ctx, const ObjFile &f, u32 i) {
 // lld: ObjFile::parse up to the undefined symbols, which run() handles because they may extract other files.
 static void beginObject(Ctx &ctx, ObjFile &f, u32 cause = 0, u32 from = 0) {
   f.extracted = true;
+  ctx.script->hasDescriptions |= f.callGraph && ctx.arg.callGraphSort; // to order input sections
   if (ctx.arg.trace)
     puts(f.name().c_str());
   if (f.problem)

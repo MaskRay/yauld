@@ -24,6 +24,17 @@ ELF/bsymbolic.s
 ELF/build-id.s
 ELF/canonical-plt-pcrel.s
 ELF/canonical-plt-symbolic.s
+ELF/cgprofile-bad-clusters.s
+ELF/cgprofile-err.s
+ELF/cgprofile-icf.s
+ELF/cgprofile-obj.s
+ELF/cgprofile-orderfile.s
+ELF/cgprofile-print.s
+ELF/cgprofile-reproduce.s
+ELF/cgprofile-shared-warn.s
+ELF/cgprofile-txt.s
+ELF/cgprofile-txt2.s
+ELF/cgprofile-warn.s
 ELF/chroot.s
 ELF/color-diagnostics.test
 ELF/combreloc.s
@@ -415,6 +426,7 @@ ELF/linkerscript/linker-script-in-search-path.s
 ELF/linkerscript/linkerscript.s
 ELF/linkerscript/linkorder-linked-to.s
 ELF/linkerscript/linkorder.s
+ELF/linkerscript/linkorder2.s
 ELF/linkerscript/lma-align.test
 ELF/linkerscript/lma-align2.test
 ELF/linkerscript/lma-offset.s
@@ -538,6 +550,8 @@ ELF/linkerscript/symbol-name.test
 ELF/linkerscript/symbol-only-align.test
 ELF/linkerscript/symbol-only-flags.test
 ELF/linkerscript/symbol-only.test
+ELF/linkerscript/symbol-ordering-file.s
+ELF/linkerscript/symbol-ordering-file2.s
 ELF/linkerscript/symbol-pie.s
 ELF/linkerscript/symbol-reserved.s
 ELF/linkerscript/symbolreferenced.s
@@ -705,6 +719,8 @@ ELF/shlib-undefined-archive.s
 ELF/shlib-undefined-local.s
 ELF/shlib-undefined-shared.s
 ELF/sht-group-empty.test
+ELF/shuffle-sections-init-fini.s
+ELF/shuffle-sections.s
 ELF/silent-ignore.test
 ELF/soname.s
 ELF/soname2.s
@@ -722,6 +738,10 @@ ELF/string-table.s
 ELF/strip-all.s
 ELF/strip-debug.s
 ELF/strtab-nodedup.s
+ELF/symbol-ordering-file-cgprofile-conflicts.s
+ELF/symbol-ordering-file-icf.s
+ELF/symbol-ordering-file-warnings.s
+ELF/symbol-ordering-file.s
 ELF/symbols.s
 ELF/symver-archive.s
 ELF/symver-non-default.s

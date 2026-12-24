@@ -252,6 +252,8 @@ inline void setFlag(atomic<bool> &flag) { // of all threads
 string hex(u64 v);
 bool isCIdentifier(string_view s);
 std::vector<string_view> splitLines(string_view s);
+// The order in which an llvm::DenseMap iterates over keys with these hashes that were inserted in this order
+std::vector<u32> denseMapOrder(const std::vector<u32> &hashes);
 bool toInteger(const string &s, u64 &v, int base = 0); // all of s, which starts with a digit
 inline string str(string_view s) { return string(s); }
 } // namespace yauld

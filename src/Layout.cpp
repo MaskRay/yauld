@@ -2211,6 +2211,7 @@ void yauld::layoutOutput(Ctx &ctx) {
     commitSections(ctx);
   if (ctx.arg.icf)
     foldSections(ctx);
+  readCallGraph(ctx);
   if (ctx.arg.branchToBranch)
     redirectBranches(ctx);
   if (!ctx.script->hasDescriptions)

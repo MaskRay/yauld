@@ -427,6 +427,12 @@ template <bool CopyRelocs> static const char *digestSections(Ctx &ctx, ObjFile &
       f.strtabSize = f.shdrs[sh.link].size;
       continue;
     }
+    // readCallGraphSections() reads these.
+    if (type == SHT_REL && !relocatable && sh.info < n && f.shdrs[sh.info].type == shtLlvmCallGraphProfile &&
+        inFile(sh.offset, sh.size, f.size)) {
+      f.secIdx[i] = discardedSec;
+      continue;
+    }
     if (type == SHT_REL || type == shtCrel) {
       fail(f, type == SHT_REL ? "SHT_REL" : "SHT_CREL");
       continue;
@@ -453,8 +459,8 @@ template <bool CopyRelocs> static const char *digestSections(Ctx &ctx, ObjFile &
       type = SHT_PROGBITS;
     u64 shf = CopyRelocs && type == SHT_GROUP ? 0 : sh.flags;
     if ((shf & SHF_EXCLUDE && !relocatable) || (type == shtLlvmLto && relocatable)) {
-      if (type == shtLlvmCallGraphProfile)
-        fail(f, ".llvm.call-graph-profile");
+      if (type == shtLlvmCallGraphProfile && inFile(sh.offset, sh.size, f.size))
+        f.callGraph = i;
       if (type == shtLlvmAddrsig && inFile(sh.offset, sh.size, f.size))
         f.addrsig = i;
       f.secIdx[i] = discardedSec;

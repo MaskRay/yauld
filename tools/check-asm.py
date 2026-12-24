@@ -1704,6 +1704,54 @@ lord{i}: .byte 0
         {"place.t": "SECTIONS { .text : { *(.text .text.*) } .r : { *(.rodata .rodata.*) } }",
          "discard.t": "SECTIONS { /DISCARD/ : { *(.text.g1 .debug_info .order) } }",
          "split.t": "SECTIONS { .a : { *(.text.f1 .text.g2) } .b : { *(.text.f2 .text.g1) } .text : { *(.text.*) *(.text) } .empty : { *(.data.rel.ro.d2) } }"}),
+    "section-order": ([START + "abs = 5\n.weak weak\n.quad weak, shared, __bss_start\n.comm common,8,8\n.comm common2,4,4\n" + "".join(f"""
+.section .text.f{i},"ax",@progbits
+.globl f{i}
+.p2align {i % 5}
+f{i}: .fill {i * 37 % 23 + 1}, 1, {i}
+.size f{i}, .-f{i}
+local{i}:
+""" for i in range(30)) + "".join(f"""
+.section .data.d{i},"aw"
+d{i}: .quad f{i}
+.section .rodata.r{i},"a"
+r{i}: .byte {i}
+.section .init_array.{i % 2},"aw",@init_array
+ia{i}: .quad f{i}
+.section .init,"ax",@progbits,unique,{i}
+in{i}: .byte {i}
+.section .rodata.str,"aMS",@progbits,1,unique,{i}
+s{i}: .asciz "{i}"
+.section .order,"ao",@progbits,.text.f{i},unique,{i}
+o{i}: .quad f{i}
+.section .bss.b{i},"aw",@nobits
+b{i}: .long 0
+""" for i in range(5)) + "".join(f".cg_profile f{a}, f{b}, {n}\n" for a, b, n in (
+            (1, 2, 10), (2, 3, 40), (3, 1, 5), (4, 4, 100), (20, 3, 7), (7, 8, 9), (8, 9, 9), (9, 7, 9), (12, 13, 0), (15, 16, 1000), (16, 17, 900), (17, 18, 1),
+            (1, 2, 11), (18, 15, 50), (21, 22, 3), (23, 22, 4), (24, 22, 2), (25, 24, 100), (26, 25, 1))) + ".cg_profile d1, f3, 80\n.cg_profile s1, r2, 3\n.cg_profile f5, undef, 5\n.cg_profile abs, f5, 4\n.weak undef\n",
+        "".join(f'.section .text.g{i},"ax",@progbits\n.globl g{i}\ng{i}: .fill {i * 11 % 19 + 1}, 1, 0x90\nlocal{i}: nop\n' for i in range(20)) +
+        '.section .text.f1,"ax",@progbits\ncall f1\n' + "".join(f".cg_profile g{i}, f{i * 7 % 30}, {i * i % 31}\n.cg_profile f{i}, g{i * 3 % 20}, {i * 5 % 17}\n" for i in range(20)),
+        '.section .text.x,"axG",@progbits,g,comdat\n.globl g\ng: ret\nin_group: nop\n',
+        # Without relocations, and with too few
+        '.section .cg,"eM",@0x6fff4c09,8\n.quad 1\n', '.globl f\nf: .section .cg,"eM",@0x6fff4c09,8\n.quad 1\n.quad 2\n.reloc 0, R_X86_64_NONE, f\n.reloc 8, R_X86_64_NONE, f\n',
+        '.section .cg,"e",@0x6fff4c09\n.quad 1\n', ".globl shared\nshared: ret\n"],
+        ["1.o 2.o", "2.o 1.o --gc-sections -e f3", "1.o 2.o --threads=1"] + [f"--unresolved-symbols=ignore-in-object-files {o} {f}" for f in ("1.o 2.o 3.o 3.o lib2.so", "lib2.so 2.o 3.o 1.o --gc-sections") for o in (
+            "", "--call-graph-profile-sort=hfsort", "--call-graph-profile-sort=cdsort", "--call-graph-profile-sort=none", "--no-call-graph-profile-sort", "--call-graph-profile-sort=x",
+            "--call-graph-profile-sort=hfsort --print-symbol-order=order.out", "--call-graph-profile-sort=hfsort --print-symbol-order=/", "--icf=all", "-T sections.t",
+            "--call-graph-ordering-file=calls", "--call-graph-ordering-file calls --call-graph-profile-sort=hfsort --print-symbol-order=-", "--call-graph-ordering-file calls --no-warn-symbol-ordering",
+            "--call-graph-ordering-file bad", "--call-graph-ordering-file bad2", "--call-graph-ordering-file none", "--call-graph-ordering-file=calls --call-graph-profile-sort=none",
+            "--symbol-ordering-file symbols", "--symbol-ordering-file=symbols --no-warn-symbol-ordering --call-graph-profile-sort=hfsort", "--symbol-ordering-file symbols --icf=all --no-call-graph-profile-sort",
+            "--symbol-ordering-file symbols -T sections.t", "--symbol-ordering-file none", "--symbol-ordering-file symbols --call-graph-ordering-file calls", "--symbol-ordering-file=empty",
+            "--symbol-ordering-file symbols --unresolved-symbols=ignore-all", "--symbol-ordering-file symbols --shuffle-sections=.text.*=3", "--unique", "--emit-relocs", "-O2", "--branch-to-branch", "-Map=-")]
+        + [f"--no-call-graph-profile-sort --warn-unresolved-symbols {o} 1.o 2.o 3.o" for o in ("--shuffle-sections=*=1", "--shuffle-sections=*=-1", "--shuffle-sections .text*=7 --shuffle-sections .data*=-1",
+            "--shuffle-sections=*=1 --gc-sections", "--shuffle-sections=*=5 --icf=all", "--shuffle-sections=*=5 --strip-all -pie", "--shuffle-sections=*=5 -T sections.t", "--shuffle-sections=.init_array*=-1",
+            "--shuffle-sections=x", "--shuffle-sections==1", "--shuffle-sections=x=", "--shuffle-sections=x=a", "--shuffle-sections=x=1=2", "--shuffle-sections=[=1",
+            "--shuffle-sections=*=0x10", "--shuffle-sections=*=-0x7fffffff", "--shuffle-sections=.bss*=2 --shuffle-sections=COMMON=-1", "--shuffle-sections=*=9 --emit-relocs", "3.o --shuffle-sections=*=2")]
+        + ["-r --call-graph-ordering-file=calls 3.o", "4.o", "5.o", "6.o", "--no-call-graph-profile-sort 4.o"],
+        {"sections.t": "SECTIONS { . = 0x10000; .text : { *(.text.f1*) . += 16; *(.text .text.*) } .data : { *(.data .data.*) } .init_array : { *(.init_array.*) } abs2 = 5; insec = .; }",
+         "calls": "f1 f2 10\n  # comment\nf2 f3 0x20 \n\ng1 f3 9\nf1 f2 5\nlocal3 g5 8\nabs f1 5\nmissing f2 5\nweak f1 5\nf9 common 4\ng f1 3\nin_group g 2\ncommon common2 9\ng6 g6 5\ng7 local0 100\nr1 r2 5\ns1 s2 4\n",
+         "bad": "f1 f2 3\nf1 f2\n", "bad2": "f1  f2 3\n", "empty": "# nothing\n\n",
+         "symbols": "f5\ng3\nf5\nlocal3\n  f1\t\n# comment\nabs\nmissing\nweak\n__bss_start\nundef\nin_group\ncommon2\ncommon\n_end\nmissing2\nmissing3\nd3\nd1\nr4\nia3\nia2\nin4\nin2\ns3\ns1\no4\no2\nb3\ng\nshared\nlocal1\nlocal2\na.c\n"}),
     "insert": ([START + """call f
 call ext@plt
 mov c@gotpcrel(%rip), %rax

@@ -31,8 +31,9 @@ static bool matchesFlags(const InputDesc &in, u64 flags) {
 
 void yauld::collectPatterns(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
-  script.hasDescriptions =
-      script.hasSections || !script.phdrs.empty() || !script.regions.empty() || ctx.arg.unique || ctx.arg.copyRelocs;
+  script.hasDescriptions = script.hasSections || !script.phdrs.empty() || !script.regions.empty() || ctx.arg.unique ||
+                           ctx.arg.copyRelocs || !ctx.symbolOrder.empty() || !ctx.arg.callGraphFile.empty() ||
+                           !ctx.arg.shuffleSections.empty();
   auto collect = [&](OutputDesc &o) {
     script.hasDescriptions = true;
     forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
@@ -514,6 +515,7 @@ class Orderer {
 public:
   Orderer(Ctx &ctx) : ctx(ctx) {}
   void run() {
+    sortSections(ctx);
     if (!script.hasSections)
       sort();
     insert();

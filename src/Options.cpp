@@ -216,7 +216,6 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_execute_only, OPT_no_execute_only},
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
     {OPT_gdb_index, OPT_no_gdb_index},
-    {OPT_no_warn_symbol_ordering, OPT_warn_symbol_ordering},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_relax_gp, OPT_no_relax_gp},
     {OPT_use_android_relr_tags, OPT_no_use_android_relr_tags},
@@ -303,6 +302,35 @@ static void parseDeadRelocValue(Ctx &ctx, string_view v) {
     error(ctx, option + e + ": " + glob);
   else
     ctx.arg.deadRelocValues.push_back({std::move(pattern), value});
+}
+
+// Parses the value of --shuffle-sections: <section_glob>=<seed>. The seed may be any i64, whose low half counts.
+static void parseShuffleSections(Ctx &ctx, const string &value) {
+  const string option = "--shuffle-sections=: ";
+  const size_t equalSign = value.find('=');
+  if (equalSign == 0 || equalSign == string::npos || equalSign + 1 == value.size()) {
+    error(ctx, option + "expected <section_glob>=<seed>, but got '" + value + "'");
+    return;
+  }
+  const string glob = value.substr(0, equalSign);
+  const string seedText = value.substr(equalSign + 1);
+
+  const bool isNegative = seedText[0] == '-';
+  u64 seed;
+  if (!toInteger(seedText.substr(isNegative), seed) || seed > u64(INT64_MAX) + isNegative) {
+    error(ctx, option + "expected an integer, but got '" + seedText + "'");
+    return;
+  }
+  if (isNegative)
+    seed = -seed;
+
+  GlobPattern pattern;
+  const string problem = pattern.parse(save(glob));
+  if (!problem.empty()) {
+    error(ctx, option + problem + ": " + glob);
+    return;
+  }
+  ctx.arg.shuffleSections.push_back({std::move(pattern), u32(seed)});
 }
 
 static void parsePackageMetadata(Ctx &ctx, const OptArg &a) {
@@ -600,6 +628,26 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   }
   if (OptArg *a = last({OPT_icf_none, OPT_icf_safe, OPT_icf_all}))
     c.icf = a->id == OPT_icf_all ? Config::FoldAll : a->id == OPT_icf_safe ? Config::FoldSafe : Config::NoFolding;
+  if (OptArg *a = last({OPT_call_graph_profile_sort})) {
+    c.callGraphSort = a->value == "hfsort"   ? Config::Hfsort
+                      : a->value == "cdsort" ? Config::Cdsort
+                                             : Config::NoCallGraphSort;
+    if (!c.callGraphSort && a->value != "none")
+      error(ctx, "unknown --call-graph-profile-sort= value: " + a->value);
+  }
+  c.warnSymbolOrdering = flag(OPT_warn_symbol_ordering, OPT_no_warn_symbol_ordering, true);
+  for (auto [id, path] : {std::pair(OPT_call_graph_ordering_file, &c.callGraphFile),
+                          {OPT_symbol_ordering_file, &c.symbolOrderingFile},
+                          {OPT_print_symbol_order, &c.symbolOrderOutput}})
+    if (OptArg *a = last({id}))
+      *path = a->value;
+  for (OptArg *a : named)
+    if (a->id == OPT_shuffle_sections) {
+      a->handled = true;
+      parseShuffleSections(ctx, a->value);
+    }
+  if (!c.symbolOrderingFile.empty() && !c.callGraphFile.empty())
+    error(ctx, "--symbol-ordering-file and --call-graph-order-file may not be used together");
   c.printIcfSections = flag(OPT_print_icf_sections, OPT_no_print_icf_sections, false);
   c.ignoreFunctionAddress = last({OPT_ignore_function_address_equality});
   c.ignoreDataAddress = last({OPT_ignore_data_address_equality});

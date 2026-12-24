@@ -122,7 +122,7 @@ struct ObjFile {
   const char *problem;    // what makes the file unsupported
   u32 features;           // Arch::featureAnd
   u32 pos;                // in liveObjs
-  u32 addrsig;            // section header index of .llvm_addrsig, or 0
+  u32 addrsig, callGraph; // section header indices of .llvm_addrsig and .llvm.call-graph-profile, or 0
 
   const Shdr *shdrs;  // null for the files of the linker, which have
   string_view *names; // the names of secs instead
@@ -546,6 +546,10 @@ struct Config {
   bool ignoreFunctionAddress = false, ignoreDataAddress = false;
   enum { NoFolding, FoldSafe, FoldAll } icf = NoFolding;
   bool printIcfSections = false;
+  enum { NoCallGraphSort, Hfsort, Cdsort } callGraphSort = Cdsort;
+  string callGraphFile, symbolOrderingFile, symbolOrderOutput;
+  std::vector<std::pair<GlobPattern, u32>> shuffleSections; // with the seeds
+  bool warnSymbolOrdering = true;
   bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
   bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
   bool branchToBranch = false;
@@ -594,6 +598,12 @@ struct Extraction {
 // For --warn-backrefs: the file with an undefined symbol, an earlier one that is extracted for it
 struct Backref {
   u32 from, file, index;
+};
+
+// The calls from one section to another one, from a call graph profile.
+struct Call {
+  const Sec *from, *to;
+  u64 count;
 };
 
 // Everything that belongs to a link. Phases fill it in order.
@@ -683,7 +693,9 @@ struct Ctx {
   struct FoldedSec {
     Sec *sec, *kept;
   };
-  Vec<FoldedSec> folded; // --icf, by the position of kept in the input
+  std::vector<string_view> symbolOrder; // --symbol-ordering-file
+  std::vector<Call> calls;              // the call graph profile
+  Vec<FoldedSec> folded;                // --icf, by the position of kept in the input
   std::vector<OutSec> outs;
   std::vector<OutPhdr> phdrs;
   // By class, in address order. Has one section per entry if that is not the order of the input.
@@ -848,7 +860,10 @@ void writeDependencyFile(Ctx &ctx); // on any thread
 void bindSymbols(Ctx &ctx);
 void markLive(Ctx &ctx);
 void printGcSections(Ctx &ctx);
-void foldSections(Ctx &ctx); // --icf
+void foldSections(Ctx &ctx);    // --icf
+void readSymbolOrder(Ctx &ctx); // --symbol-ordering-file
+void readCallGraph(Ctx &ctx);   // for --call-graph-profile-sort
+void sortSections(Ctx &ctx);    // within each input section description
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
@@ -862,7 +877,7 @@ void writeMapAndCref(Ctx &ctx);
 // returns null after an error.
 FILE *openReport(Ctx &ctx, const string &path, const char *cannotOpen = "cannot open ");
 void closeReport(Ctx &ctx, FILE *f, const string &path);
-bool isWritten(FILE *f); // closes it
+bool isWritten(FILE *f);          // closes it
 void reportExtractions(Ctx &ctx); // for --warn-backrefs, --print-archive-stats and --why-extract
 
 void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call

@@ -22,6 +22,7 @@ int main(int argc, char **argv) {
   ctx.arg.time = getenv("YAULD_TIME");
   phase(ctx, "");
   std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
+  readSymbolOrder(ctx);
   readVersionScripts(ctx);
   readFiles(ctx, args);
   checkOptions(ctx);
