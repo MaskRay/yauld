@@ -723,26 +723,40 @@ void Shuffler::run(Priorities &priorities) {
 
 // Sorting the input section descriptions
 
-// Sorts the sections of a description by priority. Those without one follow. (lld: sortISDBySectionOrder)
-static void sortDescription(InputDesc &desc, const Priorities &priorities) {
+// Sorts the sections of a description by priority. Those without one follow. If the code is so long that branches need
+// thunks, half of them come before, so that more of them reach the ordered ones. (lld: sortISDBySectionOrder)
+static void sortDescription(Ctx &ctx, InputDesc &desc, const Priorities &priorities, bool isCode) {
   std::vector<std::pair<RunRef, int>> ordered;
   std::vector<RunRef> unordered;
+  u64 size = 0;
+  u64 unorderedSize = 0;
   for (const RunRef &run : desc.sections) {
     const Sec &sec = run.file->secs[run.first];
+    size += sec.size;
     auto it = priorities.find(&sec);
-    if (it == priorities.end() || sec.flags & SPieces)
+    if (it == priorities.end() || sec.flags & SPieces) {
       unordered.push_back(run);
-    else
+      unorderedSize += sec.size;
+    } else {
       ordered.push_back({run, it->second});
+    }
   }
 
   // As in lld, this is not stable. Several sections can have a priority if files have local symbols of one name.
   std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.second < b.second; });
 
-  desc.sections.clear();
+  auto middle = unordered.begin();
+  if (isCode && !ordered.empty() && ctx.arch->thunkSpacing && size >= ctx.arch->thunkSpacing)
+    for (u64 end = 0; middle != unordered.end(); ++middle) {
+      end += middle->file->secs[middle->first].size;
+      if (end > unorderedSize / 2)
+        break;
+    }
+
+  desc.sections.assign(unordered.begin(), middle);
   for (const auto &[run, priority] : ordered)
     desc.sections.push_back(run);
-  desc.sections.insert(desc.sections.end(), unordered.begin(), unordered.end());
+  desc.sections.insert(desc.sections.end(), middle, unordered.end());
 }
 
 void yauld::sortSections(Ctx &ctx) {
@@ -765,6 +779,7 @@ void yauld::sortSections(Ctx &ctx) {
     // The order of the parts of these functions matters.
     if (out.name == ".init" || out.name == ".fini")
       return;
-    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &desc) { sortDescription(desc, priorities); });
+    const bool isCode = out.flags & SHF_EXECINSTR;
+    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &desc) { sortDescription(ctx, desc, priorities, isCode); });
   });
 }
