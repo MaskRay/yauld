@@ -501,7 +501,9 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
   for (; rel != end; ++rel) {
     const RelClass cls = rel->type < Scan::classes.size() ? Scan::classes[rel->type] : CUnknown;
     if (cls == CNone) {
-      if (rel->sym >= file.numSyms)
+      if (Gc)
+        follow(ctx, file, *rel, /*fromFde=*/false, stack);
+      else if (rel->sym >= file.numSyms)
         fatal(ctx, file.name() + ": invalid symbol index");
       continue;
     }

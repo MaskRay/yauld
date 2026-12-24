@@ -635,6 +635,11 @@ OPTIONS = {  # the files, and the command lines that link them
     "trace": ([START + "call a\n" + WEAK.format("a"), WEAK.format("a") + ".data\n.quad a\n", ".globl a\na: ret\n"], [
         "-y a 1.o 2.o", "-y a 1.o 2.o 3.o", "-y a lib2.so 1.o 2.o", "-y a --start-lib 3.o --end-lib 1.o",
         "-y _start --gc-sections -e a -y a 1.o 2.o", "-y a --start-lib 3.o", "-y a --as-needed lib2.so 3.o"]),
+    # A relocation of type NONE is a reference.
+    "gc-none": ([START + ".reloc ., R_X86_64_NONE, .text.kept\n.reloc ., R_X86_64_NONE, shared\n.reloc ., R_X86_64_NONE, global\n"
+                 '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
+                 ".globl shared\nshared: ret\n"],
+                [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
     # Relocations of sections without SHF_ALLOC to a discarded section, an undefined symbol and one of lib2.so
     "dead-values": ([START + ".weak u\n.section .text.gc,\"ax\"\ngc: ret\n" + "".join(
                         f".section {name}\n.quad gc+1, u+2, a+3, _start\n.long gc+4\n.byte gc+5\n" for name in

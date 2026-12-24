@@ -435,9 +435,6 @@ void SlowRelocation::relaxTlsLd() const {
 // call of __tls_get_addr. symVA: as in Ctx::symVA.
 [[gnu::noinline]] static bool relocateSlow(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc,
                                            u64 pc, u64 symVA) {
-  if (rel.type == R_X86_64_NONE)
-    return false;
-
   const RelocValue resolved = resolve(ctx, file, sec, rel, symVA);
   if (resolved.isUnused)
     return false;
@@ -557,7 +554,7 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela 
     } else if (rel->type == R_X86_64_64 &&
                likely(!(symVA >> 62) && rel->offset + 8 <= sec.size && storesWords && !(pic && rel->offset & 1))) {
       write<u64>(loc, symVA + rel->addend);
-    } else {
+    } else if (rel->type != R_X86_64_NONE) {
       checkEnd(ctx, file, sec, *rel);
       rel += relocateSlow(ctx, file, sec, *rel, loc, pc, symVA);
     }
