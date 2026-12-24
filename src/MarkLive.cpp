@@ -321,7 +321,6 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
       firstReference(ctx, id, stack);
       return;
     }
-    ctx.symFlags[id].fetch_or(Marked, relaxed);
     if (!(s->flags & (SExec | SLinkOrder)) && !s->group)
       markTarget(*ctx.objs[s->file], ctx.objs[s->file]->indexOf(s), elfSym(ctx, id).value, false, stack);
     return;

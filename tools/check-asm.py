@@ -1116,6 +1116,18 @@ x2: .byte 255,255,1,0
                                    (".x9", "aR", "progbits"), (".xa", "GR", "progbits,ga"), (".jcr", "", "progbits"),
                                    (".init_array.1", "aw", "progbits"), (".x9", "G", "progbits,gb")))), ""],
               ["-no-pie --gc-sections --print-gc-sections 1.o"]),
+    # The first reference to foo is that of an FDE, which does not keep it.
+    "fde-first": ([START + """.section .text.foo,"ax"
+.globl foo
+foo: ret
+.section .eh_frame,"a",@unwind
+.long 16, 0
+.byte 1
+.asciz "zR"
+.byte 1, 0x78, 16, 1, 0x1b, 0, 0, 0
+.long 16, 24, foo-., 1
+.quad 0
+""", '.section .init_array,"aw",@init_array\n.quad foo\n', ""], ["--gc-sections 1.o 2.o", "--gc-sections 1.o"]),
     # Global, hidden, local and exported ifuncs, by all combinations of calls, GOT loads and addresses
     "ifunc": ([START + """.macro ifunc names:vararg
 .irp n, \\names
