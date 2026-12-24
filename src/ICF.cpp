@@ -270,20 +270,15 @@ void Folder::collectCandidates() {
   auto forEachFile = [&](auto fn) {
     parallelFor(ctx, found.size(), [&](size_t pos) { fn(*ctx.liveObjs[pos], found[pos]); });
   };
-  auto dropUnique = [&] {
-    size_t numFound = 0;
-    for (std::span<Candidate> list : found)
-      numFound += list.size();
-    DuplicateFilter filter(numFound);
-    forEachFile([&](ObjFile &, std::span<Candidate> &list) {
-      for (const Candidate &candidate : list)
-        filter.add(candidate.hash);
-    });
-    forEachFile([&](ObjFile &, std::span<Candidate> &list) {
-      const auto end = std::remove_if(list.begin(), list.end(),
-                                      [&](const Candidate &candidate) { return !filter.isShared(candidate.hash); });
-      list = {list.begin(), end};
-    });
+  size_t numSections = 0;
+  for (const ObjFile *file : ctx.liveObjs)
+    numSections += file->numShdrs;
+  DuplicateFilter sizeFilter(numSections);
+  DuplicateFilter contentsFilter(numSections);
+  auto dropUnique = [](std::span<Candidate> &list, DuplicateFilter &filter) {
+    const auto end = std::remove_if(list.begin(), list.end(),
+                                    [&](const Candidate &candidate) { return !filter.isShared(candidate.hash); });
+    list = {list.begin(), end};
   };
 
   // The class of a section tells enough about its name, and spares reading that from the file. A linker script puts
@@ -305,21 +300,25 @@ void Folder::collectCandidates() {
         continue;
       const Sec &sec = file.secs[secIndex];
       const NameRule rule = usesClasses ? classRules[sec.osec] : ruleFor(file.shstrtab + file.shdrs[h].name);
-      if (isEligible(file, secIndex, rule))
-        eligible.push_back({secIndex, mix(mix(0, sec.size), u64(sec.osec) << 32 | sec.numRel)});
+      if (!isEligible(file, secIndex, rule))
+        continue;
+      const u64 hash = mix(mix(0, sec.size), u64(sec.osec) << 32 | sec.numRel);
+      eligible.push_back({secIndex, hash});
+      sizeFilter.add(hash);
     }
     list = saveArray(eligible);
   });
-  dropUnique();
 
-  forEachFile([](ObjFile &file, std::span<Candidate> &list) {
+  forEachFile([&](ObjFile &file, std::span<Candidate> &list) {
+    dropUnique(list, sizeFilter);
     for (Candidate &candidate : list) {
       const Sec &sec = file.secs[candidate.secIndex];
       if (!(sec.flags & SNobits))
         candidate.hash = mix(candidate.hash, XXH3_64bits(file.data + sec.off, sec.size));
+      contentsFilter.add(candidate.hash);
     }
   });
-  dropUnique();
+  forEachFile([&](ObjFile &, std::span<Candidate> &list) { dropUnique(list, contentsFilter); });
 
   // Number the candidates in input order.
   std::vector<u32> firstOfFile;
