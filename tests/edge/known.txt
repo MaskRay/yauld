@@ -110,7 +110,6 @@ rel-x86 | 51 refused
 reloc-symbol-change | -pie -T tls.lds type.o -o %o | output
 reloc-symbol-change | -pie -T data.lds type.o -o %o | output
 reloc-symbol-change | -shared -T sec.lds sec.o -o %o | output
-reproduce | --help --reproduce %o | output
 riscv-dyn | 25 refused
 riscv-misc | 31 refused
 riscv-relax | 29 refused

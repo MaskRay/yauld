@@ -1486,16 +1486,18 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   std::vector<OptArg> opts = parse(expanded, parseErrors);
   const OptArgList args(ctx, opts);
   readDiagnosticOptions(ctx, args, parseErrors);
-  startReproducer(ctx, args, opts);
-
-  const bool help = args.has(OPT_help);
+  if (args.has(OPT_help)) {
+    printHelp(argv[0]);
+    fflush(stdout);
+    checkErrors(ctx);
+    _exit(0);
+  }
   const bool version = args.has(OPT_version);
   const bool verbose = args.has(OPT_v);
-  if (help)
-    printHelp(argv[0]);
-  else if (version || verbose)
+  if (version || verbose)
     puts("LLD 24.0.0 (compatible with GNU linkers)");
   fflush(stdout);
+  startReproducer(ctx, args, opts);
 
   readOutputOptions(ctx, args);
   readReportOptions(ctx, args);
@@ -1514,7 +1516,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
 
   // -v without inputs only prints the version.
   const bool hasInputs = args.size() != opts.size();
-  if (help || version || (verbose && !hasInputs)) {
+  if (version || (verbose && !hasInputs)) {
     checkErrors(ctx);
     _exit(0);
   }
