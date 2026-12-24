@@ -1,4 +1,9 @@
-// The command line: the options of lld, from the table that tools/make-options.py generates.
+//===- Options.cpp - The command line -------------------------------------===//
+
+// The table of options is generated from that of lld by tools/make-options.py. parseCommandLine() finds the option of
+// each argument, and then one function for each topic asks for the options that it needs. What nobody has asked for is
+// not supported.
+
 #include "Arch.h"
 #include "InputFiles.h"
 #include <algorithm>
@@ -19,17 +24,27 @@ enum OptId : u16 {
   OPT_ignored,
   OPT_input,
 };
+
 enum OptKind : u8 { Flag, Joined, JoinedOrSeparate, Separate, SeparateOrEq };
+
+// An entry of the table
 struct Option {
   OptId id;
   u8 prefixes; // bits: 1 for "-", 2 for "--"
   const char *name;
   OptKind kind;
-  const char *aliasValue, *help, *valueName;
+  const char *aliasValue;
+  const char *help;
+  const char *valueName;
 };
+
+// An option of the command line
 struct OptArg {
   OptId id;
-  string text, spelling, value; // --o=v: --o=v, --o, v
+  // For --o=v: --o=v, --o and v
+  string text;
+  string spelling;
+  string value;
   bool handled = false;
 };
 } // namespace
@@ -42,147 +57,186 @@ static const Option options[] = {
 #undef OPTION
 };
 
-static std::vector<string> tokenize(const string &s) {
-  std::vector<string> v;
-  string cur;
-  bool in = false;
+// Response files
+
+// Splits a response file into arguments. (LLVM: cl::TokenizeGNUCommandLine)
+static std::vector<string> tokenize(const string &text) {
+  std::vector<string> tokens;
+  string token;
+  bool inToken = false;
   char quote = 0;
-  for (size_t i = 0; i < s.size(); ++i) {
-    char c = s[i];
-    if (c == '\\' && i + 1 < s.size()) {
-      cur += s[++i];
-      in = true;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '\\' && i + 1 < text.size()) {
+      ++i;
+      token += text[i];
+      inToken = true;
     } else if (quote) {
       if (c == quote)
         quote = 0;
       else
-        cur += c;
+        token += c;
     } else if (c == '\'' || c == '"') {
       quote = c;
-      in = true;
+      inToken = true;
     } else if (isspace((unsigned char)c)) {
-      if (in)
-        v.push_back(cur);
-      cur.clear();
-      in = false;
+      if (inToken)
+        tokens.push_back(token);
+      token.clear();
+      inToken = false;
     } else {
-      cur += c;
-      in = true;
+      token += c;
+      inToken = true;
     }
   }
-  if (in)
-    v.push_back(cur);
-  return v;
+  if (inToken)
+    tokens.push_back(token);
+  return tokens;
 }
 
-// active: the response files that are being expanded
-static void expand(Ctx &ctx, const string &a, std::vector<string> &out, std::vector<string> &active) {
-  Mapped m{a.starts_with('@') ? a.substr(1) : ""};
-  if (a.starts_with('@'))
-    mapFile(m);
-  if (!a.starts_with('@') || m.error == ENOENT) {
-    out.push_back(a);
+// Appends an argument to `out`, or the arguments in the response file if it is @file. active: the response files that
+// are being expanded
+static void expand(Ctx &ctx, const string &arg, std::vector<string> &out, std::vector<string> &active) {
+  if (!arg.starts_with('@')) {
+    out.push_back(arg);
     return;
   }
-  if (m.error)
-    fatal(ctx, "cannot open " + m.path + ": " + strerror(m.error));
-  char *real = realpath(m.path.c_str(), nullptr);
-  active.push_back(real ? real : m.path);
-  free(real);
+  Mapped file{arg.substr(1)};
+  mapFile(file);
+  if (file.error == ENOENT) {
+    out.push_back(arg);
+    return;
+  }
+  if (file.error)
+    fatal(ctx, "cannot open " + file.path + ": " + strerror(file.error));
+
+  char *realPath = realpath(file.path.c_str(), nullptr);
+  active.push_back(realPath ? realPath : file.path);
+  free(realPath);
   if (std::count(active.begin(), active.end(), active.back()) > 1)
     fatal(ctx, "recursive expansion of: '" + active.back() + "'");
-  for (const string &t : tokenize(string((const char *)m.data, m.size)))
-    expand(ctx, t, out, active);
+  for (const string &token : tokenize(string((const char *)file.data, file.size)))
+    expand(ctx, token, out, active);
   active.pop_back();
 }
 
-static u32 editDistance(string_view a, string_view b) {
-  std::vector<u32> row(b.size() + 1);
-  for (u32 j = 0; j <= b.size(); ++j)
+// Matching of arguments with the table
+
+// Returns the number of insertions, deletions and replacements that turn one string into the other.
+static u32 editDistance(string_view from, string_view to) {
+  std::vector<u32> row(to.size() + 1);
+  for (u32 j = 0; j <= to.size(); ++j)
     row[j] = j;
-  for (u32 i = 0; i < a.size(); ++i) {
+  for (u32 i = 0; i < from.size(); ++i) {
     u32 diagonal = std::exchange(row[0], i + 1);
-    for (u32 j = 0; j < b.size(); ++j)
-      diagonal = std::exchange(row[j + 1], std::min({row[j] + 1, row[j + 1] + 1, diagonal + (a[i] != b[j])}));
+    for (u32 j = 0; j < to.size(); ++j) {
+      const u32 replaced = diagonal + (from[i] != to[j]);
+      diagonal = std::exchange(row[j + 1], std::min({row[j] + 1, row[j + 1] + 1, replaced}));
+    }
   }
   return row.back();
 }
 
-// The option whose distance from the argument is at most 1, with the value of the argument, or an empty string.
+// Returns the option whose distance from the argument is at most 1, with the value of the argument, or an empty string.
+// (LLVM: OptTable::findNearest)
 static string findNearest(const string &arg) {
   string nearest;
-  u32 best = 2;
-  for (const Option &o : options) {
-    string_view name = o.name;
+  u32 bestDistance = 2;
+  const size_t equalSign = arg.find('=');
+  const bool hasValue = equalSign != string::npos && equalSign + 1 != arg.size();
+  for (const Option &option : options) {
+    const string_view name = option.name;
     if (name.size() < 4)
       continue;
+    // Compare without the value.
+    const bool endsWithEqualSign = name.back() == '=';
     string given = arg;
-    size_t eq = arg.find('=');
-    bool delimiter = name.back() == '=', noValue = eq == string::npos || eq + 1 == arg.size();
-    if (delimiter || o.kind == SeparateOrEq)
-      given = arg.substr(0, eq == string::npos ? eq : eq + delimiter);
-    for (const char *prefix : {"--", "-"})
-      if (o.prefixes & strlen(prefix)) {
-        string candidate = prefix + str(name);
-        u32 d = editDistance(candidate, given) + (delimiter && noValue);
-        if (d < best) {
-          best = d;
-          nearest = candidate + arg.substr(given.size());
-        }
+    if (equalSign != string::npos && (endsWithEqualSign || option.kind == SeparateOrEq))
+      given = arg.substr(0, equalSign + endsWithEqualSign);
+    for (const char *prefix : {"--", "-"}) {
+      if (!(option.prefixes & strlen(prefix)))
+        continue;
+      const string candidate = prefix + str(name);
+      u32 distance = editDistance(candidate, given);
+      if (endsWithEqualSign && !hasValue)
+        ++distance;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        nearest = candidate + arg.substr(given.size());
       }
+    }
   }
   return nearest;
 }
 
-static std::vector<OptArg> parse(const std::vector<string> &av, std::vector<string> &errors) {
-  std::vector<OptArg> args;
-  args.reserve(av.size());
-  // Returns the number of arguments that are used, or 0.
-  auto match = [&](size_t i, const Option &o) {
-    const string &a = av[i];
-    for (size_t dashes : {2, 1}) {
-      if (a[dashes] != o.name[0])
-        continue;
-      size_t n = dashes + strlen(o.name);
-      if (!(o.prefixes & dashes) || a.compare(0, dashes, "--", dashes) || a.compare(dashes, n - dashes, o.name))
-        continue;
-      string spelling = a.substr(0, n), rest = a.substr(n);
-      if (o.kind == Joined || (o.kind == JoinedOrSeparate && !rest.empty()))
-        args.push_back({o.id, a, spelling, rest});
-      else if (o.kind == SeparateOrEq && rest[0] == '=')
-        args.push_back({o.id, a, spelling, rest.substr(1)});
-      else if (!rest.empty())
-        return 0;
-      else if (o.kind == Flag)
-        args.push_back({o.id, a, spelling, o.aliasValue ? o.aliasValue : ""});
-      else {
-        if (i + 1 < av.size())
-          args.push_back({o.id, a + " " + av[i + 1], spelling, av[i + 1]});
-        else
-          errors.insert(errors.begin(), a + ": missing argument");
-        return 2;
-      }
+// If argv[i] is this option, appends it to `args` and returns the number of arguments that it takes. Otherwise returns
+// 0.
+static int matchOption(const std::vector<string> &argv, size_t i, const Option &option, std::vector<OptArg> &args,
+                       std::vector<string> &errors) {
+  const string &arg = argv[i];
+  for (size_t numDashes : {2, 1}) {
+    // The first check is only for speed.
+    if (arg[numDashes] != option.name[0] || !(option.prefixes & numDashes))
+      continue;
+    const size_t nameEnd = numDashes + strlen(option.name);
+    if (arg.compare(0, numDashes, "--", numDashes) || arg.compare(numDashes, nameEnd - numDashes, option.name))
+      continue;
+
+    const string spelling = arg.substr(0, nameEnd);
+    const string rest = arg.substr(nameEnd);
+    if (option.kind == Joined || (option.kind == JoinedOrSeparate && !rest.empty())) {
+      args.push_back({option.id, arg, spelling, rest});
       return 1;
     }
-    return 0;
-  };
-  for (size_t i = 0; i < av.size();) {
-    int used = 0;
-    if (av[i].empty())
-      used = 1;
-    else if (av[i][0] != '-' || av[i].size() == 1) {
-      args.push_back({OPT_input, "", "", av[i]});
-      used = 1;
+    if (option.kind == SeparateOrEq && rest[0] == '=') {
+      args.push_back({option.id, arg, spelling, rest.substr(1)});
+      return 1;
     }
-    for (const Option &o : options)
-      if (used || (used = match(i, o)))
+    if (!rest.empty())
+      return 0;
+    if (option.kind == Flag) {
+      args.push_back({option.id, arg, spelling, option.aliasValue ? option.aliasValue : ""});
+      return 1;
+    }
+    // The value is the next argument.
+    if (i + 1 < argv.size())
+      args.push_back({option.id, arg + " " + argv[i + 1], spelling, argv[i + 1]});
+    else
+      errors.insert(errors.begin(), arg + ": missing argument");
+    return 2;
+  }
+  return 0;
+}
+
+static std::vector<OptArg> parse(const std::vector<string> &argv, std::vector<string> &errors) {
+  std::vector<OptArg> args;
+  args.reserve(argv.size());
+  size_t i = 0;
+  while (i < argv.size()) {
+    const string &arg = argv[i];
+    if (arg.empty()) {
+      ++i;
+      continue;
+    }
+    if (arg[0] != '-' || arg.size() == 1) {
+      args.push_back({OPT_input, "", "", arg});
+      ++i;
+      continue;
+    }
+
+    int numUsed = 0;
+    for (const Option &option : options) {
+      numUsed = matchOption(argv, i, option, args, errors);
+      if (numUsed)
         break;
-    if (!used) {
-      string nearest = findNearest(av[i]);
-      errors.push_back("unknown argument '" + av[i] + "'" +
-                       (nearest.empty() ? "" : ", did you mean '" + nearest + "'"));
     }
-    i += std::max(used, 1);
+    if (!numUsed) {
+      const string nearest = findNearest(arg);
+      const string hint = nearest.empty() ? "" : ", did you mean '" + nearest + "'";
+      errors.push_back("unknown argument '" + arg + "'" + hint);
+      numUsed = 1;
+    }
+    i += numUsed;
   }
   return args;
 }
@@ -190,25 +244,105 @@ static std::vector<OptArg> parse(const std::vector<string> &av, std::vector<stri
 static void printHelp(const char *program) {
   printf("OVERVIEW: lld\n\nUSAGE: %s [options] file...\n\nOPTIONS:\n", program);
   constexpr int width = 23;
-  for (const Option &o : options) {
-    if (!o.help)
+  for (const Option &option : options) {
+    if (!option.help)
       continue;
-    string s = string(o.prefixes & 2 ? "--" : "-") + o.name;
-    if (o.kind != Flag)
-      s += string(o.kind == SeparateOrEq ? "=" : o.kind == Joined ? "" : " ") + (o.valueName ? o.valueName : "<value>");
-    if (s.size() > width)
-      s += "\n" + string(width + 2, ' ');
-    printf("  %-*s %s\n", width, s.c_str(), o.help);
+    string usage = string(option.prefixes & 2 ? "--" : "-") + option.name;
+    if (option.kind == SeparateOrEq)
+      usage += "=";
+    else if (option.kind == JoinedOrSeparate || option.kind == Separate)
+      usage += " ";
+    if (option.kind != Flag)
+      usage += option.valueName ? option.valueName : "<value>";
+    // The help is on a line of its own if the option is too long.
+    if (usage.size() > width)
+      usage += "\n" + string(width + 2, ' ');
+    printf("  %-*s %s\n", width, usage.c_str(), option.help);
   }
   printf("\n%s: supported targets: elf\n", program);
 }
 
-bool yauld::toInteger(const string &s, u64 &v, int base) {
-  char *end;
-  errno = 0;
-  v = strtoull(s.c_str(), &end, base);
-  return !s.empty() && isdigit((unsigned char)s[0]) && !*end && !errno;
-}
+namespace {
+// The options that are not inputs. Each query marks all options that it asks about as handled.
+class OptArgList {
+public:
+  OptArgList(Ctx &ctx, std::vector<OptArg> &args) : ctx(ctx) {
+    for (OptArg &arg : args)
+      if (arg.id != OPT_input)
+        list.push_back(&arg);
+  }
+  auto begin() const { return list.begin(); }
+  auto end() const { return list.end(); }
+  size_t size() const { return list.size(); }
+
+  // Returns the last one of these options, or null.
+  OptArg *last(std::initializer_list<OptId> ids) const {
+    return lastOf([&](const OptArg &arg) { return std::count(ids.begin(), ids.end(), arg.id); });
+  }
+  // The same for `-z value`.
+  OptArg *lastZ(std::initializer_list<string_view> values) const {
+    return lastOf(
+        [&](const OptArg &arg) { return arg.id == OPT_z && std::count(values.begin(), values.end(), arg.value); });
+  }
+
+  bool has(OptId id) const { return last({id}); }
+  bool hasZ(string_view value) const { return lastZ({value}); }
+  bool flag(OptId on, OptId off, bool defaultValue) const {
+    const OptArg *arg = last({on, off});
+    return arg ? arg->id == on : defaultValue;
+  }
+  bool zFlag(string_view on, string_view off, bool defaultValue) const {
+    const OptArg *arg = lastZ({on, off});
+    return arg ? arg->value == on : defaultValue;
+  }
+
+  // Calls fn(arg) for each option with this ID.
+  void each(OptId id, auto fn) const {
+    for (OptArg *arg : list) {
+      if (arg->id != id)
+        continue;
+      arg->handled = true;
+      fn(*arg);
+    }
+  }
+  // Calls fn(value) for each `-z key=value`.
+  void eachZ(string_view key, auto fn) const {
+    for (OptArg *arg : list) {
+      const string &value = arg->value;
+      if (arg->id != OPT_z || value.substr(0, value.find('=')) != key)
+        continue;
+      arg->handled = true;
+      fn(value.substr(std::min(key.size() + 1, value.size())));
+    }
+  }
+  std::optional<u64> zInteger(const string &key) const {
+    std::optional<u64> result;
+    eachZ(key, [&](const string &text) {
+      u64 value;
+      if (toInteger(text, value))
+        result = value;
+      else
+        error(ctx, "invalid " + key + ": " + text);
+    });
+    return result;
+  }
+
+private:
+  OptArg *lastOf(auto matches) const {
+    OptArg *last = nullptr;
+    for (OptArg *arg : list) {
+      if (!matches(*arg))
+        continue;
+      arg->handled = true;
+      last = arg;
+    }
+    return last;
+  }
+
+  Ctx &ctx;
+  std::vector<OptArg *> list;
+};
+} // namespace
 
 // An option that is not supported yet, and the default that cancels it. The last one of the two wins.
 static constexpr OptId unsupportedOr[][2] = {
@@ -251,55 +385,94 @@ static constexpr OptId noEffect[] = {
     OPT_no_xosegment,
 };
 
-static u64 sectionAddress(Ctx &ctx, const OptArg &a, string_view s) {
-  if (s.starts_with("0x"))
-    s.remove_prefix(2);
-  u64 va = 0;
-  if (auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), va, 16);
-      ec != std::errc() || end != s.data() + s.size())
-    error(ctx, "invalid argument: " + a.spelling + "=" + a.value);
-  return va;
+// Values
+
+bool yauld::toInteger(const string &s, u64 &value, int base) {
+  char *end;
+  errno = 0;
+  value = strtoull(s.c_str(), &end, base);
+  // strtoull() would skip spaces and take a sign.
+  const bool startsWithDigit = !s.empty() && isdigit((unsigned char)s[0]);
+  return startsWithDigit && !*end && !errno;
 }
 
-static Compression parseCompression(Ctx &ctx, string_view v, const string &option) {
-  if (v != "none" && v != "zlib" && v != "zstd")
-    error(ctx, "unknown " + option + " value: " + str(v));
-  return {v == "zlib" ? ELFCOMPRESS_ZLIB : v == "zstd" ? ELFCOMPRESS_ZSTD : 0u, 0};
+// Parses all of a string as a hexadecimal number.
+template <class T> static bool parseHex(string_view s, T &value) {
+  const char *end = s.data() + s.size();
+  const auto [parsed, problem] = std::from_chars(s.data(), end, value, 16);
+  return problem == std::errc() && parsed == end;
 }
 
-static void parseCompressSections(Ctx &ctx, const OptArg &a) {
-  size_t eq = a.value.find('=');
-  if (eq == string::npos || eq + 1 == a.value.size() || a.value.find('=', eq + 1) != string::npos)
-    return error(ctx, a.spelling + ": parse error, not 'section-glob=[none|zlib|zstd]'");
-  string_view glob = save(a.value.substr(0, eq)), v = string_view(a.value).substr(eq + 1);
-  size_t colon = v.find(':');
-  Compression c = parseCompression(ctx, v.substr(0, colon), a.spelling);
-  if (u64 level = 0; colon != string::npos) {
-    if (!toInteger(str(v.substr(colon + 1)), level) || level > UINT32_MAX)
-      error(ctx, a.spelling + ": expected a non-negative integer compression level, but got '" +
-                     str(v.substr(colon + 1)) + "'");
-    c.level = level;
+// Parses the address of --section-start and -Ttext.
+static u64 parseAddress(Ctx &ctx, const OptArg &arg, string_view text) {
+  if (text.starts_with("0x"))
+    text.remove_prefix(2);
+  u64 address = 0;
+  if (!parseHex(text, address))
+    error(ctx, "invalid argument: " + arg.spelling + "=" + arg.value);
+  return address;
+}
+
+static Compression parseCompression(Ctx &ctx, string_view type, const string &option) {
+  if (type == "zlib")
+    return {ELFCOMPRESS_ZLIB, 0};
+  if (type == "zstd")
+    return {ELFCOMPRESS_ZSTD, 0};
+  if (type != "none")
+    error(ctx, "unknown " + option + " value: " + str(type));
+  return {};
+}
+
+// --compress-sections=<section-glob>=[none|zlib|zstd][:level]
+static void parseCompressSections(Ctx &ctx, const OptArg &arg) {
+  const string &option = arg.spelling;
+  const string &value = arg.value;
+  const size_t equalSign = value.find('=');
+  if (equalSign == string::npos || equalSign + 1 == value.size() || value.find('=', equalSign + 1) != string::npos) {
+    error(ctx, option + ": parse error, not 'section-glob=[none|zlib|zstd]'");
+    return;
+  }
+
+  const string typeAndLevel = value.substr(equalSign + 1);
+  const size_t colon = typeAndLevel.find(':');
+  Compression compression = parseCompression(ctx, typeAndLevel.substr(0, colon), option);
+  if (colon != string::npos) {
+    const string levelText = typeAndLevel.substr(colon + 1);
+    u64 level = 0;
+    if (!toInteger(levelText, level) || level > UINT32_MAX)
+      error(ctx, option + ": expected a non-negative integer compression level, but got '" + levelText + "'");
+    compression.level = level;
+  }
+
+  GlobPattern pattern;
+  const string problem = pattern.parse(save(value.substr(0, equalSign)));
+  if (problem.empty())
+    ctx.arg.compressSections.push_back({std::move(pattern), compression});
+  else
+    error(ctx, option + ": " + problem);
+}
+
+// -z dead-reloc-in-nonalloc=<section_glob>=<value>
+static void parseDeadRelocValue(Ctx &ctx, const string &text) {
+  const string option = "-z dead-reloc-in-nonalloc=: ";
+  const size_t equalSign = text.find('=');
+  if (equalSign == 0 || equalSign == string::npos || equalSign + 1 == text.size()) {
+    error(ctx, option + "expected <section_glob>=<value>");
+    return;
+  }
+  const string glob = text.substr(0, equalSign);
+  const string number = text.substr(equalSign + 1);
+  u64 value;
+  if (!toInteger(number, value)) {
+    error(ctx, option + "expected a non-negative integer, but got '" + number + "'");
+    return;
   }
   GlobPattern pattern;
-  if (string e = pattern.parse(glob); !e.empty())
-    return error(ctx, a.spelling + ": " + e);
-  ctx.arg.compressSections.push_back({std::move(pattern), c});
-}
-
-static void parseDeadRelocValue(Ctx &ctx, string_view v) {
-  const string option = "-z dead-reloc-in-nonalloc=: ";
-  size_t eq = v.find('=');
-  if (!eq || eq == string_view::npos || eq + 1 == v.size())
-    return error(ctx, option + "expected <section_glob>=<value>");
-  string glob = str(v.substr(0, eq)), number = str(v.substr(eq + 1));
-  u64 value;
-  GlobPattern pattern;
-  if (!toInteger(number, value))
-    error(ctx, option + "expected a non-negative integer, but got '" + number + "'");
-  else if (string e = pattern.parse(save(glob)); !e.empty())
-    error(ctx, option + e + ": " + glob);
-  else
+  const string problem = pattern.parse(save(glob));
+  if (problem.empty())
     ctx.arg.deadRelocValues.push_back({std::move(pattern), value});
+  else
+    error(ctx, option + problem + ": " + glob);
 }
 
 // Parses the value of --shuffle-sections: <section_glob>=<seed>. The seed may be any i64, whose low half counts.
@@ -331,585 +504,778 @@ static void parseShuffleSections(Ctx &ctx, const string &value) {
   ctx.arg.shuffleSections.push_back({std::move(pattern), u32(seed)});
 }
 
-static void parsePackageMetadata(Ctx &ctx, const OptArg &a) {
-  const string &s = a.value;
-  for (size_t i = 0; i < s.size(); ++i)
-    if (s[i] != '%')
-      ctx.arg.packageMetadata += s[i];
-    else if (i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
-      ctx.arg.packageMetadata += char(strtoul(s.substr(i + 1, 2).c_str(), nullptr, 16));
-      i += 2;
-    } else {
-      ctx.arg.packageMetadata.clear();
-      return error(ctx, a.spelling + ": invalid % escape at byte " + std::to_string(i) +
-                            "; supports only %[0-9a-fA-F][0-9a-fA-F]");
+// --package-metadata: %xx stands for a byte.
+static void parsePackageMetadata(Ctx &ctx, const OptArg &arg) {
+  const string &value = arg.value;
+  string metadata;
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (value[i] != '%') {
+      metadata += value[i];
+      continue;
     }
+    u8 byte;
+    if (i + 2 >= value.size() || !parseHex(string_view(value).substr(i + 1, 2), byte)) {
+      error(ctx, arg.spelling + ": invalid % escape at byte " + std::to_string(i) +
+                     "; supports only %[0-9a-fA-F][0-9a-fA-F]");
+      return;
+    }
+    metadata += char(byte);
+    i += 2;
+  }
+  ctx.arg.packageMetadata = metadata;
 }
 
-static void parseBuildId(Ctx &ctx, string_view v) {
-  Config &c = ctx.arg;
-  if (v == "fast") {
-    c.buildIdHash = Config::XXH3;
-    c.buildId.emplace(8, 0);
-  } else if (v == "md5" || v == "sha1" || v == "tree") {
-    c.buildIdHash = Config::BLAKE3;
-    c.buildId.emplace(v == "md5" ? 16 : 20, 0);
-  } else if (v == "uuid") {
-    c.buildId.emplace(16, 0);
-    if (getentropy(c.buildId->data(), 16))
+static void parseBuildId(Ctx &ctx, string_view style) {
+  Config &config = ctx.arg;
+  if (style == "none")
+    return;
+  if (style == "fast") {
+    config.buildIdHash = Config::XXH3;
+    config.buildId.emplace(8, 0);
+  } else if (style == "md5" || style == "sha1" || style == "tree") {
+    config.buildIdHash = Config::BLAKE3;
+    config.buildId.emplace(style == "md5" ? 16 : 20, 0);
+  } else if (style == "uuid") {
+    config.buildId.emplace(16, 0);
+    if (getentropy(config.buildId->data(), 16))
       error(ctx, string("entropy source failure: ") + strerror(errno));
-  } else if (v.starts_with("0x")) {
-    c.buildId.emplace();
-    for (v.remove_prefix(2); !v.empty(); v.remove_prefix(std::min<size_t>(2, v.size()))) {
-      string_view s = v.substr(0, 2);
+  } else if (style.starts_with("0x")) {
+    config.buildId.emplace();
+    for (size_t i = 2; i < style.size(); i += 2) {
+      const string_view digits = style.substr(i, 2);
       u8 byte;
-      if (auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), byte, 16);
-          ec != std::errc() || end != s.data() + s.size()) {
-        error(ctx, "not a hexadecimal value: " + string(s));
+      if (!parseHex(digits, byte)) {
+        error(ctx, "not a hexadecimal value: " + str(digits));
         break;
       }
-      *c.buildId += char(byte);
+      *config.buildId += char(byte);
     }
-  } else if (v != "none")
-    error(ctx, "unknown --build-id style: " + string(v));
+  } else {
+    error(ctx, "unknown --build-id style: " + str(style));
+  }
 }
 
-std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
-  std::vector<string> av, active, errors;
-  if (argc)
-    ctx.e.program = string(argv[0]).substr(string(argv[0]).rfind('/') + 1);
-  for (int i = 1; i < argc; ++i)
-    expand(ctx, argv[i], av, active);
-  for (size_t i = 0; i + 1 < av.size(); ++i)
-    if (av[i] == "-plugin-opt" || av[i] == "--plugin-opt") {
-      av[i] += "=" + av[i + 1];
-      av.erase(av.begin() + i + 1);
-    }
-  ctx.e.color = isatty(2);
-  std::vector<OptArg> opts = parse(av, errors);
-  std::vector<OptArg *> named; // without the many input files
-  for (OptArg &a : opts)
-    if (a.id != OPT_input)
-      named.push_back(&a);
+// The options by topic. The order of the functions and of the errors in them is that of lld.
 
-  auto lastOf = [&](auto matches) {
-    OptArg *r = nullptr;
-    for (OptArg *a : named)
-      if (matches(*a)) {
-        a->handled = true;
-        r = a;
-      }
-    return r;
-  };
-  auto last = [&](std::initializer_list<OptId> ids) {
-    return lastOf([&](const OptArg &a) { return std::count(ids.begin(), ids.end(), a.id); });
-  };
-  auto lastZ = [&](std::initializer_list<string_view> values) {
-    return lastOf([&](const OptArg &a) { return a.id == OPT_z && std::count(values.begin(), values.end(), a.value); });
-  };
-  auto flag = [&](OptId on, OptId off, bool value) {
-    const OptArg *a = last({on, off});
-    return a ? a->id == on : value;
-  };
-  auto zFlag = [&](const char *on, const char *off, bool value) {
-    const OptArg *a = lastZ({on, off});
-    return a ? a->value == on : value;
-  };
-  // Calls use(value) for each -z key=value.
-  auto eachZ = [&](string_view key, auto use) {
-    for (OptArg *a : named)
-      if (string_view v = a->value; a->id == OPT_z && v.substr(0, v.find('=')) == key) {
-        a->handled = true;
-        use(str(v.substr(std::min(key.size() + 1, v.size()))));
-      }
-  };
-  auto zValue = [&](const string &key) {
-    std::optional<u64> r;
-    eachZ(key, [&](const string &s) {
-      if (u64 v; toInteger(s, v))
-        r = v;
-      else
-        error(ctx, "invalid " + key + ": " + s);
-    });
-    return r;
-  };
-
-  if (OptArg *a = last({OPT_color_diagnostics})) {
-    if (a->value == "always" || a->value == "never")
-      ctx.e.color = a->value == "always";
-    else if (a->value != "auto")
-      error(ctx, "unknown option: --color-diagnostics=" + a->value);
+// Diagnostics. parseErrors: messages about arguments that are no options
+static void readDiagnosticOptions(Ctx &ctx, const OptArgList &args, const std::vector<string> &parseErrors) {
+  ctx.e.color = isatty(STDERR_FILENO);
+  if (const OptArg *arg = args.last({OPT_color_diagnostics})) {
+    if (arg->value == "always")
+      ctx.e.color = true;
+    else if (arg->value == "never")
+      ctx.e.color = false;
+    else if (arg->value != "auto")
+      error(ctx, "unknown option: --color-diagnostics=" + arg->value);
   }
-  for (const string &message : errors)
+  for (const string &message : parseErrors)
     error(ctx, message);
-  if (OptArg *a = last({OPT_error_limit}); a && !toInteger(a->value, ctx.e.limit, 10))
-    error(ctx, a->text + ": number expected, but got '" + a->value + "'");
-  ctx.e.suppressWarnings = last({OPT_no_warnings});
-  ctx.e.fatalWarnings = flag(OPT_fatal_warnings, OPT_no_fatal_warnings, false) && !ctx.e.suppressWarnings;
-  ctx.e.noinhibitExec = last({OPT_noinhibit_exec});
-  bool help = last({OPT_help}), version = last({OPT_version}), v = last({OPT_v});
-  if (help)
-    printHelp(argv[0]);
-  else if (version || v)
-    puts("LLD 24.0.0 (compatible with GNU linkers)");
-  fflush(stdout);
+  const OptArg *limit = args.last({OPT_error_limit});
+  if (limit && !toInteger(limit->value, ctx.e.limit, 10))
+    error(ctx, limit->text + ": number expected, but got '" + limit->value + "'");
+  ctx.e.suppressWarnings = args.has(OPT_no_warnings);
+  ctx.e.fatalWarnings = args.flag(OPT_fatal_warnings, OPT_no_fatal_warnings, false) && !ctx.e.suppressWarnings;
+  ctx.e.noinhibitExec = args.has(OPT_noinhibit_exec);
+}
 
-  Config &c = ctx.arg;
-  c.demangle = flag(OPT_demangle, OPT_no_demangle, true);
-  c.relax = flag(OPT_relax, OPT_no_relax, true);
-  if (OptArg *a = last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
-    c.interp = a->value;
-  for (auto [id, value] : {std::pair(OPT_chroot, &c.chroot), std::pair(OPT_dependency_file, &c.dependencyFile),
-                           std::pair(OPT_error_handling_script, &c.errorHandlingScript), std::pair(OPT_fini, &c.fini),
-                           std::pair(OPT_init, &c.init), std::pair(OPT_Map, &c.mapFile),
-                           std::pair(OPT_print_archive_stats, &c.printArchiveStats), std::pair(OPT_soname, &c.soname),
-                           std::pair(OPT_why_extract, &c.whyExtract), std::pair(OPT_sysroot, &c.sysroot)})
-    if (OptArg *a = last({id}))
-      *value = a->value;
-  if (OptArg *a = last({OPT_o}); a && !a->value.empty())
-    c.output = a->value;
-  c.ehFrameHdr = flag(OPT_eh_frame_hdr, OPT_no_eh_frame_hdr, false);
-  c.gcSections = flag(OPT_gc_sections, OPT_no_gc_sections, false);
-  c.relocatable = last({OPT_relocatable});
-  c.pie = flag(OPT_pie, OPT_no_pie, false);
-  c.shared = last({OPT_shared});
-  c.pic = c.pie || c.shared;
-  c.exportDynamic = flag(OPT_export_dynamic, OPT_no_export_dynamic, false) || c.shared;
-  c.newDtags = flag(OPT_enable_new_dtags, OPT_disable_new_dtags, true);
-  c.gnuUnique = flag(OPT_gnu_unique, OPT_no_gnu_unique, true);
-  c.applyDynamicRelocs = flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false);
-  if (OptArg *a = last({OPT_Bno_symbolic, OPT_Bsymbolic_non_weak_functions, OPT_Bsymbolic_functions,
-                        OPT_Bsymbolic_non_weak, OPT_Bsymbolic}))
-    c.symbolic = a->id == OPT_Bsymbolic                      ? Config::All
-                 : a->id == OPT_Bsymbolic_non_weak           ? Config::NonWeak
-                 : a->id == OPT_Bsymbolic_functions          ? Config::Functions
-                 : a->id == OPT_Bsymbolic_non_weak_functions ? Config::NonWeakFunctions
-                                                             : Config::None;
-  c.undefinedVersion = flag(OPT_undefined_version, OPT_no_undefined_version, false);
-  c.zNow = zFlag("now", "lazy", false);
-  c.zText = zFlag("text", "notext", true);
-  c.zCopyreloc = zFlag("copyreloc", "nocopyreloc", true);
-  c.zCombreloc = zFlag("combreloc", "nocombreloc", true);
-  if (OptArg *a = lastZ({"dynamic-undefined-weak", "nodynamic-undefined-weak"}))
-    c.zDynamicUndefined = a->value[0] == 'd';
-  for (auto [name, flags, flags1] : dynamicFlags)
-    if (lastZ({name})) {
-      c.dtFlags |= flags;
-      c.dtFlags1 |= flags1;
-    }
-  if (OptArg *a = last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq}))
-    c.printGcSections = a->id == OPT_print_gc_sections ? "-" : a->value;
-  c.trace = last({OPT_trace});
-  c.nostdlib = last({OPT_nostdlib});
-  c.allowMultipleDefinition = flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
-  c.allowMultipleDefinition |= bool(lastZ({"muldefs"}));
-  c.dependentLibraries = flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
-  ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
-  c.warnBackrefs = flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
-  c.unique = last({OPT_unique});
-  c.copyRelocs = last({OPT_emit_relocs}) || c.relocatable;
-  c.resolveGroups = last({OPT_force_group_allocation}) || !c.relocatable;
-  c.printMemoryUsage = last({OPT_print_memory_usage});
-  c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
-  if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
-    c.entry = a->value;
-  // lld: setUnresolvedSymbolPolicy
-  bool inObjects = !c.shared, inShlib = !c.shared;
-  for (OptArg *a : named)
-    if (a->id == OPT_unresolved_symbols) {
-      const string &v = a->value;
-      if (v != "ignore-all" && v != "ignore-in-object-files" && v != "ignore-in-shared-libs" && v != "report-all")
-        error(ctx, "unknown --unresolved-symbols value: " + v);
-      else {
-        inObjects = v == "report-all" || v == "ignore-in-shared-libs";
-        inShlib = v == "report-all" || v == "ignore-in-object-files";
+// lld: setUnresolvedSymbolPolicy
+static void readUnresolvedPolicy(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  // Whether undefined symbols of objects and of shared libraries are reported
+  bool inObjects = !config.shared;
+  bool inShlib = !config.shared;
+  for (const OptArg *arg : args) {
+    const string &value = arg->value;
+    switch (arg->id) {
+    case OPT_unresolved_symbols:
+      if (value != "ignore-all" && value != "ignore-in-object-files" && value != "ignore-in-shared-libs" &&
+          value != "report-all") {
+        error(ctx, "unknown --unresolved-symbols value: " + value);
+        break;
       }
-    } else if (a->id == OPT_no_undefined || (a->id == OPT_z && (a->value == "defs" || a->value == "undefs")))
-      inObjects = a->value != "undefs";
-    else if (a->id == OPT_allow_shlib_undefined || a->id == OPT_no_allow_shlib_undefined)
-      inShlib = a->id == OPT_no_allow_shlib_undefined;
-  last({OPT_unresolved_symbols, OPT_no_undefined, OPT_allow_shlib_undefined, OPT_no_allow_shlib_undefined});
-  lastZ({"defs", "undefs"});
-  Unresolved report =
-      flag(OPT_error_unresolved_symbols, OPT_warn_unresolved_symbols, true) ? Unresolved::Error : Unresolved::Warn;
-  c.unresolved = inObjects ? report : Unresolved::Ignore;
-  c.unresolvedInShlib = inShlib ? report : Unresolved::Ignore;
-  c.tagAll = last({OPT_tag_all_sections});
-  const std::pair<OptId, std::vector<string> *> lists[] = {{OPT_undefined, &c.undefined},
-                                                           {OPT_undefined_glob, &c.undefinedGlobs},
-                                                           {OPT_trace_symbol, &c.tracedSymbols},
-                                                           {OPT_wrap, &c.wrap},
-                                                           {OPT_filter, &c.filters},
-                                                           {OPT_auxiliary, &c.auxiliaries},
-                                                           {OPT_keep_unique, &c.keepUnique},
-                                                           {OPT_version_script, &c.versionScripts},
-                                                           {OPT_dynamic_list, &c.dynamicLists},
-                                                           {OPT_export_dynamic_symbol_list, &c.dynamicLists}};
-  for (OptArg *a : named) {
-    for (auto [id, list] : lists)
-      if (a->id == id)
-        list->push_back(a->value);
-    if (a->id == OPT_rpath)
-      c.rpath += (c.rpath.empty() ? "" : ":") + a->value;
-    else if (a->id == OPT_library_path)
-      c.searchPaths.push_back(a->value.starts_with('=') ? joinPath(c.sysroot, a->value.substr(1)) : a->value);
-    else if (a->id == OPT_export_dynamic_symbol)
-      c.dynamicList.emplace_back(save(a->value), false, true);
-    else if (a->id == OPT_exclude_libs)
-      for (size_t i = 0, e = 0; e != string::npos; i = e + 1) {
-        e = a->value.find_first_of(",:", i);
-        c.excludeLibs.push_back(a->value.substr(i, e - i));
-      }
-  }
-  last({OPT_rpath, OPT_library_path, OPT_undefined, OPT_undefined_glob, OPT_trace_symbol, OPT_wrap, OPT_filter,
-        OPT_auxiliary, OPT_keep_unique, OPT_version_script, OPT_export_dynamic_symbol_list, OPT_export_dynamic_symbol,
-        OPT_exclude_libs});
-  c.symbolicList = last({OPT_dynamic_list});
-  for (OptArg *a : named)
-    if (a->id == OPT_plugin_opt_eq) {
-      a->handled = true;
-      if (!a->value.ends_with("lto-wrapper") && !a->value.ends_with("lto-wrapper.exe"))
-        error(ctx, a->spelling + ": unknown plugin option '" + a->value + "'");
+      inObjects = value == "report-all" || value == "ignore-in-shared-libs";
+      inShlib = value == "report-all" || value == "ignore-in-object-files";
+      break;
+    case OPT_no_undefined:
+      inObjects = true;
+      break;
+    case OPT_z:
+      if (value == "defs")
+        inObjects = true;
+      else if (value == "undefs")
+        inObjects = false;
+      break;
+    case OPT_allow_shlib_undefined:
+      inShlib = false;
+      break;
+    case OPT_no_allow_shlib_undefined:
+      inShlib = true;
+      break;
+    default:
+      break;
     }
-  if (OptArg *a = last({OPT_threads})) {
-    u64 n = 0;
-    if (!toInteger(a->value, n) || !n || n > ~0u)
-      error(ctx, a->spelling + ": expected a positive integer, but got '" + a->value + "'");
-    if (a->value != "all" && !toInteger(a->value, n, 10)) // the default of the option
-      error(ctx, "--thinlto-jobs: invalid job count: " + a->value);
-    c.threads = std::min<u64>(n, INT32_MAX);
-  } else
-    c.threads = std::min(16u, std::thread::hardware_concurrency());
-  if (OptArg *a = last({OPT_m})) {
-    string_view name = c.emulation = a->value;
-    if (name.ends_with("_fbsd")) {
-      name.remove_suffix(strlen("_fbsd"));
-      ctx.osabi = ELFOSABI_FREEBSD;
+  }
+  args.last({OPT_unresolved_symbols, OPT_no_undefined, OPT_allow_shlib_undefined, OPT_no_allow_shlib_undefined});
+  args.lastZ({"defs", "undefs"});
+
+  const bool isError = args.flag(OPT_error_unresolved_symbols, OPT_warn_unresolved_symbols, true);
+  const Unresolved report = isError ? Unresolved::Error : Unresolved::Warn;
+  config.unresolved = inObjects ? report : Unresolved::Ignore;
+  config.unresolvedInShlib = inShlib ? report : Unresolved::Ignore;
+}
+
+// The kind of the output, its dynamic section and symbols
+static void readOutputOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  const std::pair<OptId, string *> strings[] = {
+      {OPT_chroot, &config.chroot},
+      {OPT_dependency_file, &config.dependencyFile},
+      {OPT_error_handling_script, &config.errorHandlingScript},
+      {OPT_fini, &config.fini},
+      {OPT_init, &config.init},
+      {OPT_Map, &config.mapFile},
+      {OPT_print_archive_stats, &config.printArchiveStats},
+      {OPT_soname, &config.soname},
+      {OPT_why_extract, &config.whyExtract},
+      {OPT_sysroot, &config.sysroot},
+  };
+  for (const auto &[id, string] : strings)
+    if (const OptArg *arg = args.last({id}))
+      *string = arg->value;
+  if (const OptArg *arg = args.last({OPT_dynamic_linker, OPT_no_dynamic_linker}))
+    config.interp = arg->value;
+  const OptArg *output = args.last({OPT_o});
+  if (output && !output->value.empty())
+    config.output = output->value;
+  const OptArg *entry = args.last({OPT_entry});
+  if (entry && !entry->value.empty())
+    config.entry = entry->value;
+
+  config.relocatable = args.has(OPT_relocatable);
+  config.pie = args.flag(OPT_pie, OPT_no_pie, false);
+  config.shared = args.has(OPT_shared);
+  config.pic = config.pie || config.shared;
+  config.exportDynamic = args.flag(OPT_export_dynamic, OPT_no_export_dynamic, false) || config.shared;
+  config.copyRelocs = args.has(OPT_emit_relocs) || config.relocatable;
+  config.resolveGroups = args.has(OPT_force_group_allocation) || !config.relocatable;
+  config.gcSections = args.flag(OPT_gc_sections, OPT_no_gc_sections, false);
+  config.ehFrameHdr = args.flag(OPT_eh_frame_hdr, OPT_no_eh_frame_hdr, false);
+  config.demangle = args.flag(OPT_demangle, OPT_no_demangle, true);
+  config.relax = args.flag(OPT_relax, OPT_no_relax, true);
+  config.newDtags = args.flag(OPT_enable_new_dtags, OPT_disable_new_dtags, true);
+  config.gnuUnique = args.flag(OPT_gnu_unique, OPT_no_gnu_unique, true);
+  config.applyDynamicRelocs = args.flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false);
+  config.zNow = args.zFlag("now", "lazy", false);
+  config.zText = args.zFlag("text", "notext", true);
+  config.zCopyreloc = args.zFlag("copyreloc", "nocopyreloc", true);
+  config.zCombreloc = args.zFlag("combreloc", "nocombreloc", true);
+  if (const OptArg *arg = args.lastZ({"dynamic-undefined-weak", "nodynamic-undefined-weak"}))
+    config.zDynamicUndefined = arg->value == "dynamic-undefined-weak";
+  for (const auto &[name, flags, flags1] : dynamicFlags) {
+    if (!args.hasZ(name))
+      continue;
+    config.dtFlags |= flags;
+    config.dtFlags1 |= flags1;
+  }
+
+  const OptArg *symbolic = args.last({OPT_Bno_symbolic, OPT_Bsymbolic_non_weak_functions, OPT_Bsymbolic_functions,
+                                      OPT_Bsymbolic_non_weak, OPT_Bsymbolic});
+  switch (symbolic ? symbolic->id : OPT_Bno_symbolic) {
+  case OPT_Bsymbolic:
+    config.symbolic = Config::All;
+    break;
+  case OPT_Bsymbolic_non_weak:
+    config.symbolic = Config::NonWeak;
+    break;
+  case OPT_Bsymbolic_functions:
+    config.symbolic = Config::Functions;
+    break;
+  case OPT_Bsymbolic_non_weak_functions:
+    config.symbolic = Config::NonWeakFunctions;
+    break;
+  default:
+    config.symbolic = Config::None;
+  }
+}
+
+// What to print and which problems to report
+static void readReportOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  if (const OptArg *arg = args.last({OPT_print_gc_sections, OPT_no_print_gc_sections, OPT_print_gc_sections_eq}))
+    config.printGcSections = arg->id == OPT_print_gc_sections ? "-" : arg->value;
+  ctx.e.vsDiagnostics = args.has(OPT_visual_studio_diagnostics_format);
+  config.trace = args.has(OPT_trace);
+  config.printMemoryUsage = args.has(OPT_print_memory_usage);
+  config.undefinedVersion = args.flag(OPT_undefined_version, OPT_no_undefined_version, false);
+  config.allowMultipleDefinition = args.flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);
+  if (args.hasZ("muldefs"))
+    config.allowMultipleDefinition = true;
+  config.warnBackrefs = args.flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
+  config.warnCommon = args.flag(OPT_warn_common, OPT_no_warn_common, false);
+  readUnresolvedPolicy(ctx, args);
+}
+
+// Options that may be repeated, and those for finding libraries
+static void readListOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  config.nostdlib = args.has(OPT_nostdlib);
+  config.dependentLibraries = args.flag(OPT_dependent_libraries, OPT_no_dependent_libraries, true);
+  config.tagAll = args.has(OPT_tag_all_sections);
+  config.unique = args.has(OPT_unique);
+
+  const std::pair<OptId, std::vector<string> *> lists[] = {
+      {OPT_undefined, &config.undefined},
+      {OPT_undefined_glob, &config.undefinedGlobs},
+      {OPT_trace_symbol, &config.tracedSymbols},
+      {OPT_wrap, &config.wrap},
+      {OPT_filter, &config.filters},
+      {OPT_auxiliary, &config.auxiliaries},
+      {OPT_keep_unique, &config.keepUnique},
+      {OPT_version_script, &config.versionScripts},
+  };
+  for (const auto &[id, list] : lists)
+    args.each(id, [&](const OptArg &arg) { list->push_back(arg.value); });
+  // Both kinds of files are read in the order of the command line.
+  for (OptArg *arg : args) {
+    if (arg->id != OPT_dynamic_list && arg->id != OPT_export_dynamic_symbol_list)
+      continue;
+    arg->handled = true;
+    config.dynamicLists.push_back(arg->value);
+  }
+  config.symbolicList = args.has(OPT_dynamic_list);
+  args.each(OPT_export_dynamic_symbol, [&](const OptArg &arg) {
+    config.dynamicList.emplace_back(save(arg.value), /*isCpp=*/false, /*mayBeGlob=*/true);
+  });
+
+  args.each(OPT_rpath, [&](const OptArg &arg) {
+    if (!config.rpath.empty())
+      config.rpath += ":";
+    config.rpath += arg.value;
+  });
+  args.each(OPT_library_path, [&](const OptArg &arg) {
+    const bool inSysroot = arg.value.starts_with('=');
+    config.searchPaths.push_back(inSysroot ? joinPath(config.sysroot, arg.value.substr(1)) : arg.value);
+  });
+  args.each(OPT_exclude_libs, [&](const OptArg &arg) {
+    size_t begin = 0;
+    for (;;) {
+      const size_t end = arg.value.find_first_of(",:", begin);
+      config.excludeLibs.push_back(arg.value.substr(begin, end - begin));
+      if (end == string::npos)
+        break;
+      begin = end + 1;
     }
-    ctx.arch = findArch(name);
-    a->handled = ctx.arch;
+  });
+
+  // GCC passes these even without LTO.
+  args.each(OPT_plugin_opt_eq, [&](const OptArg &arg) {
+    if (!arg.value.ends_with("lto-wrapper") && !arg.value.ends_with("lto-wrapper.exe"))
+      error(ctx, arg.spelling + ": unknown plugin option '" + arg.value + "'");
+  });
+}
+
+static void readThreads(Ctx &ctx, const OptArgList &args) {
+  const OptArg *arg = args.last({OPT_threads});
+  if (!arg) {
+    ctx.arg.threads = std::min(16u, std::thread::hardware_concurrency());
+    return;
   }
-  if (OptArg *a = last({OPT_hash_style})) {
-    if (a->value != "sysv" && a->value != "gnu" && a->value != "both")
-      error(ctx, "unknown --hash-style: " + a->value);
-    c.gnuHash = a->value != "sysv";
-    c.sysvHash = a->value != "gnu";
+  u64 threads = 0;
+  if (!toInteger(arg->value, threads) || threads == 0 || threads > UINT32_MAX)
+    error(ctx, arg->spelling + ": expected a positive integer, but got '" + arg->value + "'");
+  // --threads is the default of --thinlto-jobs, which takes no other base.
+  if (arg->value != "all" && !toInteger(arg->value, threads, 10))
+    error(ctx, "--thinlto-jobs: invalid job count: " + arg->value);
+  ctx.arg.threads = std::min<u64>(threads, INT32_MAX);
+}
+
+// -m
+static void readEmulation(Ctx &ctx, const OptArgList &args) {
+  OptArg *arg = args.last({OPT_m});
+  if (!arg)
+    return;
+  ctx.arg.emulation = arg->value;
+  string_view name = ctx.arg.emulation;
+  constexpr string_view freebsdSuffix = "_fbsd";
+  if (name.ends_with(freebsdSuffix)) {
+    name.remove_suffix(freebsdSuffix.size());
+    ctx.osabi = ELFOSABI_FREEBSD;
   }
-  c.nmagic = flag(OPT_nmagic, OPT_no_nmagic, false);
-  c.omagic = flag(OPT_omagic, OPT_no_omagic, false);
-  c.roSegment = flag(OPT_rosegment, OPT_no_rosegment, true);
-  c.checkSections = flag(OPT_check_sections, OPT_no_check_sections, true);
-  c.zRelro = zFlag("relro", "norelro", true) && !c.nmagic && !c.omagic;
-  c.zLrodataAfterBss = zFlag("lrodata-after-bss", "nolrodata-after-bss", true);
-  if (OptArg *a = last({OPT_discard_all, OPT_discard_locals, OPT_discard_none}))
-    c.discard = a->id == OPT_discard_all      ? Config::DiscardAll
-                : a->id == OPT_discard_locals ? Config::DiscardLocals
-                                              : Config::DiscardNone;
-  if (OptArg *a = last({OPT_O})) {
-    u64 v = 0;
-    if (!toInteger(a->value, v, 10))
-      error(ctx, a->text.substr(0, a->text.find(' ')) + ": number expected, but got '" + a->value + "'");
-    c.optimize = std::min<u64>(v, 2);
+  ctx.arch = findArch(name);
+  arg->handled = ctx.arch;
+}
+
+// --icf and the order of sections
+static void readOrderOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  if (const OptArg *arg = args.last({OPT_sort_section})) {
+    if (arg->value == "alignment")
+      config.sortSection = SortBy::Alignment;
+    else if (arg->value == "name")
+      config.sortSection = SortBy::Name;
+    else
+      error(ctx, "unknown --sort-section rule: " + arg->value);
   }
-  c.branchToBranch = flag(OPT_branch_to_branch, OPT_no_branch_to_branch, c.optimize == 2);
-  if (OptArg *a = last({OPT_orphan_handling})) {
-    c.orphanHandling = a->value == "warn"    ? Config::WarnOrphans
-                       : a->value == "error" ? Config::RejectOrphans
-                                             : Config::PlaceOrphans;
-    if (c.orphanHandling == Config::PlaceOrphans && a->value != "place")
-      error(ctx, "unknown --orphan-handling mode: " + a->value);
+
+  const OptArg *icf = args.last({OPT_icf_none, OPT_icf_safe, OPT_icf_all});
+  if (icf && icf->id == OPT_icf_all)
+    config.icf = Config::FoldAll;
+  else if (icf && icf->id == OPT_icf_safe)
+    config.icf = Config::FoldSafe;
+  config.printIcfSections = args.flag(OPT_print_icf_sections, OPT_no_print_icf_sections, false);
+  config.ignoreFunctionAddress = args.has(OPT_ignore_function_address_equality);
+  config.ignoreDataAddress = args.has(OPT_ignore_data_address_equality);
+
+  if (const OptArg *arg = args.last({OPT_call_graph_profile_sort})) {
+    config.callGraphSort = Config::NoCallGraphSort;
+    if (arg->value == "hfsort")
+      config.callGraphSort = Config::Hfsort;
+    else if (arg->value == "cdsort")
+      config.callGraphSort = Config::Cdsort;
+    else if (arg->value != "none")
+      error(ctx, "unknown --call-graph-profile-sort= value: " + arg->value);
   }
-  if (OptArg *a = last({OPT_sort_section})) {
-    c.sortSection = a->value == "alignment" ? SortBy::Alignment : a->value == "name" ? SortBy::Name : SortBy::Default;
-    if (c.sortSection == SortBy::Default)
-      error(ctx, "unknown --sort-section rule: " + a->value);
-  }
-  if (OptArg *a = last({OPT_icf_none, OPT_icf_safe, OPT_icf_all}))
-    c.icf = a->id == OPT_icf_all ? Config::FoldAll : a->id == OPT_icf_safe ? Config::FoldSafe : Config::NoFolding;
-  if (OptArg *a = last({OPT_call_graph_profile_sort})) {
-    c.callGraphSort = a->value == "hfsort"   ? Config::Hfsort
-                      : a->value == "cdsort" ? Config::Cdsort
-                                             : Config::NoCallGraphSort;
-    if (!c.callGraphSort && a->value != "none")
-      error(ctx, "unknown --call-graph-profile-sort= value: " + a->value);
-  }
-  c.debugNames = flag(OPT_debug_names, OPT_no_debug_names, false);
-  c.gdbIndex = flag(OPT_gdb_index, OPT_no_gdb_index, false);
-  c.warnSymbolOrdering = flag(OPT_warn_symbol_ordering, OPT_no_warn_symbol_ordering, true);
-  for (auto [id, path] : {std::pair(OPT_call_graph_ordering_file, &c.callGraphFile),
-                          {OPT_symbol_ordering_file, &c.symbolOrderingFile},
-                          {OPT_print_symbol_order, &c.symbolOrderOutput}})
-    if (OptArg *a = last({id}))
-      *path = a->value;
-  for (OptArg *a : named)
-    if (a->id == OPT_shuffle_sections) {
-      a->handled = true;
-      parseShuffleSections(ctx, a->value);
-    }
-  if (!c.symbolOrderingFile.empty() && !c.callGraphFile.empty())
+  if (const OptArg *arg = args.last({OPT_call_graph_ordering_file}))
+    config.callGraphFile = arg->value;
+  if (const OptArg *arg = args.last({OPT_symbol_ordering_file}))
+    config.symbolOrderingFile = arg->value;
+  if (const OptArg *arg = args.last({OPT_print_symbol_order}))
+    config.symbolOrderOutput = arg->value;
+  config.warnSymbolOrdering = args.flag(OPT_warn_symbol_ordering, OPT_no_warn_symbol_ordering, true);
+  args.each(OPT_shuffle_sections, [&](const OptArg &arg) { parseShuffleSections(ctx, arg.value); });
+  if (!config.symbolOrderingFile.empty() && !config.callGraphFile.empty())
     error(ctx, "--symbol-ordering-file and --call-graph-order-file may not be used together");
-  c.printIcfSections = flag(OPT_print_icf_sections, OPT_no_print_icf_sections, false);
-  c.ignoreFunctionAddress = last({OPT_ignore_function_address_equality});
-  c.ignoreDataAddress = last({OPT_ignore_data_address_equality});
-  if (OptArg *a = last({OPT_eb, OPT_el}))
-    (a->id == OPT_eb ? c.bigEndian : c.littleEndian) = true;
-  c.zRodynamic = lastZ({"rodynamic"});
-  c.zForceIbt = lastZ({"force-ibt"});
-  c.zShstk = lastZ({"shstk"});
-  c.zRetpolineplt = lastZ({"retpolineplt"});
-  if (OptArg *a = last({OPT_package_metadata}))
-    parsePackageMetadata(ctx, *a);
-  if (OptArg *a = last({OPT_compress_debug_sections}))
-    c.debugCompression = parseCompression(ctx, a->value, "--compress-debug-sections");
-  c.stackSize = zValue("stack-size").value_or(0);
-  eachZ("start-stop-visibility", [&](const string &value) {
+}
+
+// Which sections there are, and segments
+static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  if (const OptArg *arg = args.last({OPT_hash_style})) {
+    if (arg->value != "sysv" && arg->value != "gnu" && arg->value != "both")
+      error(ctx, "unknown --hash-style: " + arg->value);
+    config.gnuHash = arg->value != "sysv";
+    config.sysvHash = arg->value != "gnu";
+  }
+  config.nmagic = args.flag(OPT_nmagic, OPT_no_nmagic, false);
+  config.omagic = args.flag(OPT_omagic, OPT_no_omagic, false);
+  config.roSegment = args.flag(OPT_rosegment, OPT_no_rosegment, true);
+  config.checkSections = args.flag(OPT_check_sections, OPT_no_check_sections, true);
+  config.zRelro = args.zFlag("relro", "norelro", true) && !config.nmagic && !config.omagic;
+  config.zLrodataAfterBss = args.zFlag("lrodata-after-bss", "nolrodata-after-bss", true);
+  config.zStartStopGC = args.zFlag("start-stop-gc", "nostart-stop-gc", true);
+  config.zKeepTextPrefix = args.zFlag("keep-text-section-prefix", "nokeep-text-section-prefix", false);
+  config.zKeepDataPrefix = args.zFlag("keep-data-section-prefix", "nokeep-data-section-prefix", false);
+  config.zRodynamic = args.hasZ("rodynamic");
+
+  if (const OptArg *arg = args.last({OPT_discard_all, OPT_discard_locals, OPT_discard_none})) {
+    if (arg->id == OPT_discard_all)
+      config.discard = Config::DiscardAll;
+    else if (arg->id == OPT_discard_locals)
+      config.discard = Config::DiscardLocals;
+    else
+      config.discard = Config::DiscardNone;
+  }
+  if (const OptArg *arg = args.lastZ({"noseparate-code", "separate-code", "separate-loadable-segments"})) {
+    if (arg->value == "separate-code")
+      config.separate = Config::SeparateCode;
+    else if (arg->value == "separate-loadable-segments")
+      config.separate = Config::SeparateLoadable;
+  }
+  if (const OptArg *arg = args.lastZ({"execstack", "noexecstack", "nognustack"})) {
+    if (arg->value == "execstack")
+      config.gnuStack = Config::ExecStack;
+    else if (arg->value == "nognustack")
+      config.gnuStack = Config::NoGnuStack;
+  }
+
+  if (const OptArg *arg = args.last({OPT_O})) {
+    u64 level = 0;
+    if (!toInteger(arg->value, level, 10)) {
+      const string option = arg->text.substr(0, arg->text.find(' '));
+      error(ctx, option + ": number expected, but got '" + arg->value + "'");
+    }
+    config.optimize = std::min<u64>(level, 2);
+  }
+  config.branchToBranch = args.flag(OPT_branch_to_branch, OPT_no_branch_to_branch, config.optimize == 2);
+  if (const OptArg *arg = args.last({OPT_orphan_handling})) {
+    if (arg->value == "warn")
+      config.orphanHandling = Config::WarnOrphans;
+    else if (arg->value == "error")
+      config.orphanHandling = Config::RejectOrphans;
+    else if (arg->value != "place")
+      error(ctx, "unknown --orphan-handling mode: " + arg->value);
+  }
+  readOrderOptions(ctx, args);
+}
+
+// The contents of sections, and options of the target
+static void readContentsOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  config.debugNames = args.flag(OPT_debug_names, OPT_no_debug_names, false);
+  config.gdbIndex = args.flag(OPT_gdb_index, OPT_no_gdb_index, false);
+  config.cref = args.has(OPT_cref);
+  if (args.has(OPT_print_map))
+    config.mapFile = "-";
+  if (const OptArg *arg = args.last({OPT_eb, OPT_el})) {
+    config.bigEndian = arg->id == OPT_eb;
+    config.littleEndian = arg->id == OPT_el;
+  }
+  config.zForceIbt = args.hasZ("force-ibt");
+  config.zShstk = args.hasZ("shstk");
+  config.zRetpolineplt = args.hasZ("retpolineplt");
+  config.sectionHeader = args.zFlag("sectionheader", "nosectionheader", true);
+  const OptArg *strip = args.last({OPT_strip_all, OPT_strip_debug});
+  config.stripAll = !config.sectionHeader || (strip && strip->id == OPT_strip_all);
+  config.stripDebug = config.stripAll || strip;
+
+  if (const OptArg *arg = args.last({OPT_package_metadata}))
+    parsePackageMetadata(ctx, *arg);
+  if (const OptArg *arg = args.last({OPT_compress_debug_sections}))
+    config.debugCompression = parseCompression(ctx, arg->value, "--compress-debug-sections");
+  config.stackSize = args.zInteger("stack-size").value_or(0);
+  args.eachZ("start-stop-visibility", [&](const string &value) {
     static constexpr const char *names[] = {"default", "internal", "hidden", "protected"}; // by STV_*
-    auto it = std::find(std::begin(names), std::end(names), value);
+    const auto *it = std::find(std::begin(names), std::end(names), value);
     if (it == std::end(names))
       error(ctx, "unknown -z start-stop-visibility= value '" + value + "'");
     else
-      c.startStopVisibility = it - names;
+      config.startStopVisibility = it - names;
   });
-  eachZ("cet-report", [&](const string &value) {
-    if (value == "none" || value == "warning" || value == "error")
-      c.zCetReport = value == "none" ? Config::NoReport : value == "warning" ? Config::Warning : Config::Error;
+  args.eachZ("cet-report", [&](const string &value) {
+    if (value == "none")
+      config.zCetReport = Config::NoReport;
+    else if (value == "warning")
+      config.zCetReport = Config::Warning;
+    else if (value == "error")
+      config.zCetReport = Config::Error;
     else
       errorOrWarn(ctx, "unknown -z cet-report= value '" + value + "'");
   });
-  for (OptArg *a : named)
-    if (a->id == OPT_compress_sections) {
-      a->handled = true;
-      parseCompressSections(ctx, *a);
-    }
-  eachZ("dead-reloc-in-nonalloc", [&](const string &value) { parseDeadRelocValue(ctx, value); });
-  for (OptArg *a : named)
-    if (a->id == OPT_warn_backrefs_exclude) {
-      a->handled = true;
-      if (string e = c.warnBackrefsExclude.emplace_back().parse(save(a->value)); !e.empty())
-        error(ctx, a->spelling + ": " + e + ": " + a->value);
-    }
-  if (last({OPT_print_map}))
-    c.mapFile = "-";
-  c.cref = last({OPT_cref});
-  if (OptArg *a = last({OPT_build_id}))
-    parseBuildId(ctx, a->value);
-  c.sectionHeader = zFlag("sectionheader", "nosectionheader", true);
-  OptArg *strip = last({OPT_strip_all, OPT_strip_debug});
-  c.stripAll = !c.sectionHeader || (strip && strip->id == OPT_strip_all);
-  c.stripDebug = c.stripAll || strip;
-  c.zStartStopGC = zFlag("start-stop-gc", "nostart-stop-gc", true);
-  c.zKeepTextPrefix = zFlag("keep-text-section-prefix", "nokeep-text-section-prefix", false);
-  c.zKeepDataPrefix = zFlag("keep-data-section-prefix", "nokeep-data-section-prefix", false);
-  if (OptArg *a = lastZ({"noseparate-code", "separate-code", "separate-loadable-segments"}))
-    c.separate = a->value[0] == 'n'            ? Config::NoSeparate
-                 : a->value == "separate-code" ? Config::SeparateCode
-                                               : Config::SeparateLoadable;
-  if (OptArg *a = lastZ({"execstack", "noexecstack", "nognustack"}))
-    c.gnuStack = a->value[0] == 'e'         ? Config::ExecStack
-                 : a->value == "nognustack" ? Config::NoGnuStack
-                                            : Config::NoExecStack;
-  c.maxPageSize = zValue("max-page-size");
-  c.commonPageSize = zValue("common-page-size");
-  if (OptArg *a = last({OPT_image_base}))
-    c.imageBase = a->value;
-  if (last({OPT_Ttext_segment}))
+  args.each(OPT_compress_sections, [&](const OptArg &arg) { parseCompressSections(ctx, arg); });
+  args.eachZ("dead-reloc-in-nonalloc", [&](const string &value) { parseDeadRelocValue(ctx, value); });
+  args.each(OPT_warn_backrefs_exclude, [&](const OptArg &arg) {
+    const string problem = config.warnBackrefsExclude.emplace_back().parse(save(arg.value));
+    if (!problem.empty())
+      error(ctx, arg.spelling + ": " + problem + ": " + arg.value);
+  });
+  if (const OptArg *arg = args.last({OPT_build_id}))
+    parseBuildId(ctx, arg->value);
+}
+
+// Addresses and page sizes
+static void readAddressOptions(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  config.maxPageSize = args.zInteger("max-page-size");
+  config.commonPageSize = args.zInteger("common-page-size");
+  if (const OptArg *arg = args.last({OPT_image_base}))
+    config.imageBase = arg->value;
+  if (args.has(OPT_Ttext_segment))
     error(ctx, "-Ttext-segment is not supported. Use --image-base if you intend to set the base address");
-  for (OptArg *a : named) {
-    if (a->id != OPT_section_start)
-      continue;
-    a->handled = true;
-    size_t eq = a->value.find('=');
-    c.sectionStarts.push_back(
-        {a->value.substr(0, eq), sectionAddress(ctx, *a, eq == string::npos ? "" : a->value.substr(eq + 1))});
-  }
-  for (auto [id, name] : {std::pair{OPT_Ttext, ".text"}, {OPT_Tdata, ".data"}, {OPT_Tbss, ".bss"}})
-    if (OptArg *a = last({id}))
-      c.sectionStarts.push_back({name, sectionAddress(ctx, *a, a->value)});
-  c.relrPack = c.relrGlibc = zFlag("pack-relative-relocs", "nopack-relative-relocs", false);
-  if (OptArg *a = last({OPT_pack_dyn_relocs}); a && !c.relrPack) {
-    c.relrPack = a->value == "relr";
-    a->handled = !a->value.starts_with("android");
-    if (a->value != "relr" && a->value != "none" && a->value != "android" && a->value != "android+relr")
-      error(ctx, "unknown --pack-dyn-relocs format: " + a->value);
-  }
-  if (c.relocatable) { // These have no effect.
-    c.zRelro = c.branchToBranch = c.stripAll = c.stripDebug = c.ehFrameHdr = c.relrPack = false;
-    c.gnuUnique = true;
-    c.optimize = std::max(c.optimize, 1); // -O0 merges, too
-    c.interp.clear();
-    c.packageMetadata.clear();
-  }
+  args.each(OPT_section_start, [&](const OptArg &arg) {
+    const size_t equalSign = arg.value.find('=');
+    const string address = equalSign == string::npos ? "" : arg.value.substr(equalSign + 1);
+    config.sectionStarts.push_back({arg.value.substr(0, equalSign), parseAddress(ctx, arg, address)});
+  });
+  const std::pair<OptId, const char *> starts[] = {{OPT_Ttext, ".text"}, {OPT_Tdata, ".data"}, {OPT_Tbss, ".bss"}};
+  for (const auto &[id, name] : starts)
+    if (const OptArg *arg = args.last({id}))
+      config.sectionStarts.push_back({name, parseAddress(ctx, *arg, arg->value)});
 
-  for (auto [option, byDefault] : unsupportedOr)
-    if (OptArg *a = last({option, byDefault}))
-      a->handled = a->id == byDefault;
-  for (auto [option, byDefault] : unsupportedZOr)
-    if (OptArg *a = lastZ({option, byDefault}))
-      a->handled = a->value == byDefault;
+  config.relrGlibc = args.zFlag("pack-relative-relocs", "nopack-relative-relocs", false);
+  config.relrPack = config.relrGlibc;
+  OptArg *pack = args.last({OPT_pack_dyn_relocs});
+  if (pack && !config.relrPack) {
+    const string &format = pack->value;
+    config.relrPack = format == "relr";
+    pack->handled = !format.starts_with("android");
+    if (format != "relr" && format != "none" && format != "android" && format != "android+relr")
+      error(ctx, "unknown --pack-dyn-relocs format: " + format);
+  }
+}
+
+// Resets what has no effect with -r.
+static void adjustForRelocatable(Config &config) {
+  config.zRelro = false;
+  config.branchToBranch = false;
+  config.stripAll = false;
+  config.stripDebug = false;
+  config.ehFrameHdr = false;
+  config.relrPack = false;
+  config.gnuUnique = true;
+  config.optimize = std::max(config.optimize, 1); // -O0 merges, too
+  config.interp.clear();
+  config.packageMetadata.clear();
+}
+
+// Marks the options that have no effect, and the keywords of -z that lld does not know, as handled.
+static void ignoreOptions(Ctx &ctx, const OptArgList &args) {
+  for (const auto &[option, byDefault] : unsupportedOr)
+    if (OptArg *arg = args.last({option, byDefault}))
+      arg->handled = arg->id == byDefault;
+  for (const auto &[option, byDefault] : unsupportedZOr)
+    if (OptArg *arg = args.lastZ({option, byDefault}))
+      arg->handled = arg->value == byDefault;
   for (OptId id : noEffect)
-    last({id});
-  if (OptArg *a = last({OPT_rsp_quoting}))
-    a->handled = a->value == "posix";
-  for (OptArg *a : named) {
-    if (a->id != OPT_z || a->handled)
+    args.last({id});
+  if (OptArg *arg = args.last({OPT_rsp_quoting}))
+    arg->handled = arg->value == "posix";
+
+  auto isUnsupportedZ = [](const string &value) {
+    for (const auto &[option, byDefault] : unsupportedZOr)
+      if (value == option)
+        return true;
+    const string key = value.substr(0, value.find('='));
+    return unsupportedZ.find(" " + key + " ") != string_view::npos;
+  };
+  for (OptArg *arg : args) {
+    if (arg->id != OPT_z || arg->handled || isUnsupportedZ(arg->value))
       continue;
-    string key = a->value.substr(0, a->value.find('='));
-    a->handled =
-        std::none_of(std::begin(unsupportedZOr), std::end(unsupportedZOr), [&](auto &z) { return z[0] == a->value; }) &&
-        unsupportedZ.find(" " + key + " ") == string_view::npos;
-    if (a->handled)
-      warn(ctx, "unknown -z value '" + a->value + "'");
+    arg->handled = true;
+    warn(ctx, "unknown -z value '" + arg->value + "'");
   }
+}
 
-  if (help || version || (v && named.size() == opts.size())) {
-    checkErrors(ctx);
-    _exit(0);
-  }
+// Returns the inputs with the state that the options before them have set. (lld: LinkerDriver::createFiles)
+static std::vector<Arg> collectInputs(Ctx &ctx, std::vector<OptArg> &opts) {
+  Config &config = ctx.arg;
+  std::vector<Arg> inputs;
+  inputs.reserve(opts.size());
+  // These errors are reported in the order of the inputs.
+  auto addError = [&](const string &message) { inputs.push_back({.name = "", .error = message}); };
 
-  std::vector<Arg> args;
-  args.reserve(opts.size());
-  auto positionalError = [&](const string &message) { args.push_back({.name = "", .error = message}); };
-  std::vector<InputState> states;
+  std::vector<InputState> savedStates;
   InputState state;
-  state.isStatic = c.relocatable;
-  bool inGroup = false, inLib = false;
-  for (OptArg &a : opts)
-    switch (a.id) {
+  state.isStatic = config.relocatable;
+  bool inGroup = false;
+  bool inLib = false;
+  auto addInput = [&](OptArg &opt, Arg::Kind kind) {
+    // The state does not matter for --just-symbols.
+    const InputState &inputState = kind == Arg::JustSymbols ? InputState{} : state;
+    inputs.push_back({std::move(opt.value), kind, inputState, inLib, inGroup ? config.numGroups : 0});
+  };
+  for (OptArg &opt : opts) {
+    switch (opt.id) {
     case OPT_input:
+      addInput(opt, Arg::File);
+      break;
     case OPT_just_symbols:
+      addInput(opt, Arg::JustSymbols);
+      break;
     case OPT_library:
+      addInput(opt, Arg::Library);
+      break;
     case OPT_script:
+      addInput(opt, Arg::Script);
+      break;
     case OPT_default_script:
+      addInput(opt, Arg::DefaultScript);
+      break;
     case OPT_defsym:
-      args.push_back({std::move(a.value),
-                      a.id == OPT_input          ? Arg::File
-                      : a.id == OPT_just_symbols ? Arg::JustSymbols
-                      : a.id == OPT_library      ? Arg::Library
-                      : a.id == OPT_script       ? Arg::Script
-                      : a.id == OPT_defsym       ? Arg::Defsym
-                                                 : Arg::DefaultScript,
-                      a.id == OPT_just_symbols ? InputState{} : state, inLib, inGroup ? c.numGroups : 0});
+      addInput(opt, Arg::Defsym);
       break;
     case OPT_as_needed:
     case OPT_no_as_needed:
-      state.asNeeded = a.id == OPT_as_needed;
+      state.asNeeded = opt.id == OPT_as_needed;
       break;
     case OPT_whole_archive:
     case OPT_no_whole_archive:
-      state.wholeArchive = a.id == OPT_whole_archive;
+      state.wholeArchive = opt.id == OPT_whole_archive;
       break;
     case OPT_Bstatic:
-    case OPT_Bdynamic:
     case OPT_nmagic:
     case OPT_omagic:
-      state.isStatic = a.id != OPT_Bdynamic || c.relocatable;
+      state.isStatic = true;
+      break;
+    case OPT_Bdynamic:
+      state.isStatic = config.relocatable;
       break;
     case OPT_format:
-      state.isBinary = a.value == "binary";
-      if (a.value != "binary" && a.value != "elf" && a.value != "default")
-        positionalError("unknown --format value: " + a.value + " (supported formats: elf, default, binary)");
+      state.isBinary = opt.value == "binary";
+      if (opt.value != "binary" && opt.value != "elf" && opt.value != "default")
+        addError("unknown --format value: " + opt.value + " (supported formats: elf, default, binary)");
       break;
     case OPT_push_state:
-      states.push_back(state);
+      savedStates.push_back(state);
       break;
-    case OPT_pop_state:
-      if (states.empty()) {
-        positionalError("unbalanced --push-state/--pop-state");
+    case OPT_pop_state: {
+      if (savedStates.empty()) {
+        addError("unbalanced --push-state/--pop-state");
         break;
       }
-      states.back().isBinary = state.isBinary;
-      state = states.back();
-      states.pop_back();
+      // --format is not part of the state.
+      const bool isBinary = state.isBinary;
+      state = savedStates.back();
+      state.isBinary = isBinary;
+      savedStates.pop_back();
       break;
+    }
     case OPT_start_group:
+      if (inGroup)
+        addError("nested --start-group");
+      inGroup = true;
+      ++config.numGroups;
+      break;
     case OPT_end_group:
-      if (inGroup == (a.id == OPT_start_group))
-        positionalError(inGroup ? "nested --start-group" : "stray --end-group");
-      inGroup = a.id == OPT_start_group;
-      c.numGroups += inGroup;
+      if (!inGroup)
+        addError("stray --end-group");
+      inGroup = false;
       break;
     case OPT_start_lib:
+      if (inLib)
+        addError("nested --start-lib");
+      if (inGroup)
+        addError("may not nest --start-lib in --start-group");
+      inLib = true;
+      inGroup = true;
+      ++config.numGroups;
+      break;
     case OPT_end_lib:
-      if (inLib == (a.id == OPT_start_lib))
-        positionalError(inLib ? "nested --start-lib" : "stray --end-lib");
-      if (inGroup && a.id == OPT_start_lib)
-        positionalError("may not nest --start-lib in --start-group");
-      inGroup = inLib = a.id == OPT_start_lib;
-      c.numGroups += inGroup;
+      if (!inLib)
+        addError("stray --end-lib");
+      inLib = false;
+      inGroup = false;
       break;
     default:
-      if (!a.handled)
-        unsupported(ctx, "option " + a.text);
+      if (!opt.handled)
+        unsupported(ctx, "option " + opt.text);
     }
-  c.lastState = state;
-  c.lastInLib = inLib;
-  return args;
+  }
+  config.lastState = state;
+  config.lastInLib = inLib;
+  return inputs;
 }
+
+std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
+  if (argc) {
+    const string program = argv[0];
+    ctx.e.program = program.substr(program.rfind('/') + 1);
+  }
+  std::vector<string> expanded;
+  std::vector<string> activeFiles;
+  for (int i = 1; i < argc; ++i)
+    expand(ctx, argv[i], expanded, activeFiles);
+  // `-plugin-opt x` is `-plugin-opt=x`.
+  for (size_t i = 0; i + 1 < expanded.size(); ++i) {
+    if (expanded[i] != "-plugin-opt" && expanded[i] != "--plugin-opt")
+      continue;
+    expanded[i] += "=" + expanded[i + 1];
+    expanded.erase(expanded.begin() + i + 1);
+  }
+
+  std::vector<string> parseErrors;
+  std::vector<OptArg> opts = parse(expanded, parseErrors);
+  const OptArgList args(ctx, opts);
+  readDiagnosticOptions(ctx, args, parseErrors);
+
+  const bool help = args.has(OPT_help);
+  const bool version = args.has(OPT_version);
+  const bool verbose = args.has(OPT_v);
+  if (help)
+    printHelp(argv[0]);
+  else if (version || verbose)
+    puts("LLD 24.0.0 (compatible with GNU linkers)");
+  fflush(stdout);
+
+  readOutputOptions(ctx, args);
+  readReportOptions(ctx, args);
+  readListOptions(ctx, args);
+  readThreads(ctx, args);
+  readEmulation(ctx, args);
+  readLayoutOptions(ctx, args);
+  readContentsOptions(ctx, args);
+  readAddressOptions(ctx, args);
+  if (ctx.arg.relocatable)
+    adjustForRelocatable(ctx.arg);
+  ignoreOptions(ctx, args);
+
+  // -v without inputs only prints the version.
+  const bool hasInputs = args.size() != opts.size();
+  if (help || version || (verbose && !hasInputs)) {
+    checkErrors(ctx);
+    _exit(0);
+  }
+  return collectInputs(ctx, opts);
+}
+
+// Checks that need more than the command line
 
 // lld: readSecurityNotes. The output has the features that all files have.
 void yauld::combineFeatures(Ctx &ctx) {
-  u32 all = ~0u, n = 0;
-  for (ObjFile *f : ctx.liveObjs)
-    if (f->isObject()) {
-      all &= ctx.arch->featuresOf(ctx, *f);
-      ++n;
-    }
-  ctx.features = (n ? all : 0) | ctx.arch->addedFeatures(ctx.arg);
+  u32 common = ~0u;
+  bool hasObjects = false;
+  for (const ObjFile *file : ctx.liveObjs) {
+    if (!file->isObject())
+      continue;
+    common &= ctx.arch->featuresOf(ctx, *file);
+    hasObjects = true;
+  }
+  ctx.features = (hasObjects ? common : 0) | ctx.arch->addedFeatures(ctx.arg);
 }
 
-// Options that depend on the target
+// Returns the value of -z max-page-size or -z common-page-size.
+static u64 pageSize(Ctx &ctx, const char *name, std::optional<u64> value, u64 byDefault) {
+  const u64 size = value.value_or(byDefault);
+  if (!std::has_single_bit(size)) {
+    error(ctx, string(name) + ": value isn't a power of 2");
+    return byDefault;
+  }
+  if (!ctx.arg.nmagic && !ctx.arg.omagic)
+    return size;
+  if (size != byDefault)
+    warn(ctx, string("-z ") + name + " set, but paging disabled by omagic or nmagic");
+  return 1;
+}
+
 void yauld::setPageSizes(Ctx &ctx) {
-  const Config &c = ctx.arg;
-  auto pageSize = [&](const char *name, std::optional<u64> value, u64 byDefault) {
-    u64 v = value.value_or(byDefault);
-    if (!std::has_single_bit(v)) {
-      error(ctx, string(name) + ": value isn't a power of 2");
-      return byDefault;
-    }
-    if (!c.nmagic && !c.omagic)
-      return v;
-    if (v != byDefault)
-      warn(ctx, string("-z ") + name + " set, but paging disabled by omagic or nmagic");
-    return u64(1);
-  };
-  ctx.maxPageSize = pageSize("max-page-size", c.maxPageSize, ctx.arch->maxPageSize);
-  ctx.commonPageSize =
-      std::min(pageSize("common-page-size", c.commonPageSize, ctx.arch->commonPageSize), ctx.maxPageSize);
-  ctx.imageBase = c.pic ? 0 : ctx.arch->imageBase;
-  if (c.imageBase && !toInteger(*c.imageBase, ctx.imageBase))
-    error(ctx, "--image-base: number expected, but got " + *c.imageBase);
-  else if (c.imageBase && ctx.imageBase % ctx.maxPageSize)
-    warn(ctx, "--image-base: address isn't multiple of page size: " + *c.imageBase);
+  const Config &config = ctx.arg;
+  ctx.maxPageSize = pageSize(ctx, "max-page-size", config.maxPageSize, ctx.arch->maxPageSize);
+  ctx.commonPageSize = pageSize(ctx, "common-page-size", config.commonPageSize, ctx.arch->commonPageSize);
+  ctx.commonPageSize = std::min(ctx.commonPageSize, ctx.maxPageSize);
+
+  ctx.imageBase = config.pic ? 0 : ctx.arch->imageBase;
+  if (!config.imageBase)
+    return;
+  if (!toInteger(*config.imageBase, ctx.imageBase))
+    error(ctx, "--image-base: number expected, but got " + *config.imageBase);
+  else if (ctx.imageBase % ctx.maxPageSize)
+    warn(ctx, "--image-base: address isn't multiple of page size: " + *config.imageBase);
 }
 
+// lld: checkOptions. The files may have ENTRY and OUTPUT, so this comes after them.
 void yauld::checkOptions(Ctx &ctx) {
-  Config &c = ctx.arg;
-  // The files may have ENTRY and OUTPUT.
-  c.warnMissingEntry = !c.entry.empty() || (!c.shared && !c.relocatable);
-  if (c.entry.empty() && !c.relocatable)
-    c.entry = "_start";
-  if (c.output.empty())
-    c.output = "a.out";
-  if (c.pie && c.shared)
+  Config &config = ctx.arg;
+  config.warnMissingEntry = !config.entry.empty() || (!config.shared && !config.relocatable);
+  if (config.entry.empty() && !config.relocatable)
+    config.entry = "_start";
+  if (config.output.empty())
+    config.output = "a.out";
+
+  if (config.pie && config.shared)
     error(ctx, "-shared and -pie may not be used together");
-  if (!c.shared && !c.filters.empty())
+  if (!config.shared && !config.filters.empty())
     error(ctx, "-F may not be used without -shared");
-  if (!c.shared && !c.auxiliaries.empty())
+  if (!config.shared && !config.auxiliaries.empty())
     error(ctx, "-f may not be used without -shared");
-  if (c.stripAll && c.copyRelocs)
+  if (config.stripAll && config.copyRelocs)
     error(ctx, "--strip-all and --emit-relocs may not be used together");
-  for (auto [isGiven, option] : {std::pair(c.shared, "-shared"),
-                                 {c.gdbIndex, "--gdb-index"},
-                                 {bool(c.icf), "--icf"},
-                                 {c.pie, "-pie"},
-                                 {c.exportDynamic, "--export-dynamic"},
-                                 {c.debugNames, "--debug-names"},
-                                 {!c.sectionHeader, "-z nosectionheader"}})
-    if (c.relocatable && isGiven)
-      error(ctx, string("-r and ") + option + " may not be used together");
-  if (c.zRetpolineplt && c.zForceIbt)
+  if (config.relocatable) {
+    const std::pair<bool, const char *> conflicts[] = {
+        {config.shared, "-shared"},
+        {config.gdbIndex, "--gdb-index"},
+        {config.icf != Config::NoFolding, "--icf"},
+        {config.pie, "-pie"},
+        {config.exportDynamic, "--export-dynamic"},
+        {config.debugNames, "--debug-names"},
+        {!config.sectionHeader, "-z nosectionheader"},
+    };
+    for (const auto &[isGiven, option] : conflicts)
+      if (isGiven)
+        error(ctx, string("-r and ") + option + " may not be used together");
+  }
+  if (config.zRetpolineplt && config.zForceIbt)
     error(ctx, "-z force-ibt may not be used with -z retpolineplt");
   checkErrors(ctx);
-  if (c.copyRelocs && c.branchToBranch) // ld.lld loses relocations
+  // ld.lld loses relocations.
+  if (config.copyRelocs && config.branchToBranch)
     unsupported(ctx, "--emit-relocs with --branch-to-branch, which -O2 implies,");
 }

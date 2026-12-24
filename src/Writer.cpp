@@ -773,14 +773,13 @@ static void writeElfHeader(Ctx &ctx) {
 // Computes the offsets, addresses and sizes of a segment. headerLoad: the index of the PT_LOAD with the headers, or -1
 static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
   Phdr phdr{out.type, out.flags, 0, 0, 0, 0, 0, out.align};
-  const bool isEmpty = out.first == -3;
+  const bool isEmpty = out.first == OutPhdr::Empty;
   if (!isEmpty) {
-    // -1 is the ELF header, and -2 the program headers.
     if (out.first >= 0) {
       phdr.offset = ctx.outs[out.first].off;
       phdr.vaddr = ctx.outs[out.first].addr;
     } else {
-      phdr.offset = out.first == -1 ? 0 : sizeof(Ehdr);
+      phdr.offset = out.first == OutPhdr::FileHeader ? 0 : sizeof(Ehdr);
       phdr.vaddr = ctx.imageBase + phdr.offset;
     }
     if (out.last >= 0) {
@@ -788,7 +787,7 @@ static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
       phdr.filesz = last.off - phdr.offset + (last.type == SHT_NOBITS ? 0 : last.size);
       phdr.memsz = last.addr + last.size - phdr.vaddr;
     } else {
-      phdr.filesz = (out.last == -1 ? sizeof(Ehdr) : ctx.headerSize) - phdr.offset;
+      phdr.filesz = (out.last == OutPhdr::FileHeader ? sizeof(Ehdr) : ctx.headerSize) - phdr.offset;
       phdr.memsz = phdr.filesz;
     }
   }
@@ -811,7 +810,7 @@ static void writeHeaders(Ctx &ctx) {
 
   int headerLoad = -1;
   for (const OutPhdr &out : ctx.phdrs)
-    if (out.type == PT_LOAD && (out.first == -1 || out.first == -2))
+    if (out.type == PT_LOAD && (out.first == OutPhdr::FileHeader || out.first == OutPhdr::ProgramHeaders))
       headerLoad = &out - ctx.phdrs.data();
   Phdr *phdr = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
   Phdr *lastLoad = nullptr;

@@ -1,5 +1,8 @@
-// The layout that linker scripts describe: which input sections an output section has, and the order of the output
-// sections. Addresses, also those of the default layout.
+//===- ScriptSections.cpp - The layout with a linker script ---------------===//
+
+// The layout that linker scripts describe: matchSections() decides which input sections an output section has, and
+// orderOutputs() the order of the output sections. assignAddresses() also does the default layout.
+
 #include "Arch.h"
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -10,19 +13,33 @@
 
 using namespace yauld;
 
-// Matching
+// Matching of input sections with patterns
 
-static bool matchesAny(const std::vector<NamePattern> &patterns, string_view s) {
-  return std::any_of(patterns.begin(), patterns.end(), [&](const NamePattern &p) { return p.match(s); });
+static bool matchesAny(const std::vector<NamePattern> &patterns, string_view name) {
+  return std::any_of(patterns.begin(), patterns.end(), [&](const NamePattern &pattern) { return pattern.match(name); });
 }
 
-static bool matchesFile(const InputDesc &in, const SectionPattern &p, const ObjFile &f) {
-  if (in.fileKind == InputDesc::AnyFile && in.file.text == "*" && !in.file.isExact && p.excludedFiles.empty())
+// Whether the file is one of the description and EXCLUDE_FILE does not exclude it.
+static bool matchesFile(const InputDesc &in, const SectionPattern &pattern, const ObjFile &file) {
+  const bool isAnyFile = in.fileKind == InputDesc::AnyFile && in.file.text == "*" && !in.file.isExact;
+  if (isAnyFile && pattern.excludedFiles.empty())
     return true;
-  const string name = f.member.empty() ? str(f.path) : str(f.path) + ":" + str(f.member);
-  const bool matches =
-      in.fileKind == InputDesc::Archive ? in.file.match(f.member.empty() ? "" : f.path) : in.file.match(name);
-  return matches && !(in.fileKind == InputDesc::NoArchive && !f.member.empty()) && !matchesAny(p.excludedFiles, name);
+
+  const bool isMember = !file.member.empty();
+  const string name = isMember ? str(file.path) + ":" + str(file.member) : str(file.path);
+  bool matches;
+  switch (in.fileKind) {
+  case InputDesc::Archive:
+    matches = in.file.match(isMember ? file.path : "");
+    break;
+  case InputDesc::NoArchive:
+    matches = !isMember && in.file.match(name);
+    break;
+  case InputDesc::AnyFile:
+    matches = in.file.match(name);
+    break;
+  }
+  return matches && !matchesAny(pattern.excludedFiles, name);
 }
 
 static bool matchesFlags(const InputDesc &in, u64 flags) {
@@ -31,72 +48,89 @@ static bool matchesFlags(const InputDesc &in, u64 flags) {
 
 void yauld::collectPatterns(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
+  // Without descriptions, Layout.cpp orders the input sections, and it does not know these options.
   script.hasDescriptions = script.hasSections || !script.phdrs.empty() || !script.regions.empty() || ctx.arg.unique ||
                            ctx.arg.copyRelocs || !ctx.symbolOrder.empty() || !ctx.arg.callGraphFile.empty() ||
                            !ctx.arg.shuffleSections.empty();
-  auto collect = [&](OutputDesc &o) {
+  auto collect = [&](OutputDesc &out) {
     script.hasDescriptions = true;
-    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
-      script.keeps |= in.keep && ctx.arg.gcSections;
-      for (const SectionPattern &p : in.patterns)
-        script.patterns.push_back({&in, &p});
+    forEachOf<InputDesc>(out.commands, [&](InputDesc &in) {
+      if (in.keep && ctx.arg.gcSections)
+        script.keeps = true;
+      for (const SectionPattern &pattern : in.patterns)
+        script.patterns.push_back({&in, &pattern});
     });
   };
-  for (OutputDesc *o : script.overwrites)
-    collect(*o);
-  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &o) {
-    auto by = std::find_if(script.overwrites.begin(), script.overwrites.end(),
-                           [&](OutputDesc *p) { return p->name == o.name && p->when == OutputDesc::Always; });
-    if (o.name != "/DISCARD/" && by != script.overwrites.end()) {
-      if (o.cls < (*by)->cls) // is that of expressions
-        std::swap(o.cls, (*by)->cls);
-      forEachOf<InputDesc>(o.commands, [](InputDesc &in) { in.isOverwritten = true; });
+
+  // The patterns of OVERWRITE_SECTIONS come first.
+  for (OutputDesc *out : script.overwrites)
+    collect(*out);
+  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &out) {
+    auto overwrite = std::find_if(script.overwrites.begin(), script.overwrites.end(), [&](const OutputDesc *desc) {
+      return desc->name == out.name && desc->when == OutputDesc::Always;
+    });
+    if (out.name != "/DISCARD/" && overwrite != script.overwrites.end()) {
+      // Expressions refer to the lower class of the two.
+      if (out.cls < (*overwrite)->cls)
+        std::swap(out.cls, (*overwrite)->cls);
+      forEachOf<InputDesc>(out.commands, [](InputDesc &in) { in.isOverwritten = true; });
     }
-    collect(o);
+    collect(out);
   });
 }
 
-// Those that match the name of a section. The name must outlive the link.
+// Returns the indices of the patterns that match the name of a section. The name must outlive the link.
 static const std::vector<u32> &patternsOf(Ctx &ctx, string_view name) {
+  const auto [it, isNew] = (*ctx.script->patternsOf).try_emplace(name);
+  std::vector<u32> &matching = it->second;
+  if (!isNew)
+    return matching;
   const auto &patterns = ctx.script->patterns;
-  auto [it, isNew] = (*ctx.script->patternsOf).try_emplace(name);
-  for (u32 i = 0; isNew && i < patterns.size(); ++i)
+  for (u32 i = 0; i < patterns.size(); ++i)
     if (matchesAny(patterns[i].second->names, name))
-      it->second.push_back(i);
-  return it->second;
+      matching.push_back(i);
+  return matching;
 }
 
 constexpr u32 noPattern = ~0u;
-static u32 firstMatch(Ctx &ctx, const ObjFile &f, string_view name, u64 flags, u32 from) {
-  for (u32 i : patternsOf(ctx, name))
-    if (auto [in, p] = ctx.script->patterns[i];
-        i >= from && !in->isOverwritten && matchesFlags(*in, flags) && matchesFile(*in, *p, f))
+
+// Returns the index of the first pattern that matches the section and is not before `from`, or noPattern.
+static u32 firstMatch(Ctx &ctx, const ObjFile &file, string_view name, u64 flags, u32 from) {
+  for (u32 i : patternsOf(ctx, name)) {
+    const auto [in, pattern] = ctx.script->patterns[i];
+    if (i >= from && !in->isOverwritten && matchesFlags(*in, flags) && matchesFile(*in, *pattern, file))
       return i;
+  }
   return noPattern;
 }
 
 // lld: LinkerScript::shouldKeep, which ignores EXCLUDE_FILE
-bool yauld::isKept(Ctx &ctx, const ObjFile &f, string_view name, u64 flags) {
-  static const SectionPattern all;
-  for (u32 i : patternsOf(ctx, name))
-    if (const InputDesc &in = *ctx.script->patterns[i].first;
-        in.keep && matchesFlags(in, flags) && matchesFile(in, all, f))
+bool yauld::isKept(Ctx &ctx, const ObjFile &file, string_view name, u64 flags) {
+  static const SectionPattern withoutExclusions;
+  for (u32 i : patternsOf(ctx, name)) {
+    const InputDesc &in = *ctx.script->patterns[i].first;
+    if (in.keep && matchesFlags(in, flags) && matchesFile(in, withoutExclusions, file))
       return true;
+  }
   return false;
 }
 
+// The order of the sections in an output section
+
 namespace {
+// An input section and the pattern that it matches
 struct Match {
   u64 pos; // among all input sections
   ObjFile *file;
-  u32 sec;
+  u32 secIndex;
   string_view name;
-  u32 pattern;
-  Sec &section() const { return file->secs[sec]; }
+  u32 pattern; // index in LinkerScript::patterns, or noPattern
+  Sec &section() const { return file->secs[secIndex]; }
 };
+using MatchIter = std::vector<Match>::iterator;
 } // namespace
 
-static void sortMatches(std::vector<Match>::iterator begin, std::vector<Match>::iterator end, SortBy by) {
+static void sortMatches(MatchIter begin, MatchIter end, SortBy by) {
   switch (by) {
   case SortBy::Default:
   case SortBy::None:
@@ -118,549 +152,741 @@ static void sortMatches(std::vector<Match>::iterator begin, std::vector<Match>::
 }
 
 // lld: sortInputSections. --sort-section is the inner order if SORT_* has none.
-static void sortMatches(Ctx &ctx, std::vector<Match>::iterator begin, std::vector<Match>::iterator end, SortBy outer,
-                        SortBy inner) {
+static void sortMatches(Ctx &ctx, MatchIter begin, MatchIter end, SortBy outer, SortBy inner) {
   if (outer == SortBy::None)
     return;
   sortMatches(begin, end, inner == SortBy::Default ? ctx.arg.sortSection : inner);
   sortMatches(begin, end, outer);
 }
 
-// lld: computeInputSections. Between the patterns with SORT_*, those without have the order of the input.
-static std::vector<Match> orderMatches(Ctx &ctx, const InputDesc &in,
-                                       const std::vector<Match> *found /* by pattern */) {
-  std::vector<Match> v;
-  size_t begin = 0;
+// Returns the sections of a description in their order. Between the patterns with SORT_*, those without have the order
+// of the input. found: the matches of each pattern (lld: LinkerScript::computeInputSections)
+static std::vector<Match> orderMatches(Ctx &ctx, const InputDesc &in, const std::vector<Match> *found) {
+  std::vector<Match> ordered;
+  size_t numSorted = 0;
   auto sortRest = [&](SortBy outer, SortBy inner) {
-    std::sort(v.begin() + begin, v.end(), [](const Match &a, const Match &b) { return a.pos < b.pos; });
-    sortMatches(ctx, v.begin() + begin, v.end(), outer, inner);
-    begin = v.size();
+    const MatchIter begin = ordered.begin() + numSorted;
+    std::sort(begin, ordered.end(), [](const Match &a, const Match &b) { return a.pos < b.pos; });
+    sortMatches(ctx, begin, ordered.end(), outer, inner);
+    numSorted = ordered.size();
   };
-  for (const SectionPattern &p : in.patterns) {
-    const bool isSorted = p.outer != SortBy::Default;
+  for (const SectionPattern &pattern : in.patterns) {
+    const bool isSorted = pattern.outer != SortBy::Default;
     if (isSorted)
       sortRest(ctx.arg.sortSection, SortBy::None);
-    v.insert(v.end(), found->begin(), found->end());
+    ordered.insert(ordered.end(), found->begin(), found->end());
     ++found;
     if (isSorted)
-      sortRest(p.outer, p.inner);
+      sortRest(pattern.outer, pattern.inner);
   }
   sortRest(ctx.arg.sortSection, SortBy::None);
-  return v;
+  return ordered;
 }
 
-static string sectionPlace(Ctx &ctx, const ObjFile &f, const Sec &s) {
-  if (&f == ctx.commonFile)
-    return fileOf(ctx, ctx.commonSyms[f.indexOf(&s) - firstSec]) + ":(COMMON)";
-  return f.place(&s);
+// Matching of all sections
+
+// Returns the place of a section for messages, for a common symbol that of its definition.
+static string sectionPlace(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  if (&file != ctx.commonFile)
+    return file.place(&sec);
+  const u32 id = ctx.commonSyms[file.indexOf(&sec) - firstSec];
+  return fileOf(ctx, id) + ":(COMMON)";
 }
 
-static void discard(Ctx &ctx, ObjFile &f, u32 i) {
-  if (!f.state[i].exchange(0, relaxed))
+// Drops a section that matches /DISCARD/, and those that depend on it. (lld: LinkerScript::discard)
+static void discard(Ctx &ctx, ObjFile &file, u32 secIndex) {
+  const u8 oldState = file.state[secIndex].exchange(0, relaxed);
+  if (!oldState)
     return;
-  if (&f == ctx.synFile) {
-    if (i == firstSec + SynShstrtab)
+  if (&file == ctx.synFile) {
+    if (secIndex == firstSec + SynShstrtab)
       error(ctx, "discarding .shstrtab section is not allowed");
-    f.state[i].store(Discarded, relaxed);
-    f.secs[i].type = 0;
-    if (i == firstSec + SynEhFrame)
+    file.state[secIndex].store(Discarded, relaxed);
+    file.secs[secIndex].type = 0;
+    if (secIndex == firstSec + SynEhFrame)
       for (ObjFile *obj : ctx.liveObjs)
         for (const EhSec &eh : obj->ehs)
           discard(ctx, *obj, obj->indexOf(eh.sec));
   }
-  for (const Dependent &d : dependentsOf(f, i))
-    discard(ctx, f, d.sec);
+  for (const Dependent &dependent : dependentsOf(file, secIndex))
+    discard(ctx, file, dependent.sec);
 }
 
-// Whether it is there due to Config::copyRelocs.
-static bool isRelocs(const ObjFile &f, const Sec &s) { return s.type == SHT_RELA && f.shdrs; }
+// Whether it is a relocation section that is there due to Config::copyRelocs.
+static bool isRelocs(const ObjFile &file, const Sec &sec) { return sec.type == SHT_RELA && file.shdrs; }
 
 // Calls fn(index, name) for the live sections that descriptions may match, and all .rela.eh_frame: a dropped one, too,
 // tells where .eh_frame is.
-template <class F> static void forEachSection(ObjFile &f, F fn) {
-  auto visit = [&](u32 i, string_view name) {
-    const Sec &s = f.secs[i];
-    const u8 state = f.state[i].load(relaxed);
-    const bool isUsed = state & Live || (!(state & Discarded) && isRelocs(f, s) && f.secs[s.relOff].flags & SEh);
-    if (isUsed && !(s.flags & SEh) && s.osec != OStripped)
-      fn(i, name);
+template <class F> static void forEachSection(ObjFile &file, F fn) {
+  auto visit = [&](u32 secIndex, string_view name) {
+    const Sec &sec = file.secs[secIndex];
+    if (sec.flags & SEh || sec.osec == OStripped)
+      return;
+    const u8 state = file.state[secIndex].load(relaxed);
+    const bool isEhRelocs = isRelocs(file, sec) && file.secs[sec.relOff].flags & SEh;
+    if (state & Live || (isEhRelocs && !(state & Discarded)))
+      fn(secIndex, name);
   };
-  if (!f.shdrs)
-    for (u32 i = firstSec; i < f.numSecs; ++i)
-      visit(i, f.names[i]);
-  for (u32 h = 1; f.shdrs && h < f.numShdrs; ++h)
-    if (u32 i = f.secIdx[h]; i >= firstSec)
-      visit(i, f.shstrtab + f.shdrs[h].name);
+  if (!file.shdrs) {
+    // A file of the linker
+    for (u32 i = firstSec; i < file.numSecs; ++i)
+      visit(i, file.names[i]);
+    return;
+  }
+  for (u32 header = 1; header < file.numShdrs; ++header) {
+    const u32 secIndex = file.secIdx[header];
+    if (secIndex >= firstSec)
+      visit(secIndex, file.shstrtab + file.shdrs[header].name);
+  }
 }
 
-static void addToLast(OutputDesc &o, const RunRef &r) {
-  if (o.commands.empty() || !std::holds_alternative<InputDesc *>(o.commands.back()))
-    o.commands.push_back(new InputDesc);
-  std::get<InputDesc *>(o.commands.back())->sections.push_back(r);
+// Appends a section to the last description of input sections, which is a new one if the last command is another one.
+static void addToLast(OutputDesc &out, const RunRef &run) {
+  if (out.commands.empty() || !getAs<InputDesc>(out.commands.back()))
+    out.commands.push_back(new InputDesc);
+  getAs<InputDesc>(out.commands.back())->sections.push_back(run);
 }
 
-// lld: processSectionCommands, addOrphanSections
-void yauld::matchSections(Ctx &ctx) {
-  LinkerScript &script = *ctx.script;
-  ObjFile &syn = *ctx.synFile;
-  u8 &ehAlign = synSec(ctx, SynEhFrame).p2align;
-  for (ObjFile *f : ctx.liveObjs)
-    for (const EhSec &eh : f->ehs)
-      if (f->stateOf(eh.sec) & Live)
-        ehAlign = std::max(ehAlign, eh.sec->p2align);
-  // The needed ones become live again when their sizes are known.
-  for (u32 i = firstSec; i < syn.numSecs; ++i)
-    syn.state[i].store(syn.secs[i].type ? Live : 0, relaxed);
+namespace {
+class Matcher {
+public:
+  explicit Matcher(Ctx &ctx) : ctx(ctx), script(*ctx.script), synFile(*ctx.synFile) {}
+  void run();
 
+private:
+  void findMatches();
+  void assign(const Match &match);
+  void processOutput(OutputDesc &out);
+  void processCommands();
+  OutputDesc *addOutput(int cls, bool isFirstOfClass);
+  void addOrphan(ObjFile &file, u32 secIndex);
+  void addOrphans();
+  void createOutputs();
+
+  Ctx &ctx;
+  LinkerScript &script;
+  ObjFile &synFile;
+
+  // The sections that descriptions may match, by file and by the pattern that they match
+  std::vector<std::vector<Match>> matchesOfFile;
+  std::vector<std::vector<Match>> matchesOfPattern;
+  // The first pattern of the output section that processOutput() is to do next
+  u32 nextPattern = 0;
+
+  // The first output section with a class, or null if orphans have added it. Several can have the name of a class.
+  std::unordered_map<int, OutputDesc *> describedOf;
+  // What addOrphan() has added, by class and by that of the section that it is linked to
+  std::unordered_map<u64, OutputDesc *> addedFor;
+  std::vector<Command> added;
+};
+} // namespace
+
+void Matcher::findMatches() {
   std::vector<ObjFile *> files(ctx.liveObjs.begin(), ctx.liveObjs.end());
-  files.push_back(&syn);
-  std::vector<std::vector<Match>> found(files.size());
+  files.push_back(&synFile);
+  matchesOfFile.resize(files.size());
+  matchesOfPattern.resize(script.patterns.size());
   parallelFor(ctx, files.size(), [&](size_t pos) {
-    ObjFile &f = *files[pos];
-    forEachSection(f, [&](u32 i, string_view name) {
-      const Sec &s = f.secs[i];
-      const ObjFile &of =
-          &f == ctx.commonFile ? *ctx.objs[ctx.symDef[ctx.commonSyms[i - firstSec]].file] : f; // whose name counts
-      found[pos].push_back({u64(pos) << 32 | i, &f, i, name,
-                            isRelocs(f, s) ? noPattern : firstMatch(ctx, of, name, outFlags(ctx, f, s), 0)});
+    ObjFile &file = *files[pos];
+    forEachSection(file, [&](u32 secIndex, string_view name) {
+      const Sec &sec = file.secs[secIndex];
+      // A common symbol belongs to the file that defines it.
+      const ObjFile *namedFile = &file;
+      if (&file == ctx.commonFile)
+        namedFile = ctx.objs[ctx.symDef[ctx.commonSyms[secIndex - firstSec]].file];
+      u32 pattern = noPattern;
+      if (!isRelocs(file, sec))
+        pattern = firstMatch(ctx, *namedFile, name, outFlags(ctx, file, sec), /*from=*/0);
+      matchesOfFile[pos].push_back({u64(pos) << 32 | secIndex, &file, secIndex, name, pattern});
     });
   });
-  std::vector<std::vector<Match>> of(script.patterns.size());
-  auto assign = [&](const Match &m) {
-    if (m.pattern != noPattern)
-      of[m.pattern].push_back(m);
-    else if (atomic<u8> &state = m.file->state[m.sec]; state.load(relaxed) & Live)
-      state.fetch_or(Orphan, relaxed);
-  };
-  for (auto &v : found)
-    for (const Match &m : v)
-      assign(m);
+  for (const std::vector<Match> &matches : matchesOfFile)
+    for (const Match &match : matches)
+      assign(match);
+}
 
-  u32 next = 0;                               // pattern
-  ctx.outOfClass.assign(numClasses(ctx), -1); // for expressions
-  auto process = [&](OutputDesc &o) {
-    const u32 first = next;
-    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) { next += in.patterns.size(); });
-    auto forEachMatch = [&](auto fn) {
-      for (u32 p = first; p < next; ++p)
-        for (Match &m : of[p])
-          fn(m);
-    };
-    if (o.name == "/DISCARD/") {
-      forEachMatch([&](Match &m) {
-        discard(ctx, *m.file, m.sec);
-        ctx.rescan = true;
-      });
-      o.commands.clear();
-      return;
-    }
-    if (o.when != OutputDesc::Always) {
-      bool writable = false;
-      forEachMatch([&](Match &m) { writable |= m.section().flags & SWrite; });
-      if (writable != (o.when == OutputDesc::IfWritable)) { // as if the description did not exist
-        forEachMatch([&](Match &m) {
-          m.pattern = firstMatch(ctx, *m.file, m.name, outFlags(ctx, *m.file, m.section()), next);
-          assign(m);
-        });
-        o.commands.clear();
-        return;
-      }
-    }
-    if (o.subalign) {
-      const u8 p2align = std::countr_zero(valueOf(ctx, o.subalign()));
-      forEachMatch([&](Match &m) { m.section().p2align = p2align; });
-    }
-    const std::vector<Match> *matches = of.data() + first;
-    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
-      for (const Match &m : orderMatches(ctx, in, matches)) {
-        m.section().osec = o.cls;
-        in.sections.push_back({m.file, 0, m.sec, m.sec});
-      }
-      matches += in.patterns.size();
-    });
-    o.isOrphan = false;
-  };
-  std::vector<OutputDesc *> overwrites;
-  for (OutputDesc *o : script.overwrites) {
-    process(*o);
-    if (o->isOrphan)
-      continue;
-    if (std::any_of(overwrites.begin(), overwrites.end(), [&](OutputDesc *p) { return p->name == o->name; }))
-      warn(ctx, "OVERWRITE_SECTIONS specifies duplicate " + str(o->name));
-    else
-      overwrites.push_back(o);
-    o->isOrphan = true;
+// Adds a section to its pattern, or makes it an orphan.
+void Matcher::assign(const Match &match) {
+  if (match.pattern != noPattern) {
+    matchesOfPattern[match.pattern].push_back(match);
+    return;
   }
-  for (Command &c : script.commands)
-    if (auto *o = getAs<OutputDesc>(c)) {
-      process(*o);
-      for (OutputDesc *by : overwrites)
-        if (by->name == o->name) {
-          c = by;
-          by->isOrphan = false;
-        }
-    }
-  // The others go to the places of orphans.
-  std::copy_if(script.overwrites.begin(), script.overwrites.end(), std::back_inserter(script.commands),
-               [](OutputDesc *o) { return o->isOrphan; });
+  atomic<u8> &state = match.file->state[match.secIndex];
+  if (state.load(relaxed) & Live)
+    state.fetch_or(Orphan, relaxed);
+}
 
-  // The others. Several output sections can have the name of a class.
-  std::unordered_map<int, OutputDesc *> described; // null: only added ones have the class
-  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &o) { described.try_emplace(o.cls, &o); });
-  constexpr int none = -1, any = -2;
-  std::unordered_map<u64, OutputDesc *> addedFor; // by class and that of what it is linked to
-  std::vector<Command> added;
-  const bool relocatable = ctx.arg.relocatable;
-  auto addOrphan = [&](ObjFile &f, u32 i) {
-    if (!(f.state[i].load(relaxed) & Orphan))
-      return;
-    f.state[i].fetch_and(u8(~Orphan), relaxed);
-    Sec &s = f.secs[i];
-    int cls = s.osec, on = none; // without SECTIONS the class is that of the default layout
-    if (isRelocs(f, s)) {
-      const Sec &to = f.secs[s.relOff];
-      on = to.flags & SEh ? synSec(ctx, SynEhFrame).osec : to.osec;
-      cls = internClass(ctx, save(".rela" + str(className(ctx, on))));
-    } else if (script.hasSections || relocatable) {
-      const string_view name = f.shdrs ? f.shstrtab + f.shdrs[f.headerOf(&s)].name : f.names[i];
-      cls = internClass(ctx, name == "COMMON" && !relocatable ? ".bss" : name);
-    }
-    if (relocatable && s.flags & SLinkOrder)
-      if (u32 t = f.secIdx[f.shdrs[f.headerOf(&s)].link]; !(f.state[t].load(relaxed) & Orphan))
-        on = f.secs[t].osec;
-    const u64 flags = outFlags(ctx, f, s);
-    const bool isAlone = ctx.arg.unique || s.type == SHT_GROUP || flags & SHF_GROUP;
-    auto key = [&](int on) { return u64(cls) << 32 | u32(on); };
-    auto [it, isNew] = described.try_emplace(cls);
-    OutputDesc *o = nullptr;
-    if (it->second && !ctx.arg.unique)
-      o = it->second;
-    else if (!isAlone)
-      if (auto a = addedFor.find(key(on == none && !(flags & SHF_LINK_ORDER) ? any : on)); a != addedFor.end())
-        o = a->second;
-    if (!o) {
-      const string_view name = className(ctx, cls);
-      const int own = isNew ? cls : newClass(ctx, name);
-      added.push_back(o = new OutputDesc{name, "<internal>", own, {}, {}, {}, {}, {}, {}, {}});
-      if (!isAlone)
-        addedFor.try_emplace(key(on), o);
-      if (!isAlone && !isRelocs(f, s)) // .rela.plt of the linker has a place of its own
-        addedFor.try_emplace(key(any), o);
-    }
-    s.osec = o->cls;
-    addToLast(*o, {&f, 0, i, i});
-    if (ctx.arg.orphanHandling != Config::PlaceOrphans && script.hasSections && !isRelocs(f, s))
-      script.orphans.push_back({&s, sectionPlace(ctx, f, s) + " is being placed in '" + str(o->name) + "'"});
+// Gives the sections that match an output section to it. This clears isOrphan unless the description has no effect.
+void Matcher::processOutput(OutputDesc &out) {
+  const u32 firstPattern = nextPattern;
+  forEachOf<InputDesc>(out.commands, [&](InputDesc &in) { nextPattern += in.patterns.size(); });
+  auto forEachMatch = [&](auto fn) {
+    for (u32 i = firstPattern; i < nextPattern; ++i)
+      for (Match &match : matchesOfPattern[i])
+        fn(match);
   };
-  for (auto &v : found)
-    for (const Match &m : v) {
-      ObjFile &f = *m.file;
-      const Sec &s = m.section();
-      if (relocatable && s.flags & SLinkOrder) // follows the section that it is linked to
-        continue;
-      if (isRelocs(f, s))
-        f.secs[s.relOff].flags &SEh ? addOrphan(syn, firstSec + SynEhFrame) : addOrphan(f, s.relOff);
-      addOrphan(f, m.sec);
-      if (relocatable)
-        for (Dependent d : dependentsOf(f, m.sec))
-          if (f.secs[d.sec].flags & SLinkOrder)
-            addOrphan(f, d.sec);
-    }
-  for (auto &v : found)
-    for (const Match &m : v)
-      if (atomic<u8> &state = m.file->state[m.sec]; state.load(relaxed) & Orphan)
-        state.store(0, relaxed); // is linked to nothing
 
+  if (out.name == "/DISCARD/") {
+    forEachMatch([&](Match &match) {
+      discard(ctx, *match.file, match.secIndex);
+      ctx.rescan = true;
+    });
+    out.commands.clear();
+    return;
+  }
+
+  if (out.when != OutputDesc::Always) {
+    bool isWritable = false;
+    forEachMatch([&](Match &match) {
+      if (match.section().flags & SWrite)
+        isWritable = true;
+    });
+    if (isWritable != (out.when == OutputDesc::IfWritable)) {
+      // Go on as if the description did not exist.
+      forEachMatch([&](Match &match) {
+        const u64 flags = outFlags(ctx, *match.file, match.section());
+        match.pattern = firstMatch(ctx, *match.file, match.name, flags, nextPattern);
+        assign(match);
+      });
+      out.commands.clear();
+      return;
+    }
+  }
+
+  if (out.subalign) {
+    const u8 p2align = std::countr_zero(valueOf(ctx, out.subalign()));
+    forEachMatch([&](Match &match) { match.section().p2align = p2align; });
+  }
+  const std::vector<Match> *matches = matchesOfPattern.data() + firstPattern;
+  forEachOf<InputDesc>(out.commands, [&](InputDesc &in) {
+    for (const Match &match : orderMatches(ctx, in, matches)) {
+      match.section().osec = out.cls;
+      in.sections.push_back({match.file, 0, match.secIndex, match.secIndex});
+    }
+    matches += in.patterns.size();
+  });
+  out.isOrphan = false;
+}
+
+// lld: LinkerScript::processSectionCommands
+void Matcher::processCommands() {
+  // For expressions
+  ctx.outOfClass.assign(numClasses(ctx), -1);
+
+  std::vector<OutputDesc *> overwrites;
+  for (OutputDesc *out : script.overwrites) {
+    processOutput(*out);
+    if (out->isOrphan)
+      continue;
+    const bool isDuplicate = std::any_of(overwrites.begin(), overwrites.end(),
+                                         [&](const OutputDesc *other) { return other->name == out->name; });
+    if (isDuplicate)
+      warn(ctx, "OVERWRITE_SECTIONS specifies duplicate " + str(out->name));
+    else
+      overwrites.push_back(out);
+    out->isOrphan = true;
+  }
+
+  for (Command &command : script.commands) {
+    OutputDesc *out = getAs<OutputDesc>(command);
+    if (!out)
+      continue;
+    processOutput(*out);
+    for (OutputDesc *overwrite : overwrites) {
+      if (overwrite->name != out->name)
+        continue;
+      command = overwrite;
+      overwrite->isOrphan = false;
+    }
+  }
+  // Those that replace nothing go to the places of orphans.
+  for (OutputDesc *out : script.overwrites)
+    if (out->isOrphan)
+      script.commands.push_back(out);
+}
+
+// Creates an output section for orphans.
+OutputDesc *Matcher::addOutput(int cls, bool isFirstOfClass) {
+  const string_view name = className(ctx, cls);
+  OutputDesc *out = new OutputDesc{};
+  out->name = name;
+  out->loc = "<internal>";
+  out->cls = isFirstOfClass ? cls : newClass(ctx, name);
+  added.push_back(out);
+  return out;
+}
+
+// Finds or creates an output section for a section unless it has one. (lld: addInputSec)
+void Matcher::addOrphan(ObjFile &file, u32 secIndex) {
+  constexpr int none = -1;
+  constexpr int any = -2;
+  if (!(file.state[secIndex].load(relaxed) & Orphan))
+    return;
+  file.state[secIndex].fetch_and(u8(~Orphan), relaxed);
+
+  // The class of the output section, and that of the section that this one is linked to
+  Sec &sec = file.secs[secIndex];
+  int cls = sec.osec;
+  int linkedTo = none;
+  const bool isCopiedRelocs = isRelocs(file, sec);
+  if (isCopiedRelocs) {
+    const Sec &target = file.secs[sec.relOff];
+    linkedTo = target.flags & SEh ? synSec(ctx, SynEhFrame).osec : target.osec;
+    cls = internClass(ctx, save(".rela" + str(className(ctx, linkedTo))));
+  } else if (script.hasSections || ctx.arg.relocatable) {
+    // The class so far is that of the default layout, which does not keep the names of sections.
+    string_view name;
+    if (file.shdrs)
+      name = file.shstrtab + file.shdrs[file.headerOf(&sec)].name;
+    else
+      name = file.names[secIndex];
+    if (name == "COMMON" && !ctx.arg.relocatable)
+      name = ".bss";
+    cls = internClass(ctx, name);
+  }
+  if (ctx.arg.relocatable && sec.flags & SLinkOrder) {
+    const u32 target = file.secIdx[file.shdrs[file.headerOf(&sec)].link];
+    if (!(file.state[target].load(relaxed) & Orphan))
+      linkedTo = file.secs[target].osec;
+  }
+
+  const u64 flags = outFlags(ctx, file, sec);
+  const bool isAlone = ctx.arg.unique || sec.type == SHT_GROUP || flags & SHF_GROUP;
+  auto keyOf = [&](int linkedTo) { return u64(cls) << 32 | u32(linkedTo); };
+  const auto [described, isFirstOfClass] = describedOf.try_emplace(cls);
+  OutputDesc *out = nullptr;
+  if (described->second && !ctx.arg.unique) {
+    out = described->second;
+  } else if (!isAlone) {
+    const bool isLinked = linkedTo != none || flags & SHF_LINK_ORDER;
+    const auto it = addedFor.find(keyOf(isLinked ? linkedTo : any));
+    if (it != addedFor.end())
+      out = it->second;
+  }
+  if (!out) {
+    out = addOutput(cls, isFirstOfClass);
+    if (!isAlone)
+      addedFor.try_emplace(keyOf(linkedTo), out);
+    // .rela.plt of the linker has a place of its own.
+    if (!isAlone && !isCopiedRelocs)
+      addedFor.try_emplace(keyOf(any), out);
+  }
+  sec.osec = out->cls;
+  addToLast(*out, {&file, 0, secIndex, secIndex});
+  if (ctx.arg.orphanHandling != Config::PlaceOrphans && script.hasSections && !isCopiedRelocs)
+    script.orphans.push_back({&sec, sectionPlace(ctx, file, sec) + " is being placed in '" + str(out->name) + "'"});
+}
+
+// lld: LinkerScript::addOrphanSections
+void Matcher::addOrphans() {
+  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &out) { describedOf.try_emplace(out.cls, &out); });
+  for (const std::vector<Match> &matches : matchesOfFile) {
+    for (const Match &match : matches) {
+      ObjFile &file = *match.file;
+      const Sec &sec = match.section();
+      // With -r, it follows the section that it is linked to.
+      if (ctx.arg.relocatable && sec.flags & SLinkOrder)
+        continue;
+      // Relocations follow their section.
+      if (isRelocs(file, sec)) {
+        if (file.secs[sec.relOff].flags & SEh)
+          addOrphan(synFile, firstSec + SynEhFrame);
+        else
+          addOrphan(file, sec.relOff);
+      }
+      addOrphan(file, match.secIndex);
+      if (!ctx.arg.relocatable)
+        continue;
+      for (const Dependent &dependent : dependentsOf(file, match.secIndex))
+        if (file.secs[dependent.sec].flags & SLinkOrder)
+          addOrphan(file, dependent.sec);
+    }
+  }
+  // What is left is linked to nothing.
+  for (const std::vector<Match> &matches : matchesOfFile) {
+    for (const Match &match : matches) {
+      atomic<u8> &state = match.file->state[match.secIndex];
+      if (state.load(relaxed) & Orphan)
+        state.store(0, relaxed);
+    }
+  }
   script.commands.insert(script.hasSections ? script.commands.end() : script.commands.begin(), added.begin(),
                          added.end());
+}
 
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
-    for (EhSec &eh : ctx.liveObjs[i]->ehs)
+// Creates Ctx::outs.
+void Matcher::createOutputs() {
+  // .eh_frame of the inputs has not taken part. Merging depends on the final classes and alignments.
+  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+    ObjFile &file = *ctx.liveObjs[pos];
+    for (EhSec &eh : file.ehs)
       eh.sec->osec = synSec(ctx, SynEhFrame).osec;
-    for (Merge &m : ctx.liveObjs[i]->merges) {
-      m.p2align = m.sec->p2align;
-      m.key = mergeKey(*m.sec) | (outFlags(ctx, *ctx.liveObjs[i], *m.sec) & SHF_GROUP ? 0x80 : 0); // above p2align
+    for (Merge &merge : file.merges) {
+      constexpr u32 inGroup = 0x80; // above p2align
+      merge.p2align = merge.sec->p2align;
+      merge.key = mergeKey(*merge.sec);
+      if (outFlags(ctx, file, *merge.sec) & SHF_GROUP)
+        merge.key |= inGroup;
     }
   });
+
   ctx.outOfClass.assign(numClasses(ctx), -1);
   ctx.classRuns.resize(numClasses(ctx));
-  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &o) {
-    ctx.outOfClass[o.cls] = ctx.outs.size();
+  forEachOf<OutputDesc>(script.commands, [&](OutputDesc &desc) {
+    ctx.outOfClass[desc.cls] = ctx.outs.size();
     OutSec &out = ctx.outs.emplace_back();
-    out.name = o.name;
-    out.cls = o.cls;
-    out.type = o.type.value_or(SHT_PROGBITS);
-    out.desc = &o;
-    out.relro = o.mayBeRelro;
+    out.name = desc.name;
+    out.cls = desc.cls;
+    out.type = desc.type.value_or(SHT_PROGBITS);
+    out.desc = &desc;
+    out.relro = desc.mayBeRelro;
   });
 }
 
+void Matcher::run() {
+  u8 &ehAlign = synSec(ctx, SynEhFrame).p2align;
+  for (const ObjFile *file : ctx.liveObjs)
+    for (const EhSec &eh : file->ehs)
+      if (file->stateOf(eh.sec) & Live)
+        ehAlign = std::max(ehAlign, eh.sec->p2align);
+  // The needed ones become live again when their sizes are known.
+  for (u32 i = firstSec; i < synFile.numSecs; ++i)
+    synFile.state[i].store(synFile.secs[i].type ? Live : 0, relaxed);
+
+  findMatches();
+  processCommands();
+  addOrphans();
+  createOutputs();
+}
+
+void yauld::matchSections(Ctx &ctx) { Matcher(ctx).run(); }
+
 std::vector<Merge *> yauld::mergesInOrder(Ctx &ctx) {
-  std::vector<Merge *> v;
-  forEachOf<OutputDesc>(ctx.script->commands, [&](OutputDesc &o) {
-    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
-      for (const RunRef &r : in.sections)
-        if (const Sec &s = r.file->secs[r.first]; s.flags & SPieces && r.file->stateOf(&s) & Live)
-          v.push_back(&r.file->merges[s.relOff]);
+  std::vector<Merge *> merges;
+  forEachOf<OutputDesc>(ctx.script->commands, [&](OutputDesc &out) {
+    forEachOf<InputDesc>(out.commands, [&](InputDesc &in) {
+      for (const RunRef &run : in.sections) {
+        const Sec &sec = run.file->secs[run.first];
+        if (sec.flags & SPieces && run.file->stateOf(&sec) & Live)
+          merges.push_back(&run.file->merges[sec.relOff]);
+      }
     });
   });
-  return v;
+  return merges;
 }
 
 // Attributes of output sections
 
 static string typeName(u32 type) {
-  static constexpr std::pair<u32, const char *> names[] = {{SHT_PROGBITS, "SHT_PROGBITS"},
-                                                           {SHT_NOBITS, "SHT_NOBITS"},
-                                                           {SHT_NOTE, "SHT_NOTE"},
-                                                           {SHT_INIT_ARRAY, "SHT_INIT_ARRAY"},
-                                                           {SHT_FINI_ARRAY, "SHT_FINI_ARRAY"},
-                                                           {SHT_PREINIT_ARRAY, "SHT_PREINIT_ARRAY"},
-                                                           {SHT_DYNAMIC, "SHT_DYNAMIC"},
-                                                           {SHT_STRTAB, "SHT_STRTAB"},
-                                                           {SHT_SYMTAB, "SHT_SYMTAB"},
-                                                           {SHT_DYNSYM, "SHT_DYNSYM"},
-                                                           {SHT_RELA, "SHT_RELA"},
-                                                           {SHT_HASH, "SHT_HASH"},
-                                                           {SHT_GROUP, "SHT_GROUP"},
-                                                           {SHT_X86_64_UNWIND, "SHT_X86_64_UNWIND"},
-                                                           {SHT_GNU_HASH, "SHT_GNU_HASH"},
-                                                           {SHT_GNU_versym, "SHT_GNU_versym"},
-                                                           {SHT_GNU_verdef, "SHT_GNU_verdef"},
-                                                           {SHT_GNU_verneed, "SHT_GNU_verneed"},
-                                                           {19, "SHT_RELR"}};
-  for (auto [t, name] : names)
-    if (t == type)
-      return name;
-  return "Unknown";
+  constexpr u32 shtRelr = 19; // SHT_RELR
+  switch (type) {
+#define CASE(name)                                                                                                     \
+  case name:                                                                                                           \
+    return #name;
+    CASE(SHT_PROGBITS)
+    CASE(SHT_NOBITS)
+    CASE(SHT_NOTE)
+    CASE(SHT_INIT_ARRAY)
+    CASE(SHT_FINI_ARRAY)
+    CASE(SHT_PREINIT_ARRAY)
+    CASE(SHT_DYNAMIC)
+    CASE(SHT_STRTAB)
+    CASE(SHT_SYMTAB)
+    CASE(SHT_DYNSYM)
+    CASE(SHT_RELA)
+    CASE(SHT_HASH)
+    CASE(SHT_GROUP)
+    CASE(SHT_X86_64_UNWIND)
+    CASE(SHT_GNU_HASH)
+    CASE(SHT_GNU_versym)
+    CASE(SHT_GNU_verdef)
+    CASE(SHT_GNU_verneed)
+#undef CASE
+  case shtRelr:
+    return "SHT_RELR";
+  default:
+    return "Unknown";
+  }
 }
 
-// lld: OutputSection::commitSection
-static void commit(Ctx &ctx, OutSec &o, const ObjFile &f, const Sec &s) {
-  OutputDesc &desc = *o.desc;
-  const u32 type = secType(s.type);
-  const u64 flags = outFlags(ctx, f, s);
-  auto place = [&] { return s.flags & SPieces ? "<internal>:(" + f.secName(&s) + ")" : sectionPlace(ctx, f, s); };
-  if (o.type != type) {
-    if (!desc.hasInputs && !desc.type)
-      o.type = type;
-    else {
-      if ((desc.type || !mergesToProgbits(ctx, o.type) || !mergesToProgbits(ctx, type)) && o.type != SHT_NOBITS)
-        errorOrWarn(ctx, "section type mismatch for " + f.secName(&s) + "\n>>> " + place() + ": " + typeName(type) +
-                             "\n>>> output section " + str(o.name) + ": " + typeName(o.type));
+// Updates the attributes of an output section for a section that it gets. (lld: OutputSection::commitSection)
+static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
+  OutputDesc &desc = *out.desc;
+  const u32 type = secType(sec.type);
+  const u64 flags = outFlags(ctx, file, sec);
+  auto place = [&] {
+    // In lld, pieces belong to a section of the linker.
+    return sec.flags & SPieces ? "<internal>:(" + file.secName(&sec) + ")" : sectionPlace(ctx, file, sec);
+  };
+
+  if (out.type != type) {
+    if (!desc.hasInputs && !desc.type) {
+      out.type = type;
+    } else {
+      const bool canMerge = !desc.type && mergesToProgbits(ctx, out.type) && mergesToProgbits(ctx, type);
+      if (!canMerge && out.type != SHT_NOBITS)
+        errorOrWarn(ctx, "section type mismatch for " + file.secName(&sec) + "\n>>> " + place() + ": " +
+                             typeName(type) + "\n>>> output section " + str(out.name) + ": " + typeName(out.type));
       if (!desc.type)
-        o.type = SHT_PROGBITS;
+        out.type = SHT_PROGBITS;
     }
   }
+
   if (!desc.hasInputs) {
     desc.hasInputs = true;
-    o.entsize = s.entsize;
-    o.flags = flags;
-  } else if ((o.flags ^ flags) & SHF_TLS)
-    error(ctx, "incompatible section flags for " + str(o.name) + "\n>>> " + place() + ": " + hex(flags) +
-                   "\n>>> output section " + str(o.name) + ": " + hex(o.flags));
-  o.flags |= flags;
+    out.entsize = sec.entsize;
+    out.flags = flags;
+  } else if ((out.flags ^ flags) & SHF_TLS) {
+    error(ctx, "incompatible section flags for " + str(out.name) + "\n>>> " + place() + ": " + hex(flags) +
+                   "\n>>> output section " + str(out.name) + ": " + hex(out.flags));
+  }
+  out.flags |= flags;
   if (desc.nonAlloc)
-    o.flags &= ~u64(SHF_ALLOC);
-  o.align = std::max(o.align, 1u << placedAlign(ctx, f, s));
-  if (o.entsize != s.entsize)
-    o.entsize = 0;
+    out.flags &= ~u64(SHF_ALLOC);
+  out.align = std::max(out.align, 1u << placedAlign(ctx, file, sec));
+  if (out.entsize != sec.entsize)
+    out.entsize = 0;
 }
 
 void yauld::commitSections(Ctx &ctx) {
-  for (OutSec &o : ctx.outs)
-    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
-      for (const RunRef &r : in.sections)
-        if (hasPlace(ctx, *r.file, r.first))
-          commit(ctx, o, *r.file, r.file->secs[r.first]);
+  for (OutSec &out : ctx.outs)
+    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
+      for (const RunRef &run : in.sections)
+        if (hasPlace(ctx, *run.file, run.first))
+          commit(ctx, out, *run.file, run.file->secs[run.first]);
     });
+  // The needed sections of the linker become live again when their sizes are known.
   for (u32 i = firstSec; i < ctx.synFile->numSecs; ++i)
     ctx.synFile->state[i].fetch_and(u8(~Live), relaxed);
 }
 
-void yauld::addSection(Ctx &ctx, ObjFile &f, u32 i) {
-  OutSec &o = ctx.outs[ctx.outOfClass[f.secs[i].osec]];
-  addToLast(*o.desc, {&f, 0, i, i});
-  commit(ctx, o, f, f.secs[i]);
+void yauld::addSection(Ctx &ctx, ObjFile &file, u32 secIndex) {
+  const Sec &sec = file.secs[secIndex];
+  OutSec &out = ctx.outs[ctx.outOfClass[sec.osec]];
+  addToLast(*out.desc, {&file, 0, secIndex, secIndex});
+  commit(ctx, out, file, sec);
 }
 
 // The order of the output sections
 
-// lld: isDiscardable, for an output section without input sections
-static bool isRemovable(Ctx &ctx, const OutputDesc &o) {
-  if (o.name == "/DISCARD/")
+// Whether an output section without input sections can be dropped. (lld: isDiscardable)
+static bool isRemovable(Ctx &ctx, const OutputDesc &desc) {
+  if (desc.name == "/DISCARD/")
     return true;
-  if (o.usesSymbols || ctx.script->usedClasses.contains(o.cls))
+  if (desc.usesSymbols || ctx.script->usedClasses.contains(desc.cls))
     return false;
-  return std::all_of(o.commands.begin(), o.commands.end(), [](auto &c) {
-    if (auto *a = getAs<Assignment>(c))
-      return a->name != "." && !a->id; // a PROVIDE without a use
-    return std::holds_alternative<InputDesc *>(c);
-  });
+  for (const auto &command : desc.commands) {
+    if (getAs<InputDesc>(command))
+      continue;
+    // A PROVIDE without a use has no effect.
+    const auto *assignment = getAs<Assignment>(command);
+    const bool isUnused = assignment && assignment->name != "." && !assignment->id;
+    if (!isUnused)
+      return false;
+  }
+  return true;
 }
 
-static bool isEmpty(OutputDesc &o) {
-  bool empty = true;
-  forEachOf<InputDesc>(o.commands, [&](InputDesc &in) { empty &= in.sections.empty(); });
-  return empty;
+static bool isEmpty(const OutputDesc &desc) {
+  bool isEmpty = true;
+  forEachOf<InputDesc>(desc.commands, [&](const InputDesc &in) {
+    if (!in.sections.empty())
+      isEmpty = false;
+  });
+  return isEmpty;
+}
+
+// An output section inherits PT_* from the one before it. (lld: maybePropagatePhdrs)
+static void inheritPhdrs(const OutSec &out, std::vector<string_view> &phdrs) {
+  if (!out.desc->phdrs.empty())
+    phdrs = out.desc->phdrs;
+  else if (out.flags & SHF_ALLOC)
+    out.desc->phdrs = phdrs;
 }
 
 namespace {
+// Orders the commands of the script outside of output sections.
 class Orderer {
-  Ctx &ctx;
-  LinkerScript &script = *ctx.script;
-  std::vector<Command> &commands = script.commands;
-  using Pos = std::vector<Command>::iterator;
-
 public:
-  Orderer(Ctx &ctx) : ctx(ctx) {}
-  void run() {
-    sortSections(ctx);
-    if (!script.hasSections)
-      sort();
-    insert();
-    adjust();
-    if (script.hasSections)
-      placeOrphans();
-  }
+  explicit Orderer(Ctx &ctx) : ctx(ctx), script(*ctx.script), commands(ctx.script->commands) {}
+  void run();
   void adjust();
 
 private:
+  using Pos = std::vector<Command>::iterator;
+
   void sort();
   void insert();
   void placeOrphans();
-  static OutputDesc *descOf(const Command &c) { return getAs<OutputDesc>(c); }
-  OutSec &outOf(const Command &c) { return ctx.outs[ctx.outOfClass[descOf(c)->cls]]; }
-  static bool hasInputs(const Command &c) { return descOf(c) && descOf(c)->hasInputs; }
-  static bool isSkipped(const Command &c) { // Orphans follow the assignments after their predecessor.
-    auto *a = getAs<Assignment>(c);
-    return a && a->name != ".";
-  }
-  int proximity(const OutSec &o, const Command &c) {
-    return hasInputs(c) && !descOf(c)->inOverlay ? std::countl_zero(o.rank ^ outOf(c).rank) : -1;
-  }
   Pos findPlace(Pos begin, Pos end);
+
+  static OutputDesc *descOf(const Command &command) { return getAs<OutputDesc>(command); }
+  OutSec &outOf(const Command &command) const { return ctx.outs[ctx.outOfClass[descOf(command)->cls]]; }
+  static bool hasInputs(const Command &command) { return descOf(command) && descOf(command)->hasInputs; }
+  static bool isInOverlay(const Command &command) { return descOf(command) && descOf(command)->inOverlay; }
+  // Orphans follow the assignments of symbols after their predecessor. (lld: shouldSkip)
+  static bool isSkipped(const Command &command) {
+    const auto *assignment = getAs<Assignment>(command);
+    return assignment && assignment->name != ".";
+  }
+  // Returns how similar the ranks are, or -1 if the command is no output section to compare with.
+  int proximity(const OutSec &out, const Command &command) const {
+    if (!hasInputs(command) || isInOverlay(command))
+      return -1;
+    return std::countl_zero(out.rank ^ outOf(command).rank);
+  }
+
+  Ctx &ctx;
+  LinkerScript &script;
+  std::vector<Command> &commands;
 };
 } // namespace
 
-// lld: Writer::sortSections, without SECTIONS
+void Orderer::run() {
+  sortSections(ctx);
+  if (!script.hasSections)
+    sort();
+  insert();
+  adjust();
+  if (script.hasSections)
+    placeOrphans();
+}
+
+// Sorts the output sections by rank, and those with priorities inside. This is only for scripts without SECTIONS.
+// (lld: Writer::sortSections)
 void Orderer::sort() {
-  auto end = std::stable_partition(commands.begin(), commands.end(), [](const Command &c) { return descOf(c); });
+  const Pos end = std::stable_partition(commands.begin(), commands.end(),
+                                        [](const Command &command) { return descOf(command) != nullptr; });
   std::stable_sort(commands.begin(), end,
                    [&](const Command &a, const Command &b) { return precedes(outOf(a), outOf(b)); });
-  for (OutSec &o : ctx.outs) {
-    const bool isCtors = o.name == ".ctors" || o.name == ".dtors";
-    if (!isCtors && o.name != ".init_array" && o.name != ".fini_array")
+
+  for (OutSec &out : ctx.outs) {
+    const bool isCtors = out.name == ".ctors" || out.name == ".dtors";
+    if (!isCtors && out.name != ".init_array" && out.name != ".fini_array")
       continue;
-    auto key = [&](const RunRef &r) {
-      const string name = r.file->secName(&r.file->secs[r.first]);
-      return isCtors ? ctorsPriority(*r.file, name) : priority(name);
+    auto priorityOf = [&](const RunRef &run) -> i64 {
+      const string name = run.file->secName(&run.file->secs[run.first]);
+      return isCtors ? ctorsPriority(*run.file, name) : priority(name);
     };
-    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
+    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
       std::stable_sort(in.sections.begin(), in.sections.end(),
-                       [&](const RunRef &a, const RunRef &b) { return key(a) < key(b); });
+                       [&](const RunRef &a, const RunRef &b) { return priorityOf(a) < priorityOf(b); });
     });
   }
 }
 
-// lld: processInsertCommands
+// Moves the output sections of INSERT. (lld: LinkerScript::processInsertCommands)
 void Orderer::insert() {
   auto find = [&](string_view name) {
     return std::find_if(commands.begin(), commands.end(),
-                        [&](const Command &c) { return descOf(c) && descOf(c)->name == name; });
+                        [&](const Command &command) { return descOf(command) && descOf(command)->name == name; });
   };
-  for (const Insertion &in : script.insertions) {
+  for (const Insertion &insertion : script.insertions) {
     std::vector<Command> moved;
-    for (string_view name : in.names)
-      if (auto from = find(name); from != commands.end()) {
-        moved.push_back(*from);
-        commands.erase(from);
-      }
-    auto to = find(in.where);
-    if (to != commands.end())
-      to += in.isAfter;
-    else
-      error(ctx, "unable to insert " + str(in.names[0]) + (in.isAfter ? " after " : " before ") + str(in.where));
+    for (string_view name : insertion.names) {
+      const Pos from = find(name);
+      if (from == commands.end())
+        continue;
+      moved.push_back(*from);
+      commands.erase(from);
+    }
+    Pos to = find(insertion.where);
+    if (to == commands.end())
+      error(ctx, "unable to insert " + str(insertion.names[0]) + (insertion.isAfter ? " after " : " before ") +
+                     str(insertion.where));
+    else if (insertion.isAfter)
+      ++to;
     commands.insert(to, moved.begin(), moved.end());
   }
 }
 
-// lld: maybePropagatePhdrs
-static void inheritPhdrs(const OutSec &o, std::vector<string_view> &phdrs) {
-  if (!o.desc->phdrs.empty())
-    phdrs = o.desc->phdrs;
-  else if (o.flags & SHF_ALLOC)
-    o.desc->phdrs = phdrs;
-}
-
-// lld: adjustOutputSections. Output sections without input sections get flags that have little effect on others, or are
-// removed.
+// Gives output sections without input sections flags that have little effect on others, or removes them.
+// (lld: LinkerScript::adjustOutputSections)
 void Orderer::adjust() {
+  // Of the last output section with input sections
   u64 flags = SHF_ALLOC;
   std::vector<string_view> phdrs;
+  const Sec &relroPadding = synSec(ctx, SynRelroPadding);
   bool seenRelro = false;
-  std::erase_if(commands, [&](const Command &c) {
-    if (!descOf(c))
+  std::erase_if(commands, [&](const Command &command) {
+    if (!descOf(command))
       return false;
-    OutputDesc &desc = *descOf(c);
-    OutSec &o = outOf(c);
+    OutputDesc &desc = *descOf(command);
+    OutSec &out = outOf(command);
     if (desc.align)
-      o.align = std::max<u64>(o.align, valueOf(ctx, desc.align()));
-    const bool empty = isEmpty(desc);
-    bool removable = empty && isRemovable(ctx, desc);
-    if (desc.hasInputs && !removable)
-      flags = o.flags;
-    if (empty) {
-      o.flags = flags & ((desc.nonAlloc ? 0 : SHF_ALLOC) | SHF_WRITE);
-      o.rank = rankOf(ctx, o);
+      out.align = std::max<u64>(out.align, valueOf(ctx, desc.align()));
+
+    const bool isEmptyDesc = isEmpty(desc);
+    bool canRemove = isEmptyDesc && isRemovable(ctx, desc);
+    if (desc.hasInputs && !canRemove)
+      flags = out.flags;
+    if (isEmptyDesc) {
+      out.flags = flags & (SHF_ALLOC | SHF_WRITE);
+      if (desc.nonAlloc)
+        out.flags &= ~u64(SHF_ALLOC);
+      out.rank = rankOf(ctx, out);
     }
-    if (!desc.isOrphan) // The others inherit when they have their place.
-      inheritPhdrs(o, phdrs);
-    removable |= synSec(ctx, SynRelroPadding).type && synSec(ctx, SynRelroPadding).osec == desc.cls && !seenRelro;
-    if (removable)
+    // Orphans inherit when they have their place.
+    if (!desc.isOrphan)
+      inheritPhdrs(out, phdrs);
+
+    // .relro_padding is only needed after a RELRO section.
+    if (relroPadding.type && relroPadding.osec == desc.cls && !seenRelro)
+      canRemove = true;
+    const bool isTbss = out.type == SHT_NOBITS && out.flags & SHF_TLS;
+    if (canRemove)
       ctx.outOfClass[desc.cls] = -1;
-    else
-      seenRelro |= o.relro && !(o.type == SHT_NOBITS && o.flags & SHF_TLS);
-    return removable;
+    else if (out.relro && !isTbss)
+      seenRelro = true;
+    return canRemove;
   });
 }
 
-// lld: findOrphanPos, for the one at `end`
+// Returns where in [begin, end) the orphan at `end` belongs. (lld: LinkerScript::findOrphanPos)
 Orderer::Pos Orderer::findPlace(Pos begin, Pos end) {
-  const OutSec &o = outOf(*end);
-  if (!(o.flags & SHF_ALLOC))
+  const OutSec &out = outOf(*end);
+  if (!(out.flags & SHF_ALLOC))
     return end;
-  if (synSec(ctx, SynRelroPadding).type && o.cls == synSec(ctx, SynRelroPadding).osec) {
-    auto it = std::find_if(begin, end, [](const Command &c) {
-      auto *a = getAs<Assignment>(c);
-      return a && a->isRelroEnd;
+  const Sec &relroPadding = synSec(ctx, SynRelroPadding);
+  if (relroPadding.type && out.cls == relroPadding.osec) {
+    const Pos relroEnd = std::find_if(begin, end, [](const Command &command) {
+      const auto *assignment = getAs<Assignment>(command);
+      return assignment && assignment->isRelroEnd;
     });
-    if (it != end)
-      return it;
+    if (relroEnd != end)
+      return relroEnd;
   }
-  // The most similar one. Of several, the first or the last, depending on whether the orphan should precede them.
-  int max = 0;
+
+  // Find the most similar one. Of several, take the first or the last, depending on whether the orphan should precede
+  // them.
+  int maxProximity = 0;
   Pos pos = end;
-  for (Pos p = begin; p != end; ++p)
-    if (int n = proximity(o, *p); n > max || (n == max && outOf(*p).rank <= o.rank)) {
-      max = n;
-      pos = p;
+  for (Pos other = begin; other != end; ++other) {
+    const int otherProximity = proximity(out, *other);
+    if (otherProximity > maxProximity || (otherProximity == maxProximity && outOf(*other).rank <= out.rank)) {
+      maxProximity = otherProximity;
+      pos = other;
     }
+  }
   if (pos == end)
     return end;
-  // The latter could change the flags of a segment of PHDRS. With MEMORY, the region is to be that of the most similar.
-  if (outOf(*pos).rank <= o.rank || !script.phdrs.empty() || !script.regions.empty()) {
-    for (Pos p = ++pos; p != end; ++p) {
-      if (!hasInputs(*p))
+
+  // If it came before them, it could change the flags of a segment of PHDRS. With MEMORY, its region is to be that of
+  // the most similar one.
+  if (outOf(*pos).rank <= out.rank || !script.phdrs.empty() || !script.regions.empty()) {
+    ++pos;
+    for (Pos other = pos; other != end; ++other) {
+      if (!hasInputs(*other))
         continue;
-      if (proximity(o, *p) != max)
+      if (proximity(out, *other) != maxProximity)
         break;
-      pos = p + 1;
+      pos = other + 1;
     }
   } else {
     while (pos != begin && !hasInputs(pos[-1]))
       --pos;
-    while (pos != begin && pos != end && descOf(pos[-1]) && descOf(pos[-1])->inOverlay) // and the assignment after it
+    // Not into an overlay, or between it and the assignment after it
+    while (pos != begin && pos != end && isInOverlay(pos[-1]))
       ++pos;
   }
   if (std::none_of(pos, end, hasInputs))
@@ -670,40 +896,53 @@ Orderer::Pos Orderer::findPlace(Pos begin, Pos end) {
   return pos;
 }
 
-// lld: sortOrphanSections
+// lld: Writer::sortOrphanSections
 void Orderer::placeOrphans() {
   const Pos end = commands.end();
-  Pos orphan = std::find_if(commands.begin(), end, [](const Command &c) { return descOf(c) && descOf(c)->isOrphan; });
+  Pos orphan = std::find_if(commands.begin(), end,
+                            [](const Command &command) { return descOf(command) && descOf(command)->isOrphan; });
   std::stable_sort(orphan, end, [&](const Command &a, const Command &b) { return precedes(outOf(a), outOf(b)); });
   // A first `. = address` is that of all sections.
-  Pos begin = std::find_if(commands.begin(), end, [](const Command &c) { return !isSkipped(c); });
+  Pos begin = std::find_if(commands.begin(), end, [](const Command &command) { return !isSkipped(command); });
   if (begin != end && !descOf(*begin))
     ++begin;
+
   while (orphan != end) {
-    Pos pos = findPlace(begin, orphan);
+    // Those of equal rank stay together.
     const u32 rank = outOf(*orphan).rank;
-    Pos next = std::find_if(orphan + 1, end, [&](const Command &c) { return outOf(c).rank != rank; });
-    std::rotate(pos, orphan, next);
+    const Pos next = std::find_if(orphan + 1, end, [&](const Command &command) { return outOf(command).rank != rank; });
+    std::rotate(findPlace(begin, orphan), orphan, next);
     orphan = next;
   }
 }
 
+// --orphan-handling (lld: LinkerScript::diagnoseOrphanHandling)
 static void reportOrphans(Ctx &ctx) {
-  for (auto &[s, message] : ctx.script->orphans)
-    if (ctx.objs[s->file]->stateOf(s) & Live && s != &synSec(ctx, SynRelroPadding))
-      ctx.arg.orphanHandling == Config::RejectOrphans ? error(ctx, message) : warn(ctx, message);
+  for (const auto &[sec, message] : ctx.script->orphans) {
+    const bool isLive = ctx.objs[sec->file]->stateOf(sec) & Live;
+    if (!isLive || sec == &synSec(ctx, SynRelroPadding))
+      continue;
+    if (ctx.arg.orphanHandling == Config::RejectOrphans)
+      error(ctx, message);
+    else
+      warn(ctx, message);
+  }
 }
 
-// lld: findMemoryRegion. `last`: of the previous output section, unless its flags determined it
-static MemoryRegion *regionOf(Ctx &ctx, const OutSec &o, MemoryRegion *&last) {
-  const OutputDesc &desc = *o.desc;
-  MemoryRegion *previous = std::exchange(last, nullptr);
-  if (!(o.flags & SHF_ALLOC)) {
-    if (!desc.regionName.empty() && (desc.hasInputs || std::any_of(desc.commands.begin(), desc.commands.end(),
-                                                                   [](auto &c) { return getAs<DataCommand>(c); })))
-      warn(ctx, "ignoring memory region assignment for non-allocatable section '" + str(o.name) + "'");
+// Returns the region of MEMORY for an output section, or null. last: that of the previous output section, unless its
+// flags determined it (lld: LinkerScript::findMemoryRegion)
+static MemoryRegion *regionOf(Ctx &ctx, const OutSec &out, MemoryRegion *&last) {
+  const OutputDesc &desc = *out.desc;
+  MemoryRegion *previous = last;
+  last = nullptr;
+  if (!(out.flags & SHF_ALLOC)) {
+    const bool hasData = std::any_of(desc.commands.begin(), desc.commands.end(),
+                                     [](const auto &command) { return getAs<DataCommand>(command) != nullptr; });
+    if (!desc.regionName.empty() && (desc.hasInputs || hasData))
+      warn(ctx, "ignoring memory region assignment for non-allocatable section '" + str(out.name) + "'");
     return nullptr;
   }
+
   if (!desc.regionName.empty()) {
     last = findRegion(ctx, desc.regionName);
     if (!last)
@@ -712,104 +951,132 @@ static MemoryRegion *regionOf(Ctx &ctx, const OutSec &o, MemoryRegion *&last) {
   }
   if (ctx.script->regions.empty())
     return nullptr;
-  if (desc.isOrphan && previous)
-    return last = previous;
-  for (auto &[_, r] : ctx.script->regions)
-    if (!r->forbidden.matchesAny(o.flags) && r->allowed.matchesAny(o.flags))
-      return r;
-  error(ctx, "no memory region specified for section '" + str(o.name) + "'");
+  if (desc.isOrphan && previous) {
+    last = previous;
+    return previous;
+  }
+  for (const auto &[name, region] : ctx.script->regions)
+    if (!region->forbidden.matchesAny(out.flags) && region->allowed.matchesAny(out.flags))
+      return region;
+  error(ctx, "no memory region specified for section '" + str(out.name) + "'");
   return nullptr;
 }
 
-// lld: adjustSectionsAfterSorting
+// lld: LinkerScript::adjustSectionsAfterSorting
 static void assignRegionsAndPhdrs(Ctx &ctx) {
-  const LinkerScript &script = *ctx.script;
-  MemoryRegion *last = nullptr;
+  // The first PT_LOAD is that of output sections without segments at the start.
   std::vector<string_view> phdrs;
-  for (const PhdrDesc &p : script.phdrs)
-    if (p.type == PT_LOAD && phdrs.empty())
-      phdrs.push_back(p.name);
-  for (OutSec &o : ctx.outs) {
-    OutputDesc &desc = *o.desc;
-    if (!desc.lmaRegionName.empty() && !(desc.lmaRegion = findRegion(ctx, desc.lmaRegionName)))
-      error(ctx, "memory region '" + str(desc.lmaRegionName) + "' not declared");
-    desc.region = regionOf(ctx, o, last);
-    inheritPhdrs(o, phdrs);
+  for (const PhdrDesc &phdr : ctx.script->phdrs)
+    if (phdr.type == PT_LOAD && phdrs.empty())
+      phdrs.push_back(phdr.name);
+
+  MemoryRegion *last = nullptr;
+  for (OutSec &out : ctx.outs) {
+    OutputDesc &desc = *out.desc;
+    if (!desc.lmaRegionName.empty()) {
+      desc.lmaRegion = findRegion(ctx, desc.lmaRegionName);
+      if (!desc.lmaRegion)
+        error(ctx, "memory region '" + str(desc.lmaRegionName) + "' not declared");
+    }
+    desc.region = regionOf(ctx, out, last);
+    inheritPhdrs(out, phdrs);
   }
 }
 
-void yauld::orderOutputs(Ctx &ctx) {
-  for (OutSec &o : ctx.outs)
-    forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
-      std::erase_if(in.sections, [&](const RunRef &r) { return !hasPlace(ctx, *r.file, r.first); });
-    });
-  reportOrphans(ctx);
-  Orderer orderer(ctx);
-  if (ctx.arg.relocatable) // The order remains.
-    orderer.adjust();
-  else
-    orderer.run();
-
+// Puts Ctx::outs into the order of the commands, and the input sections into Ctx::classRuns.
+static void rebuildOutputs(Ctx &ctx) {
   std::vector<OutSec> outs;
-  forEachOf<OutputDesc>(ctx.script->commands, [&](OutputDesc &o) {
-    outs.push_back(std::move(ctx.outs[ctx.outOfClass[o.cls]]));
-    Vec<RunRef> &runs = ctx.classRuns[o.cls];
-    forEachOf<InputDesc>(o.commands, [&](InputDesc &in) {
+  forEachOf<OutputDesc>(ctx.script->commands, [&](OutputDesc &desc) {
+    outs.push_back(std::move(ctx.outs[ctx.outOfClass[desc.cls]]));
+    Vec<RunRef> &runs = ctx.classRuns[desc.cls];
+    forEachOf<InputDesc>(desc.commands, [&](InputDesc &in) {
       in.first = runs.n;
       in.num = in.sections.size();
-      for (RunRef &r : in.sections) {
-        if (const Sec &s = r.file->secs[r.first]; s.flags & SLinkOrder)
-          r.linkedTo = r.file->secIdx[r.file->shdrs[r.file->headerOf(&s)].link];
-        runs.push(r);
+      for (RunRef &run : in.sections) {
+        const ObjFile &file = *run.file;
+        const Sec &sec = file.secs[run.first];
+        if (sec.flags & SLinkOrder)
+          run.linkedTo = file.secIdx[file.shdrs[file.headerOf(&sec)].link];
+        runs.push(run);
       }
     });
   });
   ctx.outs = std::move(outs);
-  if (!ctx.arg.relocatable)
-    assignRegionsAndPhdrs(ctx);
+}
+
+void yauld::orderOutputs(Ctx &ctx) {
+  // Garbage collection, merging and ICF have dropped some sections since they were matched.
+  for (OutSec &out : ctx.outs)
+    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
+      std::erase_if(in.sections, [&](const RunRef &run) { return !hasPlace(ctx, *run.file, run.first); });
+    });
+  reportOrphans(ctx);
+  Orderer orderer(ctx);
+  if (ctx.arg.relocatable) {
+    // The order remains.
+    orderer.adjust();
+    rebuildOutputs(ctx);
+    return;
+  }
+  orderer.run();
+  rebuildOutputs(ctx);
+  assignRegionsAndPhdrs(ctx);
 }
 
 void yauld::describeOutputs(Ctx &ctx) {
   std::stable_sort(ctx.outs.begin(), ctx.outs.end(), precedes);
   std::vector<Command> descs;
-  for (OutSec &o : ctx.outs) {
-    auto *in = new InputDesc;
-    in->num = ctx.classRuns[o.cls].n;
-    o.desc = new OutputDesc{o.name, {}, o.cls, {}, {}, {}, {}, {}, {}, {}};
-    o.desc->commands.push_back(in);
-    descs.push_back(o.desc);
+  for (OutSec &out : ctx.outs) {
+    InputDesc *in = new InputDesc;
+    in->num = ctx.classRuns[out.cls].n;
+    out.desc = new OutputDesc{};
+    out.desc->name = out.name;
+    out.desc->cls = out.cls;
+    out.desc->commands.push_back(in);
+    descs.push_back(out.desc);
   }
   ctx.script->commands.insert(ctx.script->commands.begin(), descs.begin(), descs.end());
 }
 
+// lld: LinkerScript::createPhdrs
 void yauld::createDescribedPhdrs(Ctx &ctx) {
   const std::vector<PhdrDesc> &descs = ctx.script->phdrs;
-  for (const PhdrDesc &d : descs) {
-    OutPhdr &p = ctx.phdrs.emplace_back(OutPhdr{d.type, d.flags.value_or(PF_R), 0, -3, -3});
-    if (d.hasFileHeader)
-      p.first = p.last = -1, p.align = 1;
-    if (d.hasPhdrs)
-      p.first = std::max(p.first, -2), p.last = -2, p.align = 8;
-    if (d.type == PT_LOAD)
-      p.align = ctx.maxPageSize;
-    if (d.lma)
-      p.lma = valueOf(ctx, d.lma());
+  for (const PhdrDesc &desc : descs) {
+    OutPhdr &phdr =
+        ctx.phdrs.emplace_back(OutPhdr{desc.type, desc.flags.value_or(PF_R), 0, OutPhdr::Empty, OutPhdr::Empty});
+    if (desc.hasFileHeader) {
+      phdr.first = OutPhdr::FileHeader;
+      phdr.last = OutPhdr::FileHeader;
+      phdr.align = 1;
+    }
+    if (desc.hasPhdrs) {
+      if (!desc.hasFileHeader)
+        phdr.first = OutPhdr::ProgramHeaders;
+      phdr.last = OutPhdr::ProgramHeaders;
+      phdr.align = 8;
+    }
+    if (desc.type == PT_LOAD)
+      phdr.align = ctx.maxPageSize;
+    if (desc.lma)
+      phdr.lma = valueOf(ctx, desc.lma());
   }
+
   for (int i = 0; i < int(ctx.outs.size()); ++i) {
-    OutSec &o = ctx.outs[i];
-    for (string_view name : o.desc->phdrs) {
-      auto d = std::find_if(descs.begin(), descs.end(), [&](const PhdrDesc &d) { return d.name == name; });
-      if (d == descs.end()) {
+    OutSec &out = ctx.outs[i];
+    for (string_view name : out.desc->phdrs) {
+      const auto desc =
+          std::find_if(descs.begin(), descs.end(), [&](const PhdrDesc &desc) { return desc.name == name; });
+      if (desc == descs.end()) {
         if (name != "NONE")
-          error(ctx, str(o.desc->loc) + ": program header '" + str(name) + "' is not listed in PHDRS");
+          error(ctx, str(out.desc->loc) + ": program header '" + str(name) + "' is not listed in PHDRS");
         continue;
       }
-      const int index = d - descs.begin();
-      extend(ctx, ctx.phdrs[index], i);
-      if (!d->flags)
-        ctx.phdrs[index].flags |= phdrFlags(o);
-      if (d->type == PT_LOAD)
-        o.load = index;
+      const int phdrIndex = desc - descs.begin();
+      extend(ctx, ctx.phdrs[phdrIndex], i);
+      if (!desc->flags)
+        ctx.phdrs[phdrIndex].flags |= phdrFlags(out);
+      if (desc->type == PT_LOAD)
+        out.load = phdrIndex;
     }
   }
 }
@@ -817,190 +1084,277 @@ void yauld::createDescribedPhdrs(Ctx &ctx) {
 // Addresses
 
 namespace {
-struct AddressState {
-  u64 tbss = 0, lmaOffset = 0, overlaySize = 0;
-  MemoryRegion *region = nullptr, *lmaRegion = nullptr;
-  std::vector<bool> isStarted; // by index into phdrs
-  void advance(u64 size) {
-    if (region)
-      region->pos += size;
-    if (lmaRegion && lmaRegion != region)
-      lmaRegion->pos += size;
+// Assigns the addresses of the output sections and the offsets in them once. (lld: LinkerScript::assignOffsets)
+class AddressAssigner {
+public:
+  explicit AddressAssigner(Ctx &ctx) : ctx(ctx), script(*ctx.script), dot(ctx.script->dot) {
+    isStarted.resize(ctx.phdrs.size());
   }
+  // Returns whether the address has changed.
+  bool placeOutput(OutSec &out);
+
+private:
+  bool startsLoad(const OutSec &out) const;
+  void moveToStart(OutSec &out);
+  void updateLmaOffset(OutSec &out, bool isSameRegion);
+  void placeContents(OutSec &out);
+  void placeInputs(OutSec &out, const InputDesc &in);
+  void addSize(OutSec &out, u64 size);
+  void advanceRegions(u64 size);
+
+  Ctx &ctx;
+  LinkerScript &script;
+  u64 &dot;
+  // The end of .tbss, which the next one follows although `.` does not count it, or 0
+  u64 tbss = 0;
+  u64 lmaOffset = 0;
+  // The size of the largest section of the OVERLAY so far
+  u64 overlaySize = 0;
+  // Of the current output section
+  MemoryRegion *region = nullptr;
+  MemoryRegion *lmaRegion = nullptr;
+  // The segments that have a section already, by index
+  std::vector<bool> isStarted;
 };
 } // namespace
 
-// lld: LinkerScript::assignOffsets. Returns whether the address changed.
-static bool placeOutput(Ctx &ctx, AddressState &state, OutSec &o) {
-  LinkerScript &script = *ctx.script;
-  OutputDesc &desc = *o.desc;
-  u64 &dot = script.dot;
-  const u64 saved = dot;
-  // Without SECTIONS, a segment starts where it does by default.
-  const bool startsLoad = !script.hasSections && o.load >= 0 && ctx.phdrs[o.load].first == &o - ctx.outs.data();
-  const bool isTbss = o.flags & SHF_TLS && o.type == SHT_NOBITS, hasAddress = o.startVA || desc.addr || startsLoad;
-  const bool sameRegion = desc.region == state.region, hadLmaRegion = state.lmaRegion;
-  MemoryRegion *region = state.region = desc.region;
-  state.lmaRegion = desc.lmaRegion;
-  if (!(o.flags & SHF_ALLOC))
-    dot = 0;
-  else if (isTbss && !hasAddress)
-    dot = state.tbss ? state.tbss : dot;
-  else {
-    if (region && !(hasAddress && script.hasSections))
-      dot = region->pos;
-    if (o.startVA)
-      dot = *o.startVA;
-    else if (desc.addr)
-      dot = valueOf(ctx, desc.addr());
-    else if (startsLoad)
-      dot = loadStart(ctx, ctx.phdrs[o.load], dot);
-    if (region)
-      region->pos = std::max(region->pos, dot);
-  }
-  script.dotBase = o.cls;
-  if (!hasAddress || !script.hasSections) {
-    const u64 start = dot;
-    dot = alignTo(dot, o.align);
-    state.advance(dot - start);
-  }
-  const bool changed = o.addr != dot;
-  o.addr = dot;
-  if (desc.lma)
-    state.lmaOffset = valueOf(ctx, desc.lma()) - dot;
-  else if (MemoryRegion *r = desc.lmaRegion) {
-    r->pos = alignTo(r->pos, o.align);
-    state.lmaOffset = r->pos - dot;
-  } else if (!sameRegion || hadLmaRegion)
-    state.lmaOffset = 0;
-  if (o.load >= 0 && !state.isStarted[o.load]) {
-    state.isStarted[o.load] = true;
-    ctx.phdrs[o.load].lmaOffset = state.lmaOffset;
-  }
-
-  o.size = 0;
-  if (desc.startsOverlay)
-    state.overlaySize = 0;
-  auto addSize = [&](u64 size) {
-    o.size += size;
-    if (desc.inOverlay) {
-      size = o.size > state.overlaySize ? o.size - state.overlaySize : 0;
-      state.overlaySize += size;
-    }
-    state.advance(size);
-  };
-  for (auto &c : desc.commands)
-    if (auto *a = getAs<Assignment>(c)) {
-      assign(ctx, *a, &o);
-      addSize(a->size);
-    } else if (auto *d = getAs<DataCommand>(c)) {
-      d->offset = dot - o.addr;
-      dot += d->size;
-      addSize(d->size);
-    } else if (!script.hasDescriptions) { // The offsets are known.
-      const u64 size = ctx.classRuns[o.cls].back().end;
-      dot += size;
-      addSize(size);
-    } else {
-      const InputDesc &in = *std::get<InputDesc *>(c);
-      for (RunRef *r = ctx.classRuns[o.cls].begin() + in.first, *end = r + in.num; r != end; ++r) {
-        const Sec &s = r->file->secs[r->first];
-        const u64 start = dot;
-        dot = alignTo(dot, 1ull << placedAlign(ctx, *r->file, s));
-        r->file->secOff[r->first] = dot - o.addr;
-        dot += placedSize(ctx, *r->file, s);
-        r->end = dot - o.addr;
-        addSize(dot - start);
-      }
-    }
-  if (synOut(ctx, SynRelroPadding) == &o)
-    addSize(alignTo(dot, ctx.commonPageSize) - dot);
-  if (isTbss)
-    state.tbss = dot;
-  if (!(o.flags & SHF_ALLOC) || isTbss)
-    dot = saved;
-  return changed;
+// lld: LinkerScript::expandMemoryRegions
+void AddressAssigner::advanceRegions(u64 size) {
+  if (region)
+    region->pos += size;
+  if (lmaRegion && lmaRegion != region)
+    lmaRegion->pos += size;
 }
 
+// lld: LinkerScript::expandOutputSection
+void AddressAssigner::addSize(OutSec &out, u64 size) {
+  out.size += size;
+  if (out.desc->inOverlay) {
+    // The sections of an OVERLAY share their place.
+    size = out.size > overlaySize ? out.size - overlaySize : 0;
+    overlaySize += size;
+  }
+  advanceRegions(size);
+}
+
+// Whether a segment starts with this section where it does by default. There may be other commands than SECTIONS.
+bool AddressAssigner::startsLoad(const OutSec &out) const {
+  return !script.hasSections && out.load >= 0 && ctx.phdrs[out.load].first == &out - ctx.outs.data();
+}
+
+// Moves `.` to the address of an output section, before alignment.
+void AddressAssigner::moveToStart(OutSec &out) {
+  const OutputDesc &desc = *out.desc;
+  if (!(out.flags & SHF_ALLOC)) {
+    dot = 0;
+    return;
+  }
+  const bool hasAddress = out.startVA || desc.addr || startsLoad(out);
+  const bool isTbss = out.flags & SHF_TLS && out.type == SHT_NOBITS;
+  if (isTbss && !hasAddress) {
+    if (tbss)
+      dot = tbss;
+    return;
+  }
+  if (region && !(hasAddress && script.hasSections))
+    dot = region->pos;
+  if (out.startVA)
+    dot = *out.startVA;
+  else if (desc.addr)
+    dot = valueOf(ctx, desc.addr());
+  else if (startsLoad(out))
+    dot = loadStart(ctx, ctx.phdrs[out.load], dot);
+  if (region)
+    region->pos = std::max(region->pos, dot);
+}
+
+// Determines the distance of load addresses from addresses.
+void AddressAssigner::updateLmaOffset(OutSec &out, bool isSameRegion) {
+  if (out.desc->lma) {
+    lmaOffset = valueOf(ctx, out.desc->lma()) - dot;
+  } else if (lmaRegion) {
+    lmaRegion->pos = alignTo(lmaRegion->pos, out.align);
+    lmaOffset = lmaRegion->pos - dot;
+  } else if (!isSameRegion) {
+    lmaOffset = 0;
+  }
+  if (out.load >= 0 && !isStarted[out.load]) {
+    isStarted[out.load] = true;
+    ctx.phdrs[out.load].lmaOffset = lmaOffset;
+  }
+}
+
+void AddressAssigner::placeInputs(OutSec &out, const InputDesc &in) {
+  // Without descriptions, Layout.cpp has computed the offsets.
+  if (!script.hasDescriptions) {
+    const u64 size = ctx.classRuns[out.cls].back().end;
+    dot += size;
+    addSize(out, size);
+    return;
+  }
+  RunRef *begin = ctx.classRuns[out.cls].begin() + in.first;
+  for (RunRef &run : std::span(begin, in.num)) {
+    ObjFile &file = *run.file;
+    const Sec &sec = file.secs[run.first];
+    const u64 start = dot;
+    dot = alignTo(dot, 1ull << placedAlign(ctx, file, sec));
+    file.secOff[run.first] = dot - out.addr;
+    dot += placedSize(ctx, file, sec);
+    run.end = dot - out.addr;
+    addSize(out, dot - start);
+  }
+}
+
+void AddressAssigner::placeContents(OutSec &out) {
+  out.size = 0;
+  if (out.desc->startsOverlay)
+    overlaySize = 0;
+  for (auto &command : out.desc->commands) {
+    if (auto *assignment = getAs<Assignment>(command)) {
+      assign(ctx, *assignment, &out);
+      addSize(out, assignment->size);
+    } else if (auto *data = getAs<DataCommand>(command)) {
+      data->offset = dot - out.addr;
+      dot += data->size;
+      addSize(out, data->size);
+    } else {
+      placeInputs(out, *getAs<InputDesc>(command));
+    }
+  }
+  if (synOut(ctx, SynRelroPadding) == &out)
+    addSize(out, alignTo(dot, ctx.commonPageSize) - dot);
+}
+
+bool AddressAssigner::placeOutput(OutSec &out) {
+  const OutputDesc &desc = *out.desc;
+  const u64 savedDot = dot;
+  const bool isSameRegion = desc.region == region && !lmaRegion;
+  region = desc.region;
+  lmaRegion = desc.lmaRegion;
+
+  moveToStart(out);
+  script.dotBase = out.cls;
+  // An address of SECTIONS or --section-start is not aligned.
+  const bool hasAddress = out.startVA || desc.addr;
+  if (!hasAddress || !script.hasSections) {
+    const u64 start = dot;
+    dot = alignTo(dot, out.align);
+    advanceRegions(dot - start);
+  }
+  const bool hasChanged = out.addr != dot;
+  out.addr = dot;
+  updateLmaOffset(out, isSameRegion);
+  placeContents(out);
+
+  const bool isTbss = out.flags & SHF_TLS && out.type == SHT_NOBITS;
+  if (isTbss)
+    tbss = dot;
+  if (!(out.flags & SHF_ALLOC) || isTbss)
+    dot = savedDot;
+  return hasChanged;
+}
+
+// lld: LinkerScript::assignAddresses
 std::pair<int, u32> yauld::assignAddresses(Ctx &ctx) {
   LinkerScript &script = *ctx.script;
   script.hasAddresses = true;
   script.recordedErrors.clear();
-  script.dot = !script.hasSections ? ctx.imageBase + ctx.headerSize : ctx.arg.imageBase ? ctx.imageBase : 0;
   script.dotBase = betweenSections;
-  const SymbolValues old = linkerSymValues(ctx);
-  AddressState state;
-  state.isStarted.resize(ctx.phdrs.size());
-  for (auto &[_, r] : script.regions)
-    r->pos = valueOf(ctx, r->origin());
-  int changed = -1, i = 0;
-  for (Command c : script.commands) {
-    if (auto *a = getAs<Assignment>(c)) {
-      assign(ctx, *a, nullptr);
+  if (!script.hasSections)
+    script.dot = ctx.imageBase + ctx.headerSize;
+  else
+    script.dot = ctx.arg.imageBase ? ctx.imageBase : 0;
+  const SymbolValues oldValues = linkerSymValues(ctx);
+  for (const auto &[name, region] : script.regions)
+    region->pos = valueOf(ctx, region->origin());
+
+  AddressAssigner assigner(ctx);
+  int firstChanged = -1;
+  int outIndex = 0;
+  for (Command command : script.commands) {
+    if (auto *assignment = getAs<Assignment>(command)) {
+      assign(ctx, *assignment, /*in=*/nullptr);
       continue;
     }
-    if (placeOutput(ctx, state, ctx.outs[i]) && changed < 0)
-      changed = i;
-    ++i;
+    if (assigner.placeOutput(ctx.outs[outIndex]) && firstChanged < 0)
+      firstChanged = outIndex;
+    ++outIndex;
   }
   placeSynthetics(ctx);
-  return {changed, changedSymbol(ctx, old)};
+  return {firstChanged, changedSymbol(ctx, oldValues)};
 }
 
-// lld: LinkerScript::allocateHeaders. The headers are in the first segment if there is space for them before the
-// sections.
+// Decides whether the headers are in the first segment: if there is space for them before the sections.
+// (lld: LinkerScript::allocateHeaders)
 void yauld::allocateHeaders(Ctx &ctx) {
-  u64 min = ~0ull;
-  for (const OutSec &o : ctx.outs)
-    if (o.flags & SHF_ALLOC)
-      min = std::min(min, o.addr);
-  auto first = std::find_if(ctx.phdrs.begin(), ctx.phdrs.end(), [](const OutPhdr &p) { return p.type == PT_LOAD; });
-  if (first == ctx.phdrs.end())
+  u64 minAddr = ~0ull;
+  for (const OutSec &out : ctx.outs)
+    if (out.flags & SHF_ALLOC)
+      minAddr = std::min(minAddr, out.addr);
+  const auto firstLoad =
+      std::find_if(ctx.phdrs.begin(), ctx.phdrs.end(), [](const OutPhdr &phdr) { return phdr.type == PT_LOAD; });
+  if (firstLoad == ctx.phdrs.end())
     return;
-  const auto &descs = ctx.script->phdrs;
+
+  // PHDRS may ask for them.
+  const std::vector<PhdrDesc> &descs = ctx.script->phdrs;
   const bool isExplicit =
-      std::any_of(descs.begin(), descs.end(), [](const PhdrDesc &d) { return d.hasFileHeader || d.hasPhdrs; });
-  if (isExplicit ? ctx.headerSize <= min
-                 : !ctx.arg.omagic && !ctx.arg.nmagic && ctx.headerSize <= min % ctx.maxPageSize) {
-    ctx.imageBase = (min - ctx.headerSize) & -ctx.maxPageSize;
+      std::any_of(descs.begin(), descs.end(), [](const PhdrDesc &desc) { return desc.hasFileHeader || desc.hasPhdrs; });
+  bool hasSpace;
+  if (isExplicit)
+    hasSpace = ctx.headerSize <= minAddr;
+  else
+    hasSpace = !ctx.arg.omagic && !ctx.arg.nmagic && ctx.headerSize <= minAddr % ctx.maxPageSize;
+  if (hasSpace) {
+    ctx.imageBase = (minAddr - ctx.headerSize) & -ctx.maxPageSize;
     return;
   }
+
   if (isExplicit)
     error(ctx, "could not allocate headers");
   ctx.imageBase = 0;
-  const int load = first - ctx.phdrs.begin();
-  auto o = std::find_if(ctx.outs.begin(), ctx.outs.end(), [&](const OutSec &o) { return o.load == load; });
-  first->first = o == ctx.outs.end() ? -3 : o - ctx.outs.begin();
-  for (OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_PHDR)
-      p.first = -4;
+  const int load = firstLoad - ctx.phdrs.begin();
+  const auto firstOut =
+      std::find_if(ctx.outs.begin(), ctx.outs.end(), [&](const OutSec &out) { return out.load == load; });
+  firstLoad->first = firstOut == ctx.outs.end() ? OutPhdr::Empty : int(firstOut - ctx.outs.begin());
+  for (OutPhdr &phdr : ctx.phdrs)
+    if (phdr.type == PT_PHDR)
+      phdr.first = OutPhdr::Removed;
 }
 
+// lld: checkMemoryRegions
 void yauld::checkRegions(Ctx &ctx) {
-  for (const OutSec &o : ctx.outs) {
-    auto check = [&](const MemoryRegion *r, u64 addr) {
-      const u64 end = r ? valueOf(ctx, r->origin()) + valueOf(ctx, r->length()) : 0;
-      if (r && addr + o.size > end)
-        error(ctx, "section '" + str(o.name) + "' will not fit in region '" + str(r->name) + "': overflowed by " +
-                       std::to_string(addr + o.size - end) + " bytes");
+  for (const OutSec &out : ctx.outs) {
+    auto check = [&](const MemoryRegion *region, u64 addr) {
+      if (!region)
+        return;
+      const u64 regionEnd = valueOf(ctx, region->origin()) + valueOf(ctx, region->length());
+      const u64 end = addr + out.size;
+      if (end > regionEnd)
+        error(ctx, "section '" + str(out.name) + "' will not fit in region '" + str(region->name) +
+                       "': overflowed by " + std::to_string(end - regionEnd) + " bytes");
     };
-    check(o.desc->region, o.addr);
-    check(o.desc->lmaRegion, loadAddress(ctx, o));
+    check(out.desc->region, out.addr);
+    check(out.desc->lmaRegion, loadAddress(ctx, out));
   }
 }
 
+// --print-memory-usage (lld: LinkerScript::printMemoryUsage)
 void yauld::printMemoryUsage(Ctx &ctx) {
   auto printSize = [](u64 size) {
     static constexpr const char *units[] = {"B", "KB", "MB", "GB"};
-    int unit = 0;
-    for (; unit < 3 && size % 1024 == 0; ++unit)
+    size_t unit = 0;
+    while (unit + 1 < std::size(units) && size % 1024 == 0) {
       size /= 1024;
+      ++unit;
+    }
     printf(unit ? "%10llu %s" : " %10llu %s", (unsigned long long)size, units[unit]);
   };
   printf("Memory region         Used Size  Region Size  %%age Used\n");
-  for (auto &[_, r] : ctx.script->regions) {
-    const u64 used = r->pos - valueOf(ctx, r->origin()), length = valueOf(ctx, r->length());
-    printf("%16s: ", str(r->name).c_str());
+  for (const auto &[name, region] : ctx.script->regions) {
+    const u64 used = region->pos - valueOf(ctx, region->origin());
+    const u64 length = valueOf(ctx, region->length());
+    printf("%16s: ", str(region->name).c_str());
     printSize(used);
     if (length) {
       printSize(length);
@@ -1010,37 +1364,54 @@ void yauld::printMemoryUsage(Ctx &ctx) {
   }
 }
 
+// NOCROSSREFS
+
+// Returns the output section that a relocation refers to, or null.
+static const OutSec *targetOutput(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  if (symIndex < file.firstGlobal) {
+    const u32 secIndex = file.secOf(file.syms[symIndex]);
+    return secIndex < firstSec ? nullptr : outOf(ctx, file.secs[secIndex].osec);
+  }
+  const u32 id = file.symId[symIndex - file.firstGlobal];
+  if (kindOf(ctx, id) != KDefined)
+    return nullptr;
+  if (ctx.symDef[id].file)
+    return ctx.symSec[id] ? outOf(ctx, ctx.symSec[id]->osec) : nullptr;
+  const int cls = ctx.linkerSyms[ctx.symDef[id].sym].cls;
+  return cls < 0 ? nullptr : outOf(ctx, cls);
+}
+
+// Reports the references of a section to the given output sections, other than its own.
+static void checkReferences(Ctx &ctx, const OutSec &out, const ObjFile &file, const Sec &sec,
+                            std::span<const string_view> targets) {
+  for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
+    const OutSec *target = targetOutput(ctx, file, rel.sym);
+    if (!target || target == &out || std::find(targets.begin(), targets.end(), target->name) == targets.end())
+      continue;
+    const ElfSym &sym = file.syms[rel.sym];
+    const bool isSection = rel.sym < file.firstGlobal && sym.type() == STT_SECTION;
+    const string name = isSection ? file.secName(&file.secs[file.secOf(sym)]) : symbolName(ctx, file, rel.sym);
+    errorOrWarn(ctx, locationOf(ctx, file, &sec, rel.offset) + ": prohibited cross reference from '" + str(out.name) +
+                         "' to '" + name + "' in '" + str(target->name) + "'");
+  }
+}
+
 // lld: checkNoCrossRefs
 void yauld::checkCrossRefs(Ctx &ctx) {
-  auto check = [&](const NoCrossRefs &no, const OutSec &o, const ObjFile &f, const Sec &s) {
-    const std::span targets(no.names.data(), no.toFirst ? 1 : no.names.size());
-    for (const Rela &r : std::span(f.rels(&s), s.numRel)) {
-      const u32 id = r.sym < f.firstGlobal ? 0 : f.symId[r.sym - f.firstGlobal];
-      const Sec *to = nullptr;
-      int cls = -1;
-      if (!id) {
-        if (const u32 i = f.secOf(f.syms[r.sym]); i >= firstSec)
-          to = &f.secs[i];
-      } else if (kindOf(ctx, id) == KDefined && !ctx.symDef[id].file)
-        cls = ctx.linkerSyms[ctx.symDef[id].sym].cls;
-      else if (kindOf(ctx, id) == KDefined)
-        to = ctx.symSec[id];
-      const OutSec *target = to ? outOf(ctx, to->osec) : cls >= 0 ? outOf(ctx, cls) : nullptr;
-      if (!target || target == &o || std::find(targets.begin(), targets.end(), target->name) == targets.end())
+  for (const OutSec &out : ctx.outs) {
+    for (const NoCrossRefs &noCrossRefs : ctx.script->noCrossRefs) {
+      const std::vector<string_view> &names = noCrossRefs.names;
+      const auto it = std::find(names.begin(), names.end(), out.name);
+      if (it == names.end() || (noCrossRefs.toFirst && it == names.begin()))
         continue;
-      const string name = !id && f.syms[r.sym].type() == STT_SECTION ? str(f.secName(to)) : symbolName(ctx, f, r.sym);
-      errorOrWarn(ctx, locationOf(ctx, f, &s, r.offset) + ": prohibited cross reference from '" + str(o.name) +
-                           "' to '" + name + "' in '" + str(target->name) + "'");
+      const std::span<const string_view> targets(names.data(), noCrossRefs.toFirst ? 1 : names.size());
+      for (const RunRef &run : ctx.classRuns[out.cls]) {
+        for (u32 i = run.first; i <= run.last; ++i) {
+          const Sec &sec = run.file->secs[i];
+          if (sec.osec == out.cls && sec.numRel && hasPlace(ctx, *run.file, i))
+            checkReferences(ctx, out, *run.file, sec, targets);
+        }
+      }
     }
-  };
-  for (const OutSec &o : ctx.outs)
-    for (const NoCrossRefs &no : ctx.script->noCrossRefs) {
-      auto it = std::find(no.names.begin(), no.names.end(), o.name);
-      if (it == no.names.end() || (no.toFirst && it == no.names.begin()))
-        continue;
-      for (const RunRef &r : ctx.classRuns[o.cls])
-        for (u32 i = r.first; i <= r.last; ++i)
-          if (const Sec &s = r.file->secs[i]; s.osec == o.cls && s.numRel && hasPlace(ctx, *r.file, i))
-            check(no, o, *r.file, s);
-    }
+  }
 }

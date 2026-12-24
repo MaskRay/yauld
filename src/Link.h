@@ -368,11 +368,18 @@ struct OutSec {
   const u64 *startVA = nullptr;        // from --section-start
   std::vector<string_view> compressed; // the contents, if it has SHF_COMPRESSED
 };
+
+// A segment
 struct OutPhdr {
-  u32 type, flags;
+  // What `first` and `last` may be instead of an index into outs
+  enum : int { FileHeader = -1, ProgramHeaders = -2, Empty = -3, Removed = -4 };
+
+  u32 type;
+  u32 flags;
   u64 align;
-  int first, last;   // indices into outs, or -1: the ELF header, -2: the program headers, -3: empty, -4: to be removed
-  u64 lmaOffset = 0; // PT_LOAD: load address minus address
+  int first;
+  int last;
+  u64 lmaOffset = 0;      // PT_LOAD: load address minus address
   std::optional<u64> lma; // p_paddr if PHDRS has AT
 };
 
