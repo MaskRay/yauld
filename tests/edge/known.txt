@@ -113,10 +113,6 @@ ordering | 4 refused
 ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt | messages
 ordering | syn.o so.o -o %o --symbol-ordering-file lds.txt -shared -Bsymbolic -z notext --version-script so.ver | messages
 ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt -T syn.lds --unresolved-symbols=ignore-all | messages
-ordering | a.o b.o g1.o -o %o --shuffle-sections '*=5' --gdb-index --gc-sections --call-graph-profile-sort=none | output
-ordering | a.o b.o g1.o -o %o --shuffle-sections '*=6' --gdb-index --call-graph-profile-sort=none | output
-ordering | a.o b.o g1.o -o %o --shuffle-sections '*=5' --gdb-index --gc-sections -T discard.lds --call-graph-profile-sort=none | output
-ordering | a.o b.o g1.o -o %o --shuffle-sections '*=5' --gdb-index --gc-sections --emit-relocs --call-graph-profile-sort=none | output
 ppc32-dyn | 21 refused
 ppc32-misc | 15 refused
 ppc32-tls | 13 refused
