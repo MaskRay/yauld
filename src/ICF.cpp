@@ -39,7 +39,8 @@ class DuplicateFilter {
 public:
   // Has at least four slots for each hash.
   DuplicateFilter(size_t numHashes)
-      : words(std::bit_ceil(numHashes * 4 / slotsPerWord + 1)), slotMask(words.size() * slotsPerWord - 1) {}
+      : slotMask(std::bit_ceil(numHashes * 4 / slotsPerWord + 1) * slotsPerWord - 1),
+        words(allocBound<atomic<u64>>((slotMask + 1) / slotsPerWord)) {}
 
   void add(u64 hash) {
     atomic<u64> &word = wordOf(hash);
@@ -58,9 +59,9 @@ private:
   atomic<u64> &wordOf(u64 hash) { return words[(hash & slotMask) / slotsPerWord]; }
   static u64 onceBit(u64 hash) { return 1ull << hash % slotsPerWord * 2; }
 
-  // Two bits for each slot: whether it has a hash, and whether it has several.
-  std::vector<atomic<u64>> words;
   u64 slotMask;
+  // Two bits for each slot: whether it has a hash, and whether it has several.
+  atomic<u64> *words;
 };
 
 // Whether the name of a section allows folding it.
@@ -97,14 +98,21 @@ private:
   // The sections that may have an equal one, in input order.
   Vec<Sec *> candidates;
   // By candidate.
-  std::vector<u64> hashes;
+  u64 *hashes;
   // By candidate: its class, which is the position in `order` where the class begins.
-  std::vector<u32> classes;
+  u32 *classes;
   // The candidates by class, and in input order within a class.
-  std::vector<u32> order;
+  u32 *order;
   std::vector<Range> ranges;
 };
 } // namespace
+
+// Returns a copy in the arena. Threads collect in a vector that they keep, so that they do not wait for malloc().
+template <class T> static std::span<T> saveArray(const std::vector<T> &items) {
+  T *copy = alloc<T>(items.size());
+  std::copy(items.begin(), items.end(), copy);
+  return {copy, items.size()};
+}
 
 // Until there is a layout, ObjFile::secOff has 1 + the index of a candidate, and 0 for other sections.
 static u64 &candidateId(Ctx &ctx, const Sec &sec) {
@@ -258,21 +266,23 @@ void Folder::collectCandidates() {
     u32 secIndex;
     u64 hash;
   };
-  std::vector<std::vector<Candidate>> found(ctx.liveObjs.size);
+  std::vector<std::span<Candidate>> found(ctx.liveObjs.size);
   auto forEachFile = [&](auto fn) {
     parallelFor(ctx, found.size(), [&](size_t pos) { fn(*ctx.liveObjs[pos], found[pos]); });
   };
   auto dropUnique = [&] {
     size_t numFound = 0;
-    for (const std::vector<Candidate> &list : found)
+    for (std::span<Candidate> list : found)
       numFound += list.size();
     DuplicateFilter filter(numFound);
-    forEachFile([&](ObjFile &, std::vector<Candidate> &list) {
+    forEachFile([&](ObjFile &, std::span<Candidate> &list) {
       for (const Candidate &candidate : list)
         filter.add(candidate.hash);
     });
-    forEachFile([&](ObjFile &, std::vector<Candidate> &list) {
-      std::erase_if(list, [&](const Candidate &candidate) { return !filter.isShared(candidate.hash); });
+    forEachFile([&](ObjFile &, std::span<Candidate> &list) {
+      const auto end = std::remove_if(list.begin(), list.end(),
+                                      [&](const Candidate &candidate) { return !filter.isShared(candidate.hash); });
+      list = {list.begin(), end};
     });
   };
 
@@ -283,10 +293,12 @@ void Folder::collectCandidates() {
   for (u32 cls = 0; usesClasses && cls < numClasses(ctx); ++cls)
     classRules.push_back(ruleFor(className(ctx, cls)));
 
-  forEachFile([&](ObjFile &file, std::vector<Candidate> &list) {
+  forEachFile([&](ObjFile &file, std::span<Candidate> &list) {
     // The files of the linker have no section headers.
     if (!file.shdrs)
       return;
+    static thread_local std::vector<Candidate> eligible;
+    eligible.clear();
     for (u32 h = 1; h < file.numShdrs; ++h) {
       const u32 secIndex = file.secIdx[h];
       if (secIndex < firstSec)
@@ -294,12 +306,13 @@ void Folder::collectCandidates() {
       const Sec &sec = file.secs[secIndex];
       const NameRule rule = usesClasses ? classRules[sec.osec] : ruleFor(file.shstrtab + file.shdrs[h].name);
       if (isEligible(file, secIndex, rule))
-        list.push_back({secIndex, mix(mix(0, sec.size), u64(sec.osec) << 32 | sec.numRel)});
+        eligible.push_back({secIndex, mix(mix(0, sec.size), u64(sec.osec) << 32 | sec.numRel)});
     }
+    list = saveArray(eligible);
   });
   dropUnique();
 
-  forEachFile([](ObjFile &file, std::vector<Candidate> &list) {
+  forEachFile([](ObjFile &file, std::span<Candidate> &list) {
     for (Candidate &candidate : list) {
       const Sec &sec = file.secs[candidate.secIndex];
       if (!(sec.flags & SNobits))
@@ -311,13 +324,13 @@ void Folder::collectCandidates() {
   // Number the candidates in input order.
   std::vector<u32> firstOfFile;
   u32 numCandidates = 0;
-  for (const std::vector<Candidate> &list : found) {
+  for (std::span<Candidate> list : found) {
     firstOfFile.push_back(numCandidates);
     numCandidates += list.size();
   }
   candidates.data = alloc<Sec *>(numCandidates);
   candidates.size = numCandidates;
-  hashes.resize(numCandidates);
+  hashes = alloc<u64>(numCandidates);
   parallelFor(ctx, found.size(), [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     u32 index = firstOfFile[pos];
@@ -392,22 +405,15 @@ static Place resolve(Ctx &ctx, const ObjFile &file, const Rela &rel) {
 // Adds to the hashes what the relocations refer to. Equal sections have equal hashes.
 void Folder::hashRelocations() {
   constexpr u32 chunkSize = 1024;
-  const u32 numChunks = divCeil(candidates.size, chunkSize);
-  auto forEachCandidate = [&](auto fn) {
-    parallelFor(ctx, numChunks, [&](size_t chunk) {
-      const u32 begin = chunk * chunkSize;
-      const u32 end = std::min(candidates.size, begin + chunkSize);
-      for (u32 i = begin; i < end; ++i)
-        fn(chunk, i);
-    });
-  };
+  auto forEachCandidate = [&](auto fn) { parallelFor(ctx, candidates.size, fn, chunkSize); };
 
-  // By chunk: the candidates that its sections refer to. edgeEnds has the end of the part of each section.
-  std::vector<std::vector<u32>> edges(numChunks);
-  std::vector<u32> edgeEnds(candidates.size);
-  forEachCandidate([&](u32 chunk, u32 i) {
+  // By candidate: the candidates that it refers to.
+  auto *targets = alloc<std::span<u32>>(candidates.size);
+  forEachCandidate([&](size_t i) {
     const Sec &sec = *candidates[i];
     const ObjFile &file = *ctx.objs[sec.file];
+    static thread_local std::vector<u32> found;
+    found.clear();
     u64 hash = hashes[i];
     for (const Rela &rel : relocationsOf(sec)) {
       const Place place = resolve(ctx, file, rel);
@@ -419,26 +425,25 @@ void Folder::hashRelocations() {
       if (place.kind == Place::Section)
         targetId = candidateId(ctx, *(const Sec *)place.base);
       if (targetId)
-        edges[chunk].push_back(targetId - 1);
+        found.push_back(targetId - 1);
       else
         hash = mix(hash, place.base);
     }
     hashes[i] = hash;
-    edgeEnds[i] = edges[chunk].size();
+    targets[i] = saveArray(found);
   });
 
   // Each round follows the references one step further, which spares splitClasses() a round.
   constexpr int numRounds = 7;
-  std::vector<u64> nextHashes(candidates.size);
+  u64 *nextHashes = alloc<u64>(candidates.size);
   for (int round = 0; round < numRounds; ++round) {
-    forEachCandidate([&](u32 chunk, u32 i) {
-      const bool isFirst = i % chunkSize == 0;
+    forEachCandidate([&](size_t i) {
       u64 hash = hashes[i];
-      for (u32 edge = isFirst ? 0 : edgeEnds[i - 1]; edge < edgeEnds[i]; ++edge)
-        hash = mix(hash, hashes[edges[chunk][edge]]);
+      for (u32 target : targets[i])
+        hash = mix(hash, hashes[target]);
       nextHashes[i] = hash;
     });
-    hashes.swap(nextHashes);
+    std::swap(hashes, nextHashes);
   }
 }
 
@@ -483,21 +488,21 @@ void Folder::sortByHash() {
   constexpr u32 numBuckets = 256;
   constexpr u32 bucketShift = 56;
   std::vector<u32> bucketBegin(numBuckets + 1);
-  for (u64 hash : hashes)
+  for (u64 hash : std::span(hashes, candidates.size))
     ++bucketBegin[(hash >> bucketShift) + 1];
   for (u32 bucket = 0; bucket < numBuckets; ++bucket)
     bucketBegin[bucket + 1] += bucketBegin[bucket];
 
-  order.resize(candidates.size);
+  order = alloc<u32>(candidates.size);
   std::vector<u32> nextPos(bucketBegin.begin(), bucketBegin.end() - 1);
   for (u32 i = 0; i < candidates.size; ++i)
     order[nextPos[hashes[i] >> bucketShift]++] = i;
 
-  classes.resize(candidates.size);
+  classes = alloc<u32>(candidates.size);
   PerThread<Vec<Range>> found;
   parallelFor(ctx, numBuckets, [&](size_t bucket) {
     const u32 bucketEnd = bucketBegin[bucket + 1];
-    std::sort(order.begin() + bucketBegin[bucket], order.begin() + bucketEnd, [&](u32 a, u32 b) {
+    std::sort(order + bucketBegin[bucket], order + bucketEnd, [&](u32 a, u32 b) {
       if (hashes[a] != hashes[b])
         return hashes[a] < hashes[b];
       return a < b;
@@ -537,8 +542,7 @@ bool Folder::splitClasses(bool comparesContents) {
           return false;
         return haveEqualPlaces(first, sec);
       };
-      const auto rest = std::stable_partition(order.begin() + begin + 1, order.begin() + old.end, isEqual);
-      const u32 end = rest - order.begin();
+      const u32 end = std::stable_partition(order + begin + 1, order + old.end, isEqual) - order;
 
       if (end - begin > 1)
         (*newRanges).push({begin, end});
