@@ -802,7 +802,7 @@ template <class T> [[noreturn]] static void failInvalid(Ctx &ctx, const T &file,
   u32 shndx = sym.shndx < SHN_LORESERVE ? sym.shndx : 0;
   if (sym.shndx == SHN_XINDEX) {
     if (file.shndxTable)
-      shndx = file.shndxTable[symIndex];
+      shndx = read<u32>(file.shndxTable + symIndex);
     else
       error(ctx, file.name() + ": found an extended symbol index (" + std::to_string(symIndex) +
                      "), but unable to locate the extended symbol index table");

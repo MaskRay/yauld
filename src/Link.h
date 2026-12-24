@@ -266,7 +266,7 @@ struct ObjFile {
   u32 headerOf(const ElfSym &sym) const {
     if (likely(sym.shndx < SHN_LORESERVE))
       return sym.shndx;
-    return sym.shndx == SHN_XINDEX ? shndxTable[&sym - syms] : 0;
+    return sym.shndx == SHN_XINDEX ? read<u32>(shndxTable + (&sym - syms)) : 0;
   }
   u32 secOf(const ElfSym &sym) const { return secIdx[headerOf(sym)]; }
   // Returns the section header index of a section.

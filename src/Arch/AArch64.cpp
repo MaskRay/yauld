@@ -529,9 +529,9 @@ void Relocator::findKeptGotSymbols() {
       if (next < sectionEnd && canRelaxGot(*rel, *next))
         rel = next;
       else
-        keptGotSymbols.push_back(rel->sym);
+        keptGotSymbols.push_back(u32(rel->sym));
     } else if (rel->type == R_AARCH64_LD64_GOT_LO12_NC && !isRedirected(*rel)) {
-      keptGotSymbols.push_back(rel->sym);
+      keptGotSymbols.push_back(u32(rel->sym));
     }
   }
   std::sort(keptGotSymbols.begin(), keptGotSymbols.end());
@@ -544,7 +544,7 @@ bool Relocator::relaxGot(const Rela &adrp, const Rela *ldr) {
     return false;
   if (!hasKeptGotSymbols)
     findKeptGotSymbols();
-  if (std::binary_search(keptGotSymbols.begin(), keptGotSymbols.end(), adrp.sym))
+  if (std::binary_search(keptGotSymbols.begin(), keptGotSymbols.end(), u32(adrp.sym)))
     return false;
 
   u8 *adrpLoc = at + adrp.offset;
