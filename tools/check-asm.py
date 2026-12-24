@@ -2782,6 +2782,7 @@ for name, *lines in [
          "-pie --version-script=v.ver --defsym f=abs --defsym a1=0 --defsym high=0 --defsym t2=t --defsym r1=1 --defsym r2=2 1.o 3.o --compress-sections=.*tab=zlib"),
         ("demoted", "-pie 2.o --as-needed lib2.so -z nodynamic-undefined-weak"),
         ("link-order", "--gc-sections 1.o -r"),
+        ("nonalloc-error", "2.o -r", "1.o -r"),
         ("ifunc", "5.o 2.o -z undefs", "5.o 2.o -z undefs --compress-sections=.*tab=zlib --apply-dynamic-relocs"),
         ("icf", "--icf=all 1.o -shared -z notext -T no-eh-frame.t")]:
     OPTIONS[name][1].extend(lines)

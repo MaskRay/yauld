@@ -987,8 +987,11 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
     const DiagKey key = scanKey(file, sec, i);
     // With --noinhibit-exec, errors are warnings, and the relocation has no effect.
     auto ignore = [&] {
-      if (ctx.e.noinhibitExec)
-        overwrite(&rel.type, 0u);
+      if (!ctx.e.noinhibitExec)
+        return;
+      if (ctx.arg.copyRelocs)
+        unsupported(ctx, "--noinhibit-exec for an invalid relocation with --emit-relocs");
+      overwrite(&rel.type, 0u);
     };
     if (cls == CUnsupported)
       unsupported(ctx, locationOf(ctx, file, sec, rel.offset) + ": relocation " + ctx.arch->relocName(rel.type));

@@ -185,15 +185,32 @@ static bool isDefined(Ctx &ctx, const Target &target) {
   return !target.undef && (!target.id || kindOf(ctx, target.id) == KDefined);
 }
 
-// Does with -r what relocateNonAlloc() does for targets that are not in the output.
+// Returns the class of a relocation in a section without SHF_ALLOC. CUnknown: is an error there
+static RelClass classInNonAlloc(const Arch &arch, u32 type) {
+  const RelClass cls = arch.classOf(type);
+  if (cls == CNone || !arch.isDebugRel(type))
+    return cls == CNone ? CNone : CUnknown;
+  const bool isKnown = isAbsolute(cls) || cls == CSize || cls == CPc || cls == CGotBasePc || cls == CGotBaseRel;
+  return isKnown ? cls : CUnknown;
+}
+
+static void reportUnknown(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc) {
+  diag(ctx, {u64(loc - ctx.out.buf)},
+       locationOf(ctx, file, &sec, rel.offset) + ": unknown relocation (" + std::to_string(rel.type) +
+           ") against symbol " + symbolName(ctx, file, rel.sym));
+}
+
+// Does with -r what relocateNonAlloc() does: checks the types, and handles targets that are not in the output.
 static void writeTombstones(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at) {
   const std::optional<u64> tombstone = tombstoneIn(ctx, file, sec);
-  if (!tombstone)
-    return;
   for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
     if (unlikely(rel.sym >= file.numSyms))
       failFile(ctx, file, "invalid symbol index");
-    if (!isAbsolute(ctx.arch->classOf(rel.type)) || isDefined(ctx, targetOf(ctx, file, rel.sym)))
+    if (classInNonAlloc(*ctx.arch, rel.type) == CUnknown) {
+      reportUnknown(ctx, file, sec, rel, at + rel.offset);
+      continue;
+    }
+    if (!tombstone || !isAbsolute(ctx.arch->classOf(rel.type)) || isDefined(ctx, targetOf(ctx, file, rel.sym)))
       continue;
     const bool is32Bit = rel.type == ctx.arch->abs32Rel;
     ctx.arch->store(ctx, file, sec, rel, at + rel.offset, is32Bit ? u32(*tombstone) : *tombstone);
@@ -267,11 +284,13 @@ bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
 
 // Handles all relocations. isDead: the target is in the output, but the section gets the tombstone.
 void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead) {
-  RelClass relClass = arch.classOf(rel.type);
+  const RelClass relClass = classInNonAlloc(arch, rel.type);
   if (relClass == CNone)
     return;
-  if (!arch.isDebugRel(rel.type))
-    relClass = CUnknown;
+  if (relClass == CUnknown) {
+    reportUnknown(ctx, file, sec, rel, loc);
+    return;
+  }
   const Target target = targetOf(ctx, file, rel.sym);
   const bool hasAddress = isDefined(ctx, target) && !isDead;
   const DiagKey key{u64(loc - ctx.out.buf)};
@@ -298,11 +317,6 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
     if (relClass == CGotBasePc)
       return;
     value -= offsetOf(ctx, sec) + rel.offset;
-  } else if (relClass != CGotBaseRel) {
-    diag(ctx, key,
-         locationOf(ctx, file, &sec, rel.offset) + ": unknown relocation (" + std::to_string(rel.type) +
-             ") against symbol " + symbolName(ctx, file, rel.sym));
-    return;
   }
   arch.store(ctx, file, sec, rel, loc, value);
 }
