@@ -718,6 +718,12 @@ lc: .short 5
 li: .long 3
 """], [f"1.o --discard-none{o}" for o in ("", " -S", " -S -O0", " -T t -Map=-", " -T t -S -shared", " -T t --emit-relocs")] + ["1.o -T t --gc-sections -shared"],
         {"t": "SECTIONS { .text : { *(.text) } /DISCARD/ : { *(.eh_frame*) } }"}),
+    # Section types that lld does not know
+    "section-types": ([START + "".join(f'.section {name},"{flags}",@{type}\n.quad 0\n' for name, flags, type in (
+        ("s1", "a", 0x60000005), ("s2", "", 0x80000005), ("s3", "", 0xffffffff), (".shstrtab", "", 0x60000000))),
+        '.section s1,"a",@0x60000005\n.quad 0\n.section s2,"",@0x80000006\n.quad 0\n.section s3,"",@progbits\n.quad 0\n',
+        START + '.section s4,"",@0x13\n.quad 0\n.section s5,"a",@0x80000000\n.quad 0\n.section s6,"",@0xa0\n.quad 0\n',
+        ""], ["1.o", "1.o 2.o", "2.o 3.o", *(f"3.o {o}" for o in ("", "--no-warn-mismatch", "--noinhibit-exec", "-r --no-warn-mismatch"))]),
     # .eh_frame_hdr with 64-bit fields
     "far-eh-frame": ([START + ".cfi_startproc\nnop\n.cfi_endproc\n" + "".join(
         f'.section .text.{i},"ax"\n.cfi_startproc\n{code}\n.cfi_endproc\n' for i, code in enumerate(("", "nop", "ret")))], [f"1.o --section-start=.text{o}" for o in (

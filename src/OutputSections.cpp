@@ -280,7 +280,7 @@ void InputLayout::summarize(u32 filePos) {
     const u32 cls = sec.osec;
     const u8 p2align = placedAlign(ctx, file, sec);
     const u64 pos = u64(filePos) << 32 | i;
-    commit(ctx, info.classes[cls], {pos, secType(sec.type), sec.flags, sec.entsizeCode, p2align, false});
+    commit(ctx, info.classes[cls], {pos, secType(ctx, sec.type), sec.flags, sec.entsizeCode, p2align, false});
     if (isFolded)
       continue;
     if (!runOf[cls]) {

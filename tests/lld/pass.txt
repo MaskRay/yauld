@@ -394,6 +394,7 @@ ELF/ignore-plugin.test
 ELF/image-base.s
 ELF/incompatible-ar-first.s
 ELF/incompatible-section-flags.s
+ELF/incompatible-section-types2.s
 ELF/init-fini-progbits.s
 ELF/init-fini.s
 ELF/init_fini_priority.s
@@ -488,6 +489,7 @@ ELF/linkerscript/compress-sections.s
 ELF/linkerscript/constructor.test
 ELF/linkerscript/copy-rel-symbol-value-err.s
 ELF/linkerscript/copy-rel-symbol-value.s
+ELF/linkerscript/custom-section-type.s
 ELF/linkerscript/data-commands-gc.s
 ELF/linkerscript/data-commands2.test
 ELF/linkerscript/data-segment-relro.test
@@ -960,6 +962,7 @@ ELF/undef.s
 ELF/undefined-glob.s
 ELF/undefined-opt.s
 ELF/unique-orphans.s
+ELF/unknown-section.test
 ELF/unresolved-symbols.s
 ELF/user_def_init_array_start.s
 ELF/verdef-defaultver.s

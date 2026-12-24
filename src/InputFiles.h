@@ -71,6 +71,8 @@ void addDependentLibraries(Ctx &ctx);
 template <class T> bool digestNow(Ctx &ctx, T &file);
 // Whether --gc-sections keeps sections with this name.
 bool hasReservedName(const char *name);
+// Whether lld accepts a section with this type and flags. (lld: isKnownSpecificSectionType)
+bool isKnownType(u32 type, u64 flags);
 // Digests some file. Returns false if none is left.
 bool digestNext(Ctx &ctx);
 } // namespace yauld

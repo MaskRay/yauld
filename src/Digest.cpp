@@ -215,7 +215,7 @@ private:
   const char *readSymtabShndx(const Shdr &shdr);
   bool readNote(const Shdr &shdr, const char *name);
   const char *addSection(u32 header, u32 type, u64 shFlags, const char *name);
-  void checkSection(const Shdr &shdr, u32 type, const char *name);
+  void checkSection(const Shdr &shdr, Sec &sec, u32 type, const char *name);
   const char *addUnusualFlags(Sec &sec, u16 &flags, u64 shFlags, const char *name);
   bool isRoot(const Sec &sec, u32 type, const char *name);
   const char *decompressAllocated();
@@ -367,14 +367,49 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
   return addSection(header, type, shFlags, name);
 }
 
-// Records what is not supported about a section.
+bool yauld::isKnownType(u32 type, u64 flags) {
+  switch (type) {
+  case SHT_PROGBITS:
+  case SHT_NOBITS:
+  case SHT_NOTE:
+  case SHT_INIT_ARRAY:
+  case SHT_FINI_ARRAY:
+  case SHT_PREINIT_ARRAY:
+  case SHT_RELA:
+  case SHT_GROUP:
+    return true;
+  }
+  if (type >= SHT_LOUSER)
+    return !(flags & SHF_ALLOC);
+  if (type >= SHT_LOPROC)
+    return true;
+  return type >= SHT_LOOS && !(flags & SHF_OS_NONCONFORMING);
+}
+
+// Returns Sec::type for a type of which there are few sections.
+static u8 encodeRareType(Ctx &ctx, ObjFile &file, u32 type) {
+  if (type < firstOtherType)
+    return type;
+  if (type >= SHT_LOOS && secTypeOfCode(secTypeCode(type)) == type)
+    return secTypeCode(type);
+  for (u32 i = 0; i < maxOtherTypes; ++i) {
+    u32 other = 0;
+    if (ctx.otherTypes[i].compare_exchange_strong(other, type, relaxed) || other == type)
+      return firstOtherType + i;
+  }
+  setUnsupported(file, "more than " + std::to_string(maxOtherTypes) + " different unknown section types");
+  return 0;
+}
+
+// Checks the type, the size and the alignment of a section.
 template <bool CopyRelocs>
-void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, u32 type, const char *name) {
+void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, Sec &sec, u32 type, const char *name) {
   const bool isOrdinary = type == SHT_PROGBITS || mergesToProgbits(ctx, type) || isRelocType(type) || type == SHT_GROUP;
   if (!isOrdinary) {
-    const bool isEncodable = type >= SHT_LOOS && secType(secTypeCode(type)) == type;
-    if (!isEncodable || (type == SHT_LLVM_DYNDBG_ELF && !strcmp(name, ".debug_llvm_dyndbg")))
+    sec.type = encodeRareType(ctx, file, type);
+    if (type == SHT_LLVM_DYNDBG_ELF && !strcmp(name, ".debug_llvm_dyndbg"))
       setUnsupported(file, "section type " + hex(type) + " of " + name);
+    file.hasUnknownType |= ctx.arg.rejectMismatch && !isKnownType(type, shdr.flags);
   }
   if (type == SHT_LLVM_CFI_JUMP_TABLE && ctx.arg.branchToBranch)
     setUnsupported(file, "--branch-to-branch with a CFI jump table");
@@ -412,7 +447,8 @@ static const char *readCompressionHeader(ObjFile &file, Sec &sec, const char *na
 // Adds the flags that few sections have.
 template <bool CopyRelocs>
 const char *SectionDigester<CopyRelocs>::addUnusualFlags(Sec &sec, u16 &flags, u64 shFlags, const char *name) {
-  if (shFlags & ~(usualFlags | SHF_GNU_RETAIN | ctx.arch->machineFlag | SHF_LINK_ORDER | SHF_COMPRESSED | SHF_EXCLUDE))
+  constexpr u64 commonFlags = SHF_GNU_RETAIN | SHF_LINK_ORDER | SHF_COMPRESSED | SHF_EXCLUDE;
+  if (shFlags & ~(usualFlags | ctx.arch->machineFlag | commonFlags) && !(file.hasUnknownType && !ctx.e.noinhibitExec))
     setUnsupported(file, "a section flag");
   if (shFlags & SHF_GNU_RETAIN)
     flags |= SRetain | SRoot;
@@ -470,7 +506,7 @@ const char *SectionDigester<CopyRelocs>::addSection(u32 header, u32 type, u64 sh
   sec.entsizeCode = entsizeCode;
   sec.p2align = shdr.addralign ? __builtin_ctzll(shdr.addralign) : 0;
   sec.type = secTypeCode(type);
-  checkSection(shdr, type, name);
+  checkSection(shdr, sec, type, name);
 
   u16 flags = 0;
   flags |= shFlags & SHF_ALLOC ? SAlloc : 0;

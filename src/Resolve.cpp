@@ -722,6 +722,20 @@ static void resolveItems(Ctx &ctx, size_t first, size_t last) {
   });
 }
 
+// Reports sections of unknown types, unless their groups are discarded. (lld: ObjFile::initializeSections)
+static void checkSectionTypes(Ctx &ctx) {
+  for (const ObjFile *file : ctx.objs) {
+    if (!file || !file->extracted || !file->hasUnknownType)
+      continue;
+    for (u32 header = 1; header < file->numShdrs; ++header) {
+      const Shdr &shdr = file->shdrs[header];
+      const u32 sec = file->secIdx[header];
+      if (sec >= firstSec && !(file->state[sec] & Discarded) && !isKnownType(shdr.type, shdr.flags))
+        errorOrWarn(ctx, file->place(&file->secs[sec]) + ": unknown section type " + hex(shdr.type));
+    }
+  }
+}
+
 void yauld::resolveSymbols(Ctx &ctx) {
   ctx.symVector = {allocBound<u32>(ctx.symBound), 0, ctx.symBound};
   for (const string &name : ctx.arg.tracedSymbols)
@@ -743,6 +757,7 @@ void yauld::resolveSymbols(Ctx &ctx) {
     require(ctx, entry, "--entry");
   for (const string &pattern : ctx.arg.undefinedGlobs)
     requireGlob(ctx, pattern);
+  checkSectionTypes(ctx);
   addReferencedSymbols(ctx);
   addWrappedSymbols(ctx);
   if (ctx.hasBinary)

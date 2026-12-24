@@ -28,7 +28,7 @@ enum : u16 {
   SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
-// Values of Sec::type, see secType()
+// Values of Sec::type, see secTypeOfCode()
 constexpr u8 androidRelCode = 0xdc;
 constexpr u8 androidRelaCode = 0xdd;
 constexpr u8 androidRelrCode = 0xde;
@@ -64,10 +64,10 @@ constexpr u64 usualFlags =
     SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS;
 
 // Sec::type is the type, or one of the constants above, 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types
-// and 0xf0 | n for SHT_GNU_*.
-inline u32 secType(u8 code) {
-  if (likely(code < 0xc0))
-    return code;
+// and 0xf0 | n for SHT_GNU_*. From firstOtherType on, it is the index in Ctx::otherTypes plus that.
+constexpr u8 firstOtherType = 0x80;
+constexpr u32 maxOtherTypes = 32;
+inline u32 secTypeOfCode(u8 code) {
   if (code == crelCode)
     return SHT_CREL;
   if (code == androidRelCode)
@@ -82,9 +82,8 @@ inline u32 secType(u8 code) {
     return SHT_LOPROC | (code & 15);
   return 0x6fff4c00 | (code & 31);
 }
+// Returns the code of a type that is not in Ctx::otherTypes.
 inline u8 secTypeCode(u32 type) {
-  if (likely(type < SHT_CREL))
-    return type;
   if (type == SHT_CREL)
     return crelCode;
   if (type >= SHT_LOPROC)
@@ -190,12 +189,13 @@ struct ObjFile {
   u32 id;             // index in Ctx::objs
   u32 order;          // files in one group have the same number
   bool extracted;
-  bool justSymbols;  // from --just-symbols: no sections, so all symbols are absolute
-  bool isBinary;     // made of a file for --format=binary
-  bool thin;         // a member of a thin archive; digest() maps it
-  bool checkGlobals; // bindFile() checks the type and binding of each global symbol
-  bool definesTls;   // a global STT_TLS symbol
-  bool definesIfunc; // a global STT_GNU_IFUNC symbol
+  bool justSymbols;    // from --just-symbols: no sections, so all symbols are absolute
+  bool isBinary;       // made of a file for --format=binary
+  bool thin;           // a member of a thin archive; digest() maps it
+  bool checkGlobals;   // bindFile() checks the type and binding of each global symbol
+  bool definesTls;     // a global STT_TLS symbol
+  bool hasUnknownType; // a section type that lld rejects
+  bool definesIfunc;   // a global STT_GNU_IFUNC symbol
   atomic<u8> digestState;
   const char *problem; // what makes the file unsupported
   u32 features;        // Arch::featureAnd
@@ -832,6 +832,7 @@ struct Ctx {
   ThunkCreator *thunks = nullptr;
   SynPlace syn[numSynthetics];
   std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
+  atomic<u32> otherTypes[maxOtherTypes]{};         // see Sec::type
   atomic<u32> largeEntsizes[maxLargeEntsizes]{};   // see Sec::entsizeCode
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
@@ -1029,6 +1030,14 @@ u64 outFlags(Ctx &ctx, const ObjFile &file, const Sec &sec);
 // code: Sec::entsizeCode
 inline u32 entsizeOf(Ctx &ctx, u32 code) {
   return likely(code < firstLargeEntsize) ? code : ctx.largeEntsizes[code - firstLargeEntsize].load(relaxed);
+}
+// Returns the SHT_* for Sec::type.
+inline u32 secType(Ctx &ctx, u8 code) {
+  if (likely(code < firstOtherType))
+    return code;
+  if (code < firstOtherType + maxOtherTypes)
+    return ctx.otherTypes[code - firstOtherType].load(relaxed);
+  return secTypeOfCode(code);
 }
 // Sets the size of a section of the linker.
 inline void setSize(Ctx &ctx, Sec &sec, u64 size) {

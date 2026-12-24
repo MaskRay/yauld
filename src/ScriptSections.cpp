@@ -627,7 +627,7 @@ static string typeName(u32 type) {
 
 void yauld::commitSection(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
   OutputDesc &desc = *out.desc;
-  const u32 type = secType(sec.type);
+  const u32 type = secType(ctx, sec.type);
   const u64 flags = outFlags(ctx, file, sec);
   auto place = [&] { return placeInOutput(ctx, file, sec); };
 
