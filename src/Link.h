@@ -380,8 +380,10 @@ enum : u16 {
 constexpr u64 slowVA = 1ull << 63;
 constexpr u64 pcOnlyVA = 1ull << 62; // good for PC-relative use only
 constexpr u64 vaMask = pcOnlyVA - 1;
-// An absolute symbol may be negative.
+// The other bits are sign-extended: a value is less than 2^61, or from 2^64 - 2^61 on, as in a kernel.
 inline u64 addressOf(u64 symVA) { return i64(symVA << 2) >> 2; }
+// Returns the symVA of an address. A high one gets pcOnlyVA, as an instruction of all others can store symVA itself.
+inline u64 symVAOf(u64 address) { return address & ~slowVA; }
 
 // Output section classes: input sections of one class make one output section.
 enum OutClass : u16 {
@@ -847,6 +849,7 @@ struct Ctx {
   u32 *slotsOfSym = nullptr; // by symbol id: index into slots
   Vec<Slots> slots;          // the first element is for symbols that have none
   Vec<GotEntry> gotEntries;
+  std::unordered_set<const Rela *> usesGot; // the CGotRelaxed relocations that restoreGotLoads() has found
   Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;
   Vec<Ifunc> ifuncs;
@@ -870,6 +873,7 @@ struct Ctx {
   std::vector<RelativePart> relativeParts;
   atomic<bool> hasRelr{false};
   atomic<u32> numRelative{0}; // in .rela.dyn
+  u32 relaCount = 0;          // DT_RELACOUNT. As in lld, it lacks what restoreGotLoads() adds.
   Vec<u64> relr;
   string androidRelocs; // contents of .rela.dyn with --pack-dyn-relocs=android
   // .eh_frame

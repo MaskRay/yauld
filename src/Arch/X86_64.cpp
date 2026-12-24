@@ -485,7 +485,8 @@ void SlowRelocation::relaxTlsLd() const {
   case R_X86_64_GOTPCRELX:
   case R_X86_64_REX_GOTPCRELX:
   case R_X86_64_CODE_4_GOTPCRELX:
-    if (target.inImage() && !target.ifunc && ctx.arg.relax && X86_64Scan::relaxesGot(ctx.arg.pic, loc, rel)) {
+    if (target.inImage() && !target.ifunc && ctx.arg.relax && X86_64Scan::relaxesGot(ctx.arg.pic, loc, rel) &&
+        !ctx.usesGot.contains(&rel)) {
       slow.relaxGot(value);
       break;
     }

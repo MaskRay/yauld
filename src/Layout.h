@@ -310,7 +310,15 @@ void layoutSymbolTables(Ctx &ctx);
 // symbols have been added, those of thunks.
 void finishLocalSymbols(Ctx &ctx);
 Slots &addSlots(Ctx &ctx, u32 id);
+// Adds what a GOT entry is for, and returns its slot. All but two kinds take two entries.
+u32 addGot(Ctx &ctx, u32 id, LocalSym local, GotUse use);
 constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux); // of an entry of .gnu.version_d
+
+// GotRelax.cpp
+
+// Adds GOT entries for relaxed relocations whose symbols are too far away. Returns whether there are new ones.
+// (lld: X86_64::relaxOnce)
+bool restoreGotLoads(Ctx &ctx);
 
 // EhFrame.cpp
 
@@ -340,6 +348,8 @@ void checkSupported(Ctx &ctx);
 
 // Finds all relative relocations.
 void collectRelative(Ctx &ctx);
+// Finds those of the GOT entries from an index on.
+void addRelativeGot(Ctx &ctx, u32 first);
 // Puts them in the order of the addresses.
 void orderRelative(Ctx &ctx);
 // Computes .relr.dyn. Returns whether its size has changed.

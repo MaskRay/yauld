@@ -214,6 +214,11 @@ static void finalizeRelocatable(Ctx &ctx) {
   placeSynthetics(ctx);
 }
 
+static void layoutDynamic(Ctx &ctx) {
+  computeDynamic(ctx);
+  resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
+}
+
 // Creates thunks and assigns addresses until neither they nor the values of symbols nor the size of .relr.dyn change.
 static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
   constexpr int maxPasses = 5;
@@ -239,6 +244,11 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
           assignAddresses(ctx);
         isResized |= thunks.patchErrata();
       }
+    }
+    if (restoreGotLoads(ctx)) {
+      isResized = true;
+      if (ctx.hasDynsym)
+        layoutDynamic(ctx);
     }
     if (hasDescriptions)
       orderRelative(ctx);
@@ -301,7 +311,7 @@ static void finalizeAddresses(Ctx &ctx) {
 [[gnu::noinline]] static u64 absoluteValue(Ctx &ctx, const ObjFile &file, const ElfSym &sym) {
   if (addressOf(sym.value) != sym.value)
     unsupported(ctx, file.name() + ": the value " + hex(sym.value) + " of absolute symbol " + (file.strtab + sym.name));
-  return (sym.value & vaMask) | pcOnlyVA;
+  return symVAOf(sym.value) | pcOnlyVA;
 }
 
 // Returns the offset of a symbol in a section that --strip-debug drops. In lld, a merge section still has pieces then,
@@ -347,7 +357,7 @@ static void assignFileValues(Ctx &ctx, ObjFile &file, const std::vector<u64> &cl
       return classAddr[sec.osec] + mergedOffset(ctx, file, sec, sym.value);
     }
     if (sec.flags & SEh)
-      return synAddr(ctx, SynEhFrame) + ehOffset(file, sec, sym.value);
+      return symVAOf(synAddr(ctx, SynEhFrame)) + ehOffset(file, sec, sym.value);
     return (secAddr[secIndex] + sym.value) | pcOnlyVA;
   };
 
@@ -432,18 +442,18 @@ static void assignLinkerValues(Ctx &ctx, const std::vector<u64> &classAddr) {
     if (sym.kind == LinkerSym::TlsBase)
       va = ctx.arg.shared ? ctx.tlsBase : ctx.threadPointer;
     else if (sym.cls >= 0)
-      va += classAddr[sym.cls];
+      va += addressOf(classAddr[sym.cls]);
     else if (sym.cls == elfHeader || sym.cls == programHeaders)
       va += ctx.imageBase;
     if (addressOf(va) != va)
       unsupported(ctx, "the value " + hex(va) + " of symbol " + demangleId(ctx, sym.id));
 
     u64 flagBits = 0;
-    if (va > vaMask || typeOf(ctx, sym.id) == STT_TLS)
+    if (typeOf(ctx, sym.id) == STT_TLS)
       flagBits |= pcOnlyVA;
     if (ctx.symFlags[sym.id].load(relaxed) & Preempt)
       flagBits |= slowVA;
-    ctx.symVA[sym.id] = (va & vaMask) | flagBits;
+    ctx.symVA[sym.id] = symVAOf(va) | flagBits;
   }
 }
 
@@ -456,7 +466,7 @@ void yauld::assignValues(Ctx &ctx) {
   std::vector<u64> classAddr(ctx.outOfClass.size());
   for (u32 cls = 0; cls < classAddr.size(); ++cls)
     if (const OutSec *out = outOf(ctx, cls))
-      classAddr[cls] = out->addr;
+      classAddr[cls] = symVAOf(out->addr);
   parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) { assignFileValues(ctx, *ctx.liveObjs[pos], classAddr); });
 
   for (u32 i = 0; i < ctx.commonSyms.size; ++i) {
@@ -577,9 +587,8 @@ void yauld::layoutOutput(Ctx &ctx) {
   ctx.headerSize = sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr);
   // The addresses in .dynamic are not known yet, but its size and .dynstr are.
   if (ctx.hasDynsym) {
-    computeDynamic(ctx);
+    layoutDynamic(ctx);
     resizeSynthetic(ctx, SynDynstr, ctx.dynstr.data.size());
-    resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
   }
 
   placeLinkerSyms(ctx);

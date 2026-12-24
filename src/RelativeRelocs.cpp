@@ -129,8 +129,13 @@ void yauld::collectRelative(Ctx &ctx) {
       },
       16);
 
+  addRelativeGot(ctx, 0);
+  ctx.relaCount = ctx.numRelative;
+}
+
+void yauld::addRelativeGot(Ctx &ctx, u32 first) {
   RelativeWords got{&synSec(ctx, SynGot), {}, {}, 0};
-  for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
+  for (u32 i = first; i < ctx.gotEntries.size; ++i) {
     if (gotRelType(ctx, ctx.gotEntries[i]) != ctx.arch->relativeRel)
       continue;
     if (ctx.arg.relrPack)

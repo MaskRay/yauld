@@ -508,14 +508,11 @@ void yauld::checkSections(Ctx &ctx) {
 }
 
 void yauld::checkSupported(Ctx &ctx) {
-  u64 end = 0;
-  for (const OutSec &out : ctx.outs)
-    if (isAlloc(out))
-      end = std::max(end, out.addr + out.size);
-  if (end > vaMask)
-    unsupported(ctx, "an address of 2^62 or more");
-
-  const bool isSmallImage = ctx.arg.pic && end - ctx.imageBase <= INT32_MAX;
-  if (ctx.gotRelaxed && end > INT32_MAX && !isSmallImage)
-    unsupported(ctx, "relaxed GOT relocations at addresses of 2 GiB or more");
+  for (const OutSec &out : ctx.outs) {
+    if (!isAlloc(out))
+      continue;
+    const u64 outEnd = out.addr + out.size;
+    if (addressOf(out.addr) != out.addr || addressOf(outEnd) != outEnd || outEnd < out.addr)
+      unsupported(ctx, "the address " + hex(out.addr) + " of " + str(out.name));
+  }
 }

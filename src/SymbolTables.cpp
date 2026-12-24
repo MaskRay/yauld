@@ -265,8 +265,7 @@ Slots &yauld::addSlots(Ctx &ctx, u32 id) {
   return ctx.slots[index];
 }
 
-// Adds what a GOT entry is for, and returns its slot. All but two kinds take two entries.
-static u32 addGot(Ctx &ctx, u32 id, LocalSym local, GotUse use) {
+u32 yauld::addGot(Ctx &ctx, u32 id, LocalSym local, GotUse use) {
   ctx.gotEntries.push({id, local, use, false});
   const u32 slot = ctx.gotEntries.size;
   if (use != GotAddress && use != GotTlsIe)

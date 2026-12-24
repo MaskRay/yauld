@@ -523,6 +523,7 @@ ELF/linkerscript/emit-relocs-ehframe-discard.s
 ELF/linkerscript/emit-relocs-multiple.s
 ELF/linkerscript/emit-relocs-rela-dyn.s
 ELF/linkerscript/empty-load.s
+ELF/linkerscript/empty-preinit-array-start-stop.test
 ELF/linkerscript/empty-relaplt-dyntags.test
 ELF/linkerscript/empty-section-size.test
 ELF/linkerscript/empty-section-start-stop.test
@@ -596,6 +597,7 @@ ELF/linkerscript/memory-region-alignment.test
 ELF/linkerscript/memory.s
 ELF/linkerscript/memory2.s
 ELF/linkerscript/memory3.s
+ELF/linkerscript/merge-header-load.s
 ELF/linkerscript/merge-nonalloc.s
 ELF/linkerscript/merge-output-sections.s
 ELF/linkerscript/merge-sections-reloc.s
@@ -617,6 +619,7 @@ ELF/linkerscript/non-alloc.s
 ELF/linkerscript/numbers.s
 ELF/linkerscript/obj-symbol-value.s
 ELF/linkerscript/operators.test
+ELF/linkerscript/orphan-discard.s
 ELF/linkerscript/orphan-end.s
 ELF/linkerscript/orphan-first-cmd.test
 ELF/linkerscript/orphan-live-only.s
@@ -711,6 +714,7 @@ ELF/linkerscript/synthetic-symbols1.test
 ELF/linkerscript/synthetic-symbols2.test
 ELF/linkerscript/synthetic-symbols3.test
 ELF/linkerscript/synthetic-symbols4.test
+ELF/linkerscript/tbss-addr-expr.s
 ELF/linkerscript/tbss.s
 ELF/linkerscript/tls-nobits-offset.s
 ELF/linkerscript/ttext-script.s
@@ -741,6 +745,7 @@ ELF/local.s
 ELF/magic-page-combo-warn.s
 ELF/many-alloc-sections.s
 ELF/many-sections.s
+ELF/map-file-64bit.s
 ELF/map-file-copy.s
 ELF/map-file.s
 ELF/map-gc-sections.s
@@ -1036,6 +1041,8 @@ ELF/x86-64-got-plt-header.s
 ELF/x86-64-gotpc-no-relax-err.s
 ELF/x86-64-gotpc-offset.s
 ELF/x86-64-gotpc-relax-nopic.s
+ELF/x86-64-gotpc-relax-too-far-relr.s
+ELF/x86-64-gotpc-relax-too-far.s
 ELF/x86-64-gotpc-relax-und-dso.s
 ELF/x86-64-gotpc-relax.s
 ELF/x86-64-pc32-overflow-large.s

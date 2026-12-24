@@ -640,6 +640,56 @@ OPTIONS = {  # the files, and the command lines that link them
                  '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
                  ".globl shared\nshared: ret\n"],
                 [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
+    # Relaxed GOT loads whose symbols turn out to be too far away, and the addresses of a kernel
+    "far-got": ([START + """movq foo@GOTPCREL(%rip), %rax
+movq loc@GOTPCREL(%rip), %rax
+movq loc2@GOTPCREL(%rip), %rax
+call *hid@GOTPCREL(%rip)
+testq %rax, foo@GOTPCREL(%rip)
+cmpq loc@GOTPCREL(%rip), %rax
+movq undef@GOTPCREL(%rip), %rax
+addq _start@GOTPCREL(%rip), %rax
+pushq near@GOTPCREL(%rip)
+.weak undef
+.globl foo, hid
+.hidden hid
+.section .text2,"ax"
+near: movq loc@GOTPCREL(%rip), %rax
+movq _start@GOTPCREL(%rip), %rax
+.section .got,"aw"
+.quad 77, foo
+.data
+foo: loc: .quad foo, loc2
+loc2: hid: .quad 0
+""", START + """.type ifn,@gnu_indirect_function
+.weak weak
+mov $g, %rdi
+movabs $g+8, %rax
+mov g(%rip), %eax
+call ifn
+mov $weak, %eax
+mov $abs, %rax
+mov $__ehdr_start, %rax
+mov $_end, %rax
+mov %fs:t@tpoff, %eax
+ifn: ret
+.cfi_startproc
+nop
+.cfi_endproc
+.section .rodata.str1.1,"aMS",@progbits,1
+.Lstr: .asciz "abc"
+m: .asciz "bc"
+.data
+.globl g, abs
+g: .quad g, m, ifn, weak, abs, _end, .Lstr+1, .data+4, .rodata.str1.1+4
+.section .tdata,"awT",@progbits
+t: .quad g
+abs = 0xffffffff80000010
+.section .debug_info
+.quad g, .Lstr
+""", ""], [f"{pic} 1.o --section-start=.data=0x100000000{o}" for pic in ("--image-base=0x1000", "-pie", "-shared -Bsymbolic") for o in (
+        " -Ttext=0x10000 --section-start=.text2=0x11000 --section-start=.got=0x20000", " -Ttext=0x10000 --section-start=.text2=0x11000 --section-start=.got=0x20000 -z nopack-relative-relocs", " --pack-dyn-relocs=android -z nopack-relative-relocs")] + [
+        f"2.o --image-base={base}{o}" for base in ("0xffffffff80000000", "0xffff800080000000") for o in ("", " -pie", " --emit-relocs -Map=-")]),
     # Symbols in sections that are not in the output
     "dropped-sections": ([START + """nop
 .cfi_startproc
