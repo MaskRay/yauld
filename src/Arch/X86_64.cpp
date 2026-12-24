@@ -84,10 +84,6 @@ struct X86_64 final : Arch {
   void store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const override;
   void writePlt(Ctx &ctx) const override;
   const Arch *withPltOf(const Config &config, u32 features) const override;
-  u32 addedFeatures(const Config &config) const override {
-    return config.zShstk ? GNU_PROPERTY_X86_FEATURE_1_SHSTK : 0;
-  }
-  u32 featuresOf(Ctx &ctx, const ObjFile &file) const override;
 
 private:
   void writeJumps(Ctx &ctx) const;
@@ -106,28 +102,6 @@ const Arch *X86_64::withPltOf(const Config &config, u32 features) const {
     plt = config.zNow ? RetpolineNow : Retpoline;
   static const X86_64 arch(plt, features & GNU_PROPERTY_X86_FEATURE_1_IBT);
   return &arch;
-}
-
-// lld: readSecurityNotes
-u32 X86_64::featuresOf(Ctx &ctx, const ObjFile &file) const {
-  const Config &config = ctx.arg;
-  auto check = [&](u32 bit, const char *property) {
-    if (file.features & bit || !config.zCetReport)
-      return;
-    const string msg = file.name() + ": -z cet-report: file does not have " + property + " property";
-    if (config.zCetReport == Config::Error)
-      error(ctx, msg);
-    else
-      warn(ctx, msg);
-  };
-  check(GNU_PROPERTY_X86_FEATURE_1_IBT, "GNU_PROPERTY_X86_FEATURE_1_IBT");
-  check(GNU_PROPERTY_X86_FEATURE_1_SHSTK, "GNU_PROPERTY_X86_FEATURE_1_SHSTK");
-
-  if (!config.zForceIbt)
-    return file.features;
-  if (!(file.features & GNU_PROPERTY_X86_FEATURE_1_IBT) && !config.zCetReport)
-    warn(ctx, file.name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
-  return file.features | GNU_PROPERTY_X86_FEATURE_1_IBT;
 }
 
 string X86_64::relocName(u32 type) const {

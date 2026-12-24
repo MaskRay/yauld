@@ -292,6 +292,8 @@ void yauld::computeDynamic(Ctx &ctx) {
   }
   if (isAArch64 && ctx.features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI)
     add(DT_AARCH64_BTI_PLT, 0);
+  if (config.zPacPlt)
+    add(DT_AARCH64_PAC_PLT, 0);
 
   add(DT_SYMTAB, synAddr(ctx, SynDynsym));
   add(DT_SYMENT, symSize);

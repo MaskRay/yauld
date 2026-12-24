@@ -285,6 +285,7 @@ struct DsoFile {
   Vec<const char *> dtNeeded; // sonames
   // Version index -> identifier in the output, 0 if not used
   u32 *vernaux;
+  u32 features; // as in ObjFile
 
   string name() const { return str(path); }
   // Returns the element of .gnu.version, which may be unaligned.
@@ -1058,6 +1059,8 @@ void writeDebugNames(Ctx &ctx, u8 *buf, u32 task);
 // Features and --branch-to-branch
 
 void combineFeatures(Ctx &ctx);
+// Reports what a file lacks.
+void reportMissing(Ctx &ctx, Config::Report policy, const string &message);
 void redirectBranches(Ctx &ctx);
 
 // Reports

@@ -159,10 +159,24 @@ struct Config {
   // Code
   bool relax = true;
   bool branchToBranch = false;
+  bool executeOnly = false; // Code is not readable.
   bool zForceIbt = false;
   bool zShstk = false;
+  bool zForceBti = false;
+  bool zPacPlt = false;
+  enum : u8 { GcsImplicit, GcsNever, GcsAlways } zGcs = GcsImplicit;
   bool zRetpolineplt = false;
-  enum Report { NoReport, Warning, Error } zCetReport = NoReport;
+  // What to do about files without a feature
+  enum Report { NoReport, Warning, Error };
+  Report zCetReport = NoReport;
+  Report zBtiReport = NoReport;
+  Report zGcsReport = NoReport;
+  Report zGcsReportDynamic = NoReport; // for shared libraries
+  Report zPauthReport = NoReport;
+  Report zExecuteOnlyReport = NoReport;
+  // The options that have asked for them
+  const char *zBtiReportSource = "";
+  const char *zGcsReportSource = "";
 
   // Sections of the linker
   bool ehFrameHdr = false;

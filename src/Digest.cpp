@@ -134,51 +134,65 @@ static string_view keptPrefix(Ctx &ctx, string_view name) {
   return internClass(ctx, name);
 }
 
-// Reads .note.gnu.property: the bits of the property of type Arch::featureAnd. Returns what is wrong with it, or null.
-// (lld: readGnuProperty)
-static const char *readGnuProperty(Ctx &ctx, ObjFile &file, std::span<const u8> contents, u64 align) {
-  constexpr u32 headerSize = 12;
-  constexpr u32 propertyHeaderSize = 8;
+// What is wrong at an address of .note.gnu.property. base: what the message counts from
+static const char *propertyProblem(const u8 *base, const u8 *at, const char *what) {
+  char place[60];
+  snprintf(place, sizeof place, ".note.gnu.property+0x%lX", at - base);
+  return sectionProblem(place, what);
+}
+
+// Reads the properties of a note: the bits of the one of type Arch::featureAnd. Returns what is wrong with them, or
+// null. (lld: parseGnuPropertyNote)
+template <class T>
+static const char *readProperties(Ctx &ctx, T &file, std::span<const u8> properties, const u8 *base) {
+  constexpr u32 headerSize = 8;
   constexpr u32 aarch64Pauth = 0xc0000001; // GNU_PROPERTY_AARCH64_FEATURE_PAUTH
+  while (!properties.empty()) {
+    const u8 *property = properties.data();
+    if (properties.size() < headerSize)
+      return propertyProblem(base, property, "program property is too short");
+    const u32 type = read<u32>(property);
+    const u32 dataSize = read<u32>(property + 4);
+    const u64 size = headerSize + alignTo(u64(dataSize), 8);
+    if (size > properties.size())
+      return propertyProblem(base, property, "program property is too short");
+    if (type == ctx.arch->featureAnd) {
+      if (dataSize < 4)
+        return propertyProblem(base, property, "FEATURE_1_AND entry is too short");
+      file.features |= read<u32>(property + headerSize);
+    }
+    if constexpr (std::is_same_v<T, ObjFile>)
+      if (type == aarch64Pauth && ctx.arch->machine == EM_AARCH64)
+        setUnsupported(file, "the PAuth ABI");
+    properties = properties.subspan(size);
+  }
+  return nullptr;
+}
+
+constexpr u32 noteHeaderSize = 12;
+
+static bool isPropertyNote(const u8 *note) {
+  return read<u32>(note) == 4 && read<u32>(note + 8) == NT_GNU_PROPERTY_TYPE_0 &&
+         !memcmp(note + noteHeaderSize, "GNU", 4);
+}
+
+// Reads .note.gnu.property. Returns what is wrong with it, or null. (lld: readGnuProperty)
+static const char *readGnuProperty(Ctx &ctx, ObjFile &file, std::span<const u8> contents, u64 align) {
   const u8 *begin = contents.data();
   const u8 *end = begin + contents.size();
-  auto problemAt = [&](const u8 *at, const char *what) {
-    char place[60];
-    snprintf(place, sizeof place, ".note.gnu.property+0x%lX", at - begin);
-    return sectionProblem(place, what);
-  };
-
   align = std::max<u64>(align, 1);
   for (const u8 *note = begin; note != end;) {
-    if (end - note < headerSize)
-      return problemAt(note, "data is too short");
+    if (end - note < noteHeaderSize)
+      return propertyProblem(begin, note, "data is too short");
     const u32 nameSize = read<u32>(note);
     const u32 descSize = read<u32>(note + 4);
-    const u32 type = read<u32>(note + 8);
-    const u64 descOff = alignTo(u64(headerSize) + nameSize, align);
+    const u64 descOff = alignTo(u64(noteHeaderSize) + nameSize, align);
     const u64 size = alignTo(descOff + descSize, align);
     if (size > u64(end - note))
-      return problemAt(note, "data is too short");
-    if (type == NT_GNU_PROPERTY_TYPE_0 && nameSize == 4 && !memcmp(note + headerSize, "GNU", 4)) {
-      const u8 *descEnd = note + descOff + descSize;
-      for (const u8 *property = note + descOff; property != descEnd;) {
-        if (descEnd - property < propertyHeaderSize)
-          return problemAt(property, "program property is too short");
-        const u32 propertyType = read<u32>(property);
-        const u32 dataSize = read<u32>(property + 4);
-        const u64 propertySize = propertyHeaderSize + alignTo(u64(dataSize), 8);
-        if (propertySize > u64(descEnd - property))
-          return problemAt(property, "program property is too short");
-        if (propertyType == ctx.arch->featureAnd) {
-          if (dataSize < 4)
-            return problemAt(property, "FEATURE_1_AND entry is too short");
-          file.features |= read<u32>(property + propertyHeaderSize);
-        }
-        if (propertyType == aarch64Pauth && ctx.arch->machine == EM_AARCH64)
-          setUnsupported(file, "the PAuth ABI");
-        property += propertySize;
-      }
-    }
+      return propertyProblem(begin, note, "data is too short");
+    if (isPropertyNote(note))
+      if (const char *problem = readProperties(ctx, file, {note + descOff, descSize}, begin))
+        return problem;
     note += size;
   }
   return nullptr;
@@ -873,6 +887,7 @@ private:
   void readVerdefs();
   void readVerneeds();
   void readSymbols();
+  const char *readFeatures();
   // Interns name@version.
   void addVersioned(NameBatch &batch, string_view name, string_view version, u32 *out);
 
@@ -1038,6 +1053,29 @@ void DsoDigester::readSymbols() {
   batch.flush();
 }
 
+// Reads the note of PT_GNU_PROPERTY. (lld: SharedFile::parseGnuAndFeatures)
+const char *DsoDigester::readFeatures() {
+  const Ehdr &ehdr = *(const Ehdr *)file.data;
+  if (!isInFile(ehdr.phoff, u64(ehdr.phnum) * sizeof(Phdr), file.size))
+    return "invalid program headers";
+  for (const Phdr &phdr : std::span((const Phdr *)(file.data + ehdr.phoff), ehdr.phnum)) {
+    if (phdr.type != PT_GNU_PROPERTY)
+      continue;
+    const u8 *note = file.data + phdr.offset;
+    if (!isInFile(phdr.offset, noteHeaderSize + sizeof("GNU"), file.size))
+      return "invalid shared library";
+    if (!isPropertyNote(note))
+      continue;
+    const u64 descOff = alignTo(noteHeaderSize + sizeof("GNU"), std::max<u64>(phdr.align, 1));
+    const u32 descSize = read<u32>(note + 4);
+    if (!isInFile(phdr.offset + descOff, descSize, file.size))
+      return "invalid shared library";
+    if (const char *problem = readProperties(ctx, file, {note + descOff, descSize}, file.data))
+      return problem;
+  }
+  return nullptr;
+}
+
 const char *DsoDigester::run() {
   if (const char *invalid = findSections())
     return invalid;
@@ -1051,7 +1089,7 @@ const char *DsoDigester::run() {
   if (verneed)
     readVerneeds();
   readSymbols();
-  return nullptr;
+  return ctx.arch->machine == EM_AARCH64 ? readFeatures() : nullptr;
 }
 
 static const char *digest(Ctx &ctx, DsoFile &file) { return DsoDigester(ctx, file).run(); }

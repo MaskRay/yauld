@@ -550,6 +550,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   if (ctx.script->hasSections)
     allocateHeaders(ctx);
   removeEmptyLoads(ctx);
+  checkExecuteOnly(ctx);
   phase(ctx, "addresses");
   assignValues(ctx);
   if (sizeOfDebugNames(ctx))

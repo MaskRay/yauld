@@ -14,8 +14,10 @@ namespace {
 struct AArch64 final : Arch {
   // Whether PLT entries that an indirect branch may go to, and the header, start with a BTI instruction
   bool hasBti;
+  // Whether PLT entries authenticate the address before they go there
+  bool hasPac;
 
-  AArch64(bool hasBti) : hasBti(hasBti) {
+  AArch64(bool hasBti, bool hasPac) : hasBti(hasBti), hasPac(hasPac) {
     machine = EM_AARCH64;
     emulations = {"aarch64linux", "aarch64elf"};
     outputFormats = {"elf64-littleaarch64", "elf64-aarch64"};
@@ -39,7 +41,7 @@ struct AArch64 final : Arch {
     commonPageSize = 4096;
     imageBase = 0x200000;
     pltHeaderSize = 32;
-    pltEntrySize = hasBti ? 24 : 16;
+    pltEntrySize = hasBti || hasPac ? 24 : 16;
     thunkSpacing = (128 << 20) - 0x30000; // with some room for the thunks
     featureAnd = GNU_PROPERTY_AARCH64_FEATURE_1_AND;
     keepsBranchType = true;
@@ -72,8 +74,6 @@ struct AArch64 final : Arch {
   bool readSection(ObjFile &file, u32 type, std::span<const u8> contents) const override;
   void writePlt(Ctx &ctx) const override;
   const Arch *withPltOf(const Config &config, u32 features) const override;
-  u32 addedFeatures(const Config &config) const override { return 0; }
-  u32 featuresOf(Ctx &ctx, const ObjFile &file) const override { return file.features; }
 
 private:
   void writeEntry(Ctx &ctx, u8 *entry, u32 slot, bool isLanding) const;
@@ -81,12 +81,12 @@ private:
 } // namespace
 
 const Arch *yauld::getAArch64() {
-  static const AArch64 arch(/*hasBti=*/false);
+  static const AArch64 arch(/*hasBti=*/false, /*hasPac=*/false);
   return &arch;
 }
 
 const Arch *AArch64::withPltOf(const Config &config, u32 features) const {
-  static const AArch64 arch(features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI);
+  static const AArch64 arch(features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI, config.zPacPlt);
   return &arch;
 }
 
@@ -170,6 +170,7 @@ bool AArch64::readSection(ObjFile &file, u32 type, std::span<const u8> contents)
 
 constexpr u32 nop = 0xd503201f;
 constexpr u32 btiC = 0xd503245f;
+constexpr u32 brX17 = 0xd61f0220;
 
 static u64 pageOf(u64 addr) { return addr & ~u64(0xfff); }
 static bool fitsSigned(i64 value, u32 bits) { return value << (64 - bits) >> (64 - bits) == value; }
@@ -736,7 +737,7 @@ void AArch64::relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, 
 
 // Writes adrp x16, page of the slot; ldr x17, [x16, offset]; add x16, x16, offset; br x17. (lld: AArch64::writePlt)
 static void writeJump(u8 *at, u64 va, u64 slotVA) {
-  const u32 insns[] = {0x90000010, 0xf9400211, 0x91000210, 0xd61f0220};
+  const u32 insns[] = {0x90000010, 0xf9400211, 0x91000210, brX17};
   memcpy(at, insns, sizeof insns);
   setImm21(at, (pageOf(slotVA) - pageOf(va)) >> 12);
   setImm12(at + 4, (slotVA & 0xfff) / 8);
@@ -757,7 +758,13 @@ void AArch64::writeEntry(Ctx &ctx, u8 *entry, u32 slot, bool isLanding) const {
     at += 4;
   }
   writeJump(at, pltEntryVA(ctx, slot) + (at - entry), gotPltEntryVA(ctx, slot));
-  fillNops(at + jumpSize, entry + pltEntrySize);
+  at += jumpSize;
+  if (hasPac) {
+    write<u32>(at - 4, 0xd503219f); // autia1716
+    write<u32>(at, brX17);
+    at += 4;
+  }
+  fillNops(at, entry + pltEntrySize);
 }
 
 void AArch64::writePlt(Ctx &ctx) const {

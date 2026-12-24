@@ -131,10 +131,6 @@ struct Arch {
 
   // Returns the target with the kind of PLT that the options and Ctx::features ask for.
   virtual const Arch *withPltOf(const Config &config, u32 features) const = 0;
-  // Returns the bits of the GNU property featureAnd that the options add.
-  virtual u32 addedFeatures(const Config &config) const = 0;
-  // Returns those of a file. Reports what it lacks.
-  virtual u32 featuresOf(Ctx &ctx, const ObjFile &file) const = 0;
 };
 
 // Returns the flags of an output section with sections that have the flags a and b.

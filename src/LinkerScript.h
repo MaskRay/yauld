@@ -257,5 +257,6 @@ void allocateHeaders(Ctx &ctx);
 void checkRegions(Ctx &ctx);
 // Reports the references that NOCROSSREFS prohibits.
 void checkCrossRefs(Ctx &ctx);
+void checkExecuteOnly(Ctx &ctx);
 void printMemoryUsage(Ctx &ctx);
 } // namespace yauld

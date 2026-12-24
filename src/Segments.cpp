@@ -160,7 +160,12 @@ private:
     if (out >= 0)
       extend(ctx, add(type, phdrFlags(ctx.outs[out])), out);
   }
-  u32 loadFlags(const OutSec &out) const { return config.omagic ? PF_R | PF_W | PF_X : phdrFlags(out); }
+  u32 loadFlags(const OutSec &out) const {
+    if (config.omagic)
+      return PF_R | PF_W | PF_X;
+    const u32 flags = phdrFlags(out);
+    return config.executeOnly && flags & PF_X ? flags & ~PF_R : flags;
+  }
   static bool needsLoad(const OutSec &out) { return isAlloc(out) && !isTbss(out); }
   void addHeaders();
   void findRelros();

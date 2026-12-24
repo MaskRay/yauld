@@ -6,6 +6,7 @@
 
 #include "Arch.h"
 #include "InputFiles.h"
+#include "LinkerScript.h"
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -347,7 +348,6 @@ private:
 
 // An option that is not supported yet, and the default that cancels it. The last one of the two wins.
 static constexpr OptId unsupportedOr[][2] = {
-    {OPT_execute_only, OPT_no_execute_only},
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
     {OPT_relax_gp, OPT_no_relax_gp},
@@ -357,12 +357,10 @@ static constexpr OptId unsupportedOr[][2] = {
 static constexpr const char *unsupportedZOr[][2] = {
     {"mark-plt", "nomark-plt"},
     {"rel", "rela"},
-    {"pac-plt", "nopac-plt"},
 };
 static constexpr string_view unsupportedZ =
-    " force-bti hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi wxneeded "
-    "zicfilp zicfiss gcs memtag-mode bti-report execute-only-report gcs-report gcs-report-dynamic "
-    "pauth-report zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
+    " hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi wxneeded "
+    "zicfilp zicfiss memtag-mode zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
 static constexpr struct {
   const char *name;
@@ -862,6 +860,7 @@ static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
   config.roSegment = args.flag(OPT_rosegment, OPT_no_rosegment, true);
   config.picVeneer = args.last({OPT_pic_veneer});
   config.xoSegment = args.flag(OPT_xosegment, OPT_no_xosegment, false);
+  config.executeOnly = args.flag(OPT_execute_only, OPT_no_execute_only, false);
   config.checkSections = args.flag(OPT_check_sections, OPT_no_check_sections, true);
   config.zRelro = args.zFlag("relro", "norelro", true) && !config.nmagic && !config.omagic;
   config.zLrodataAfterBss = args.zFlag("lrodata-after-bss", "nolrodata-after-bss", true);
@@ -912,6 +911,71 @@ static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
 }
 
 // The contents of sections, and options of the target
+// Reads `-z key=name`, where the last one wins. (lld: getZEnum)
+template <class T>
+static void readZEnum(Ctx &ctx, const OptArgList &args, const string &key, T &value,
+                      std::initializer_list<std::pair<string_view, int>> names) {
+  args.eachZ(key, [&](const string &text) {
+    for (const auto &[name, number] : names)
+      if (text == name) {
+        value = T(number);
+        return;
+      }
+    errorOrWarn(ctx, "unknown -z " + key + "= value '" + text + "'");
+  });
+}
+
+// Reads what to do about files without a feature. (lld: readConfigs)
+static void readReports(Ctx &ctx, const OptArgList &args) {
+  Config &config = ctx.arg;
+  if (config.zForceBti) {
+    config.zBtiReport = Config::Warning;
+    config.zBtiReportSource = "-z force-bti";
+  }
+  if (config.zGcs == Config::GcsAlways) {
+    config.zGcsReport = Config::Warning;
+    config.zGcsReportSource = "-z gcs";
+  }
+
+  const std::pair<string_view, Config::Report *> reports[] = {
+      {"bti-report", &config.zBtiReport},
+      {"cet-report", &config.zCetReport},
+      {"execute-only-report", &config.zExecuteOnlyReport},
+      {"gcs-report", &config.zGcsReport},
+      {"gcs-report-dynamic", &config.zGcsReportDynamic},
+      {"pauth-report", &config.zPauthReport},
+  };
+  constexpr string_view names[] = {"none", "warning", "error"}; // by Config::Report
+  bool hasGcsReportDynamic = false;
+  for (OptArg *arg : args) {
+    if (arg->id != OPT_z)
+      continue;
+    const string_view option = arg->value;
+    const string_view key = option.substr(0, option.find('='));
+    const string_view value = option.substr(std::min(key.size() + 1, option.size()));
+    for (const auto &[name, report] : reports) {
+      if (key != name)
+        continue;
+      arg->handled = true;
+      const auto *it = std::find(std::begin(names), std::end(names), value);
+      if (it == std::end(names)) {
+        errorOrWarn(ctx, "unknown -z " + str(key) + "= value '" + str(value) + "'");
+        continue;
+      }
+      *report = Config::Report(it - names);
+      if (key == "bti-report")
+        config.zBtiReportSource = "-z bti-report";
+      else if (key == "gcs-report")
+        config.zGcsReportSource = "-z gcs-report";
+      else if (key == "gcs-report-dynamic")
+        hasGcsReportDynamic = true;
+    }
+  }
+  // An error would ask for a new version of the shared library.
+  if (!hasGcsReportDynamic && config.zGcsReport)
+    config.zGcsReportDynamic = Config::Warning;
+}
+
 static void readContentsOptions(Ctx &ctx, const OptArgList &args) {
   Config &config = ctx.arg;
   config.debugNames = args.flag(OPT_debug_names, OPT_no_debug_names, false);
@@ -925,6 +989,8 @@ static void readContentsOptions(Ctx &ctx, const OptArgList &args) {
   }
   config.zForceIbt = args.hasZ("force-ibt");
   config.zShstk = args.hasZ("shstk");
+  config.zForceBti = args.hasZ("force-bti");
+  config.zPacPlt = args.zFlag("pac-plt", "nopac-plt", false);
   config.zRetpolineplt = args.hasZ("retpolineplt");
   config.sectionHeader = args.zFlag("sectionheader", "nosectionheader", true);
   const OptArg *strip = args.last({OPT_strip_all, OPT_strip_debug});
@@ -936,24 +1002,12 @@ static void readContentsOptions(Ctx &ctx, const OptArgList &args) {
   if (const OptArg *arg = args.last({OPT_compress_debug_sections}))
     config.debugCompression = parseCompression(ctx, arg->value, "--compress-debug-sections");
   config.stackSize = args.zInteger("stack-size").value_or(0);
-  args.eachZ("start-stop-visibility", [&](const string &value) {
-    static constexpr const char *names[] = {"default", "internal", "hidden", "protected"}; // by STV_*
-    const auto *it = std::find(std::begin(names), std::end(names), value);
-    if (it == std::end(names))
-      error(ctx, "unknown -z start-stop-visibility= value '" + value + "'");
-    else
-      config.startStopVisibility = it - names;
-  });
-  args.eachZ("cet-report", [&](const string &value) {
-    if (value == "none")
-      config.zCetReport = Config::NoReport;
-    else if (value == "warning")
-      config.zCetReport = Config::Warning;
-    else if (value == "error")
-      config.zCetReport = Config::Error;
-    else
-      errorOrWarn(ctx, "unknown -z cet-report= value '" + value + "'");
-  });
+  readZEnum(ctx, args, "gcs", config.zGcs,
+            {{"implicit", Config::GcsImplicit}, {"never", Config::GcsNever}, {"always", Config::GcsAlways}});
+  readZEnum(
+      ctx, args, "start-stop-visibility", config.startStopVisibility,
+      {{"default", STV_DEFAULT}, {"internal", STV_INTERNAL}, {"hidden", STV_HIDDEN}, {"protected", STV_PROTECTED}});
+  readReports(ctx, args);
   args.each(OPT_compress_sections, [&](const OptArg &arg) { parseCompressSections(ctx, arg); });
   args.eachZ("dead-reloc-in-nonalloc", [&](const string &value) { parseDeadRelocValue(ctx, value); });
   args.each(OPT_warn_backrefs_exclude, [&](const OptArg &arg) {
@@ -1202,17 +1256,71 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
 
 // Checks that need more than the command line
 
+void yauld::reportMissing(Ctx &ctx, Config::Report policy, const string &message) {
+  if (policy == Config::Error)
+    error(ctx, message);
+  else if (policy == Config::Warning)
+    warn(ctx, message);
+}
+
+// Returns the bits of the GNU property that a file has or gets by an option. Reports what it lacks.
+static u32 featuresOf(Ctx &ctx, const ObjFile &file) {
+  const Config &config = ctx.arg;
+  u32 features = file.features;
+  auto check = [&](Config::Report policy, u32 bit, const char *option, const char *property) {
+    if (policy && !(features & bit))
+      reportMissing(ctx, policy, file.name() + ": " + option + ": file does not have " + property + " property");
+  };
+  check(config.zBtiReport, GNU_PROPERTY_AARCH64_FEATURE_1_BTI, config.zBtiReportSource,
+        "GNU_PROPERTY_AARCH64_FEATURE_1_BTI");
+  check(config.zGcsReport, GNU_PROPERTY_AARCH64_FEATURE_1_GCS, config.zGcsReportSource,
+        "GNU_PROPERTY_AARCH64_FEATURE_1_GCS");
+  check(config.zCetReport, GNU_PROPERTY_X86_FEATURE_1_IBT, "-z cet-report", "GNU_PROPERTY_X86_FEATURE_1_IBT");
+  check(config.zCetReport, GNU_PROPERTY_X86_FEATURE_1_SHSTK, "-z cet-report", "GNU_PROPERTY_X86_FEATURE_1_SHSTK");
+
+  if (config.zForceBti)
+    features |= GNU_PROPERTY_AARCH64_FEATURE_1_BTI;
+  if (config.zForceIbt && !(features & GNU_PROPERTY_X86_FEATURE_1_IBT)) {
+    if (!config.zCetReport)
+      warn(ctx, file.name() + ": -z force-ibt: file does not have GNU_PROPERTY_X86_FEATURE_1_IBT property");
+    features |= GNU_PROPERTY_X86_FEATURE_1_IBT;
+  }
+  if (config.zPacPlt && !(features & GNU_PROPERTY_AARCH64_FEATURE_1_PAC)) {
+    warn(ctx, file.name() + ": -z pac-plt: file does not have GNU_PROPERTY_AARCH64_FEATURE_1_PAC property and no "
+                            "valid PAuth core info present for this link job");
+    features |= GNU_PROPERTY_AARCH64_FEATURE_1_PAC;
+  }
+  return features;
+}
+
 // lld: readSecurityNotes. The output has the features that all files have.
 void yauld::combineFeatures(Ctx &ctx) {
+  const Config &config = ctx.arg;
   u32 common = ~0u;
   bool hasObjects = false;
   for (const ObjFile *file : ctx.liveObjs) {
     if (!file->isObject())
       continue;
-    common &= ctx.arch->featuresOf(ctx, *file);
+    common &= featuresOf(ctx, *file);
     hasObjects = true;
   }
-  ctx.features = (hasObjects ? common : 0) | ctx.arch->addedFeatures(ctx.arg);
+  ctx.features = hasObjects ? common : 0;
+  if (config.zShstk)
+    ctx.features |= GNU_PROPERTY_X86_FEATURE_1_SHSTK;
+  if (config.zGcs == Config::GcsAlways)
+    ctx.features |= GNU_PROPERTY_AARCH64_FEATURE_1_GCS;
+  else if (config.zGcs == Config::GcsNever)
+    ctx.features &= ~GNU_PROPERTY_AARCH64_FEATURE_1_GCS;
+
+  if (!config.zGcsReportDynamic || !(ctx.features & GNU_PROPERTY_AARCH64_FEATURE_1_GCS))
+    return;
+  for (const DsoFile *file : ctx.liveDsos)
+    if (!(file->features & GNU_PROPERTY_AARCH64_FEATURE_1_GCS))
+      reportMissing(ctx, config.zGcsReportDynamic,
+                    file->name() +
+                        ": GCS is required by -z gcs, but this shared library lacks the necessary property note. "
+                        "The dynamic loader might not enable GCS or refuse to load the program unless all shared "
+                        "library dependencies have the GCS marking.");
 }
 
 // Returns the value of -z max-page-size or -z common-page-size.
@@ -1253,6 +1361,24 @@ void yauld::checkOptions(Ctx &ctx) {
   if (config.output.empty())
     config.output = "a.out";
 
+  const std::pair<bool, const char *> aarch64Options[] = {
+      {config.executeOnly, "--execute-only is only supported on AArch64 targets"},
+      {config.zPacPlt, "-z pac-plt only supported on AArch64"},
+      {config.zForceBti, "-z force-bti only supported on AArch64"},
+      {config.zBtiReport, "-z bti-report only supported on AArch64"},
+      {config.zPauthReport, "-z pauth-report only supported on AArch64"},
+      {config.zGcsReport, "-z gcs-report only supported on AArch64"},
+      {config.zGcsReportDynamic, "-z gcs-report-dynamic only supported on AArch64"},
+      {config.zGcs != Config::GcsImplicit, "-z gcs only supported on AArch64"},
+      {config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
+  };
+  const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
+  if (!isAArch64)
+    for (const auto &[isGiven, message] : aarch64Options)
+      if (isGiven)
+        error(ctx, message);
+  if (isAArch64 && config.zCetReport)
+    error(ctx, "-z cet-report only supported on X86 and X86_64");
   if (config.pie && config.shared)
     error(ctx, "-shared and -pie may not be used together");
   if (!config.shared && !config.filters.empty())
@@ -1275,6 +1401,8 @@ void yauld::checkOptions(Ctx &ctx) {
       if (isGiven)
         error(ctx, string("-r and ") + option + " may not be used together");
   }
+  if (config.executeOnly && !config.roSegment && !ctx.script->hasSections)
+    error(ctx, "--execute-only and --no-rosegment cannot be used together");
   if (config.zRetpolineplt && config.zForceIbt)
     error(ctx, "-z force-ibt may not be used with -z retpolineplt");
   checkErrors(ctx);

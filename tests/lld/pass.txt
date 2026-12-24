@@ -10,6 +10,13 @@ ELF/aarch64-condb-reloc.s
 ELF/aarch64-copy.s
 ELF/aarch64-execute-only-mixed.s
 ELF/aarch64-execute-only-plt.s
+ELF/aarch64-execute-only-report.s
+ELF/aarch64-execute-only.s
+ELF/aarch64-feature-bti-plt.s
+ELF/aarch64-feature-bti.s
+ELF/aarch64-feature-btipac.s
+ELF/aarch64-feature-gcs.s
+ELF/aarch64-feature-pac.s
 ELF/aarch64-fpic-abs16.s
 ELF/aarch64-fpic-add_abs_lo12_nc.s
 ELF/aarch64-fpic-adr_prel_lo21.s
@@ -273,6 +280,8 @@ ELF/exclude-libs-versym.s
 ELF/exclude.s
 ELF/executable-undefined-ignoreall.s
 ELF/executable-undefined-protected-ignoreall.s
+ELF/execute-only-mixed-data.s
+ELF/execute-only.s
 ELF/export-dynamic-symbol.s
 ELF/export-symbols.s
 ELF/file-access.s

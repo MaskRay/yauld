@@ -194,6 +194,11 @@ static string sectionPlace(Ctx &ctx, const ObjFile &file, const Sec &sec) {
   return fileOf(ctx, id) + ":(COMMON)";
 }
 
+// The same for a section in the output. In lld, pieces belong to a section of the linker by then.
+static string placeInOutput(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  return sec.flags & SPieces ? "<internal>:(" + file.secName(&sec) + ")" : sectionPlace(ctx, file, sec);
+}
+
 // Drops a section that matches /DISCARD/, and those that depend on it. (lld: LinkerScript::discard)
 static void discard(Ctx &ctx, ObjFile &file, u32 secIndex) {
   const u8 oldState = file.state[secIndex].exchange(0, relaxed);
@@ -617,10 +622,7 @@ static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
   OutputDesc &desc = *out.desc;
   const u32 type = secType(sec.type);
   const u64 flags = outFlags(ctx, file, sec);
-  auto place = [&] {
-    // In lld, pieces belong to a section of the linker.
-    return sec.flags & SPieces ? "<internal>:(" + file.secName(&sec) + ")" : sectionPlace(ctx, file, sec);
-  };
+  auto place = [&] { return placeInOutput(ctx, file, sec); };
 
   if (out.type != type) {
     if (!desc.hasInputs && !desc.type) {
@@ -1418,4 +1420,35 @@ void yauld::checkCrossRefs(Ctx &ctx) {
       }
     }
   }
+}
+
+// Reports data in an output section with code, which --execute-only makes unreadable, and code that has to be readable.
+// (lld: Writer::checkExecuteOnly, Writer::checkExecuteOnlyReport)
+void yauld::checkExecuteOnly(Ctx &ctx) {
+  auto forEachSection = [&](const OutSec &out, auto fn) {
+    for (const RunRef &run : ctx.classRuns[out.cls])
+      for (u32 i = run.first; i <= run.last; ++i)
+        if (run.file->secs[i].osec == out.cls && hasPlace(ctx, *run.file, i))
+          fn(*run.file, run.file->secs[i]);
+  };
+
+  if (ctx.arg.executeOnly)
+    for (const OutSec &out : ctx.outs)
+      if (out.flags & SHF_EXECINSTR)
+        forEachSection(out, [&](const ObjFile &file, const Sec &sec) {
+          if (!(sec.flags & SExec))
+            error(ctx, "cannot place " + placeInOutput(ctx, file, sec) + " into " + str(out.name) +
+                           ": --execute-only does not support intermingling data and code");
+        });
+
+  if (!ctx.arg.zExecuteOnlyReport)
+    return;
+  for (const OutSec &out : ctx.outs)
+    if (phdrFlags(out) == (PF_R | PF_X))
+      forEachSection(out, [&](const ObjFile &file, const Sec &sec) {
+        // Those of the linker do not matter.
+        if (file.data && !(sec.flags & (SPieces | SEh | SMachine)))
+          reportMissing(ctx, ctx.arg.zExecuteOnlyReport,
+                        "-z execute-only-report: " + file.place(&sec) + " does not have SHF_AARCH64_PURECODE flag set");
+      });
 }

@@ -380,6 +380,8 @@ A64_FAR = A64 + '.section .rodata,"a"\n.quad 1\n.text\n'  # for THUNK_SCRIPT
 THUNK_SCRIPT = "SECTIONS {{ . = 0x10000; .text : {{ *(.text) *(.text.a) }} .rodata : {{ KEEP(*(.rodata .rodata.*)) }} .far {} : {{ *(.text.far .text.far.*) *(.text.*) }} }}\n"
 PROPERTY = '.section .note.gnu.property,"a",@note\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,3,0\n'
 
+A64_PROPERTY = '.section .note.gnu.property,"a",@note\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000000,4,{},0\n'
+
 # Definitions that the output may export, and all references that a shared library may have to them.
 SHARED = (""".globl func, object, protected, hidden, abs, piece
 .weak weak, weakobject, undefweak
@@ -591,6 +593,22 @@ OPTIONS = {  # the files, and the command lines that link them
     # Not even a thunk reaches these.
     "aarch64-thunk-range": ([A64_FAR + ".globl _start\n_start: bl far\nb far+4\n.word %pltpcrel(far)\n" + '.section .text.far,"ax"\nfar: bl _start\n.data\n.word %pltpcrel(far)\n'],
         [f"--threads=1 {o} -T t 1.o" for o in ("", "-pie")], {"t": THUNK_SCRIPT.format("0x200000000")}),
+    # What the output has if files lack a property, which files those are, and the PLT. The shared library lib2.so has all.
+    "aarch64-features": ([A64_DEFS + "bl sofn\nbl ifn\nadrp x0, sofn\n.data\n.quad ifn\n"] + [A64_PROPERTY.format(bits) for bits in (7, 1, 4)] + [A64_SO + A64_PROPERTY.format(7)], [
+        *(f"{o} {f}" for o in ("-z force-bti", "-z pac-plt", "-z pac-plt -z force-bti", "-z pac-plt -z nopac-plt", "-z gcs=always", "-z gcs=never", "-z gcs=never -z gcs=implicit",
+                               "-z bti-report=warning", "-z bti-report=error -z force-bti", "-z bti-report=none -z force-bti", "-z gcs-report=error", "-z gcs-report=error -z gcs=always",
+                               "-z gcs-report-dynamic=error -z gcs=always", "-z gcs-report=warning -z gcs-report-dynamic=none -z gcs=always", "-z pauth-report=error", "-z force-ibt", "-z shstk")
+          for f in ("1.o lib2.so", "-shared 2.o 3.o 4.o lib.so", "2.o 4.o lib.so --as-needed lib2.so --defsym _start=0")),
+        "-z cet-report=warning 1.o lib2.so", "-m aarch64linux -z gcs=always -b binary group", "-z gcs-report=warning -z gcs-report=x -z bti-report=y 1.o lib2.so",
+        "-z gcs=x -z start-stop-visibility=y -z gcs-report-dynamic -z cet-report=z --noinhibit-exec 1.o lib2.so"]),
+    "aarch64-execute-only": ([A64 + '.globl _start\n_start: bl g\n.section .rodata.a,"a"\n.quad 1\n', '.globl g\ng: ret\n.section .text.xo,"axy"\nret\n.section .rodata.s,"aMS",@progbits,1\n.asciz "s"\n.comm common,8\n'], [
+        f"{o} {t}" for o in ("--execute-only", "--execute-only --no-execute-only", "-z execute-only-report=warning", "--execute-only -z execute-only-report=error", "--execute-only --no-rosegment",
+                             "--execute-only -N", "--execute-only -r", "--execute-only --xosegment --noinhibit-exec")
+        for t in ("1.o 2.o", "-T mixed.t 1.o 2.o", "-T sorted.t 1.o 2.o")],
+        {"mixed.t": "SECTIONS { .text : { *(.text .text.*) *(.rodata.*) *(COMMON) } }", "sorted.t": "SECTIONS { .rodata : { *(.rodata.*) } .text : { *(.text) } .xo : { *(.text.xo) } }"}),
+    # Options for AArch64 only
+    "for-aarch64": ([START], [f"1.o {o}" for o in (
+        "--execute-only -z pac-plt -z force-bti -z pauth-report=error -z gcs-report=warning", "-z gcs=never -z execute-only-report=error -z gcs-report-dynamic=error -shared -pie")]),
     "aarch64-emulation": ([A64 + ".globl _start\n_start: ret\n"], [
         "1.o -m aarch64linux", "1.o -m aarch64elf", "1.o -m elf_x86_64", "-m aarch64linux -EL 1.o",
         "1.o -M", "1.o --image-base=0x100000", "1.o -z max-page-size=4096", "1.o -z max-page-size=16384 -z relro"]),
