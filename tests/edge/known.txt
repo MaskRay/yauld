@@ -57,19 +57,6 @@ bb-jumps | 30 refused
 cfi-jump-table | 26 refused
 class-unreferenced | 6 refused
 compress | 1 refused
-compress | a.o rnd.o -o %o --compress-debug-sections=zlib --compress-sections '.debug_i*=none' --compress-sections 'cident*=zstd:19' --compress-sections nb=zlib:9 --compress-sections '.debug_rnd=zlib:6' | output
-compress | a.o rnd.o -o %o --compress-sections '.debug_rnd=zstd:1' --compress-sections '.debug_info=zlib:4294967295' | output
-compress | a.o -o %o --compress-sections '*=zstd' --noinhibit-exec | output
-compress | a.o -o %o --compress-sections '*=zstd' -shared --noinhibit-exec -M | messages, output
-compress | a.o rnd.o -o %o --compress-sections '.debug_*=zlib:10' | messages
-compress | a.o rnd.o -o %o --compress-sections '.debug_*=zlib:10' --noinhibit-exec | exit status, messages, output
-compress | a.o rnd.o -o %o --compress-sections '.debug_*=zlib:10' --error-limit=2 | messages
-compress | a.o -o %o --compress-sections 'cident=zlib' --compress-sections '.debug_info=zstd' | output
-compress | a.o -o %o --compress-sections 'cident2=zlib' --compress-sections '.symtab=zstd' | output
-compress | a.o -o %o --compress-sections 'cident*=zlib' --compress-sections '.debug_info=zstd' -T order.lds | output
-compress | a.o -o %o --compress-sections 'cident*=zlib' --compress-sections '.debug_info=zstd' -T order2.lds | output
-compress | a.o -o %o --compress-debug-sections=zstd -T script.lds --compress-sections 'cident=zlib' -M | output
-compress | a.o -o %o --compress-sections '*=zlib' -T script.lds --noinhibit-exec | output
 compress | a.o err.o -o %o --compress-debug-sections=zlib --defsym far=0x1234567890 | messages
 compress | a.o err.o -o %o --compress-debug-sections=zlib --defsym far=0x1234567890 --noinhibit-exec | messages
 compress | a.o err.o -o %o --compress-debug-sections=zstd --defsym far=0x1234567890 --noinhibit-exec --compress-sections '.debug_oor*=none' | messages

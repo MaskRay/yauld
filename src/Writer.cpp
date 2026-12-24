@@ -1678,9 +1678,9 @@ static void encodeSymtab(Ctx &ctx) {
 
 // Writes a section without SHF_ALLOC to a buffer at Ctx::out.
 static void writeToBuffer(Ctx &ctx, OutSec &out) {
-  // addSectionTasks() has no tasks for the other sections of the linker.
+  // addSectionTasks() has no tasks for the other sections of the linker. After an error, the contents do not matter.
   for (int i = 0; i < numSynthetics; ++i)
-    if (synOut(ctx, Synthetic(i)) == &out && i != SynDebugNames && i != SynGdbIndex)
+    if (synOut(ctx, Synthetic(i)) == &out && i != SynDebugNames && i != SynGdbIndex && !ctx.e.count)
       unsupported(ctx, "--compress-sections for " + str(out.name));
   useBuffer(ctx, out.size);
   out.off = 0;
@@ -1700,8 +1700,6 @@ void yauld::compressSections(Ctx &ctx) {
                   "--compress-sections: section '" + str(out.name) + "' with the SHF_ALLOC flag cannot be compressed");
       continue;
     }
-    if (ctx.e.count)
-      continue;
     // lld writes the uncompressed contents over the compressed ones, and past their end.
     if (out.type == SHT_CREL)
       unsupported(ctx, "--compress-sections for " + str(out.name));
@@ -1727,6 +1725,10 @@ void yauld::compressSections(Ctx &ctx) {
     for (string_view part : out.encoded)
       out.size += part.size();
     out.flags |= SHF_COMPRESSED;
+    // The symbol at the end moves.
+    if (std::any_of(ctx.linkerSyms.begin(), ctx.linkerSyms.end(),
+                    [&](const LinkerSym &sym) { return sym.end && sym.cls == out.cls; }))
+      assignValues(ctx);
   }
   reportDiags(ctx);
   phase(ctx, "compress");
@@ -1782,7 +1784,7 @@ void yauld::writeOutput(Ctx &ctx) {
     case Task::Encoded: {
       const string_view part = ctx.outs[task.index].encoded[task.begin];
       ctx.out.prepare(task.off, part.size());
-      memcpy(ctx.out.buf + task.off, part.data(), part.size());
+      std::copy_n(part.data(), part.size(), ctx.out.buf + task.off); // The part is null after an invalid level.
       break;
     }
     case Task::Eh:

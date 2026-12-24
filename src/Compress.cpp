@@ -3,6 +3,7 @@
 // lld: InputSection::decompress, OutputSection::maybeCompress
 
 #include "Compress.h"
+#include <optional>
 #include <zlib.h>
 #include <zstd.h>
 
@@ -51,19 +52,17 @@ static u8 *shardBuffer() {
   return buf;
 }
 
-static string_view deflateShard(Ctx &ctx, string_view in, int level, int flush) {
+static string_view deflateShard(string_view in, int level, int flush, int &status) {
   // Initializing a stream is slow, so each thread has one that it resets.
   static thread_local z_stream stream;
-  static thread_local int streamLevel = -1;
+  static thread_local std::optional<int> streamLevel;
   if (streamLevel == level) {
     deflateReset(&stream);
   } else {
     // The negative number of window bits means neither a header nor a checksum.
-    const int status = deflateInit2(&stream, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
-    if (status != Z_OK) {
-      error(ctx, "--compress-sections: deflateInit2 returned " + std::to_string(status));
+    status = deflateInit2(&stream, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+    if (status != Z_OK)
       return {};
-    }
     streamLevel = level;
   }
   stream.next_in = (Bytef *)in.data();
@@ -98,6 +97,7 @@ std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression
   const size_t numShards = divCeil(data.size(), shardSize);
   std::vector<string_view> parts(numShards + 1);
   std::vector<u32> checksums(numShards);
+  std::vector<int> statuses(numShards, Z_OK);
   parallelFor(ctx, numShards, [&](size_t i) {
     const string_view in = data.substr(i * shardSize, shardSize);
     if (!isZlib) {
@@ -106,9 +106,12 @@ std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression
     }
     // Z_SYNC_FLUSH ends at a byte boundary, so that the shards can be concatenated.
     const bool isLast = i + 1 == numShards;
-    parts[i + 1] = deflateShard(ctx, in, compression.level, isLast ? Z_FINISH : Z_SYNC_FLUSH);
+    parts[i + 1] = deflateShard(in, compression.level, isLast ? Z_FINISH : Z_SYNC_FLUSH, statuses[i]);
     checksums[i] = adler32(1, (const Bytef *)in.data(), in.size());
   });
+  for (int status : statuses)
+    if (status != Z_OK)
+      errorOrWarn(ctx, "--compress-sections: deflateInit2 returned " + std::to_string(status));
 
   struct Header {
     Elf64_Chdr chdr;
