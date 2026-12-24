@@ -91,7 +91,7 @@ private:
   void fold();
 
   bool haveEqualContents(const Sec &a, const Sec &b) const;
-  bool haveEqualPlaces(const Sec &a, const Sec &b) const;
+  bool haveEqualRelocations(const Sec &a, std::span<const Place> placesA, const Sec &b, bool comparesTypes) const;
   std::span<const Rela> relocationsOf(const Sec &sec) const { return {ctx.objs[sec.file]->rels(&sec), sec.numRel}; }
 
   Ctx &ctx;
@@ -446,37 +446,46 @@ void Folder::hashRelocations() {
   }
 }
 
-// Compares everything except for what the relocations refer to.
+// Compares everything except for the relocations.
 bool Folder::haveEqualContents(const Sec &a, const Sec &b) const {
   // The flags that stand for SHF_*.
   constexpr u16 mask = SAlloc | SWrite | SExec | STls | SMerge | SStrings | SRetain | SMachine;
   if (a.size != b.size || a.numRel != b.numRel || a.osec != b.osec || (a.flags ^ b.flags) & mask)
     return false;
-  if (memcmp(ctx.objs[a.file]->data + a.off, ctx.objs[b.file]->data + b.off, a.size))
-    return false;
-  const std::span<const Rela> relsA = relocationsOf(a), relsB = relocationsOf(b);
-  return std::equal(relsA.begin(), relsA.end(), relsB.begin(), [](const Rela &relA, const Rela &relB) {
-    return relA.offset == relB.offset && relA.type == relB.type;
-  });
+  return !memcmp(ctx.objs[a.file]->data + a.off, ctx.objs[b.file]->data + b.off, a.size);
 }
 
-// Compares what the relocations refer to. Sections of one class count as equal.
-bool Folder::haveEqualPlaces(const Sec &a, const Sec &b) const {
+// Returns whether the relocations refer to the same or, for sections of one class, equal places. placesA: what those of
+// `a` refer to. comparesTypes: also compare their offsets and types.
+bool Folder::haveEqualRelocations(const Sec &a, std::span<const Place> placesA, const Sec &b,
+                                  bool comparesTypes) const {
   const ObjFile &fileA = *ctx.objs[a.file];
   const ObjFile &fileB = *ctx.objs[b.file];
   const std::span<const Rela> relsA = relocationsOf(a);
   const std::span<const Rela> relsB = relocationsOf(b);
-  return std::equal(relsA.begin(), relsA.end(), relsB.begin(), [&](const Rela &relA, const Rela &relB) {
-    const Place placeA = resolve(ctx, fileA, relA);
+  for (u32 i = 0; i < relsA.size(); ++i) {
+    const Rela &relA = relsA[i];
+    const Rela &relB = relsB[i];
+    if (comparesTypes && (relA.offset != relB.offset || relA.type != relB.type))
+      return false;
+    const bool isSameGlobal = relA.sym >= fileA.firstGlobal && relB.sym >= fileB.firstGlobal &&
+                              relA.addend == relB.addend &&
+                              fileA.symId[relA.sym - fileA.firstGlobal] == fileB.symId[relB.sym - fileB.firstGlobal];
+    if (isSameGlobal)
+      continue;
+
+    const Place &placeA = placesA[i];
     const Place placeB = resolve(ctx, fileB, relB);
     if (placeA == placeB)
-      return true;
+      continue;
     if (placeA.kind != Place::Section || placeB.kind != Place::Section || placeA.offset != placeB.offset)
       return false;
     const u64 idA = candidateId(ctx, *(const Sec *)placeA.base);
     const u64 idB = candidateId(ctx, *(const Sec *)placeB.base);
-    return idA && idB && classes[idA - 1] == classes[idB - 1];
-  });
+    if (!idA || !idB || classes[idA - 1] != classes[idB - 1])
+      return false;
+  }
+  return true;
 }
 
 // Classes
@@ -535,11 +544,16 @@ bool Folder::splitClasses(bool comparesContents) {
     u32 begin = old.begin;
     while (begin < old.end) {
       const Sec &first = *candidates[order[begin]];
+      static thread_local std::vector<Place> places;
+      places.clear();
+      if (begin + 1 != old.end)
+        for (const Rela &rel : relocationsOf(first))
+          places.push_back(resolve(ctx, *ctx.objs[first.file], rel));
       auto isEqual = [&](u32 candidate) {
         const Sec &sec = *candidates[candidate];
         if (comparesContents && !haveEqualContents(first, sec))
           return false;
-        return haveEqualPlaces(first, sec);
+        return haveEqualRelocations(first, places, sec, comparesContents);
       };
       const u32 end = std::stable_partition(order + begin + 1, order + old.end, isEqual) - order;
 
