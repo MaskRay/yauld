@@ -1113,7 +1113,8 @@ piecelisted: .asciz "b"
         "4.o --wrap foo --wrap bar --start-lib 2.o 3.o --gc-sections",
         "--threads=1 1.o 4.o 3.o lib2.so --wrap foo --wrap bar -pie",
         "1.o 2.o 4.o lib3.so --wrap foo --wrap _start -pie", "1.o 2.o 3.o 5.o --wrap foo --wrap __wrap_foo --wrap c",
-        "1.o 2.o 3.o 4.o --wrap __wrap_foo --wrap foo --gc-sections --print-gc-sections", "--threads=1 1.o 2.o 3.o 4.o --wrap __wrap_foo --noinhibit-exec -Map=-"]),
+        "1.o 2.o 3.o 4.o --wrap __wrap_foo --wrap foo --gc-sections --print-gc-sections", "--threads=1 1.o 2.o 3.o 4.o --wrap __wrap_foo --noinhibit-exec -Map=-",
+        "1.o 2.o 3.o 4.o --wrap foo --gc-sections --why-live=*foo -y foo -y __real_foo"]),
     "tls-mismatch": ([START + ".type t,@object\nmov t, %rax\n",
                       ".globl t\n.section .tbss,\"awT\",@nobits\nt: .long 0\n",
                       START + "mov t@gottpoff(%rip), %rax\n", ".globl t\n.data\nt: .long 0\n"], [

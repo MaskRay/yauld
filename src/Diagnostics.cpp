@@ -35,8 +35,16 @@ string yauld::fileOf(Ctx &ctx, u32 id) {
   return fileName(ctx, def.file);
 }
 
+u32 yauld::wrappedOf(Ctx &ctx, u32 id) {
+  if (!ctx.redirected.empty())
+    for (const Ctx::Wrapped &wrapped : ctx.wrapped)
+      if (wrapped.real == id)
+        return wrapped.sym;
+  return id;
+}
+
 void yauld::printTraced(Ctx &ctx, u32 id, u32 file, const char *what) {
-  puts((fileName(ctx, file) + ": " + what + " " + str(fullName(ctx, id))).c_str());
+  puts((fileName(ctx, file) + ": " + what + " " + str(fullName(ctx, wrappedOf(ctx, id)))).c_str());
 }
 
 string_view yauld::rawName(Ctx &ctx, const ObjFile &file, u32 symIndex) {

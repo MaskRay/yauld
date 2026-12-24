@@ -1001,6 +1001,8 @@ string demangle(string_view name);
 string demangle(Ctx &ctx, string_view name);
 
 // For --trace-symbol. state: that of the symbol; file: as in SymDef
+// Returns foo for __real_foo after redirectSymbols() has made the latter a copy, for messages. (lld: SymbolTable::wrap)
+u32 wrappedOf(Ctx &ctx, u32 id);
 [[gnu::cold]] void printTraced(Ctx &ctx, u32 id, u32 file, const char *what);
 inline void traceSymbol(Ctx &ctx, u32 id, u32 state, u32 file, const char *what) {
   if (unlikely(state & Traced))

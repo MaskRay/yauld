@@ -104,7 +104,7 @@ bool LiveTracer::isDead(Item symbol) {
 
 string LiveTracer::describe(Item item) {
   if (item.kind == Item::Global)
-    return fileOf(ctx, item.index) + ":(" + demangleId(ctx, item.index) + ")";
+    return fileOf(ctx, item.index) + ":(" + demangleId(ctx, wrappedOf(ctx, item.index)) + ")";
   const ObjFile &file = *ctx.objs[item.file];
   if (item.kind == Item::Local)
     return file.name() + ":(" + symbolName(ctx, file, item.index) + ")";
@@ -288,7 +288,7 @@ void yauld::printWhyLive(Ctx &ctx) {
                        [&](const GlobPattern &pattern) { return pattern.match(name); });
   };
   for (u32 id : ctx.symVector)
-    if (isWanted(symName(ctx, id)))
+    if (isWanted(symName(ctx, wrappedOf(ctx, id))))
       tracer.explain({Item::Global, 0, id});
   for (const ObjFile *file : ctx.liveObjs) {
     if (!file->isObject())
