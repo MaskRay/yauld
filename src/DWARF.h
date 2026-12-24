@@ -172,6 +172,7 @@ enum Attribute : u16 {
   DW_AT_rnglists_base = 0x74,
   DW_AT_GNU_addr_base = 0x2133
 };
+enum : u32 { DW_IDX_compile_unit = 1, DW_IDX_parent = 4 };
 enum Form : u16 {
   DW_FORM_addr = 0x01,
   DW_FORM_block2 = 0x03,
@@ -297,7 +298,7 @@ struct DWARFObject {
   const ObjFile &file;
   DWARFObject(Ctx &ctx, const ObjFile &file);
   DWARFSection infoSection, lineSection, strOffsetsSection, addrSection, rangesSection, rnglistsSection,
-      gnuPubnamesSection, gnuPubtypesSection;
+      gnuPubnamesSection, gnuPubtypesSection, namesSection;
   string_view abbrevSection, lineStrSection, strSection;
   // Fills `out` and returns true if a relocation applies at offset `pos`.
   bool find(const DWARFSection &sec, u64 pos, RelocAddrEntry &out) const;
@@ -561,6 +562,44 @@ struct PubTableEntry {
 };
 // Appends to `entries`; problems go to `recoverable` as Report.
 void parsePubTable(const DWARFDataExtractor &data, std::vector<PubTableEntry> &entries, Diags &recoverable);
+
+struct DWARFDebugNames {
+  struct Header {
+    u64 UnitLength;
+    DwarfFormat Format;
+    u16 Version;
+    u32 CompUnitCount, LocalTypeUnitCount, ForeignTypeUnitCount, BucketCount, NameCount, AbbrevTableSize,
+        AugmentationStringSize;
+    string_view AugmentationString;
+    Error extract(const DWARFDataExtractor &as, u64 *offset);
+  };
+  struct AttributeEncoding {
+    u32 Index;
+    dwarf::Form Form;
+  };
+  struct Abbrev {
+    u32 Code;
+    dwarf::Tag Tag;
+    std::vector<AttributeEncoding> Attributes;
+    u32 MergedCode = 0; // in the output
+  };
+  struct DWARFDebugNamesOffsets {
+    u64 CUsBase, BucketsBase, HashesBase, StringOffsetsBase, EntryOffsetsBase, EntriesBase;
+  };
+  struct NameIndex {
+    Header Hdr;
+    u64 Base = 0;
+    DWARFDebugNamesOffsets Offsets;
+    std::vector<Abbrev> Abbrevs;
+    std::unordered_map<u32, u32> AbbrevOfCode;
+    Error extract(const DWARFDataExtractor &as);
+  };
+
+  // The indexes before a malformed one stay in `indices`.
+  static Error extract(const DWARFDataExtractor &as, std::vector<NameIndex> &indices);
+};
+DWARFDebugNames::DWARFDebugNamesOffsets findDebugNamesOffsets(u64 endOfHeaderOffset,
+                                                              const DWARFDebugNames::Header &hdr);
 
 struct FoundSection {
   ObjFile *file;

@@ -94,6 +94,8 @@ DWARFObject::DWARFObject(Ctx &ctx, const ObjFile &file) : ctx(ctx), file(file) {
       gnuPubnamesSection = {data, &s};
     else if (name == ".debug_gnu_pubtypes")
       gnuPubtypesSection = {data, &s};
+    else if (name == ".debug_names")
+      namesSection = {data, &s};
     else if (name == ".debug_info" && !(file.shdrs[i].flags & SHF_GROUP))
       infoSection = {data, &s};
   }
@@ -1573,6 +1575,94 @@ void dwarf::parsePubTable(const DWARFDataExtractor &data, std::vector<PubTableEn
              prefix + format(" has a terminator at offset 0x%" PRIx64 " before the expected end at 0x%" PRIx64,
                              pos - offsetSize, offset - offsetSize));
   }
+}
+
+// .debug_names
+
+Error DWARFDebugNames::Header::extract(const DWARFDataExtractor &as, u64 *offset) {
+  const string prefix = format("parsing .debug_names header at 0x%" PRIx64 ": ", *offset);
+  DataError err;
+  std::tie(UnitLength, Format) = as.getInitialLength(offset, &err);
+  Version = as.getU16(offset, &err);
+  as.getU16(offset, &err); // padding
+  CompUnitCount = as.getU32(offset, &err);
+  LocalTypeUnitCount = as.getU32(offset, &err);
+  ForeignTypeUnitCount = as.getU32(offset, &err);
+  BucketCount = as.getU32(offset, &err);
+  NameCount = as.getU32(offset, &err);
+  AbbrevTableSize = as.getU32(offset, &err);
+  AugmentationStringSize = alignTo(u64(as.getU32(offset, &err)), 4);
+  if (err)
+    return Error(prefix + err.message());
+  if (!as.isValidOffsetForDataOfSize(*offset, AugmentationStringSize))
+    return Error(prefix + "cannot read header augmentation");
+  AugmentationString = as.getData().substr(*offset, AugmentationStringSize);
+  *offset += AugmentationStringSize;
+  return Error::success();
+}
+
+DWARFDebugNames::DWARFDebugNamesOffsets dwarf::findDebugNamesOffsets(u64 endOfHeaderOffset,
+                                                                     const DWARFDebugNames::Header &hdr) {
+  u64 dwarfSize = getDwarfOffsetByteSize(hdr.Format);
+  DWARFDebugNames::DWARFDebugNamesOffsets ret;
+  ret.CUsBase = endOfHeaderOffset;
+  ret.BucketsBase =
+      ret.CUsBase + hdr.CompUnitCount * dwarfSize + hdr.LocalTypeUnitCount * dwarfSize + hdr.ForeignTypeUnitCount * 8;
+  ret.HashesBase = ret.BucketsBase + hdr.BucketCount * 4;
+  ret.StringOffsetsBase = ret.HashesBase + (hdr.BucketCount > 0 ? hdr.NameCount * 4 : 0);
+  ret.EntryOffsetsBase = ret.StringOffsetsBase + hdr.NameCount * dwarfSize;
+  ret.EntriesBase = ret.EntryOffsetsBase + hdr.NameCount * dwarfSize + hdr.AbbrevTableSize;
+  return ret;
+}
+
+Error DWARFDebugNames::NameIndex::extract(const DWARFDataExtractor &as) {
+  u64 endOfHeaderOffset = Base;
+  if (Error e = Hdr.extract(as, &endOfHeaderOffset))
+    return e;
+
+  const unsigned sectionOffsetSize = getDwarfOffsetByteSize(Hdr.Format);
+  Offsets = findDebugNamesOffsets(endOfHeaderOffset, Hdr);
+  u64 offset = Offsets.EntryOffsetsBase + Hdr.NameCount * sectionOffsetSize;
+  if (!as.isValidOffsetForDataOfSize(offset, Hdr.AbbrevTableSize))
+    return Error("Section too small: cannot read abbreviations.");
+  Offsets.EntriesBase = offset + Hdr.AbbrevTableSize;
+
+  for (;;) {
+    // extractAbbrev
+    if (offset >= Offsets.EntriesBase)
+      return Error("Incorrectly terminated abbreviation table.");
+    Abbrev abbr;
+    abbr.Code = as.getULEB128(&offset);
+    if (abbr.Code == 0)
+      return Error::success();
+    abbr.Tag = Tag(u32(as.getULEB128(&offset)));
+    // extractAttributeEncodings
+    for (;;) {
+      if (offset >= Offsets.EntriesBase)
+        return Error("Incorrectly terminated abbreviation table.");
+      u32 index = as.getULEB128(&offset);
+      Form form = Form(u32(as.getULEB128(&offset)));
+      if (index == 0 && form == 0)
+        break;
+      abbr.Attributes.push_back({index, form});
+    }
+    if (!AbbrevOfCode.try_emplace(abbr.Code, Abbrevs.size()).second)
+      return Error("Duplicate abbreviation code.");
+    Abbrevs.push_back(std::move(abbr));
+  }
+}
+
+Error DWARFDebugNames::extract(const DWARFDataExtractor &as, std::vector<NameIndex> &indices) {
+  u64 offset = 0;
+  while (as.isValidOffset(offset)) {
+    NameIndex next;
+    next.Base = offset;
+    if (Error e = next.extract(as))
+      return e;
+    offset += getUnitLengthFieldByteSize(next.Hdr.Format) + next.Hdr.UnitLength;
+    indices.push_back(std::move(next));
+  }
+  return Error::success();
 }
 
 std::vector<FoundSection> dwarf::findSections(Ctx &ctx, std::initializer_list<string_view> names) {

@@ -21,6 +21,10 @@ MUST_LINK = {  # compiler options, linker options
     "gdb-index": ("-O2 -fPIE -g -ggnu-pubnames", "-pie -Wl,--gdb-index,--gc-sections"),
     "gdb-index-dwarf4": ("-O0 -fPIE -g -gdwarf-4 -ggnu-pubnames", "-pie -Wl,--gdb-index,--compress-debug-sections=zlib"),
     "gdb-index-split": ("-O2 -fPIE -g -gsplit-dwarf -ggnu-pubnames", "-pie -Wl,--gdb-index"),
+    "debug-names": ("-O2 -fPIE -g -gpubnames", "-pie -Wl,--debug-names"),
+    "indexes-in-script": ("-O2 -fPIE -g -gpubnames", f"-pie -Wl,--debug-names,--gdb-index,{SRC}/indexes.t"),
+    "indexes-in-script-gnu": ("-O2 -fPIE -g -ggnu-pubnames", f"-pie -Wl,--gdb-index,{SRC}/indexes.t,--compress-sections=.indexes=zlib"),
+    "debug-names-compressed": ("-O0 -fPIE -g -gpubnames -gz", "-pie -Wl,--debug-names,--compress-debug-sections=zlib"),
     "O2-retpoline": ("-O2 -fPIE -fcf-protection=none", "-pie -Wl,-O2,-z,retpolineplt"),
 }
 MATRIX = {

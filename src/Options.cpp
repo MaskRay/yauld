@@ -212,7 +212,6 @@ bool yauld::toInteger(const string &s, u64 &v, int base) {
 
 // An option that is not supported yet, and the default that cancels it. The last one of the two wins.
 static constexpr OptId unsupportedOr[][2] = {
-    {OPT_debug_names, OPT_no_debug_names},
     {OPT_execute_only, OPT_no_execute_only},
     {OPT_fat_lto_objects, OPT_no_fat_lto_objects},
     {OPT_optimize_bb_jumps, OPT_no_optimize_bb_jumps},
@@ -634,6 +633,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     if (!c.callGraphSort && a->value != "none")
       error(ctx, "unknown --call-graph-profile-sort= value: " + a->value);
   }
+  c.debugNames = flag(OPT_debug_names, OPT_no_debug_names, false);
   c.gdbIndex = flag(OPT_gdb_index, OPT_no_gdb_index, false);
   c.warnSymbolOrdering = flag(OPT_warn_symbol_ordering, OPT_no_warn_symbol_ordering, true);
   for (auto [id, path] : {std::pair(OPT_call_graph_ordering_file, &c.callGraphFile),
@@ -903,6 +903,7 @@ void yauld::checkOptions(Ctx &ctx) {
                                  {bool(c.icf), "--icf"},
                                  {c.pie, "-pie"},
                                  {c.exportDynamic, "--export-dynamic"},
+                                 {c.debugNames, "--debug-names"},
                                  {!c.sectionHeader, "-z nosectionheader"}})
     if (c.relocatable && isGiven)
       error(ctx, string("-r and ") + option + " may not be used together");

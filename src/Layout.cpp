@@ -2193,6 +2193,7 @@ static void createSyntheticSections(Ctx &ctx) {
   create(ctx.arch->pltSec, SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 4, 0);
   create(true, SynIplt, ".iplt", SHT_PROGBITS, AX, 4, 0);
   create(ctx.features, SynGnuProperty, ".note.gnu.property", SHT_NOTE, A, 3, 0);
+  create(c.debugNames, SynDebugNames, ".debug_names", SHT_PROGBITS, 0, 2, 0);
   create(c.gdbIndex, SynGdbIndex, ".gdb_index", SHT_PROGBITS, 0, 0, 0);
   create(c.relocatable, SynGnuStack, ".note.GNU-stack", SHT_PROGBITS, 0, 0, 0);
   create(!c.stripAll, SynSymtab, ".symtab", SHT_SYMTAB, 0, 3, 24);
@@ -2204,6 +2205,8 @@ static void createSyntheticSections(Ctx &ctx) {
 
 void yauld::layoutOutput(Ctx &ctx) {
   createSyntheticSections(ctx);
+  if (ctx.arg.debugNames)
+    mergeDebugNames(ctx);
   if (ctx.arg.gdbIndex)
     createGdbIndex(ctx);
   if (ctx.script->hasDescriptions)
@@ -2301,6 +2304,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   add(SynPltSec, arch.pltSecHeaderSize + arch.pltEntrySize * u64(numPlt), usesHeader);
   add(SynIplt, arch.pltEntrySize * u64(ctx.ifuncs.n), ctx.ifuncs.n);
   add(SynGnuProperty, 32);
+  add(SynDebugNames, sizeOfDebugNames(ctx), sizeOfDebugNames(ctx));
   add(SynGdbIndex, sizeOfGdbIndex(ctx), sizeOfGdbIndex(ctx));
   add(SynGnuStack, 0);
   add(SynSymtab, 24 * u64(ctx.numSymtab));
@@ -2383,6 +2387,8 @@ void yauld::layoutOutput(Ctx &ctx) {
   removeEmptyLoads(ctx);
   phase(ctx, "addresses");
   assignValues(ctx);
+  if (sizeOfDebugNames(ctx))
+    relocateDebugNames(ctx);
   if (!ctx.e.count)
     compressSections(ctx);
   assignFileOffsets(ctx);

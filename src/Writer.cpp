@@ -725,7 +725,7 @@ static void writeSmall(Ctx &ctx) {
       ctx.out.fillGap(off, off + 1);
     else if (i == SynEhFrame)
       ctx.out.fillGap(off + size - 4, off + size);
-    else if (i != SynEhFrameHdr && i != SynRelaDyn && i != SynGdbIndex) {
+    else if (i != SynEhFrameHdr && i != SynRelaDyn && i != SynDebugNames && i != SynGdbIndex) {
       ctx.out.prepare(off, size);
       ctx.out.fillGap(off, off + size);
     }
@@ -823,7 +823,7 @@ static void writeSmall(Ctx &ctx) {
 namespace {
 struct Task {
   u64 off; // in the file
-  enum Kind { Range, ShardOf, Compressed, Eh, Locals, Globals, Relative, GdbIndex } kind;
+  enum Kind { Range, ShardOf, Compressed, Eh, Locals, Globals, Relative, GdbIndex, DebugNames } kind;
   u32 a;
   u64 begin, end;
 };
@@ -871,6 +871,8 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
     for (u32 task = 0; task < numTasks; ++task)
       v.push({o.off + offsetOf(ctx, synSec(ctx, index)), kind, task, 0, 0});
   };
+  if (synOut(ctx, SynDebugNames))
+    addIndexTasks(SynDebugNames, Task::DebugNames, numDebugNamesTasks());
   if (synOut(ctx, SynGdbIndex))
     addIndexTasks(SynGdbIndex, Task::GdbIndex, numGdbIndexTasks(ctx));
 }
@@ -935,6 +937,8 @@ static void writeData(Ctx &ctx, const OutSec &o) {
 static void writeContents(Ctx &ctx, const Task &t) {
   if (t.kind == Task::GdbIndex)
     writeGdbIndex(ctx, ctx.out.buf + t.off, t.a);
+  else if (t.kind == Task::DebugNames)
+    writeDebugNames(ctx, ctx.out.buf + t.off, t.a);
   else if (t.kind == Task::Range)
     writeRange(ctx, ctx.outs[t.a], t.begin, t.end);
   else
@@ -959,7 +963,7 @@ void yauld::compressSections(Ctx &ctx) {
       continue;
     // addSectionTasks() has no tasks for the other sections of the linker.
     for (int i = 0; i < numSynthetics; ++i)
-      if (synOut(ctx, Synthetic(i)) == &o && i != SynGdbIndex)
+      if (synOut(ctx, Synthetic(i)) == &o && i != SynDebugNames && i != SynGdbIndex)
         unsupported(ctx, "--compress-sections for " + str(o.name));
     // Write it to a buffer that takes the place of the output file.
     o.align = 1;
@@ -1014,6 +1018,7 @@ void yauld::writeOutput(Ctx &ctx) {
     case Task::Range:
     case Task::ShardOf:
     case Task::GdbIndex:
+    case Task::DebugNames:
       writeContents(ctx, t);
       break;
     case Task::Compressed: {

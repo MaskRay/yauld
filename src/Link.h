@@ -333,6 +333,7 @@ enum Synthetic {
   SynPltSec, // what calls use with IBT
   SynIplt,
   SynGnuProperty,
+  SynDebugNames,
   SynGdbIndex,
   SynGnuStack,
   SynSymtab,
@@ -554,7 +555,7 @@ struct Config {
   bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
   bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
   bool branchToBranch = false;
-  bool gdbIndex = false;
+  bool gdbIndex = false, debugNames = false;
   bool relocatable = false, copyRelocs = false; // -r; either -r or --emit-relocs
   bool resolveGroups = true;                    // section groups are not in the output
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
@@ -695,10 +696,11 @@ struct Ctx {
   struct FoldedSec {
     Sec *sec, *kept;
   };
-  std::vector<string_view> symbolOrder; // --symbol-ordering-file
-  struct GdbIndex *gdbIndex = nullptr;  // --gdb-index
-  std::vector<Call> calls;              // the call graph profile
-  Vec<FoldedSec> folded;                // --icf, by the position of kept in the input
+  std::vector<string_view> symbolOrder;    // --symbol-ordering-file
+  struct GdbIndex *gdbIndex = nullptr;     // --gdb-index
+  struct DebugNames *debugNames = nullptr; // --debug-names
+  std::vector<Call> calls;                 // the call graph profile
+  Vec<FoldedSec> folded;                   // --icf, by the position of kept in the input
   std::vector<OutSec> outs;
   std::vector<OutPhdr> phdrs;
   // By class, in address order. Has one section per entry if that is not the order of the input.
@@ -873,6 +875,13 @@ void createGdbIndex(Ctx &ctx);
 u64 sizeOfGdbIndex(Ctx &ctx);
 u32 numGdbIndexTasks(Ctx &ctx);
 void writeGdbIndex(Ctx &ctx, u8 *buf, u32 task);
+
+// --debug-names
+void mergeDebugNames(Ctx &ctx);
+u64 sizeOfDebugNames(Ctx &ctx);
+void relocateDebugNames(Ctx &ctx); // needs the addresses
+u32 numDebugNamesTasks();
+void writeDebugNames(Ctx &ctx, u8 *buf, u32 task);
 
 void checkSharedReferences(Ctx &ctx);
 void layoutOutput(Ctx &ctx);

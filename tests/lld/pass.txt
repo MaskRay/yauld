@@ -84,6 +84,15 @@ ELF/debug-dead-reloc-tls.s
 ELF/debug-gc.s
 ELF/debug-line-obj.s
 ELF/debug-line-str.s
+ELF/debug-names-bad.s
+ELF/debug-names-die-offset-form-flag-present.s
+ELF/debug-names-different-aug-string.s
+ELF/debug-names-dwarf64.s
+ELF/debug-names-missing-parent.s
+ELF/debug-names-multi-cus.s
+ELF/debug-names-nonames.s
+ELF/debug-names-parent-idx.s
+ELF/debug-names-type-units.s
 ELF/debug-relocation-none.test
 ELF/default-output.s
 ELF/defined-tls_get_addr.s
