@@ -1,15 +1,28 @@
-// Symbol resolution: serial and exact as in lld, while other threads digest the files.
+//===- Resolve.cpp - Symbol resolution ----------------------------------===//
+
+// The main thread resolves the symbols of one file after another, exactly in the order of lld, while other threads
+// digest the files. An undefined symbol may extract a member of an archive at once, in the middle of a file. A stack
+// of the files that are being read takes the place of recursion.
+
 #include "Glob.h"
 #include "LinkerScript.h"
 #include "MarkLive.h"
 #include <algorithm>
+#include <span>
+#include <utility>
 
 using namespace yauld;
 
-static const ElfSym &symOf(Ctx &ctx, SymDef d) {
-  return d.file & dsoBit ? ctx.dsos[d.file & ~dsoBit]->syms[d.sym] : ctx.objs[d.file]->syms[d.sym];
+// How many symbols ahead symState is prefetched
+constexpr u32 prefetchDistance = 8;
+
+static const ElfSym &elfSymOf(Ctx &ctx, SymDef def) {
+  return def.file & dsoBit ? ctx.dsos[def.file & ~dsoBit]->syms[def.sym] : ctx.objs[def.file]->syms[def.sym];
 }
-const ElfSym &yauld::elfSym(Ctx &ctx, u32 id) { return symOf(ctx, ctx.symDef[id]); }
+
+const ElfSym &yauld::elfSym(Ctx &ctx, u32 id) { return elfSymOf(ctx, ctx.symDef[id]); }
+
+// Insertion
 
 static u32 insertId(Ctx &ctx, u32 id) {
   if (!(ctx.symState[id] & Inserted)) {
@@ -18,158 +31,212 @@ static u32 insertId(Ctx &ctx, u32 id) {
   }
   return id;
 }
+
 u32 yauld::insertSymbol(Ctx &ctx, string_view name) {
-  size_t at = name.find('@');
+  const size_t at = name.find('@');
   if (likely(at == string_view::npos))
     return insertId(ctx, intern(ctx, name));
-  bool isDefault = name.substr(at).starts_with("@@");
-  u32 id = insertId(ctx, intern(ctx, isDefault ? name.substr(0, at) : name));
+  // foo@@v is a definition of foo.
+  const bool isDefault = name.substr(at).starts_with("@@");
+  const u32 id = insertId(ctx, intern(ctx, isDefault ? name.substr(0, at) : name));
   ctx.symState[id] |= Versioned;
   ctx.versionedNames[id] = name;
   return id;
 }
-// Names with '@' have no ids yet.
-static u32 insertGlobal(Ctx &ctx, ObjFile &f, u32 i) {
-  if (u32 id = f.symId[i]; likely(id))
+
+// index: that of the symbol among the global ones. Names with '@' have no ids yet.
+static u32 insertGlobal(Ctx &ctx, ObjFile &file, u32 index) {
+  u32 &id = file.symId[index];
+  if (likely(id))
     return insertId(ctx, id);
-  return f.symId[i] = insertSymbol(ctx, f.strtab + f.syms[f.firstGlobal + i].name);
+  id = insertSymbol(ctx, file.strtab + file.syms[file.firstGlobal + index].name);
+  return id;
 }
 
-// Returns whether the file is for the target.
-template <class T> static bool waitDigest(Ctx &ctx, T &f) {
-  while (f.digestState.load(acquire) < DigestDone)
-    if (!digestNow(ctx, f) && !digestNext(ctx))
-      spinUntil([&] { return f.digestState.load(acquire) >= DigestDone; });
-  if (likely(f.digestState.load(relaxed) == DigestDone))
+// Returns whether the file is for the target. (lld: isCompatible)
+template <class T> static bool waitDigest(Ctx &ctx, T &file) {
+  auto isDigested = [&] { return file.digestState.load(acquire) >= DigestDone; };
+  // Help with other files if another thread works on this one.
+  while (!isDigested())
+    if (!digestNow(ctx, file) && !digestNext(ctx))
+      spinUntil(isDigested);
+  if (likely(file.digestState.load(relaxed) == DigestDone))
     return true;
-  // lld: isCompatible
-  const string &target = ctx.arg.bfdName.empty() ? ctx.arg.emulation : ctx.arg.bfdName;
-  string other = !target.empty()  ? target
-                 : ctx.liveObjs.n ? ctx.liveObjs[0]->name()
-                 : ctx.liveDsos.n ? ctx.liveDsos[0]->name()
-                                  : "";
-  errorOrWarn(ctx, f.name() + " is incompatible" + (other.empty() ? "" : " with " + other));
+
+  string other = ctx.arg.bfdName.empty() ? ctx.arg.emulation : ctx.arg.bfdName;
+  if (other.empty() && ctx.liveObjs.n)
+    other = ctx.liveObjs[0]->name();
+  else if (other.empty() && ctx.liveDsos.n)
+    other = ctx.liveDsos[0]->name();
+  errorOrWarn(ctx, file.name() + " is incompatible" + (other.empty() ? "" : " with " + other));
   return false;
 }
 
-static u32 bindingOf(u8 info) { return info & IWeak ? Weak : info & IUnique ? Unique : 0; }
+// Definitions and references of objects
+
+// Returns Weak, Unique or 0 for an element of ObjFile::symInfo.
+static u32 bindingOf(u8 info) {
+  if (info & IWeak)
+    return Weak;
+  return info & IUnique ? Unique : 0;
+}
 
 // lld: Symbol::resolve(CommonSymbol)
-static void resolveCommon(Ctx &ctx, const ObjFile &f, u32 i) {
-  const ElfSym &sym = f.syms[f.firstGlobal + i];
-  u8 info = f.symInfo[i];
-  u32 id = f.symId[i], st = mergeVisibility(ctx.symState[id], info & IVis) | UsedInObj, kind = st & KindMask;
+static void resolveCommon(Ctx &ctx, const ObjFile &file, u32 index) {
+  const u32 symIndex = file.firstGlobal + index;
+  const ElfSym &sym = file.syms[symIndex];
+  const u8 info = file.symInfo[index];
+  const u32 id = file.symId[index];
+  u32 state = mergeVisibility(ctx.symState[id], info & IVis) | UsedInObj;
+  const u32 kind = state & KindMask;
   if (!sym.value || sym.value >= UINT32_MAX)
-    errorOrWarn(ctx, f.name() + ": common symbol '" + str(symName(ctx, id)) +
+    errorOrWarn(ctx, file.name() + ": common symbol '" + str(symName(ctx, id)) +
                          "' has invalid alignment: " + std::to_string(sym.value));
-  if (st & IsCommon) {
+
+  if (state & IsCommon) {
     if (ctx.arg.warnCommon)
       warn(ctx, "multiple common of " + str(symName(ctx, id)));
-    Common &c = ctx.commons[id];
-    c.align = std::max(c.align, sym.value);
-    if (c.size < sym.size) {
-      c.size = sym.size;
-      ctx.symDef[id] = {f.id, f.firstGlobal + i};
+    Common &common = ctx.commons[id];
+    common.align = std::max(common.align, sym.value);
+    if (common.size < sym.size) {
+      common.size = sym.size;
+      ctx.symDef[id] = {file.id, symIndex};
     }
-  } else if (kind == KDefined && !(st & Weak)) {
+  } else if (kind == KDefined && !(state & Weak)) {
     if (ctx.arg.warnCommon)
       warn(ctx, "common " + str(symName(ctx, id)) + " is overridden");
   } else {
-    u64 sharedSize = kind == KShared ? u64(elfSym(ctx, id).size) : 0;
+    const u64 sharedSize = kind == KShared ? u64(elfSym(ctx, id).size) : 0;
     ctx.commons[id] = {sym.value, std::max(u64(sym.size), sharedSize), sym.type()};
-    st = (st & ~(KindMask | BindingMask)) | KDefined | IsCommon | bindingOf(info);
-    ctx.symDef[id] = {f.id, f.firstGlobal + i};
-    traceSymbol(ctx, id, st, f.id, "common definition of");
+    state = (state & ~(KindMask | BindingMask)) | KDefined | IsCommon | bindingOf(info);
+    ctx.symDef[id] = {file.id, symIndex};
+    traceSymbol(ctx, id, state, file.id, "common definition of");
   }
-  ctx.symState[id] = st;
+  ctx.symState[id] = state;
 }
 
-// lld: ObjFile::parse up to the undefined symbols, which run() handles because they may extract other files.
-static void beginObject(Ctx &ctx, ObjFile &f, u32 cause = 0, u32 from = 0) {
-  f.extracted = true;
-  ctx.script->hasDescriptions |= f.callGraph && ctx.arg.callGraphSort; // to order input sections
-  if (ctx.arg.trace)
-    puts(f.name().c_str());
-  if (f.problem)
-    failFile(ctx, f, f.problem);
-  if (f.needsExecStack)
-    errorOrWarn(ctx, f.name() + ": requires an executable stack, but -z execstack is not specified");
-  if (ctx.arg.icf == Config::FoldSafe && f.addrsig && !f.shdrs[f.addrsig].link)
-    warn(ctx, f.name() + ": --icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index " + std::to_string(f.addrsig) +
-                  "] with sh_link=0 (likely created using objcopy or ld -r)");
-  for (Dependent d : f.dependents)
-    if (f.secs[d.sec].flags & SLinkOrder && f.secs[d.on].flags & (SPieces | SEh))
-      error(ctx, "a section " + f.secName(&f.secs[d.sec]) +
-                     " with SHF_LINK_ORDER should not refer a non-regular section: " + f.name() + ":(" +
-                     f.secName(&f.secs[d.on]) + ")");
-  if (f.hasDependentLibraries)
-    findDependentLibraries(ctx, f);
-  for (Group &g : f.groups)
-    if (g.sig) {
-      g.kept = !(ctx.symState[g.sig] & ComdatKept);
-      ctx.symState[g.sig] |= ComdatKept;
-    }
-  f.pos = ctx.liveObjs.n;
-  ctx.liveObjs.push(&f);
-  u32 n = f.numSyms - f.firstGlobal;
-  for (u32 i = 0; i < n; ++i) {
-    if (i + 8 < n)
-      prefetch(&ctx.symState[f.symId[i + 8]]);
-    insertGlobal(ctx, f, i);
+// Whether a definition replaces what a symbol is so far. (lld: Symbol::shouldReplace)
+static bool replaces(u8 info, u32 state) {
+  if ((state & KindMask) != KDefined)
+    return true;
+  // A common symbol gives way to every definition that is not weak, and a weak one to a global one.
+  if (state & IsCommon)
+    return !(info & IWeak);
+  return state & BindingMask && !(info & (IWeak | IUnique));
+}
+
+// lld: Symbol::resolve(Defined)
+static void resolveDefined(Ctx &ctx, const ObjFile &file, u32 index) {
+  const u8 info = file.symInfo[index];
+  const u32 id = file.symId[index];
+  u32 state = mergeVisibility(ctx.symState[id], info & IVis) | UsedInObj;
+  if (unlikely(state & IsCommon && ctx.arg.warnCommon))
+    warn(ctx, "common " + str(symName(ctx, id)) + " is overridden");
+  if (replaces(info, state)) {
+    state = (state & ~(KindMask | BindingMask | IsCommon)) | KDefined | bindingOf(info);
+    ctx.symDef[id] = {file.id, file.firstGlobal + index};
+    traceSymbol(ctx, id, state, file.id, "definition of");
   }
-  for (u32 i = 0; i < n; ++i) {
-    u8 info = f.symInfo[i];
+  ctx.symState[id] = state;
+}
+
+// Reports what digest() has found about an object that becomes part of the link.
+static void checkObject(Ctx &ctx, const ObjFile &file) {
+  if (file.problem)
+    failFile(ctx, file, file.problem);
+  if (file.needsExecStack)
+    errorOrWarn(ctx, file.name() + ": requires an executable stack, but -z execstack is not specified");
+  if (ctx.arg.icf == Config::FoldSafe && file.addrsig && !file.shdrs[file.addrsig].link)
+    warn(ctx, file.name() + ": --icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index " +
+                  std::to_string(file.addrsig) + "] with sh_link=0 (likely created using objcopy or ld -r)");
+  for (const Dependent &dependent : file.dependents) {
+    const Sec &sec = file.secs[dependent.sec];
+    const Sec &linked = file.secs[dependent.on];
+    if (sec.flags & SLinkOrder && linked.flags & (SPieces | SEh))
+      error(ctx, "a section " + file.secName(&sec) + " with SHF_LINK_ORDER should not refer a non-regular section: " +
+                     file.name() + ":(" + file.secName(&linked) + ")");
+  }
+}
+
+// lld: ObjFile::parse up to the undefined symbols, which resolveStack() handles because they may extract other files.
+// cause, from: ResolveFrame::cause and from
+static void beginObject(Ctx &ctx, ObjFile &file, u32 cause = 0, u32 from = 0) {
+  file.extracted = true;
+  // Sorting by the call graph works on descriptions.
+  if (file.callGraph && ctx.arg.callGraphSort)
+    ctx.script->hasDescriptions = true;
+  if (ctx.arg.trace)
+    puts(file.name().c_str());
+  checkObject(ctx, file);
+  if (file.hasDependentLibraries)
+    findDependentLibraries(ctx, file);
+  for (Group &group : file.groups) {
+    if (!group.sig)
+      continue;
+    group.kept = !(ctx.symState[group.sig] & ComdatKept);
+    ctx.symState[group.sig] |= ComdatKept;
+  }
+  file.pos = ctx.liveObjs.n;
+  ctx.liveObjs.push(&file);
+
+  // The order of insertion is that of the symbol table.
+  const u32 numGlobals = file.numSyms - file.firstGlobal;
+  for (u32 i = 0; i < numGlobals; ++i) {
+    if (i + prefetchDistance < numGlobals)
+      prefetch(&ctx.symState[file.symId[i + prefetchDistance]]);
+    insertGlobal(ctx, file, i);
+  }
+  for (u32 i = 0; i < numGlobals; ++i) {
+    const u8 info = file.symInfo[i];
     if (!(info & IDefined))
       continue;
-    u32 id = f.symId[i], st = mergeVisibility(ctx.symState[id], info & IVis) | UsedInObj;
-    if (unlikely(info & ICommon)) {
-      resolveCommon(ctx, f, i);
-      continue;
-    }
-    if (unlikely(st & IsCommon && ctx.arg.warnCommon))
-      warn(ctx, "common " + str(symName(ctx, id)) + " is overridden");
-    if ((st & KindMask) != KDefined ||
-        (st & (BindingMask | IsCommon) && !(info & (st & IsCommon ? IWeak : IWeak | IUnique)))) {
-      st = (st & ~(KindMask | BindingMask | IsCommon)) | KDefined | bindingOf(info);
-      ctx.symDef[id] = {f.id, f.firstGlobal + i};
-      traceSymbol(ctx, id, st, f.id, "definition of");
-    }
-    ctx.symState[id] = st;
+    if (unlikely(info & ICommon))
+      resolveCommon(ctx, file, i);
+    else
+      resolveDefined(ctx, file, i);
   }
-  ctx.resolveStack.push({&f, 0, false, cause, from});
+  ctx.resolveStack.push({&file, 0, false, cause, from});
 }
 
-// lld: Symbol::resolve(Undefined). Returns the file to extract.
+// lld: Symbol::resolve(Undefined). Returns the file to extract, or null. ref: the reference, whose file is 0 if an
+// option refers to the symbol
 static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
-  u32 st = mergeVisibility(ctx.symState[id], info & IVis), kind = st & KindMask, binding = bindingOf(info);
-  ObjFile *extract = nullptr;
-  bool fromObj = !(ref.file & dsoBit);
-  traceSymbol(ctx, id, st, ref.file, "reference to");
+  u32 state = mergeVisibility(ctx.symState[id], info & IVis);
+  const u32 kind = state & KindMask;
+  const u32 binding = bindingOf(info);
+  const bool isFromDso = ref.file & dsoBit;
+  ObjFile *extracted = nullptr;
+  traceSymbol(ctx, id, state, ref.file, "reference to");
   if (kind == KNone || (kind == KShared && info & IVis)) {
-    st = (st & ~(KindMask | BindingMask)) | KUndef | binding;
+    state = (state & ~(KindMask | BindingMask)) | KUndef | binding;
     ctx.symDef[id] = ref;
   } else if (kind == KLazy) {
     if (binding == Weak)
-      st = withType((st & ~BindingMask) | Weak, ref.file ? symOf(ctx, ref).type() : 0);
+      state = withType((state & ~BindingMask) | Weak, ref.file ? elfSymOf(ctx, ref).type() : 0);
     else
-      extract = ctx.objs[ctx.symDef[id].file];
-  } else if (fromObj && kind != KDefined) {
-    if (binding != Weak || !(st & Referenced))
-      st = (st & ~BindingMask) | binding;
-    if (!ctx.symDef[id].file) // --undefined
+      extracted = ctx.objs[ctx.symDef[id].file];
+  } else if (kind != KDefined && !isFromDso) {
+    // The symbol is weak if all references are.
+    if (binding != Weak || !(state & Referenced))
+      state = (state & ~BindingMask) | binding;
+    // A reference from a file is better in messages than one from an option.
+    if (!ctx.symDef[id].file)
       ctx.symDef[id] = ref;
   }
-  ctx.symState[id] = st;
-  return extract;
+  ctx.symState[id] = state;
+  return extracted;
 }
 
-// fr: an object that has been extracted, together with those that it needs
-static void recordExtraction(Ctx &ctx, const ResolveFrame &fr) {
-  u32 file = ctx.symDef[fr.cause].file;
+// Extraction
+
+// frame: that of an object that has been extracted, together with those that it needs
+static void recordExtraction(Ctx &ctx, const ResolveFrame &frame) {
+  const u32 file = ctx.symDef[frame.cause].file;
   if (!ctx.arg.whyExtract.empty())
-    ctx.extractions.push_back({fileName(ctx, fr.from), file, fr.cause});
-  if (ctx.arg.warnBackrefs && fr.f->order < orderOf(ctx, fr.from) && !(ctx.symState[fr.cause] & Weak))
-    ctx.backrefs.try_emplace(fr.cause, Backref{fr.from, file, ctx.nextBackref++});
+    ctx.extractions.push_back({fileName(ctx, frame.from), file, frame.cause});
+  const bool isBackward = frame.file->order < orderOf(ctx, frame.from);
+  if (ctx.arg.warnBackrefs && isBackward && !(ctx.symState[frame.cause] & Weak))
+    ctx.backrefs.try_emplace(frame.cause, Backref{frame.from, file, ctx.nextBackref++});
 }
 
 // A definition in a later archive, too, makes the extraction of the earlier one harmless.
@@ -178,133 +245,180 @@ static void dismissBackref(Ctx &ctx, u32 id) {
     ctx.backrefs.erase(id);
 }
 
-static void run(Ctx &ctx) {
+namespace {
+// An object that is to be extracted, and what for. See ResolveFrame.
+struct Extract {
+  ObjFile *file = nullptr; // or null
+  u32 cause = 0;
+  u32 from = 0;
+};
+} // namespace
+
+// Inserts the definitions of a lazy object, up to the first one that a file has referred to. (lld: ObjFile::parseLazy)
+static Extract resolveLazy(Ctx &ctx, ResolveFrame &frame) {
+  ObjFile &file = *frame.file;
+  const u32 numGlobals = file.numSyms - file.firstGlobal;
+  while (frame.next < numGlobals && !file.extracted) {
+    const u32 i = frame.next++;
+    if (i + prefetchDistance < numGlobals)
+      prefetch(&ctx.symState[file.symId[i + prefetchDistance]]);
+    if (!(file.symInfo[i] & IDefined))
+      continue;
+    const u32 id = insertGlobal(ctx, file, i);
+    const u32 state = ctx.symState[id];
+    const u32 kind = state & KindMask;
+    if (kind == KUndef && !(state & Weak))
+      return {&file, id, ctx.symDef[id].file};
+    if (kind == KNone || kind == KUndef) {
+      const u32 type = kind == KUndef ? typeOf(ctx, id) : 0;
+      ctx.symState[id] = withType((state & ~KindMask) | KLazy, type);
+      ctx.symDef[id] = {file.id, file.firstGlobal + i};
+      traceSymbol(ctx, id, state, file.id, "lazy definition of");
+    } else if (unlikely(!ctx.backrefs.empty())) {
+      dismissBackref(ctx, id);
+    }
+  }
+  return {};
+}
+
+// Resolves the undefined symbols of an object, up to the first one that extracts another one.
+static Extract resolveReferences(Ctx &ctx, ResolveFrame &frame) {
+  const ObjFile &file = *frame.file;
+  const u32 numGlobals = file.numSyms - file.firstGlobal;
+  while (frame.next < numGlobals) {
+    const u32 i = frame.next++;
+    if (file.symInfo[i] & IDefined)
+      continue;
+    const u32 id = file.symId[i];
+    ObjFile *extracted = resolveUndefined(ctx, id, file.symInfo[i], {file.id, file.firstGlobal + i});
+    ctx.symState[id] |= UsedInObj | Referenced;
+    if (extracted)
+      return {extracted, id, file.id};
+  }
+  return {};
+}
+
+// Works until all files on the stack are done.
+static void resolveStack(Ctx &ctx) {
   while (ctx.resolveStack.n) {
-    ResolveFrame &fr = ctx.resolveStack.back();
-    ObjFile &f = *fr.f;
-    u32 n = f.numSyms - f.firstGlobal;
-    ObjFile *extract = nullptr;
-    u32 cause = 0, from = f.id;
-    if (fr.lazy) {
-      // lld: ObjFile::parseLazy
-      while (fr.next < n && !f.extracted && !extract) {
-        u32 i = fr.next++;
-        if (i + 8 < n)
-          prefetch(&ctx.symState[f.symId[i + 8]]);
-        if (!(f.symInfo[i] & IDefined))
-          continue;
-        u32 id = insertGlobal(ctx, f, i), st = ctx.symState[id], kind = st & KindMask;
-        if (kind == KUndef && !(st & Weak)) {
-          extract = &f;
-          cause = id;
-          from = ctx.symDef[id].file;
-        } else if (kind == KNone || kind == KUndef) {
-          ctx.symState[id] = withType((st & ~KindMask) | KLazy, kind == KUndef ? typeOf(ctx, id) : 0);
-          ctx.symDef[id] = {f.id, f.firstGlobal + i};
-          traceSymbol(ctx, id, st, f.id, "lazy definition of");
-        } else if (unlikely(!ctx.backrefs.empty()))
-          dismissBackref(ctx, id);
-      }
-    } else {
-      while (fr.next < n && !extract) {
-        u32 i = fr.next++;
-        if (f.symInfo[i] & IDefined)
-          continue;
-        u32 id = cause = f.symId[i];
-        extract = resolveUndefined(ctx, id, f.symInfo[i], {f.id, f.firstGlobal + i});
-        ctx.symState[id] |= UsedInObj | Referenced;
-      }
+    ResolveFrame &frame = ctx.resolveStack.back();
+    const Extract extract = frame.isLazy ? resolveLazy(ctx, frame) : resolveReferences(ctx, frame);
+    if (extract.file) {
+      // This may move the frame.
+      beginObject(ctx, *extract.file, extract.cause, extract.from);
+      continue;
     }
-    if (extract)
-      beginObject(ctx, *extract, cause, from);
-    else {
-      if (fr.cause)
-        recordExtraction(ctx, fr);
-      ctx.resolveStack.pop();
-    }
+    if (frame.cause)
+      recordExtraction(ctx, frame);
+    ctx.resolveStack.pop();
   }
 }
 
-static void addShared(Ctx &ctx, DsoFile &f) {
+// Shared libraries
+
+// lld: Symbol::resolve(SharedSymbol)
+static void resolveShared(Ctx &ctx, const DsoFile &file, u32 symIndex, u32 id) {
+  const ElfSym &sym = file.syms[symIndex];
+  const u32 fileId = file.id | dsoBit;
+  insertId(ctx, id);
+  u32 state = ctx.symState[id] | Exported | DsoDefined;
+  if (unlikely(state & IsCommon)) {
+    Common &common = ctx.commons[id];
+    common.size = std::max(common.size, u64(sym.size));
+    ctx.symState[id] = state;
+    return;
+  }
+  traceSymbol(ctx, id, state, fileId, "shared definition of");
+  const u32 kind = state & KindMask;
+  const bool isReference = kind == KUndef || kind == KLazy;
+  if (kind == KNone || (isReference && !(state & VisMask))) {
+    if (kind == KNone) {
+      u32 binding = 0;
+      if (sym.binding() == STB_WEAK)
+        binding = Weak;
+      else if (sym.binding() == STB_GNU_UNIQUE)
+        binding = Unique;
+      state = (state & ~BindingMask) | binding;
+    }
+    state = (state & ~KindMask) | KShared;
+    ctx.symDef[id] = {fileId, symIndex};
+  }
+  ctx.symState[id] = state;
+}
+
+static void resolveSharedReference(Ctx &ctx, const DsoFile &file, u32 symIndex, u32 id) {
+  const ElfSym &sym = file.syms[symIndex];
+  const u32 fileId = file.id | dsoBit;
+  insertId(ctx, id);
+  if (file.versionOf(symIndex) > VER_NDX_GLOBAL)
+    ctx.symState[id] |= Versioned;
+  u8 info = sym.other & IVis;
+  if (sym.binding() == STB_WEAK)
+    info |= IWeak;
+  ObjFile *extracted = resolveUndefined(ctx, id, info, {fileId, symIndex});
+  ctx.symState[id] |= Exported;
+  if (extracted) {
+    beginObject(ctx, *extracted, id, fileId);
+    resolveStack(ctx);
+  }
+}
+
+// lld: SharedFile::parse
+static void addShared(Ctx &ctx, DsoFile &file) {
   if (ctx.arg.trace)
-    puts(str(f.path).c_str());
-  if (auto [it, inserted] = ctx.sonames.try_emplace(f.soname, &f); !inserted) {
-    if (!f.asNeeded)
+    puts(str(file.path).c_str());
+  const auto [it, isNew] = ctx.sonames.try_emplace(file.soname, &file);
+  if (!isNew) {
+    if (!file.asNeeded)
       it->second->needed.store(true, relaxed);
     return;
   }
-  f.needed.store(!f.asNeeded, relaxed);
-  ctx.liveDsos.push(&f);
-  u32 file = f.id | dsoBit;
-  auto define = [&](u32 i, u32 id) {
-    const ElfSym &sym = f.syms[i];
-    insertId(ctx, id);
-    u32 binding = sym.binding() == STB_WEAK ? Weak : sym.binding() == STB_GNU_UNIQUE ? Unique : 0;
-    u32 st = ctx.symState[id] | Exported | DsoDefined, kind = st & KindMask;
-    if (unlikely(st & IsCommon)) {
-      Common &c = ctx.commons[id];
-      c.size = std::max(c.size, u64(sym.size));
-      ctx.symState[id] = st;
-      return;
-    }
-    traceSymbol(ctx, id, st, file, "shared definition of");
-    if (kind == KNone || (!(st & VisMask) && (kind == KUndef || kind == KLazy))) {
-      if (kind == KNone)
-        st = (st & ~BindingMask) | binding;
-      st = (st & ~KindMask) | KShared;
-      ctx.symDef[id] = {file, i};
-    }
-    ctx.symState[id] = st;
-  };
-  for (u32 i = f.firstGlobal; i < f.numSyms; ++i) {
-    u32 id = f.symId[i - f.firstGlobal], versioned = f.versionedId[i - f.firstGlobal];
-    const ElfSym &sym = f.syms[i];
-    if (!id && !versioned) {
-      u32 ver = f.versionOf(i) & 0x7fff;
-      error(ctx, string("corrupt input file: version ") + (sym.shndx == SHN_UNDEF ? "need" : "definition") + " index " +
-                     std::to_string(ver) + " for symbol " + (f.strtab + sym.name) +
-                     " is out of bounds\n>>> defined in " + f.name());
+  file.needed.store(!file.asNeeded, relaxed);
+  ctx.liveDsos.push(&file);
+  for (u32 i = file.firstGlobal; i < file.numSyms; ++i) {
+    const ElfSym &sym = file.syms[i];
+    const u32 id = file.symId[i - file.firstGlobal];
+    const u32 versionedId = file.versionedId[i - file.firstGlobal];
+    const bool isUndefined = sym.shndx == SHN_UNDEF;
+    if (!id && !versionedId) {
+      error(ctx, string("corrupt input file: version ") + (isUndefined ? "need" : "definition") + " index " +
+                     std::to_string(file.versionOf(i) & versionMask) + " for symbol " + (file.strtab + sym.name) +
+                     " is out of bounds\n>>> defined in " + file.name());
       continue;
     }
-    if (sym.shndx == SHN_UNDEF) {
-      id = insertId(ctx, id);
-      ctx.symState[id] |= f.versionOf(i) > VER_NDX_GLOBAL ? Versioned : 0;
-      u8 info = (sym.other & 3) | (sym.binding() == STB_WEAK ? IWeak : 0);
-      ObjFile *extract = resolveUndefined(ctx, id, info, {file, i});
-      ctx.symState[id] |= Exported;
-      if (extract) {
-        beginObject(ctx, *extract, id, file);
-        run(ctx);
-      }
+    if (isUndefined) {
+      resolveSharedReference(ctx, file, i, id);
       continue;
     }
     if (id)
-      define(i, id);
-    if (versioned) {
-      define(i, versioned);
-      ctx.symState[versioned] |= Versioned;
+      resolveShared(ctx, file, i, id);
+    if (versionedId) {
+      resolveShared(ctx, file, i, versionedId);
+      ctx.symState[versionedId] |= Versioned;
     }
   }
 }
 
-// Their sections follow those of all other files.
+// Files of the linker
+
+// The sections of files for --format=binary follow those of all other files.
 static void moveBinaryFiles(Ctx &ctx) {
-  std::stable_partition(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return !f->isBinary; });
+  std::stable_partition(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](const ObjFile *file) { return !file->isBinary; });
   for (u32 i = 0; i < ctx.liveObjs.n; ++i)
     ctx.liveObjs[i]->pos = i;
 }
 
-ObjFile *yauld::addInternalObj(Ctx &ctx, u32 n) {
-  ObjFile *f = new (alloc<ObjFile>()) ObjFile{};
-  f->path = "<internal>";
-  f->id = ctx.objs.size();
-  f->numSecs = firstSec + n;
-  f->secs = alloc<Sec>(f->numSecs);
-  f->names = alloc<string_view>(f->numSecs);
-  f->state = alloc<atomic<u8>>(f->numSecs);
-  f->secOff = alloc<u64>(f->numSecs);
-  ctx.objs.push_back(f);
-  return f;
+ObjFile *yauld::addInternalObj(Ctx &ctx, u32 numSections) {
+  ObjFile *file = new (alloc<ObjFile>()) ObjFile{};
+  file->path = "<internal>";
+  file->id = ctx.objs.size();
+  file->numSecs = firstSec + numSections;
+  file->secs = alloc<Sec>(file->numSecs);
+  file->names = alloc<string_view>(file->numSecs);
+  file->state = alloc<atomic<u8>>(file->numSecs);
+  file->secOff = alloc<u64>(file->numSecs);
+  ctx.objs.push_back(file);
+  return file;
 }
 
 // lld's version string is the last input of .comment.
@@ -312,272 +426,372 @@ static void addVersionString(Ctx &ctx) {
   if (ctx.arg.relocatable)
     return;
   const char *env = getenv("LLD_VERSION");
-  string_view s = save(env && *env ? env : "Linker: LLD 24.0.0");
-  ObjFile *f = addInternalObj(ctx, 1);
-  f->data = (const u8 *)s.data();
-  f->pos = ctx.liveObjs.n;
-  Sec &sec = f->secs[firstSec];
-  sec.size = s.size() + 1;
-  sec.file = f->id;
+  const string_view version = save(env && *env ? env : "Linker: LLD 24.0.0");
+  ObjFile *file = addInternalObj(ctx, 1);
+  file->data = (const u8 *)version.data();
+  file->pos = ctx.liveObjs.n;
+  file->names[firstSec] = ".comment";
+  Sec &sec = file->secs[firstSec];
+  sec.size = version.size() + 1;
+  sec.file = file->id;
   sec.osec = OComment;
-  f->names[firstSec] = ".comment";
   sec.entsize = 1;
   sec.flags = SMerge | SStrings | SPieces;
   sec.type = SHT_PROGBITS;
-  f->merges.push({&sec, f->data, 0, 0, nullptr, nullptr, nullptr, 0, 0});
-  ctx.liveObjs.push(f);
+  file->merges.push({&sec, file->data, 0, 0, nullptr, nullptr, nullptr, 0, 0});
+  ctx.liveObjs.push(file);
 }
 
-// lld: replaceCommonSymbols. Gives the common symbols sections of a file that precedes all others.
-void yauld::addCommonSections(Ctx &ctx) {
-  for (ObjFile *f : ctx.liveObjs) {
-    u32 n = f->numSyms - f->firstGlobal;
-    if (std::any_of(f->symInfo, f->symInfo + n, [](u8 info) { return info & ICommon; }))
-      for (u32 i = 0; i < n; ++i)
-        if (u32 id = f->symId[i]; ctx.symState[id] & IsCommon) {
-          ctx.symState[id] &= ~IsCommon;
-          ctx.commonSyms.push(id);
-        }
+// Common symbols
+
+// Fills in commonSyms, in the order of the symbol tables.
+static void collectCommonSyms(Ctx &ctx) {
+  for (const ObjFile *file : ctx.liveObjs) {
+    const u32 numGlobals = file->numSyms - file->firstGlobal;
+    if (std::none_of(file->symInfo, file->symInfo + numGlobals, [](u8 info) { return info & ICommon; }))
+      continue;
+    for (u32 id : std::span(file->symId, numGlobals)) {
+      if (!(ctx.symState[id] & IsCommon))
+        continue;
+      ctx.symState[id] &= ~IsCommon;
+      ctx.commonSyms.push(id);
+    }
   }
-  ObjFile *f = ctx.commonFile = addInternalObj(ctx, ctx.commonSyms.n);
+}
+
+// Makes the symbol table entry of a common symbol one of a definition at the start of a section.
+static void defineCommon(Ctx &ctx, u32 id, const Common &common) {
+  const ElfSym &sym = elfSym(ctx, id);
+  overwrite(&sym.info, u8((sym.info & 0xf0) | common.type));
+  overwrite(&sym.value, u64(0));
+  overwrite(&sym.size, common.size);
+}
+
+void yauld::addCommonSections(Ctx &ctx) {
+  collectCommonSyms(ctx);
+  ObjFile *file = addInternalObj(ctx, ctx.commonSyms.n);
+  ctx.commonFile = file;
   for (u32 i = 0; i < ctx.commonSyms.n; ++i) {
-    u32 id = ctx.commonSyms[i];
-    const Common &c = ctx.commons[id];
-    if (c.align & (c.align - 1))
+    const u32 id = ctx.commonSyms[i];
+    const Common &common = ctx.commons[id];
+    const bool isPowerOf2 = !(common.align & (common.align - 1));
+    if (!isPowerOf2)
       errorOrWarn(ctx, fileOf(ctx, id) + ":(COMMON): sh_addralign is not a power of 2");
-    Sec &s = f->secs[firstSec + i];
-    setSize(ctx, s, c.size);
-    s.file = f->id;
-    s.osec = OBss;
-    f->names[firstSec + i] = "COMMON";
-    s.flags = SAlloc | SWrite | SNobits;
+    Sec &sec = file->secs[firstSec + i];
+    file->names[firstSec + i] = "COMMON";
+    setSize(ctx, sec, common.size);
+    sec.file = file->id;
+    sec.osec = OBss;
+    sec.flags = SAlloc | SWrite | SNobits;
     if (ctx.script->keeps && isKept(ctx, *ctx.objs[ctx.symDef[id].file], "COMMON", SHF_ALLOC | SHF_WRITE))
-      s.flags |= SRoot;
-    s.type = SHT_NOBITS;
-    s.p2align = c.align & (c.align - 1) ? 0 : __builtin_ctzll(c.align | 1ull << 32);
-    ctx.symSec[id] = &s;
+      sec.flags |= SRoot;
+    sec.type = SHT_NOBITS;
+    sec.p2align = isPowerOf2 ? __builtin_ctzll(common.align | 1ull << 32) : 0;
+    ctx.symSec[id] = &sec;
     ctx.symFlags[id].store(Plain, relaxed);
     traceSymbol(ctx, id, ctx.symState[id], ctx.symDef[id].file, "definition of");
-    const ElfSym &sym = elfSym(ctx, id);
-    overwrite(&sym.info, u8((sym.info & 0xf0) | c.type));
-    overwrite(&sym.value, u64(0));
-    overwrite(&sym.size, c.size);
+    defineCommon(ctx, id, common);
   }
+
+  // The file precedes all others.
   ctx.liveObjs.push(nullptr);
   for (u32 i = ctx.liveObjs.n - 1; i; --i) {
     ctx.liveObjs[i] = ctx.liveObjs[i - 1];
     ctx.liveObjs[i]->pos = i;
   }
-  ctx.liveObjs[0] = f;
+  ctx.liveObjs[0] = file;
 }
+
+// Symbols that options refer to
 
 // lld: handleUndefined
 static void require(Ctx &ctx, u32 id, const char *option) {
   ctx.symState[id] |= UsedInObj;
-  if (kindOf(ctx, id) == KLazy) {
-    beginObject(ctx, *ctx.objs[ctx.symDef[id].file]);
-    run(ctx);
-    if (!ctx.arg.whyExtract.empty())
-      ctx.extractions.push_back({option, ctx.symDef[id].file, id});
-  }
+  if (kindOf(ctx, id) != KLazy)
+    return;
+  beginObject(ctx, *ctx.objs[ctx.symDef[id].file]);
+  resolveStack(ctx);
+  if (!ctx.arg.whyExtract.empty())
+    ctx.extractions.push_back({option, ctx.symDef[id].file, id});
 }
 
 u32 yauld::addUndefined(Ctx &ctx, string_view name, u8 info) {
-  u32 id = insertSymbol(ctx, save(str(name)));
-  if (ObjFile *extract = resolveUndefined(ctx, id, info, {0, 0})) {
-    beginObject(ctx, *extract, id);
-    run(ctx);
+  const u32 id = insertSymbol(ctx, save(str(name)));
+  if (ObjFile *extracted = resolveUndefined(ctx, id, info, {0, 0})) {
+    beginObject(ctx, *extracted, id);
+    resolveStack(ctx);
   }
   return id;
 }
 
+// lld: handleUndefinedGlob
 static void requireGlob(Ctx &ctx, const string &pattern) {
   GlobPattern glob;
-  if (string message = glob.parse(pattern); !message.empty())
-    return error(ctx, "--undefined-glob: " + message + ": " + pattern);
+  const string invalid = glob.parse(pattern);
+  if (!invalid.empty()) {
+    error(ctx, "--undefined-glob: " + invalid + ": " + pattern);
+    return;
+  }
+  // Extraction changes symVector.
   Vec<u32> matched;
-  for (u32 id : ctx.symVector)
-    if (Kind kind = kindOf(ctx, id);
-        kind != KNone && (kind == KLazy || !(ctx.symState[id] & UsedInObj)) && glob.match(symName(ctx, id)))
+  for (u32 id : ctx.symVector) {
+    const Kind kind = kindOf(ctx, id);
+    const bool isUnused = kind == KLazy || (kind != KNone && !(ctx.symState[id] & UsedInObj));
+    if (isUnused && glob.match(symName(ctx, id)))
       matched.push(id);
+  }
   for (u32 id : matched)
     require(ctx, id, "--undefined-glob");
 }
 
+// --wrap and versions
+
 // lld: addWrappedSymbols
 static void addWrappedSymbols(Ctx &ctx) {
   std::unordered_set<string_view> seen;
-  auto infoOf = [&](u32 id) -> u8 { return ctx.symState[id] & Weak ? IWeak : ctx.symState[id] & Unique ? IUnique : 0; };
   for (const string &name : ctx.arg.wrap) {
-    u32 sym = findSymbol(ctx, name);
-    if (!seen.insert(name).second || !sym || kindOf(ctx, sym) == KNone)
+    const u32 sym = findSymbol(ctx, name);
+    const bool isNew = seen.insert(name).second;
+    if (!isNew || !sym || kindOf(ctx, sym) == KNone)
       continue;
-    u32 wrap = addUndefined(ctx, "__wrap_" + name, infoOf(sym));
-    if (u32 real = findSymbol(ctx, "__real_" + name); real && kindOf(ctx, real) != KNone) {
-      addUndefined(ctx, name, infoOf(sym));
-      ctx.symState[sym] = (ctx.symState[sym] & ~BindingMask) | (ctx.symState[real] & BindingMask);
+    // The new references have the binding of the symbol.
+    auto infoOf = [&](u32 state) -> u8 {
+      if (state & Weak)
+        return IWeak;
+      return state & Unique ? IUnique : 0;
+    };
+    const u32 wrap = addUndefined(ctx, "__wrap_" + name, infoOf(ctx.symState[sym]));
+    const u32 existingReal = findSymbol(ctx, "__real_" + name);
+    if (existingReal && kindOf(ctx, existingReal) != KNone) {
+      addUndefined(ctx, name, infoOf(ctx.symState[sym]));
+      ctx.symState[sym] = (ctx.symState[sym] & ~BindingMask) | (ctx.symState[existingReal] & BindingMask);
     }
-    ctx.wrapped.push({sym, addUndefined(ctx, "__real_" + name), wrap});
+    const u32 real = addUndefined(ctx, "__real_" + name);
+    ctx.wrapped.push({sym, real, wrap});
   }
 }
 
+namespace {
 // lld: combineVersionedSymbol. Merges foo@v with foo@@v, or with foo of the same version or place.
-static void combineVersions(Ctx &ctx, std::unordered_map<u32, u32> &map) {
-  auto eliminate = [&](u32 id, u32 by) {
-    map.try_emplace(id, by);
+class VersionCombiner {
+public:
+  // replacements: by symbol id. This adds the symbols that are merged.
+  VersionCombiner(Ctx &ctx, std::unordered_map<u32, u32> &replacements) : ctx(ctx), replacements(replacements) {}
+  void combine(u32 id);
+
+private:
+  bool isDefined(u32 id) const { return (ctx.symState[id] & (KindMask | IsCommon)) == KDefined && ctx.symDef[id].file; }
+  void replace(u32 id, u32 by) {
+    replacements.try_emplace(id, by);
     ctx.symState[id] &= ~(KindMask | UsedInObj | Exported);
-  };
-  auto isDefined = [&](u32 id) {
-    return (ctx.symState[id] & (KindMask | IsCommon)) == KDefined && ctx.symDef[id].file;
-  };
-  for (u32 id : ctx.symVector) {
-    if (!(ctx.symState[id] & Versioned))
-      continue;
-    string_view name = fullName(ctx, id), stem = symName(ctx, id), version = name.substr(stem.size() + 1);
-    u32 other = version.starts_with('@') ? 0 : findSymbol(ctx, stem);
-    if (!other || !isDefined(other))
-      continue;
-    if (fullName(ctx, other).substr(stem.size()) == "@@" + str(version)) {
-      u32 st = ctx.symState[id], &to = ctx.symState[other];
-      SymDef def = ctx.symDef[id];
-      if (isDefined(id)) {
-        if (!(st & Weak) && !(to & Weak))
-          error(ctx, duplicateSymbol(ctx, other, *ctx.objs[def.file], def.sym));
-        else if (to & Weak && !(st & Weak)) {
-          to = (to & ~BindingMask) | (st & BindingMask);
-          ctx.symDef[other] = def;
-          ctx.symSec[other] = ctx.symSec[id];
-          ctx.symFlags[other].store(ctx.symFlags[id].load(relaxed), relaxed);
-        }
-      }
-      to = mergeVisibility(to, (st & VisMask) >> VisShift);
-      eliminate(id, other);
-    } else if (isDefined(id)) {
-      u16 v = ctx.symState[other] & VersionLocal ? 0 : ctx.symVersion[other] & 0x7fff;
-      if (v > VER_NDX_GLOBAL ? ctx.arg.versions[v].name == version
-                             : ctx.symSec[id] == ctx.symSec[other] && elfSym(ctx, id).value == elfSym(ctx, other).value)
-        eliminate(other, id);
-    }
+  }
+  void mergeDefinitions(u32 id, u32 defaultId);
+  bool isSameVersionOrPlace(u32 id, u32 unversioned, string_view version) const;
+
+  Ctx &ctx;
+  std::unordered_map<u32, u32> &replacements;
+};
+} // namespace
+
+// id: foo@v; defaultId: foo@@v
+void VersionCombiner::mergeDefinitions(u32 id, u32 defaultId) {
+  const u32 state = ctx.symState[id];
+  const SymDef def = ctx.symDef[id];
+  u32 &defaultState = ctx.symState[defaultId];
+  if (state & Weak)
+    return;
+  if (!(defaultState & Weak)) {
+    error(ctx, duplicateSymbol(ctx, defaultId, *ctx.objs[def.file], def.sym));
+    return;
+  }
+  defaultState = (defaultState & ~BindingMask) | (state & BindingMask);
+  ctx.symDef[defaultId] = def;
+  ctx.symSec[defaultId] = ctx.symSec[id];
+  ctx.symFlags[defaultId].store(ctx.symFlags[id].load(relaxed), relaxed);
+}
+
+// Whether a version script gives foo the version, or, if it gives none, foo is at the address of foo@v.
+bool VersionCombiner::isSameVersionOrPlace(u32 id, u32 unversioned, string_view version) const {
+  const bool isLocal = ctx.symState[unversioned] & VersionLocal;
+  const u16 assigned = isLocal ? 0 : ctx.symVersion[unversioned] & versionMask;
+  if (assigned > VER_NDX_GLOBAL)
+    return ctx.arg.versions[assigned].name == version;
+  return ctx.symSec[id] == ctx.symSec[unversioned] && elfSym(ctx, id).value == elfSym(ctx, unversioned).value;
+}
+
+void VersionCombiner::combine(u32 id) {
+  if (!(ctx.symState[id] & Versioned))
+    return;
+  const string_view name = fullName(ctx, id);
+  const string_view stem = symName(ctx, id);
+  const string_view version = name.substr(stem.size() + 1);
+  if (version.starts_with('@'))
+    return;
+  const u32 other = findSymbol(ctx, stem);
+  if (!other || !isDefined(other))
+    return;
+  if (fullName(ctx, other).substr(stem.size()) == "@@" + str(version)) {
+    if (isDefined(id))
+      mergeDefinitions(id, other);
+    ctx.symState[other] = mergeVisibility(ctx.symState[other], visOf(ctx, id));
+    replace(id, other);
+  } else if (isDefined(id) && isSameVersionOrPlace(id, other, version)) {
+    replace(other, id);
   }
 }
 
 // lld: redirectSymbols
 void yauld::redirectSymbols(Ctx &ctx) {
-  std::unordered_map<u32, u32> map, redirected;
-  for (auto [sym, real, wrap] : ctx.wrapped) {
+  std::unordered_map<u32, u32> redirected;
+  for (const auto &[sym, real, wrap] : ctx.wrapped) {
     redirected[sym] = wrap;
     redirected[real] = sym;
   }
-  map = redirected;
-  if (ctx.arg.versions.size() > 2 && !ctx.arg.relocatable)
-    combineVersions(ctx, map);
+  std::unordered_map<u32, u32> replacements = redirected;
+  if (ctx.arg.versions.size() > 2 && !ctx.arg.relocatable) {
+    VersionCombiner combiner(ctx, replacements);
+    for (u32 id : ctx.symVector)
+      combiner.combine(id);
+  }
+  // findSymbol() follows --wrap from here on.
   ctx.redirected = std::move(redirected);
-  if (map.empty())
+  if (replacements.empty())
     return;
+
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
-    ObjFile &f = *ctx.liveObjs[pos];
-    for (u32 i = 0; i < f.numSyms - f.firstGlobal; ++i)
-      if (auto it = map.find(f.symId[i]); it != map.end())
-        f.symId[i] = it->second;
+    ObjFile &file = *ctx.liveObjs[pos];
+    for (u32 &id : std::span(file.symId, file.numSyms - file.firstGlobal)) {
+      const auto it = replacements.find(id);
+      if (it != replacements.end())
+        id = it->second;
+    }
   });
-  for (auto [sym, real, wrap] : ctx.wrapped) {
-    u32 st = ctx.symState[sym];
-    ctx.symState[wrap] |= st & UsedInObj;
+  for (const auto &[sym, real, wrap] : ctx.wrapped) {
+    u32 state = ctx.symState[sym];
+    ctx.symState[wrap] |= state & UsedInObj;
+    const bool isDefined = (state & KindMask) == KDefined && !(state & IsCommon);
     if (ctx.symState[real] & UsedInObj)
-      st |= UsedInObj;
-    else if ((st & KindMask) != KDefined || st & IsCommon)
-      st &= ~UsedInObj;
-    ctx.symState[sym] = st;
+      state |= UsedInObj;
+    else if (!isDefined)
+      state &= ~UsedInObj;
+    ctx.symState[sym] = state;
     // Nothing refers to __real_ any more.
-    ctx.symState[real] = st & ~UsedInObj;
+    ctx.symState[real] = state & ~UsedInObj;
     ctx.symDef[real] = ctx.symDef[sym];
     ctx.symSec[real] = ctx.symSec[sym];
     ctx.symFlags[real].store(ctx.symFlags[sym].load(relaxed), relaxed);
   }
 }
 
+// All files
+
+static void resolveItem(Ctx &ctx, const InputItem &item) {
+  if (item.kind == InputItem::Dso) {
+    DsoFile &file = *ctx.dsos[item.id];
+    if (waitDigest(ctx, file))
+      addShared(ctx, file);
+    return;
+  }
+  ObjFile &file = *ctx.objs[item.id];
+  if (!waitDigest(ctx, file))
+    return;
+  if (item.kind == InputItem::Obj) {
+    beginObject(ctx, file);
+  } else if (!file.extracted) {
+    ctx.resolveStack.push({&file, 0, /*isLazy=*/true, 0, 0});
+  } else if (!ctx.backrefs.empty()) {
+    // The archive is listed again.
+    for (u32 i = 0; i < file.numSyms - file.firstGlobal; ++i)
+      if (file.symInfo[i] & IDefined)
+        dismissBackref(ctx, file.symId[i]);
+  }
+  resolveStack(ctx);
+}
+
+// Resolves the files up to those that dependent libraries add.
+static void resolveItems(Ctx &ctx, size_t first, size_t last) {
+  parallelRun(ctx, [&] {
+    const bool isMainThread = !threadId;
+    if (isMainThread) {
+      for (size_t i = first; i < last; ++i)
+        resolveItem(ctx, ctx.items[i]);
+      return;
+    }
+    while (digestNext(ctx))
+      ;
+  });
+}
+
 void yauld::resolveSymbols(Ctx &ctx) {
   ctx.symVector = {allocBound<u32>(ctx.symBound), 0, ctx.symBound};
-  for (const string &s : ctx.arg.tracedSymbols)
-    ctx.symState[insertSymbol(ctx, s)] |= Traced;
-  for (const string &s : ctx.arg.undefined) {
-    u32 id = insertSymbol(ctx, s);
+  for (const string &name : ctx.arg.tracedSymbols)
+    ctx.symState[insertSymbol(ctx, name)] |= Traced;
+  for (const string &name : ctx.arg.undefined) {
+    const u32 id = insertSymbol(ctx, name);
     resolveUndefined(ctx, id, 0, {0, 0});
     ctx.symState[id] |= Referenced;
   }
-  for (size_t next = 0, end; next < (end = ctx.items.size()); addDependentLibraries(ctx)) {
-    parallelRun(ctx, [&] {
-      if (threadId) {
-        while (digestNext(ctx))
-          ;
-        return;
-      }
-      while (next < end) {
-        InputItem it = ctx.items[next++];
-        if (it.kind == InputItem::Dso) {
-          if (waitDigest(ctx, *ctx.dsos[it.id]))
-            addShared(ctx, *ctx.dsos[it.id]);
-          continue;
-        }
-        ObjFile &f = *ctx.objs[it.id];
-        if (!waitDigest(ctx, f))
-          continue;
-        if (it.kind == InputItem::Obj)
-          beginObject(ctx, f);
-        else if (!f.extracted)
-          ctx.resolveStack.push({&f, 0, true, 0, 0});
-        else if (!ctx.backrefs.empty()) // of an archive that is listed again
-          for (u32 i = 0; i < f.numSyms - f.firstGlobal; ++i)
-            if (f.symInfo[i] & IDefined)
-              dismissBackref(ctx, f.symId[i]);
-        run(ctx);
-      }
-    });
+  for (size_t numResolved = 0; numResolved < ctx.items.size();) {
+    const size_t numItems = ctx.items.size();
+    resolveItems(ctx, numResolved, numItems);
+    numResolved = numItems;
+    addDependentLibraries(ctx);
   }
-  if (u32 id = findSymbol(ctx, ctx.arg.entry); id && ctx.symState[id] & Inserted)
-    require(ctx, id, "--entry");
-  for (const string &s : ctx.arg.undefinedGlobs)
-    requireGlob(ctx, s);
+
+  const u32 entry = findSymbol(ctx, ctx.arg.entry);
+  if (entry && ctx.symState[entry] & Inserted)
+    require(ctx, entry, "--entry");
+  for (const string &pattern : ctx.arg.undefinedGlobs)
+    requireGlob(ctx, pattern);
   addReferencedSymbols(ctx);
   addWrappedSymbols(ctx);
   if (ctx.hasBinary)
     moveBinaryFiles(ctx);
   addVersionString(ctx);
+  // --trace and --trace-symbol print to it.
   if (ctx.arg.trace || !ctx.arg.tracedSymbols.empty())
     fflush(stdout);
 }
 
-// lld: the check for --no-allow-shlib-undefined
+// --no-allow-shlib-undefined
+
+// Reports a reference of a shared library that nothing satisfies.
+static void checkSharedReference(Ctx &ctx, const DsoFile &file, u32 symIndex, DiagKey key) {
+  const bool isWarning = ctx.arg.unresolvedInShlib == Unresolved::Warn;
+  const ElfSym &sym = file.syms[symIndex];
+  if (sym.shndx != SHN_UNDEF || sym.binding() == STB_WEAK)
+    return;
+  const u32 id = file.symId[symIndex - file.firstGlobal];
+  const u32 state = ctx.symState[id];
+  if (state & DsoDefined)
+    return;
+  const u32 kind = state & KindMask;
+  if (kind == KUndef && !(state & Weak))
+    diag(ctx, key,
+         "undefined reference: " + demangleId(ctx, id) + "\n>>> referenced by " + str(file.path) +
+             " (disallowed by --no-allow-shlib-undefined)",
+         isWarning);
+  else if (kind == KDefined && isLocalized(state))
+    diag(ctx, key,
+         "non-exported symbol '" + demangleId(ctx, id) + "' in '" + fileOf(ctx, id) + "' is referenced by DSO '" +
+             str(file.path) + "'",
+         isWarning);
+}
+
 void yauld::checkSharedReferences(Ctx &ctx) {
   if (ctx.arg.unresolvedInShlib == Unresolved::Ignore)
     return;
-  bool isWarning = ctx.arg.unresolvedInShlib == Unresolved::Warn;
-  auto known = [&](string_view soname) {
-    return std::any_of(ctx.liveDsos.begin(), ctx.liveDsos.end(), [&](DsoFile *d) { return d->soname == soname; });
+  auto isLinked = [&](string_view soname) {
+    return std::any_of(ctx.liveDsos.begin(), ctx.liveDsos.end(),
+                       [&](const DsoFile *file) { return file->soname == soname; });
   };
-  parallelFor(ctx, ctx.liveDsos.n, [&](size_t k) {
-    DsoFile &d = *ctx.liveDsos[k];
-    if (!std::all_of(d.dtNeeded.begin(), d.dtNeeded.end(), [&](const char *s) { return known(s); }))
+  parallelFor(ctx, ctx.liveDsos.n, [&](size_t pos) {
+    const DsoFile &file = *ctx.liveDsos[pos];
+    // If the link does not have all of its libraries, one of the others may define the symbol.
+    if (!std::all_of(file.dtNeeded.begin(), file.dtNeeded.end(), isLinked))
       return;
-    for (u32 i = d.firstGlobal; i < d.numSyms; ++i) {
-      const ElfSym &sym = d.syms[i];
-      if (sym.shndx != SHN_UNDEF || sym.binding() == STB_WEAK)
-        continue;
-      u32 id = d.symId[i - d.firstGlobal], st = ctx.symState[id], kind = st & KindMask;
-      bool undefined = kind == KUndef && !(st & Weak);
-      if ((!undefined && !(kind == KDefined && isLocalized(st))) || st & DsoDefined)
-        continue;
-      if (undefined)
-        diag(ctx, {k, i},
-             "undefined reference: " + demangleId(ctx, id) + "\n>>> referenced by " + str(d.path) +
-                 " (disallowed by --no-allow-shlib-undefined)",
-             isWarning);
-      else
-        diag(ctx, {k, i},
-             "non-exported symbol '" + demangleId(ctx, id) + "' in '" + fileOf(ctx, id) + "' is referenced by DSO '" +
-                 str(d.path) + "'",
-             isWarning);
-    }
+    for (u32 i = file.firstGlobal; i < file.numSyms; ++i)
+      checkSharedReference(ctx, file, i, {pos, i});
   });
   reportDiags(ctx);
 }

@@ -611,21 +611,28 @@ struct InputItem {
   u32 id;
 };
 
-// An object that is being parsed, or a lazy one whose names are being inserted.
+// An object whose references are being resolved, or a lazy one whose names are being inserted.
 struct ResolveFrame {
-  ObjFile *f;
-  u32 next;
-  bool lazy;
-  u32 cause, from; // the object is extracted for this symbol id, or 0, that is undefined in this SymDef::file
+  ObjFile *file;
+  u32 next; // global symbol
+  bool isLazy;
+  // An object is extracted for the symbol `cause`, or 0, that is undefined in the file `from` (see SymDef::file).
+  u32 cause;
+  u32 from;
 };
+
 // For --why-extract
 struct Extraction {
   string from;
-  u32 file, id;
+  u32 file;
+  u32 id;
 };
-// For --warn-backrefs: the file with an undefined symbol, an earlier one that is extracted for it
+
+// For --warn-backrefs: the file with an undefined symbol, and an earlier one that is extracted for it
 struct Backref {
-  u32 from, file, index;
+  u32 from;
+  u32 file;
+  u32 index; // in the order of the extractions
 };
 
 // The calls from one section to another one, from a call graph profile.
@@ -878,8 +885,10 @@ inline void setSize(Ctx &ctx, Sec &s, u64 size) { // of a section in a file of t
   if (unlikely(s.size == UINT32_MAX))
     ctx.largeSizes[&s] = size;
 }
-u32 addUndefined(Ctx &ctx, string_view name, u8 info = 0); // a reference, as from -u
-ObjFile *addInternalObj(Ctx &ctx, u32 n);                  // a file of the linker with n sections
+// Adds a reference, as from -u, and extracts what defines the symbol.
+u32 addUndefined(Ctx &ctx, string_view name, u8 info = 0);
+// Adds a file of the linker.
+ObjFile *addInternalObj(Ctx &ctx, u32 numSections);
 
 // Phases
 u32 intern(Ctx &ctx, string_view name);
@@ -888,6 +897,7 @@ u32 findSymbol(Ctx &ctx, string_view name);   // 0 if there is none
 void resolveSymbols(Ctx &ctx);
 void addSymbolsOfLinker(Ctx &ctx);
 void redirectSymbols(Ctx &ctx);
+// lld: replaceCommonSymbols. Gives the common symbols sections of a file that precedes all others.
 void addCommonSections(Ctx &ctx);
 void assignVersions(Ctx &ctx);
 void writeDependencyFile(Ctx &ctx); // on any thread
