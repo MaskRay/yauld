@@ -140,9 +140,6 @@ rel-x86 | 51 refused
 reloc-symbol-change | -pie -T tls.lds type.o -o %o | output
 reloc-symbol-change | -pie -T data.lds type.o -o %o | output
 reloc-symbol-change | -shared -T sec.lds sec.o -o %o | output
-reproduce | a.o 'sub dir/b\c.o' -o a.out --dependency-file=%o | output
-reproduce | a.o b.o -o a.out --reproduce %o --just-symbols=c.o --defsym=x=1 -e _start --undefined=b -u c | output
-reproduce | a.o --just-symbols=c.o b.o -o a.out --reproduce %o | output
 reproduce | --help --reproduce %o | output
 riscv-dyn | 25 refused
 riscv-misc | 31 refused

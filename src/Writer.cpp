@@ -46,7 +46,17 @@ static string removeDots(const string &path) {
 }
 
 // Quotes a file name for make. (lld: writeDependencyFile)
-static string quoteForMake(const string &path) {
+static string quoteForMake(string path) {
+  // As in lld, a backslash becomes a slash, unless there are two. (LLVM: path::native)
+  for (size_t i = 0; i < path.size(); ++i)
+    if (path[i] == '\\') {
+      if (i + 1 < path.size() && path[i + 1] == '\\')
+        ++i;
+      else
+        path[i] = '/';
+    }
+  path = removeDots(path);
+
   string result;
   for (size_t i = 0; i < path.size(); ++i) {
     if (path[i] == '#' || path[i] == ' ')
@@ -70,7 +80,7 @@ void yauld::writeDependencyFile(Ctx &ctx) {
   // An empty rule for each input, so that make does not fail if one is removed.
   string emptyRules;
   for (const string &path : ctx.dependencies) {
-    const string quoted = quoteForMake(removeDots(path));
+    const string quoted = quoteForMake(path);
     rule += " \\\n " + quoted;
     emptyRules += "\n" + quoted + ":\n";
   }
