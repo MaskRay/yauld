@@ -19,15 +19,34 @@ struct Place {
 struct Range { // of Folder::order
   u32 begin, end;
 };
+// Tells which of many hashes are there more than once, with some false positives.
+class Filter {
+  std::vector<atomic<u64>> words; // two bits for each slot: once, more than once
+  u64 mask;
+
+public:
+  Filter(size_t n) : words(std::bit_ceil(n / 8 + 1)), mask(words.size() * 32 - 1) {} // at least four slots for each
+  void add(u64 h) {
+    atomic<u64> &w = words[(h & mask) / 32];
+    const u64 once = 1ull << h % 32 * 2, twice = once * 2;
+    u64 old = w.load(relaxed);
+    if (!(old & once))
+      old = w.fetch_or(once, relaxed);
+    if ((old & (once | twice)) == once)
+      w.fetch_or(twice, relaxed);
+  }
+  bool isShared(u64 h) const { return words[(h & mask) / 32].load(relaxed) & 2ull << h % 32 * 2; }
+};
 class Folder {
   Ctx &ctx;
-  Vec<Sec *> secs;           // the candidates, in input order
+  Vec<Sec *> secs;           // the candidates that may have an equal, in input order
+  std::vector<u64> hashes;   // by index into secs
   std::vector<u32> order;    // the candidates by class. Indices into secs, increasing within a class
   std::vector<u32> classes;  // by index into secs: the position in order where the class starts
   std::vector<Range> ranges; // the classes with more than one section
   const Rela *rels(const Sec &s) const { return ctx.objs[s.file]->rels(&s); }
   void collect();
-  std::vector<u64> hash() const;
+  void hash();
   bool equalContents(const Sec &a, const Sec &b) const;
   bool equalTargets(const Sec &a, const Sec &b) const;
   bool split(bool comparesContents);
@@ -118,18 +137,46 @@ static bool isEligible(const ObjFile &f, u32 i, string_view name) {
   return name != ".init" && name != ".fini" && !isCIdentifier(name);
 }
 
-// Until there is a layout, ObjFile::secOff has the index of a candidate + 1.
+static u64 mix(u64 h, u64 v) { return std::rotl((h ^ v) * 0x9e3779b97f4a7c15, 29); }
+
+// Until there is a layout, ObjFile::secOff has the index of a candidate + 1. The sections without one, which are equal
+// only to themselves, include those with a size or contents that no other section has.
 void Folder::collect() {
-  std::vector<std::vector<u32>> found(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
-    const ObjFile &f = *ctx.liveObjs[pos];
+  struct Candidate {
+    u32 sec;
+    u64 hash;
+  };
+  std::vector<std::vector<Candidate>> found(ctx.liveObjs.n);
+  auto forEachFile = [&](auto fn) {
+    parallelFor(ctx, found.size(), [&](size_t pos) { fn(*ctx.liveObjs[pos], found[pos]); });
+  };
+  auto dropUnique = [&] {
+    size_t n = 0;
+    for (const auto &v : found)
+      n += v.size();
+    Filter filter(n);
+    forEachFile([&](ObjFile &, auto &v) {
+      for (const Candidate &c : v)
+        filter.add(c.hash);
+    });
+    forEachFile([&](ObjFile &, auto &v) { std::erase_if(v, [&](auto &c) { return !filter.isShared(c.hash); }); });
+  };
+  forEachFile([](ObjFile &f, auto &v) {
     for (u32 h = 1; f.shdrs && h < f.numShdrs; ++h)
       if (u32 i = f.secIdx[h]; i >= firstSec && isEligible(f, i, f.shstrtab + f.shdrs[h].name))
-        found[pos].push_back(i);
+        v.push_back({i, mix(mix(0, f.secs[i].size), u64(f.secs[i].osec) << 32 | f.secs[i].numRel)});
   });
+  dropUnique();
+  forEachFile([](ObjFile &f, auto &v) {
+    for (Candidate &c : v)
+      if (const Sec &s = f.secs[c.sec]; !(s.flags & SNobits))
+        c.hash = mix(c.hash, XXH3_64bits(f.data + s.off, s.size));
+  });
+  dropUnique();
   for (u32 pos = 0; pos < found.size(); ++pos)
-    for (u32 i : found[pos]) {
+    for (auto [i, h] : found[pos]) {
       secs.push(&ctx.liveObjs[pos]->secs[i]);
+      hashes.push_back(h);
       ctx.liveObjs[pos]->secOff[i] = secs.n;
     }
 }
@@ -173,13 +220,11 @@ static Place resolve(Ctx &ctx, const ObjFile &f, const Rela &r) {
   return {Place::Merged, m.parent, m.out[k] + (off - m.off[k]) + (isSection ? 0 : addend)};
 }
 
-static u64 mix(u64 h, u64 v) { return std::rotl((h ^ v) * 0x9e3779b97f4a7c15, 29); }
-
-// Equal sections have equal hashes.
-std::vector<u64> Folder::hash() const {
+// Adds what the relocations refer to. Equal sections have equal hashes.
+void Folder::hash() {
   constexpr u32 chunkSize = 1024;
   const u32 numChunks = (secs.n + chunkSize - 1) / chunkSize;
-  std::vector<u64> hashes(secs.n), next(secs.n);
+  std::vector<u64> next(secs.n);
   std::vector<std::vector<u32>> edges(numChunks); // the candidates that those of a chunk refer to
   std::vector<u32> edgeEnd(secs.n);
   auto forEach = [&](auto fn) {
@@ -191,7 +236,7 @@ std::vector<u64> Folder::hash() const {
   forEach([&](u32 c, u32 i) {
     const Sec &s = *secs[i];
     const ObjFile &f = *ctx.objs[s.file];
-    u64 h = mix(XXH3_64bits(f.data + s.off, s.flags & SNobits ? 0 : s.size), u64(s.osec) << 32 | s.numRel);
+    u64 h = hashes[i];
     for (const Rela &r : std::span(rels(s), s.numRel)) {
       const Place p = resolve(ctx, f, r);
       h = mix(mix(h, r.offset << 32 | r.type), p.off);
@@ -213,7 +258,6 @@ std::vector<u64> Folder::hash() const {
     });
     hashes.swap(next);
   }
-  return hashes;
 }
 
 // Except for what relocations refer to
@@ -272,7 +316,7 @@ bool Folder::split(bool comparesContents) {
 
 void Folder::run() {
   collect();
-  const std::vector<u64> hashes = hash();
+  hash();
   order.resize(secs.n);
   classes.resize(secs.n);
   std::vector<u32> starts(257);
