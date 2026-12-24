@@ -16,17 +16,19 @@ using namespace yauld;
 namespace {
 class Encoder {
 public:
-  explicit Encoder(string &out) : out(out) {}
+  Encoder(string &out, bool hasAddends) : out(out), addendFlag(hasAddends ? RELOCATION_GROUP_HAS_ADDEND_FLAG : 0) {}
   void add(i64 value) { appendSLEB(out, value); }
-  void startGroup(size_t numRels, u32 flags) {
+  void startGroup(size_t numRels, u32 flags, bool hasAddends = true) {
     add(numRels);
-    add(flags);
+    add(flags | (hasAddends ? addendFlag : 0));
   }
   void addOffset(const Rela &rel) {
     add(rel.offset - offset);
     offset = rel.offset;
   }
   void addAddend(const Rela &rel) {
+    if (!addendFlag)
+      return;
     add(rel.addend - addend);
     addend = rel.addend;
   }
@@ -37,6 +39,7 @@ public:
 
 private:
   string &out;
+  const u32 addendFlag; // 0 for -z rel
   u64 offset = 0;
   u64 addend = 0;
 };
@@ -48,8 +51,7 @@ static bool isBefore(const Rela &a, const Rela &b) { return a.offset < b.offset;
 
 // Encodes relocations of adjacent words with two groups: the second one has the distance only once.
 static void addAdjacent(Encoder &encoder, std::span<const Rela> rels) {
-  constexpr u32 flags =
-      RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG | RELOCATION_GROUPED_BY_INFO_FLAG | RELOCATION_GROUP_HAS_ADDEND_FLAG;
+  constexpr u32 flags = RELOCATION_GROUPED_BY_OFFSET_DELTA_FLAG | RELOCATION_GROUPED_BY_INFO_FLAG;
   encoder.startGroup(1, flags);
   encoder.addOffset(rels[0]);
   encoder.add(rels[0].type);
@@ -82,7 +84,7 @@ static void encodeRelative(Ctx &ctx, Encoder &encoder, std::vector<Rela> &rels) 
 
   if (others.empty())
     return;
-  encoder.startGroup(others.size(), RELOCATION_GROUPED_BY_INFO_FLAG | RELOCATION_GROUP_HAS_ADDEND_FLAG);
+  encoder.startGroup(others.size(), RELOCATION_GROUPED_BY_INFO_FLAG);
   encoder.add(ctx.arch->relativeRel);
   for (const Rela &rel : others) {
     encoder.addOffset(rel);
@@ -104,7 +106,7 @@ static void encodeOthers(Encoder &encoder, Vec<Rela> &rels) {
     if (size_t(last - first) < minGroup || first->addend) {
       others.insert(others.end(), first, last);
     } else {
-      encoder.startGroup(last - first, RELOCATION_GROUPED_BY_INFO_FLAG);
+      encoder.startGroup(last - first, RELOCATION_GROUPED_BY_INFO_FLAG, /*hasAddends=*/false);
       encoder.add(infoOf(*first));
       std::for_each(first, last, [&](const Rela &rel) { encoder.addOffset(rel); });
       encoder.resetAddend();
@@ -115,7 +117,7 @@ static void encodeOthers(Encoder &encoder, Vec<Rela> &rels) {
   if (others.empty())
     return;
   std::sort(others.begin(), others.end(), isBefore);
-  encoder.startGroup(others.size(), RELOCATION_GROUP_HAS_ADDEND_FLAG);
+  encoder.startGroup(others.size(), 0);
   for (const Rela &rel : others) {
     encoder.addOffset(rel);
     encoder.add(infoOf(rel));
@@ -134,10 +136,14 @@ bool yauld::encodeAndroidRelocs(Ctx &ctx) {
       },
       16);
   Vec<Rela> others = computeOtherDynRelocs(ctx);
+  // Without addends, they do not prevent groups.
+  if (!ctx.arg.isRela)
+    for (Rela &rel : others)
+      rel.addend = 0;
 
   const size_t oldSize = ctx.androidRelocs.size();
   ctx.androidRelocs = "APS2";
-  Encoder encoder(ctx.androidRelocs);
+  Encoder encoder(ctx.androidRelocs, ctx.arg.isRela);
   encoder.add(relatives.size() + others.size);
   encoder.add(0);
   encodeRelative(ctx, encoder, relatives);

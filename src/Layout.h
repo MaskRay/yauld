@@ -45,6 +45,8 @@ inline OutSec *synOut(Ctx &ctx, Synthetic syn) {
 // Before Android 15, relocations in .relr.dyn are applied after packed ones, so that resolvers among the latter would
 // run too early. (lld: getIRelativeSection)
 inline Synthetic sectionOfIrelative(Ctx &ctx) { return ctx.arg.androidPack ? SynRelaPlt : SynRelaDyn; }
+// Returns the size of a dynamic relocation.
+inline u32 dynRelSize(Ctx &ctx) { return ctx.arg.isRela ? sizeof(Rela) : sizeof(Elf64_Rel); }
 inline u64 synAddr(Ctx &ctx, Synthetic syn) { return ctx.syn[syn].va; }
 // Returns where to write the section.
 inline u8 *synAt(Ctx &ctx, Synthetic syn) {

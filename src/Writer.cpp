@@ -991,10 +991,31 @@ void yauld::computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out) {
   }
 }
 
+// Writes dynamic relocations, without the addends for -z rel.
+static void writeRels(Ctx &ctx, u8 *at, const Vec<Rela> &rels) {
+  ctx.out.prepare(at - ctx.out.buf, rels.size * dynRelSize(ctx));
+  if (ctx.arg.isRela) {
+    memcpy(at, rels.data, rels.size * sizeof(Rela));
+    return;
+  }
+  for (const Rela &rel : rels) {
+    memcpy(at, &rel, sizeof(Elf64_Rel));
+    at += sizeof(Elf64_Rel);
+  }
+}
+
 static void writeRelative(Ctx &ctx, const RelativeWords &words) {
-  Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + words.firstRela;
-  ctx.out.prepare((u8 *)out - ctx.out.buf, words.rela.size * sizeof(Rela));
-  computeRelative(ctx, words, out);
+  u8 *at = synAt(ctx, SynRelaDyn) + u64(words.firstRela) * dynRelSize(ctx);
+  if (ctx.arg.isRela) {
+    ctx.out.prepare(at - ctx.out.buf, words.rela.size * sizeof(Rela));
+    computeRelative(ctx, words, (Rela *)at);
+    return;
+  }
+  Vec<Rela> rels;
+  rels.reserve(words.rela.size);
+  rels.size = words.rela.size;
+  computeRelative(ctx, words, rels.data);
+  writeRels(ctx, at, rels);
 }
 
 static Rela irelativeOf(Ctx &ctx, const Ifunc &ifunc) {
@@ -1079,20 +1100,19 @@ static void writeDynRelocs(Ctx &ctx) {
             [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
   for (const Ifunc &ifunc : ctx.ifuncs)
     rela.push(irelativeOf(ctx, ifunc));
-  if (rela.size) {
-    at += sizeof(Rela) * ctx.numRelative;
-    ctx.out.prepare(at - ctx.out.buf, sizeof(Rela) * rela.size);
-    memcpy(at, rela.data, sizeof(Rela) * rela.size);
-  }
+  if (rela.size)
+    writeRels(ctx, at + u64(dynRelSize(ctx)) * ctx.numRelative, rela);
 }
 
 static void writeRelaPlt(Ctx &ctx) {
-  Rela *rela = (Rela *)synAt(ctx, SynRelaPlt);
+  Vec<Rela> rela;
   for (u32 i = 0; i < ctx.pltSyms.size; ++i)
-    *rela++ = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0};
+    rela.push({gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0});
   if (sectionOfIrelative(ctx) == SynRelaPlt)
     for (const Ifunc &ifunc : ctx.ifuncs)
-      *rela++ = irelativeOf(ctx, ifunc);
+      rela.push(irelativeOf(ctx, ifunc));
+  if (rela.size)
+    writeRels(ctx, synAt(ctx, SynRelaPlt), rela);
 }
 
 // Gaps and small sections

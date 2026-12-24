@@ -29,6 +29,7 @@ enum : u16 {
 };
 
 // Values of Sec::type, see secType()
+constexpr u8 androidRelCode = 0xdc;
 constexpr u8 androidRelaCode = 0xdd;
 constexpr u8 androidRelrCode = 0xde;
 constexpr u8 crelCode = 0xdf;
@@ -69,6 +70,8 @@ inline u32 secType(u8 code) {
     return code;
   if (code == crelCode)
     return SHT_CREL;
+  if (code == androidRelCode)
+    return SHT_ANDROID_REL;
   if (code == androidRelaCode)
     return SHT_ANDROID_RELA;
   if (code == androidRelrCode)

@@ -685,7 +685,9 @@ tls: .quad 5
          ".data\n.type preobj,@object\npreobj: .quad 0\n.size preobj, 8\n"], [
         f"{pic} -z nopack-relative-relocs --pack-dyn-relocs=android{o}" for pic in ("-shared 1.o lib2.so", "-pie 1.o lib2.so", "1.o lib2.so", "1.o 2.o", "-r 1.o")
         for o in ("", "+relr", "+relr --use-android-relr-tags --apply-dynamic-relocs -z norelro -Map=-", " -T t --defsym=__rela_iplt_start=1")] + [
-        "-shared 1.o lib2.so --use-android-relr-tags --no-use-android-relr-tags", "-shared 1.o lib2.so --pack-dyn-relocs=android"],
+        "-shared 1.o lib2.so --use-android-relr-tags --no-use-android-relr-tags", "-shared 1.o lib2.so --pack-dyn-relocs=android"] + [
+        f"{pic} -z rel{o}" for pic in ("-shared 1.o lib2.so", "-pie 1.o lib2.so", "1.o 2.o")
+        for o in ("", " -z nopack-relative-relocs", " -z nopack-relative-relocs --pack-dyn-relocs=android", " -z nocombreloc --no-apply-dynamic-relocs -T t")],
         {"t": "SECTIONS { .text : { *(.text) } .data : { *(.data) } }"}),
     "large-entsize": ([start + "".join(f'.section .r{size},"aM",@progbits,{size}\n' + "".join(f".fill {size},1,{byte}\n" for byte in bytes)
         for size in (239, 240, 255, 300, 4096, 65535)) for start, bytes in ((START, (65, 65, 66)), ("", (66, 67)))], [

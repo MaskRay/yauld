@@ -85,6 +85,7 @@ ELF/aarch64-tls-le-12.s
 ELF/aarch64-tls-le-ldst.s
 ELF/aarch64-tls-le.s
 ELF/aarch64-tls-vaddr-align.s
+ELF/aarch64-tlsdesc-zrel.s
 ELF/aarch64-tlsdesc.s
 ELF/aarch64-tlsld-ldst.s
 ELF/aarch64-tstbr14-reloc.s
@@ -1080,7 +1081,9 @@ ELF/x86-64-tls-le-undef.s
 ELF/x86-64-tls-opt-noplt.s
 ELF/x86-64-tls-pie.s
 ELF/x86-64-tlsdesc-gd-mixed.s
+ELF/x86-64-tlsdesc-gd.s
 ELF/x86-64-tlsdesc-ld.s
+ELF/x86-64-zrel-zrela.s
 ELF/x86-property-relocatable.s
 ELF/zdefs.s
 ELF/znotext-copy-relocation.s

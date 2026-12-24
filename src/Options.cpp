@@ -364,7 +364,6 @@ static constexpr OptId unsupportedOr[][2] = {
 // The same for the keywords of -z.
 static constexpr const char *unsupportedZOr[][2] = {
     {"mark-plt", "nomark-plt"},
-    {"rel", "rela"},
 };
 static constexpr string_view unsupportedZ =
     " hazardplt ifunc-noplt memtag-heap memtag-stack nobtcfi wxneeded "
@@ -672,7 +671,8 @@ static void readOutputOptions(Ctx &ctx, const OptArgList &args) {
   config.relax = args.flag(OPT_relax, OPT_no_relax, true);
   config.newDtags = args.flag(OPT_enable_new_dtags, OPT_disable_new_dtags, true);
   config.gnuUnique = args.flag(OPT_gnu_unique, OPT_no_gnu_unique, true);
-  config.applyDynamicRelocs = args.flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false);
+  config.isRela = args.zFlag("rela", "rel", true);
+  config.applyDynamicRelocs = args.flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false) || !config.isRela;
   config.zNow = args.zFlag("now", "lazy", false);
   config.zText = args.zFlag("text", "notext", true);
   config.zCopyreloc = args.zFlag("copyreloc", "nocopyreloc", true);

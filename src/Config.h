@@ -121,6 +121,7 @@ struct Config {
   bool androidRelrTags = false;
   bool relrGlibc = false;
   bool applyDynamicRelocs = false;
+  bool isRela = true; // whether dynamic relocations have addends
 
   // Sections
   bool gcSections = false;

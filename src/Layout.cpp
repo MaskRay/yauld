@@ -81,8 +81,8 @@ static void addSymbolsOfSections(Ctx &ctx) {
   }
   // Only for IRELATIVE relocations: a position-dependent static executable has no others.
   if (!ctx.arg.pic) {
-    define(ctx, "__rela_iplt_start", STV_HIDDEN, LinkerSym::RelaDyn);
-    define(ctx, "__rela_iplt_end", STV_HIDDEN, LinkerSym::RelaDynEnd);
+    define(ctx, ctx.arg.isRela ? "__rela_iplt_start" : "__rel_iplt_start", STV_HIDDEN, LinkerSym::RelaDyn);
+    define(ctx, ctx.arg.isRela ? "__rela_iplt_end" : "__rel_iplt_end", STV_HIDDEN, LinkerSym::RelaDynEnd);
   }
   const char *tlsName = "_TLS_MODULE_BASE_";
   const u32 tlsSym = findSymbol(ctx, tlsName);
