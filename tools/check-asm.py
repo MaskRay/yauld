@@ -1101,7 +1101,7 @@ piecelisted: .asciz "b"
         "--gc-sections --print-gc-sections 2.o 1.o 3.o", "-y c1 -y c2 lib2.so 1.o 2.o 3.o -pie",
         "-y c1 1.o --start-lib 2.o --end-lib 3.o lib2.so", "--warn-common --fatal-warnings 1.o 2.o 3.o"]),
     "wrap": (["call foo\ncall __real_foo\ncall __wrap_foo\n.globl c\n.data\n.p2align 3\n.quad foo, c\n" + START,
-              ".globl foo\nfoo: call foo\n.weak bar\nbar: ret\n", ".globl __wrap_foo\n__wrap_foo: call __real_foo\n",
+              ".globl foo\nfoo: call foo\n.weak bar\nbar: ret\n", ".globl __wrap_foo\n.weak __real___wrap_foo\n__wrap_foo: call __real_foo\ncall __real___wrap_foo\n",
               ".weak foo, __real_c\ncall foo\ncall bar\ncall __real_c\n.comm c,8,8\n",
               ".globl __real_foo\n__real_foo: nop\n"], [
         "1.o 2.o 3.o 4.o --wrap foo --wrap bar --wrap=foo --wrap nosuch",
@@ -1110,7 +1110,7 @@ piecelisted: .asciz "b"
         "4.o --wrap foo --wrap bar --start-lib 2.o 3.o --gc-sections",
         "--threads=1 1.o 4.o 3.o lib2.so --wrap foo --wrap bar -pie",
         "1.o 2.o 4.o lib3.so --wrap foo --wrap _start -pie", "1.o 2.o 3.o 5.o --wrap foo --wrap __wrap_foo --wrap c",
-        "1.o 2.o 3.o 4.o --wrap __wrap_foo --wrap foo --gc-sections --print-gc-sections"]),
+        "1.o 2.o 3.o 4.o --wrap __wrap_foo --wrap foo --gc-sections --print-gc-sections", "--threads=1 1.o 2.o 3.o 4.o --wrap __wrap_foo --noinhibit-exec -Map=-"]),
     "tls-mismatch": ([START + ".type t,@object\nmov t, %rax\n",
                       ".globl t\n.section .tbss,\"awT\",@nobits\nt: .long 0\n",
                       START + "mov t@gottpoff(%rip), %rax\n", ".globl t\n.data\nt: .long 0\n"], [

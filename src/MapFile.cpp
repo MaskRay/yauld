@@ -52,23 +52,29 @@ static std::vector<MapSymbol> collectSymbols(Ctx &ctx, const ObjFile &file) {
     return symbols;
 
   for (u32 i = 1; i < file.numSyms; ++i) {
-    const ElfSym &sym = file.syms[i];
-    const u32 secIndex = file.secOf(sym);
-    if (sym.type() == STT_SECTION || secIndex < firstSec || !(file.state[secIndex].load(relaxed) & Live))
-      continue;
-    if (file.secs[secIndex].flags & (SPieces | SEh) || isCanonical(ctx, file, i))
-      continue;
-
+    u32 defIndex = i;
     u64 va;
     if (i < file.firstGlobal) {
       va = file.localVA[i];
     } else {
       const u32 id = file.symId[i - file.firstGlobal];
       const SymDef def = ctx.symDef[id];
-      if (kindOf(ctx, id) != KDefined || def.file != file.id || def.sym != i)
+      if (kindOf(ctx, id) != KDefined || def.file != file.id)
         continue;
+      // With --wrap=foo, the symbol of the definition of foo is __wrap_foo and that of __real_foo is foo.
+      if (def.sym != i && file.symId[def.sym - file.firstGlobal] == id)
+        continue;
+      defIndex = def.sym;
       va = ctx.symVA[id];
     }
+
+    const ElfSym &sym = file.syms[defIndex];
+    const u32 secIndex = file.secOf(sym);
+    if (sym.type() == STT_SECTION || secIndex < firstSec || !(file.state[secIndex].load(relaxed) & Live))
+      continue;
+    if (file.secs[secIndex].flags & (SPieces | SEh) || isCanonical(ctx, file, defIndex))
+      continue;
+
     const u64 base = sym.type() == STT_TLS ? ctx.tlsBase : 0;
     symbols.push_back({&file, secIndex, i, addressOf(va) - base});
   }
