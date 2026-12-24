@@ -220,9 +220,10 @@ static u32 fieldSize(u32 type) {
   }
 }
 
-static void checkEnd(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel) {
+static void checkEnd(Ctx &ctx, const Sec &sec, const Rela &rel) {
   if (rel.offset + fieldSize(rel.type) > sec.size)
-    unsupported(ctx, locationOf(ctx, file, &sec, rel.offset) + ": a relocation past the end of the section");
+    unsupported(ctx,
+                locationOf(ctx, *ctx.objs[sec.file], &sec, rel.offset) + ": a relocation past the end of the section");
 }
 
 namespace {
@@ -416,7 +417,7 @@ void Place::store(u32 type, u64 value) const {
 }
 
 void AArch64::store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const {
-  checkEnd(ctx, file, sec, rel);
+  checkEnd(ctx, sec, rel);
   Place{ctx, file, sec, rel, loc}.store(rel.type, value);
 }
 
@@ -631,7 +632,7 @@ void Relocator::relaxTlsIe(const Place &place, i64 tpOffset) const {
 [[gnu::noinline]] void Relocator::relocateSlow(const Rela &rel, u8 *loc, u64 pc, u64 symVA) {
   if (rel.type == R_AARCH64_NONE)
     return;
-  checkEnd(ctx, file, sec, rel);
+  checkEnd(ctx, sec, rel);
   const RelocValue resolved = resolve(ctx, file, sec, rel, symVA);
   if (resolved.isUnused)
     return;

@@ -115,10 +115,10 @@ u64 yauld::sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex) {
 }
 
 // Returns the place of a relocation for messages. (lld: getErrorPlace, which takes .eh_frame for one section)
-static string placeOfReloc(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc) {
+static string placeOfReloc(Ctx &ctx, const Sec &sec, const Rela &rel, const u8 *loc) {
   if (sec.flags & SEh)
     return "<internal>:(.eh_frame+" + hex(loc - synAt(ctx, SynEhFrame)) + ")";
-  return locationOf(ctx, file, &sec, rel.offset);
+  return locationOf(ctx, *ctx.objs[sec.file], &sec, rel.offset);
 }
 
 void yauld::alignmentError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc, u64 value,
@@ -126,15 +126,14 @@ void yauld::alignmentError(Ctx &ctx, const ObjFile &file, const Sec &sec, const 
   char msg[100];
   snprintf(msg, sizeof msg, ": 0x%lX is not aligned to %u bytes", value, align);
   diag(ctx, {u64(loc - ctx.out.buf), numErrors},
-       placeOfReloc(ctx, file, sec, rel, loc) + ": improper alignment for relocation " + ctx.arch->relocName(rel.type) +
-           msg);
+       placeOfReloc(ctx, sec, rel, loc) + ": improper alignment for relocation " + ctx.arch->relocName(rel.type) + msg);
 }
 
 // lld: reportRangeError
 void yauld::rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc, i64 value,
                        i64 min, u64 max, u32 numErrors) {
   const bool isEh = sec.flags & SEh;
-  string msg = placeOfReloc(ctx, file, sec, rel, loc);
+  string msg = placeOfReloc(ctx, sec, rel, loc);
   const bool isSigned = min != 0;
   msg += ": relocation " + ctx.arch->relocName(rel.type) + " out of range: ";
   msg += isSigned ? std::to_string(value) : std::to_string(u64(value));
@@ -154,14 +153,16 @@ void yauld::rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela
     target = &file.secs[file.secOf(sym)];
   if (isAlloc && target && ctx.outOfClass[target->osec] >= 0)
     msg += ctx.arch->rangeNote(rel.type, ctx.outs[ctx.outOfClass[target->osec]].flags);
-  const string source = isEh ? "" : sourceOf(ctx, file, &sec, rel.offset, "");
+  // With --branch-to-branch, file is the one of the symbol.
+  const ObjFile &owner = *ctx.objs[sec.file];
+  const string source = isEh ? "" : sourceOf(ctx, owner, &sec, rel.offset, "");
   if (!source.empty())
     msg += "\n>>> referenced by " + source;
   if (isAlloc && !isSection) {
     const bool isLocal = rel.sym < file.firstGlobal;
     msg += "\n>>> defined in " + (isLocal ? file.name() : fileOf(ctx, file.symId[rel.sym - file.firstGlobal]));
   }
-  if (file.secName(&sec).starts_with(".debug"))
+  if (owner.secName(&sec).starts_with(".debug"))
     msg += "; consider recompiling with -fdebug-types-section to reduce size of debug sections";
   diag(ctx, {u64(loc - ctx.out.buf), numErrors}, msg);
 }

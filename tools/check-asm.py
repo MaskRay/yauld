@@ -378,6 +378,7 @@ A64_PIC = "-no-pie", "-pie", "-shared", "-shared -Bsymbolic", "-static"
 KEEP_GOING = "--noinhibit-exec --unresolved-symbols=ignore-all"  # Compares the output in spite of errors.
 # The read-only section makes the code two segments, and the file short.
 A64_FAR = A64 + '.section .rodata,"a"\n.quad 1\n.text\n'  # for THUNK_SCRIPT
+FAR_SCRIPT = "SECTIONS { .text 0x10000 : { *(.text) } .data 0x20000 : { *(.data) } .far 0x200000000 : { *(.text.far) } }"
 THUNK_SCRIPT = "SECTIONS {{ . = 0x10000; .text : {{ *(.text) *(.text.a) }} .rodata : {{ KEEP(*(.rodata .rodata.*)) }} .far {} : {{ *(.text.far .text.far.*) *(.text.*) }} }}\n"
 PROPERTY = '.section .note.gnu.property,"a",@note\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,3,0\n'
 
@@ -566,6 +567,13 @@ OPTIONS = {  # the files, and the command lines that link them
     # All loads of x from the GOT are relaxed, also those after a branch that goes elsewhere than its relocation says
     "aarch64-redirected-got": ([A64 + ".globl _start, x\n.hidden x\n_start:\n" + "adrp x0, :got:x\nldr x0, [x0, :got_lo12:x]\nbl j\n" * 3 +
                                 '.section .text.j,"ax"\nj: b k\n.section .text.k,"ax"\nk: ret\n.data\nx: .quad 0\n'], ["-pie --branch-to-branch 1.o", "-pie 1.o"]),
+    # A redirected branch that is out of range refers to a symbol of another file.
+    "aarch64-far-jumps": ([A64 + ".globl _start\n_start: ret\n.data\n.word %pltpcrel(j1)\n.word %pltpcrel(j2)\n",
+                           '.globl j1, j2, far\nj1: b .text.far\nj2: b far\n.section .text.far,"ax"\nfar: ret\n'],
+        [f"--branch-to-branch -T t 1.o 2.o --threads=1 {o}" for o in ("", "--noinhibit-exec")], {"t": FAR_SCRIPT}),
+    "far-jumps": ([START + ".data\n.long j1@plt-.\n.long j2@plt-.\n",
+                   '.globl j1, j2, far\nj1: jmp .text.far\nj2: jmp far\n.section .text.far,"ax"\nfar: ret\n'],
+        [f"--branch-to-branch -T t 1.o 2.o --threads=1 {o}" for o in ("", "--noinhibit-exec")], {"t": FAR_SCRIPT}),
     # Range extension thunks. Scripts put the code far apart, so that the files stay small.
     "aarch64-thunk": ([
         A64_DEFS + "".join(f"bl {to}\nb {to}\n.word %pltpcrel({to})\n" for to in (
