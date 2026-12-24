@@ -616,6 +616,16 @@ OPTIONS = {  # the files, and the command lines that link them
         f'.section .text.x{i},"ax"\n.p2align {i + 2}\nf{i}: nop\nret\n' for i in range(4)),
         A64 + 'bl f1\n.p2align 4\nlast: ret\n.section code,"awx"\n.globl far, last\nfar: bl f1\nbl f2\nbl last\n'],
         [f"-z force-bti -Ttext={text} --section-start=code=0x20000000 {o} 1.o 2.o 3.o" for text in ("0x300000", "0x300004") for o in ("", "-pie")]),
+    # Code that goes over more than 128 MiB, in sections without contents. After the first pass, x and y move away. Then:
+    # 1. The first branch reaches no section of thunks and gets a new one, which only the first of the next two reaches.
+    # 2. The last calls of x are at the limit for a section with two thunks.
+    "aarch64-thunk-shared": ([A64 + ".globl _start, x, y, z\n" + "".join(f'.section .text.{i},"ax"{text}\n' for i, text in enumerate(texts)) +
+        '.section .grow,"ax"\n_start: bl z\n.section .x,"ax"\nx: nop\ny: ret\n.data\nz: .long 0\n' for texts in (
+        ("\nbl x", ",@nobits\n.space 0x100000", ",@nobits\n.space 0x7effffc", "\nbl x\nbl x", ",@nobits\n.space 0x1000000", "\nbl z\nbl y"),
+        ("\nbl z\nbl x", ",@nobits\n.space 0x7ffffc0", "\n" + "bl x\n" * 24, ",@nobits\n.space 0x1000000", "\nbl z"))] + [A64],
+        [f"{o} -T t{n} {n}.o" for o in ("", "-pie") for n in (1, 2)],
+        {f"t{n}": "SECTIONS { .grow 0x10000 (NOLOAD) : { *(.grow) } .text 0xe000000 (NOLOAD) : { *(.text.*) } "
+         f".x (SIZEOF(.grow) > 4 ? 0x40000000 : {x}) (NOLOAD) : {{ *(.x) }} .data 0x60000000 : {{ *(.data) }} }}" for n, x in ((1, "0x12000000"), (2, "0x16800000"))}),
     # Small outputs in which one branch goes far beyond the sections
     "aarch64-far-branch": ([A64 + f".globl _start, g\n_start: {text}\n.section .text.g,\"ax\"\ng: nop\nl: ret\n" for text in (
         "bl g+0x10000000", "b l-0x9000000", "bl far\n.globl far\n.set far, g+0x9000000", "bl far\nbl far\n.globl far\n.set far, g-0x9000000",
