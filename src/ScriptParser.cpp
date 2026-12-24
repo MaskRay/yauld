@@ -1,4 +1,8 @@
-// A recursive-descent parser for linker scripts, version scripts and dynamic lists.
+//===- ScriptParser.cpp - Linker scripts, version scripts, dynamic lists --===//
+
+// A recursive-descent parser. It turns SECTIONS and assignments into the commands of LinkerScript; expressions become
+// closures that are evaluated when addresses are assigned. Commands such as INPUT and ENTRY take effect at once.
+
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "ScriptLexer.h"
@@ -11,28 +15,31 @@
 using namespace yauld;
 
 namespace {
+// Gives a variable another value until the end of the scope.
 template <class T> struct SaveAndRestore {
-  T &x, old;
-  SaveAndRestore(T &x, T value) : x(x), old(std::exchange(x, std::move(value))) {}
-  ~SaveAndRestore() { x = std::move(old); }
+  T &var;
+  T old;
+  SaveAndRestore(T &var, T value) : var(var), old(std::exchange(var, std::move(value))) {}
+  ~SaveAndRestore() { var = std::move(old); }
 };
 
 class ScriptParser : ScriptLexer {
 public:
-  ScriptParser(Ctx &ctx, string_view path, const Mapped &m)
-      : ScriptLexer(ctx, path, {(const char *)m.data, m.size}), script(*ctx.script) {}
+  ScriptParser(Ctx &ctx, string_view path, const Mapped &file)
+      : ScriptLexer(ctx, path, {(const char *)file.data, file.size}), script(*ctx.script) {}
   ScriptParser(Ctx &ctx, string_view text) : ScriptLexer(ctx, "--defsym", text), script(*ctx.script) {}
-  void readLinkerScript(const Arg &a);
+  void readLinkerScript(const Arg &arg);
   void readDefsym();
   void readDynamicList();
   void readVersionScript();
 
 private:
-  LinkerScript &script;
-  Arg input;                                // what INPUT adds has the state of the script
-  std::vector<string_view> activeFiles;     // INCLUDE
-  std::optional<string_view> activeProvide; // the symbol whose value is being read
+  // Version scripts
+  VersionDef readSymbols();
+  void readExtern(std::vector<SymbolPattern> &patterns);
+  void readVersions();
 
+  // Commands. A Statement reads one whose first token has been read.
   using Statement = void (ScriptParser::*)(string_view tok);
   void readStatements(Statement read);
   void readStatement(string_view tok);
@@ -42,66 +49,81 @@ private:
   void readOutputFormat();
   void readTarget();
 
-  string_view readName() { return unquote(next()); }
-  string_view readParenName();
+  // Assignments and expressions
   Assignment *readAssignment(string_view tok);
+  Assignment *readProvide(bool provide, bool hidden);
+  Assignment *readSymbolAssignment(string_view name);
+  Expr readExpr();
+  Expr readBinary(Expr left, int minPrecedence);
+  Expr readPrimary();
+  Expr readParenExpr();
+  Expr readAssert();
+  Expr combine(string_view op, Expr left, Expr right);
 
-  // SECTIONS
-  OutputDesc *output = nullptr; // whose braces are being read
+  // SECTIONS and what is like it
   void readSections();
-  void readInsertion(std::span<Command> read);
+  void readInsertion(std::span<Command> commands);
   void readOverwrites();
   void readNoCrossRefs(bool toFirst);
   void readSectionsStatement(string_view tok);
   void readOverlay();
+
+  // Output sections
   OutputDesc *addOutput(string_view name);
   OutputDesc *readOutput(string_view name);
   void readOutputStatement(string_view tok);
   void readAddressAndType();
   bool readType();
+  void readPhdrNames();
   std::array<u8, 4> readFiller();
+  DataCommand *readData(string_view tok);
+
+  // Descriptions of input sections
   InputDesc *readInputDesc(string_view tok);
   void readInputFlags(InputDesc &in);
   void readPatterns(InputDesc &in);
-  NamePattern pattern(string_view tok, bool isName);
+  NamePattern parsePattern(string_view tok, bool isSectionName);
   SortBy peekSort();
   SortBy readSort();
-  DataCommand *readData(string_view tok);
-  void readPhdrNames();
+
+  // PHDRS and MEMORY
   void readPhdrs();
   u32 readPhdrType();
   void readMemory();
   void readRegion(string_view name);
-  void readAttributes(MemoryRegion &r);
+  void readAttributes(MemoryRegion &region);
   void readRegionAlias();
-  Assignment *readProvide(bool provide, bool hidden);
-  Assignment *readSymbolAssignment(string_view name);
-  Expr readExpr();
-  Expr readBinary(Expr l, int minPrecedence);
-  Expr readPrimary();
-  Expr readParenExpr();
-  Expr readAssert();
-  Expr combine(string_view op, Expr l, Expr r);
+
+  string_view readName() { return unquote(next()); }
+  string_view readParenName();
   string_view savedLocation() const { return save(location()); }
 
-  VersionDef readSymbols();
-  void readExtern(std::vector<SymbolPattern> &to);
-  void readVersions();
+  LinkerScript &script;
+  // What INPUT adds has the state of the script.
+  Arg input;
+  // The files that INCLUDE is reading
+  std::vector<string_view> activeFiles;
+  // The symbol of the PROVIDE whose value is being read
+  std::optional<string_view> activeProvide;
+  // The output section whose braces are being read
+  OutputDesc *output = nullptr;
 };
 } // namespace
 
 // Version scripts and dynamic lists
 
 // extern "C++" { ns::*; "f(int, double)"; }
-void ScriptParser::readExtern(std::vector<SymbolPattern> &to) {
+void ScriptParser::readExtern(std::vector<SymbolPattern> &patterns) {
   string_view tok = next();
-  bool isCpp = tok == "\"C++\"";
+  const bool isCpp = tok == "\"C++\"";
   if (!isCpp && tok != "\"C\"")
     setError("Unknown language");
   expect("{");
   while (until("}", tok)) {
-    to.emplace_back(unquote(tok), isCpp, tok[0] != '"');
-    if (consume("}")) // the last semicolon is optional
+    const bool isQuoted = tok[0] == '"';
+    patterns.emplace_back(unquote(tok), isCpp, /*mayBeGlob=*/!isQuoted);
+    // The last semicolon is optional.
+    if (consume("}"))
       return;
     expect(";");
   }
@@ -110,17 +132,19 @@ void ScriptParser::readExtern(std::vector<SymbolPattern> &to) {
 // { global: foo; bar; local: *; }, after the first brace
 VersionDef ScriptParser::readSymbols() {
   VersionDef def;
-  std::vector<SymbolPattern> *to = &def.globals;
-  for (string_view tok; until("}", tok); expect(";")) {
+  std::vector<SymbolPattern> *patterns = &def.globals;
+  string_view tok;
+  while (until("}", tok)) {
     while ((tok == "local" || tok == "global") && consume(":")) {
-      to = tok == "local" ? &def.locals : &def.globals;
+      patterns = tok == "local" ? &def.locals : &def.globals;
       if (!until("}", tok))
         return def;
     }
     if (tok == "extern")
-      readExtern(*to);
+      readExtern(*patterns);
     else
-      to->emplace_back(unquote(tok), false, true);
+      patterns->emplace_back(unquote(tok), /*isCpp=*/false, /*mayBeGlob=*/true);
+    expect(";");
   }
   return def;
 }
@@ -128,124 +152,151 @@ VersionDef ScriptParser::readSymbols() {
 void ScriptParser::readDynamicList() {
   state = Version;
   expect("{");
-  VersionDef def = readSymbols();
+  const VersionDef def = readSymbols();
   expect(";");
-  if (string_view tok = peek(); !tok.empty())
-    return setError("EOF expected, but got " + str(tok));
-  if (!def.locals.empty())
-    return setError("\"local:\" scope not supported in --dynamic-list");
-  ctx.arg.dynamicList.insert(ctx.arg.dynamicList.end(), def.globals.begin(), def.globals.end());
+  const string_view tok = peek();
+  if (!tok.empty())
+    setError("EOF expected, but got " + str(tok));
+  else if (!def.locals.empty())
+    setError("\"local:\" scope not supported in --dynamic-list");
+  else
+    ctx.arg.dynamicList.insert(ctx.arg.dynamicList.end(), def.globals.begin(), def.globals.end());
 }
 
 void ScriptParser::readVersions() {
   SaveAndRestore saved(state, Version);
   std::vector<VersionDef> &defs = ctx.arg.versions;
   if (consume("{")) {
-    VersionDef def = readSymbols();
-    auto append = [](std::vector<SymbolPattern> &to, auto &from) { to.insert(to.end(), from.begin(), from.end()); };
-    append(defs[VER_NDX_LOCAL].locals, def.locals);
-    append(defs[VER_NDX_GLOBAL].globals, def.globals);
-    return expect(";");
+    // Without a name, there is no version. This only says which symbols are local.
+    const VersionDef def = readSymbols();
+    std::vector<SymbolPattern> &locals = defs[VER_NDX_LOCAL].locals;
+    std::vector<SymbolPattern> &globals = defs[VER_NDX_GLOBAL].globals;
+    locals.insert(locals.end(), def.locals.begin(), def.locals.end());
+    globals.insert(globals.end(), def.globals.begin(), def.globals.end());
+    expect(";");
+    return;
   }
+
   if (atEnd())
     setError("unexpected EOF");
   while (peek() != "}" && !atEnd()) {
-    string_view name = next();
-    if (name == "{")
-      return setError("anonymous version definition is used in combination with other version definitions");
+    const string_view name = next();
+    if (name == "{") {
+      setError("anonymous version definition is used in combination with other version definitions");
+      return;
+    }
     expect("{");
     defs.push_back(readSymbols());
     defs.back().name = name;
-    if (next() != ";") // The name of a parent has no effect.
+    // The name of a parent has no effect.
+    if (next() != ";")
       expect(";");
   }
 }
 
 void ScriptParser::readVersionScript() {
   readVersions();
-  if (string_view tok = peek(); !tok.empty())
+  const string_view tok = peek();
+  if (!tok.empty())
     setError("EOF expected, but got " + str(tok));
 }
 
 // Commands
 
 void ScriptParser::readStatements(Statement read) {
-  while (!atEnd())
-    if (string_view tok = next(); !atEnd())
+  while (!atEnd()) {
+    const string_view tok = next();
+    if (!atEnd())
       (this->*read)(tok);
+  }
 }
 
-void ScriptParser::readLinkerScript(const Arg &a) {
-  input = {.name = "", .state = a.state, .inLib = a.inLib, .group = a.group};
+void ScriptParser::readLinkerScript(const Arg &arg) {
+  input = {.name = "", .state = arg.state, .inLib = arg.inLib, .group = arg.group};
   activeFiles.push_back(cur.path);
   readStatements(&ScriptParser::readStatement);
-  if (input.state.isBinary != a.state.isBinary)
+  if (input.state.isBinary != arg.state.isBinary)
     unsupported(ctx, str(cur.path) + ": TARGET for files that the script does not name");
 }
 
 void ScriptParser::readStatement(string_view tok) {
   if (tok == ";")
     return;
-  if (tok == "ENTRY" || tok == "OUTPUT") { // -e and -o precede them
-    string &to = tok == "ENTRY" ? ctx.arg.entry : ctx.arg.output;
-    if (string_view name = readParenName(); to.empty())
-      to = name;
+  if (tok == "ENTRY") {
+    // -e takes precedence.
+    const string_view name = readParenName();
+    if (ctx.arg.entry.empty())
+      ctx.arg.entry = name;
+  } else if (tok == "OUTPUT") {
+    // -o takes precedence.
+    const string_view name = readParenName();
+    if (ctx.arg.output.empty())
+      ctx.arg.output = name;
   } else if (tok == "EXTERN") {
     expect("(");
     while (until(")", tok))
       ctx.arg.undefined.push_back(str(unquote(tok)));
   } else if (tok == "GROUP") {
+    // Inside --start-group, it is part of that group.
     SaveAndRestore saved(input.group, input.group ? input.group : ++ctx.arg.numGroups);
     readInput();
-  } else if (tok == "INCLUDE")
+  } else if (tok == "INCLUDE") {
     readInclude(&ScriptParser::readStatement);
-  else if (tok == "INPUT")
+  } else if (tok == "INPUT") {
     readInput();
-  else if (tok == "OUTPUT_ARCH") { // has no effect
+  } else if (tok == "OUTPUT_ARCH") {
+    // This has no effect.
     expect("(");
     while (until(")", tok))
       ;
-  } else if (tok == "OUTPUT_FORMAT")
+  } else if (tok == "OUTPUT_FORMAT") {
     readOutputFormat();
-  else if (tok == "SEARCH_DIR") {
-    if (string_view dir = readParenName(); !ctx.arg.nostdlib)
+  } else if (tok == "SEARCH_DIR") {
+    const string_view dir = readParenName();
+    if (!ctx.arg.nostdlib)
       ctx.arg.searchPaths.push_back(str(dir));
-  } else if (tok == "TARGET")
+  } else if (tok == "TARGET") {
     readTarget();
-  else if (tok == "VERSION") {
+  } else if (tok == "VERSION") {
     expect("{");
     readVersions();
     expect("}");
-  } else if (tok == "SECTIONS")
+  } else if (tok == "SECTIONS") {
     readSections();
-  else if (tok == "MEMORY")
+  } else if (tok == "MEMORY") {
     readMemory();
-  else if (tok == "PHDRS")
+  } else if (tok == "PHDRS") {
     readPhdrs();
-  else if (tok == "REGION_ALIAS")
+  } else if (tok == "REGION_ALIAS") {
     readRegionAlias();
-  else if (tok == "OVERWRITE_SECTIONS")
+  } else if (tok == "OVERWRITE_SECTIONS") {
     readOverwrites();
-  else if (tok == "NOCROSSREFS" || tok == "NOCROSSREFS_TO")
-    readNoCrossRefs(tok == "NOCROSSREFS_TO");
-  else if (Assignment *a = readAssignment(tok))
-    script.commands.push_back(a);
-  else
+  } else if (tok == "NOCROSSREFS" || tok == "NOCROSSREFS_TO") {
+    readNoCrossRefs(/*toFirst=*/tok == "NOCROSSREFS_TO");
+  } else if (Assignment *assignment = readAssignment(tok)) {
+    script.commands.push_back(assignment);
+  } else {
     setError("unknown directive: " + str(tok));
+  }
 }
 
 void ScriptParser::readInclude(Statement read) {
-  string_view name = readName();
-  if (std::count(activeFiles.begin(), activeFiles.end(), name))
-    return setError("there is a cycle in linker script INCLUDEs");
-  string path = findScript(ctx, str(name));
-  if (path.empty())
-    return setError("cannot find linker script " + str(name));
-  Mapped m{path};
-  if (!mapInput(ctx, m))
+  const string_view name = readName();
+  if (std::count(activeFiles.begin(), activeFiles.end(), name)) {
+    setError("there is a cycle in linker script INCLUDEs");
     return;
+  }
+  const string path = findScript(ctx, str(name));
+  if (path.empty()) {
+    setError("cannot find linker script " + str(name));
+    return;
+  }
+  Mapped file{path};
+  if (!mapInput(ctx, file))
+    return;
+
   activeFiles.push_back(name);
-  string_view data{(const char *)m.data, m.size};
+  const string_view data{(const char *)file.data, file.size};
   SaveAndRestore savedBuffer(cur, Buffer{save(path), data, data});
   readStatements(read);
   eof = false;
@@ -254,41 +305,55 @@ void ScriptParser::readInclude(Statement read) {
 
 void ScriptParser::readInput() {
   expect("(");
-  for (string_view tok; until(")", tok);)
-    if (tok == "AS_NEEDED") {
-      SaveAndRestore saved(input.state.asNeeded, true);
-      expect("(");
-      while (until(")", tok))
-        addFile(unquote(tok));
-    } else
+  string_view tok;
+  while (until(")", tok)) {
+    if (tok != "AS_NEEDED") {
       addFile(unquote(tok));
+      continue;
+    }
+    SaveAndRestore saved(input.state.asNeeded, true);
+    expect("(");
+    while (until(")", tok))
+      addFile(unquote(tok));
+  }
 }
 
+// lld: ScriptParser::addFile
 void ScriptParser::addFile(string_view name) {
-  Arg a = input;
-  a.name = name;
-  const string path = str(cur.path);
-  if (name.starts_with('='))
-    a.name = (ctx.arg.sysroot.empty() ? "" : ctx.arg.sysroot + "/") + str(name.substr(1));
-  else if (name.starts_with('/') && isUnder(path, ctx.arg.sysroot)) {
-    a.name = ctx.arg.sysroot + a.name;
-    if (!fileExists(a.name))
-      return setError("cannot find " + str(name) + " inside " + ctx.arg.sysroot);
+  Arg file = input;
+  file.name = name;
+  const string scriptPath = str(cur.path);
+  const string &sysroot = ctx.arg.sysroot;
+  if (name.starts_with('=')) {
+    // The rest is a path in the sysroot.
+    file.name = name.substr(1);
+    if (!sysroot.empty())
+      file.name = sysroot + "/" + file.name;
+  } else if (name.starts_with('/') && isUnder(scriptPath, sysroot)) {
+    file.name = sysroot + file.name;
+    if (!fileExists(file.name)) {
+      setError("cannot find " + str(name) + " inside " + sysroot);
+      return;
+    }
   } else if (name.starts_with("-l")) {
-    a.name = name.substr(2);
-    a.kind = Arg::Library;
+    file.name = name.substr(2);
+    file.kind = Arg::Library;
   } else if (!name.starts_with('/')) {
-    size_t slash = path.rfind('/');
-    if (string near = slash == string::npos ? "" : path.substr(0, slash + 1) + a.name; fileExists(near))
-      a.name = near;
-    else if (!fileExists(a.name)) {
-      a.kind = Arg::Library;
-      a.name = ":" + a.name;
-      if (findLibrary(ctx, a).empty())
-        return setError("unable to find " + str(name));
+    // Look next to the script, in the current directory, and then in the directories for libraries.
+    const size_t slash = scriptPath.rfind('/');
+    const string nextToScript = slash == string::npos ? "" : scriptPath.substr(0, slash + 1) + file.name;
+    if (fileExists(nextToScript)) {
+      file.name = nextToScript;
+    } else if (!fileExists(file.name)) {
+      file.kind = Arg::Library;
+      file.name = ":" + file.name;
+      if (findLibrary(ctx, file).empty()) {
+        setError("unable to find " + str(name));
+        return;
+      }
     }
   }
-  addInput(ctx, a);
+  addInput(ctx, file);
 }
 
 // OUTPUT_FORMAT(default) or OUTPUT_FORMAT(default, big endian, little endian)
@@ -297,26 +362,34 @@ void ScriptParser::readOutputFormat() {
   string_view name = readName();
   if (!consume(")")) {
     expect(",");
-    string_view big = readName();
+    const string_view bigEndian = readName();
     expect(",");
-    string_view little = readName();
-    name = ctx.arg.bigEndian ? big : ctx.arg.littleEndian ? little : name;
+    const string_view littleEndian = readName();
     consume(")");
+    // -EB and -EL choose.
+    if (ctx.arg.bigEndian)
+      name = bigEndian;
+    else if (ctx.arg.littleEndian)
+      name = littleEndian;
   }
+  // The first one counts.
   if (!ctx.arg.bfdName.empty())
     return;
   ctx.arg.bfdName = name;
-  if (name.ends_with("-freebsd")) {
-    name.remove_suffix(strlen("-freebsd"));
+
+  constexpr string_view freebsdSuffix = "-freebsd";
+  if (name.ends_with(freebsdSuffix)) {
+    name.remove_suffix(freebsdSuffix.size());
     ctx.osabi = ELFOSABI_FREEBSD;
   }
-  if (!(ctx.arch = findArchOfFormat(name)))
+  ctx.arch = findArchOfFormat(name);
+  if (!ctx.arch)
     unsupported(ctx, "OUTPUT_FORMAT(" + ctx.arg.bfdName + ")");
 }
 
 // The same as --format
 void ScriptParser::readTarget() {
-  string_view name = readParenName();
+  const string_view name = readParenName();
   input.state.isBinary = name == "binary";
   if (name != "binary" && !name.starts_with("elf"))
     setError("unknown target: " + str(name));
@@ -328,80 +401,93 @@ void ScriptParser::readDefsym() {
   if (ctx.e.count)
     return;
   state = Expression;
-  string_view name = readName();
+  const string_view name = readName();
   expect("=");
-  Expr e = readExpr();
+  const Expr value = readExpr();
   if (!atEnd())
     setError("EOF expected, but got " + str(next()));
-  script.commands.push_back(new Assignment{name, e, 0, cur.path, {}});
+  script.commands.push_back(new Assignment{.name = name, .expr = value, .order = 0, .loc = cur.path, .text = {}});
 }
 
 // Replaces each sequence of white space with one space, for the map file.
 static string_view squeezeSpaces(string_view s) {
-  string r;
-  for (char c : s)
+  string result;
+  for (char c : s) {
     if (!isspace((unsigned char)c))
-      r += c;
-    else if (r.empty() || r.back() != ' ')
-      r += ' ';
-  return save(r);
+      result += c;
+    else if (result.empty() || result.back() != ' ')
+      result += ' ';
+  }
+  return save(result);
 }
 
 static bool isAssignment(string_view op) {
-  return op == "=" || op == "<<=" || op == ">>=" || (op.size() == 2 && op[1] == '=' && strchr("+-*/&^|", op[0]));
+  if (op == "=" || op == "<<=" || op == ">>=")
+    return true;
+  return op.size() == 2 && op[1] == '=' && strchr("+-*/&^|", op[0]);
 }
 
-// Returns null if it is something else.
+// Returns null if the statement is something else.
 Assignment *ScriptParser::readAssignment(string_view tok) {
-  if (tok == "ASSERT")
-    return new Assignment{".", readAssert(), 0, savedLocation(), {}};
-  const char *begin = cur.prevTok.data();
+  if (tok == "ASSERT") {
+    const Expr check = readAssert();
+    return new Assignment{.name = ".", .expr = check, .order = 0, .loc = savedLocation(), .text = {}};
+  }
+
+  const char *textBegin = cur.prevTok.data();
   const bool seenRelroEnd = script.seenRelroEnd;
-  Assignment *a = nullptr;
-  if (string_view op = peek(); op.starts_with("=") || isAssignment(op)) {
-    SaveAndRestore saved(state, Expression); // no space needs to follow the operator
-    a = readSymbolAssignment(unquote(tok));
+  Assignment *assignment = nullptr;
+  const string_view op = peek();
+  if (op.starts_with("=") || isAssignment(op)) {
+    // No space needs to follow the operator.
+    SaveAndRestore saved(state, Expression);
+    assignment = readSymbolAssignment(unquote(tok));
   } else if (tok == "PROVIDE" || tok == "HIDDEN" || tok == "PROVIDE_HIDDEN") {
     SaveAndRestore saved(state, Expression);
-    a = readProvide(tok != "HIDDEN", tok != "PROVIDE");
+    assignment = readProvide(/*provide=*/tok != "HIDDEN", /*hidden=*/tok != "PROVIDE");
   }
-  if (a) {
-    a->isRelroEnd = script.seenRelroEnd && !seenRelroEnd;
-    a->text = squeezeSpaces({begin, size_t((peek().empty() ? cur.rest : peek()).data() - begin)});
-    expect(";");
-  }
-  return a;
+  if (!assignment)
+    return nullptr;
+
+  assignment->isRelroEnd = script.seenRelroEnd && !seenRelroEnd;
+  const string_view after = peek().empty() ? cur.rest : peek();
+  assignment->text = squeezeSpaces({textBegin, size_t(after.data() - textBegin)});
+  expect(";");
+  return assignment;
 }
 
 Assignment *ScriptParser::readProvide(bool provide, bool hidden) {
   expect("(");
-  string_view name = readName();
+  const string_view name = readName();
   if (peek() != "=") {
     setError("= expected, but got " + str(next()));
     return nullptr;
   }
   SaveAndRestore saved(activeProvide, provide ? std::optional(name) : activeProvide);
-  Assignment *a = readSymbolAssignment(name);
-  a->provide = provide;
-  a->hidden = hidden;
+  Assignment *assignment = readSymbolAssignment(name);
+  assignment->provide = provide;
+  assignment->hidden = hidden;
   expect(")");
-  return a;
+  return assignment;
 }
 
 Assignment *ScriptParser::readSymbolAssignment(string_view name) {
-  string_view op = next();
+  Ctx &ctx = this->ctx;
+  const string_view op = next();
   if (!isAssignment(op))
     setError("= expected, but got " + str(op));
-  Expr e = readExpr();
+  Expr value = readExpr();
   if (op != "=") {
-    Expr old = [name, loc = savedLocation(), &ctx = ctx] { return symbolValue(ctx, name, loc); };
-    if (strchr("&^|", op[0])) { // Unlike those of a & b, the operands may both be relative.
-      old = [old, &ctx = ctx] { return valueOf(ctx, old()); };
-      e = [e, &ctx = ctx] { return valueOf(ctx, e()); };
+    Expr old = [&ctx, name, loc = savedLocation()] { return symbolValue(ctx, name, loc); };
+    // Unlike those of a & b, the operands may both be relative.
+    if (strchr("&^|", op[0])) {
+      old = [&ctx, old] { return valueOf(ctx, old()); };
+      value = [&ctx, value] { return valueOf(ctx, value()); };
     }
-    e = combine(op.substr(0, op.size() - 1), old, e);
+    value = combine(op.substr(0, op.size() - 1), old, value);
   }
-  return new Assignment{name, e, script.numOrdered++, savedLocation(), {}};
+  const u32 order = script.numOrdered++;
+  return new Assignment{.name = name, .expr = value, .order = order, .loc = savedLocation(), .text = {}};
 }
 
 Expr ScriptParser::readExpr() {
@@ -411,14 +497,16 @@ Expr ScriptParser::readExpr() {
   return readBinary(readPrimary(), 0);
 }
 
+// Returns the value of a name in a table.
 template <class T, size_t N>
 static std::optional<T> lookUp(const std::pair<string_view, T> (&table)[N], string_view key) {
-  for (auto &[name, value] : table)
+  for (const auto &[name, value] : table)
     if (name == key)
       return value;
   return {};
 }
 
+// Returns -1 if it is no binary operator. (lld: precedence)
 static int precedenceOf(string_view op) {
   static constexpr std::pair<string_view, int> table[] = {
       {"*", 11}, {"/", 11}, {"%", 11}, {"+", 10}, {"-", 10}, {"<<", 9}, {">>", 9}, {"<", 8},  {"<=", 8}, {">", 8},
@@ -426,26 +514,27 @@ static int precedenceOf(string_view op) {
   return lookUp(table, op).value_or(-1);
 }
 
-// The rest of an expression that starts with l
-Expr ScriptParser::readBinary(Expr l, int minPrecedence) {
+// Reads the rest of an expression that starts with `left`. (lld: ScriptParser::readExpr1)
+Expr ScriptParser::readBinary(Expr left, int minPrecedence) {
   while (!atEnd()) {
-    string_view op = peek();
+    const string_view op = peek();
     const int precedence = precedenceOf(op);
     if (precedence < minPrecedence)
       break;
     next();
     if (op == "?") {
-      Expr yes = readExpr();
+      const Expr ifTrue = readExpr();
       expect(":");
-      Expr no = readExpr();
-      return [=, &ctx = ctx] { return valueOf(ctx, l()) ? yes() : no(); };
+      const Expr ifFalse = readExpr();
+      return [=, &ctx = ctx] { return valueOf(ctx, left()) ? ifTrue() : ifFalse(); };
     }
-    Expr r = readPrimary();
+    // Operators that bind more tightly belong to the right operand.
+    Expr right = readPrimary();
     while (!atEnd() && precedenceOf(peek()) > precedence)
-      r = readBinary(r, precedenceOf(peek()));
-    l = combine(op, l, r);
+      right = readBinary(right, precedenceOf(peek()));
+    left = combine(op, left, right);
   }
-  return l;
+  return left;
 }
 
 // Operators with special rules for a relative operand, which is moved to the left.
@@ -469,45 +558,77 @@ static ExprValue subtract(Ctx &ctx, const ExprValue &a, const ExprValue &b) {
 
 static ExprValue combineBits(Ctx &ctx, char op, ExprValue a, ExprValue b) {
   moveAbsoluteRight(ctx, a, b);
-  const u64 x = valueOf(ctx, a), y = valueOf(ctx, b), v = op == '&' ? x & y : op == '^' ? x ^ y : x | y;
-  return {a.base, v - (x - offsetIn(ctx, a)), a.loc, a.forceAbsolute};
+  const u64 left = valueOf(ctx, a);
+  const u64 right = valueOf(ctx, b);
+  u64 value;
+  if (op == '&')
+    value = left & right;
+  else if (op == '^')
+    value = left ^ right;
+  else
+    value = left | right;
+  const u64 secAddr = left - offsetIn(ctx, a);
+  return {a.base, value - secAddr, a.loc, a.forceAbsolute};
 }
 
-Expr ScriptParser::combine(string_view op, Expr l, Expr r) {
+static u64 divide(Ctx &ctx, const Expr &left, const Expr &right, string_view loc) {
+  const u64 divisor = valueOf(ctx, right());
+  if (divisor)
+    return valueOf(ctx, left()) / divisor;
+  error(ctx, str(loc) + ": division by zero");
+  return 0;
+}
+
+static u64 modulo(Ctx &ctx, const Expr &left, const Expr &right, string_view loc) {
+  const u64 divisor = valueOf(ctx, right());
+  if (divisor)
+    return valueOf(ctx, left()) % divisor;
+  error(ctx, str(loc) + ": modulo by zero");
+  return 0;
+}
+
+// lld: ScriptParser::combine
+Expr ScriptParser::combine(string_view op, Expr left, Expr right) {
   Ctx &ctx = this->ctx;
   if (op == "+")
-    return [=, &ctx] { return add(ctx, l(), r()); };
+    return [=, &ctx] { return add(ctx, left(), right()); };
   if (op == "-")
-    return [=, &ctx] { return subtract(ctx, l(), r()); };
+    return [=, &ctx] { return subtract(ctx, left(), right()); };
   if (op == "&" || op == "^" || op == "|")
-    return [=, &ctx, op = op[0]] { return combineBits(ctx, op, l(), r()); };
-  if (op == "/" || op == "%")
-    return [=, &ctx, isDivision = op == "/", loc = savedLocation()]() -> ExprValue {
-      const u64 y = valueOf(ctx, r()), x = y ? valueOf(ctx, l()) : 0;
-      if (!y)
-        error(ctx, str(loc) + (isDivision ? ": division by zero" : ": modulo by zero"));
-      return !y ? 0 : isDivision ? x / y : x % y;
-    };
+    return [=, &ctx, op = op[0]] { return combineBits(ctx, op, left(), right()); };
+  if (op == "/")
+    return [=, &ctx, loc = savedLocation()] { return divide(ctx, left, right, loc); };
+  if (op == "%")
+    return [=, &ctx, loc = savedLocation()] { return modulo(ctx, left, right, loc); };
   if (op == "||")
-    return [=, &ctx] { return valueOf(ctx, l()) || valueOf(ctx, r()); };
+    return [=, &ctx] { return valueOf(ctx, left()) || valueOf(ctx, right()); };
   if (op == "&&")
-    return [=, &ctx] { return valueOf(ctx, l()) && valueOf(ctx, r()); };
+    return [=, &ctx] { return valueOf(ctx, left()) && valueOf(ctx, right()); };
+
+  // The other operators have no special rules.
   using Function = u64 (*)(u64, u64);
   static constexpr std::pair<string_view, Function> functions[] = {
-      {"*", [](u64 a, u64 b) { return a * b; }},           {"<<", [](u64 a, u64 b) { return a << b % 64; }},
-      {">>", [](u64 a, u64 b) { return a >> b % 64; }},    {"<", [](u64 a, u64 b) { return u64(a < b); }},
-      {">", [](u64 a, u64 b) { return u64(a > b); }},      {"<=", [](u64 a, u64 b) { return u64(a <= b); }},
-      {">=", [](u64 a, u64 b) { return u64(a >= b); }},    {"==", [](u64 a, u64 b) { return u64(a == b); }},
-      {"!=", [](u64 a, u64 b) { return u64(a != b); }},    {"MAX", [](u64 a, u64 b) { return std::max(a, b); }},
-      {"MIN", [](u64 a, u64 b) { return std::min(a, b); }}};
-  return [=, &ctx, f = *lookUp(functions, op)] { return f(valueOf(ctx, l()), valueOf(ctx, r())); };
+      {"*", [](u64 a, u64 b) { return a * b; }},
+      {"<<", [](u64 a, u64 b) { return a << b % 64; }},
+      {">>", [](u64 a, u64 b) { return a >> b % 64; }},
+      {"<", [](u64 a, u64 b) { return u64(a < b); }},
+      {">", [](u64 a, u64 b) { return u64(a > b); }},
+      {"<=", [](u64 a, u64 b) { return u64(a <= b); }},
+      {">=", [](u64 a, u64 b) { return u64(a >= b); }},
+      {"==", [](u64 a, u64 b) { return u64(a == b); }},
+      {"!=", [](u64 a, u64 b) { return u64(a != b); }},
+      {"MAX", [](u64 a, u64 b) { return std::max(a, b); }},
+      {"MIN", [](u64 a, u64 b) { return std::min(a, b); }},
+  };
+  const Function function = *lookUp(functions, op);
+  return [=, &ctx] { return function(valueOf(ctx, left()), valueOf(ctx, right())); };
 }
 
 Expr ScriptParser::readParenExpr() {
   expect("(");
-  Expr e = readExpr();
+  const Expr expr = readExpr();
   expect(")");
-  return e;
+  return expr;
 }
 
 string_view ScriptParser::readParenName() {
@@ -521,14 +642,15 @@ string_view ScriptParser::readParenName() {
   return name;
 }
 
+// ASSERT(expr, "message") has the value of `.`.
 Expr ScriptParser::readAssert() {
   expect("(");
-  Expr e = readExpr();
+  const Expr condition = readExpr();
   expect(",");
-  string_view message = readName();
+  const string_view message = readName();
   expect(")");
   return [=, &ctx = ctx] {
-    if (!valueOf(ctx, e()))
+    if (!valueOf(ctx, condition()))
       ctx.script->recordedErrors.push_back(str(message));
     return ctx.script->dot;
   };
@@ -536,118 +658,143 @@ Expr ScriptParser::readAssert() {
 
 // 0x10, 10H, 16, 1K or 1M
 static std::optional<u64> parseInt(string_view s) {
-  const char last = s.empty() ? 0 : toupper(s.back());
-  const bool prefix = s.starts_with("0x") || s.starts_with("0X"), isHex = prefix || last == 'H';
-  if (prefix)
-    s.remove_prefix(2);
-  else if (last == 'H' || last == 'K' || last == 'M')
-    s.remove_suffix(1);
-  u64 v;
-  if (auto [end, e] = std::from_chars(s.data(), s.data() + s.size(), v, isHex ? 16 : 10);
-      e != std::errc() || end != s.data() + s.size())
+  if (s.empty())
     return {};
-  return isHex ? v : last == 'K' ? v << 10 : last == 'M' ? v << 20 : v;
+  int base = 10;
+  int shift = 0;
+  if (s.starts_with("0x") || s.starts_with("0X")) {
+    base = 16;
+    s.remove_prefix(2);
+  } else if (s.back() == 'h' || s.back() == 'H') {
+    base = 16;
+    s.remove_suffix(1);
+  } else if (s.back() == 'k' || s.back() == 'K') {
+    shift = 10;
+    s.remove_suffix(1);
+  } else if (s.back() == 'm' || s.back() == 'M') {
+    shift = 20;
+    s.remove_suffix(1);
+  }
+  u64 value;
+  const char *end = s.data() + s.size();
+  const auto [parsed, problem] = std::from_chars(s.data(), end, value, base);
+  if (problem != std::errc() || parsed != end)
+    return {};
+  return value << shift;
 }
 
 static bool isSymbolName(string_view s) {
-  return !s.empty() && !isdigit((unsigned char)s[0]) && std::all_of(s.begin(), s.end(), [](unsigned char c) {
-    return isalnum(c) || c == '$' || c == '.' || c == '_';
-  });
+  auto isNameChar = [](unsigned char c) { return isalnum(c) || c == '$' || c == '.' || c == '_'; };
+  return !s.empty() && !isdigit((unsigned char)s[0]) && std::all_of(s.begin(), s.end(), isNameChar);
 }
 
+// Records an error if there is no output section with the class. (lld: checkIfExists)
 static void checkSection(Ctx &ctx, u32 cls, string_view loc) {
-  // As in lld, one of the linker that is not needed does.
-  bool exists = outOf(ctx, cls) || ctx.script->describedClasses.contains(cls);
-  for (int s = 0; s < numSynthetics; ++s)
-    exists |= synSec(ctx, Synthetic(s)).osec == cls && synSec(ctx, Synthetic(s)).type;
-  if (ctx.script->hasAddresses && !exists)
-    ctx.script->recordedErrors.push_back(str(loc) + ": undefined section " + str(className(ctx, cls)));
+  if (!ctx.script->hasAddresses || outOf(ctx, cls) || ctx.script->describedClasses.contains(cls))
+    return;
+  // As in lld, the sections of the linker exist even if they are not needed.
+  for (int i = 0; i < numSynthetics; ++i) {
+    const Sec &sec = synSec(ctx, Synthetic(i));
+    if (sec.osec == cls && sec.type)
+      return;
+  }
+  ctx.script->recordedErrors.push_back(str(loc) + ": undefined section " + str(className(ctx, cls)));
 }
 
-static u64 alignmentOf(Ctx &ctx, const Expr &e, string_view loc) {
-  const u64 v = std::max<u64>(valueOf(ctx, e()), 1);
-  if (std::has_single_bit(v))
-    return v;
+static u64 alignmentOf(Ctx &ctx, const Expr &expr, string_view loc) {
+  const u64 align = std::max<u64>(valueOf(ctx, expr()), 1);
+  if (std::has_single_bit(align))
+    return align;
   error(ctx, str(loc) + ": alignment must be power of 2");
   return 1;
 }
 
+// lld: ScriptParser::readPrimary
 Expr ScriptParser::readPrimary() {
   Ctx &ctx = this->ctx;
   if (peek() == "(")
     return readParenExpr();
-  for (char op : {'~', '!', '-'})
-    if (consume({&op, 1})) {
-      Expr e = readPrimary();
-      return [=, &ctx]() -> u64 {
-        const u64 v = valueOf(ctx, e());
-        return op == '~' ? ~v : op == '!' ? !v : -v;
-      };
-    }
+  if (consume("~")) {
+    const Expr operand = readPrimary();
+    return [=, &ctx] { return ~valueOf(ctx, operand()); };
+  }
+  if (consume("!")) {
+    const Expr operand = readPrimary();
+    return [=, &ctx] { return u64(!valueOf(ctx, operand())); };
+  }
+  if (consume("-")) {
+    const Expr operand = readPrimary();
+    return [=, &ctx] { return -valueOf(ctx, operand()); };
+  }
   if (consume("+"))
     return readPrimary();
 
-  string_view tok = next(), loc = savedLocation();
+  string_view tok = next();
+  const string_view loc = savedLocation();
   if (tok == "ABSOLUTE") {
-    Expr e = readParenExpr();
+    const Expr expr = readParenExpr();
     return [=] {
-      ExprValue v = e();
-      v.forceAbsolute = true;
-      return v;
+      ExprValue value = expr();
+      value.forceAbsolute = true;
+      return value;
+    };
+  }
+  if (tok == "ADDR") {
+    const u32 cls = internClass(ctx, readParenName());
+    script.usedClasses.insert(cls);
+    return [=, &ctx] {
+      checkSection(ctx, cls, loc);
+      return ExprValue(cls, 0, loc);
     };
   }
   if (tok == "ALIGN") {
     expect("(");
-    Expr e = readExpr();
+    const Expr expr = readExpr();
+    // With one operand, it aligns `.`.
     if (consume(")"))
-      return [=, &ctx] { return alignTo(ctx.script->dot, alignmentOf(ctx, e, loc)); };
+      return [=, &ctx] { return alignTo(ctx.script->dot, alignmentOf(ctx, expr, loc)); };
     expect(",");
-    Expr align = readExpr();
+    const Expr align = readExpr();
     expect(")");
     return [=, &ctx] {
-      ExprValue v = e();
-      v.align = alignmentOf(ctx, align, loc);
-      return v;
+      ExprValue value = expr();
+      value.align = alignmentOf(ctx, align, loc);
+      return value;
+    };
+  }
+  if (tok == "ALIGNOF") {
+    const u32 cls = internClass(ctx, readParenName());
+    return [=, &ctx] {
+      checkSection(ctx, cls, loc);
+      const OutSec *out = outOf(ctx, cls);
+      return u64(out ? out->align : 1);
     };
   }
   if (tok == "ASSERT")
     return readAssert();
   if (tok == "CONSTANT") {
-    string_view name = readParenName();
+    const string_view name = readParenName();
     if (name != "COMMONPAGESIZE" && name != "MAXPAGESIZE")
       setError("unknown constant: " + str(name));
-    return [=, &ctx, &size = name == "MAXPAGESIZE" ? ctx.maxPageSize : ctx.commonPageSize] {
+    // The sizes are not known yet.
+    return [=, &ctx] {
+      const u64 size = name == "MAXPAGESIZE" ? ctx.maxPageSize : ctx.commonPageSize;
       if (!size)
         error(ctx, str(loc) + ": unable to calculate page size");
       return size;
     };
   }
-  if (tok == "ADDR" || tok == "LOADADDR" || tok == "ALIGNOF" || tok == "SIZEOF") {
-    const u32 cls = internClass(ctx, readParenName());
-    if (tok == "ADDR" || tok == "LOADADDR")
-      script.usedClasses.insert(cls);
-    if (tok == "ADDR")
-      return [=, &ctx] {
-        checkSection(ctx, cls, loc);
-        return ExprValue(cls, 0, loc);
-      };
-    return [=, &ctx]() -> u64 {
-      if (tok != "SIZEOF")
-        checkSection(ctx, cls, loc);
-      const OutSec *o = outOf(ctx, cls);
-      return tok == "ALIGNOF" ? (o ? o->align : 1) : !o ? 0 : tok == "SIZEOF" ? o->size : loadAddress(ctx, *o);
-    };
-  }
   if (tok == "DATA_SEGMENT_ALIGN") {
     expect("(");
-    Expr e = readExpr();
+    const Expr align = readExpr();
     expect(",");
     readExpr();
     expect(")");
     script.seenDataAlign = true;
-    return [=, &ctx] { return alignTo(ctx.script->dot, std::max<u64>(valueOf(ctx, e()), 1)); };
+    return [=, &ctx] { return alignTo(ctx.script->dot, std::max<u64>(valueOf(ctx, align()), 1)); };
   }
-  if (tok == "DATA_SEGMENT_RELRO_END") { // the next page, whatever the operands are
+  if (tok == "DATA_SEGMENT_RELRO_END") {
+    // This is the next page, whatever the operands are.
     expect("(");
     readExpr();
     expect(",");
@@ -663,48 +810,71 @@ Expr ScriptParser::readPrimary() {
     return [&ctx] { return ctx.script->dot; };
   }
   if (tok == "DEFINED") {
-    // The definition of a script counts if it precedes this.
-    return [&ctx, name = readParenName(), order = script.numOrdered++] {
+    const string_view name = readParenName();
+    const u32 order = script.numOrdered++;
+    return [=, &ctx] {
       const u32 id = findSymbol(ctx, name);
       if (!id || kindOf(ctx, id) != KDefined)
-        return 0;
-      auto it = ctx.script->definedAt.find(id);
-      return int(it == ctx.script->definedAt.end() || it->second < order);
+        return u64(0);
+      // The definition of a script counts if it precedes this.
+      const auto it = ctx.script->definedAt.find(id);
+      return u64(it == ctx.script->definedAt.end() || it->second < order);
+    };
+  }
+  if (tok == "LOADADDR") {
+    const u32 cls = internClass(ctx, readParenName());
+    script.usedClasses.insert(cls);
+    return [=, &ctx] {
+      checkSection(ctx, cls, loc);
+      const OutSec *out = outOf(ctx, cls);
+      return out ? loadAddress(ctx, *out) : 0;
     };
   }
   if (tok == "LOG2CEIL") {
-    Expr e = readParenExpr();
-    return [=, &ctx] { return 64 - std::countl_zero(std::max<u64>(valueOf(ctx, e()), 1) - 1); };
+    const Expr expr = readParenExpr();
+    return [=, &ctx] {
+      const u64 value = std::max<u64>(valueOf(ctx, expr()), 1);
+      return u64(64 - std::countl_zero(value - 1));
+    };
   }
   if (tok == "MAX" || tok == "MIN") {
     expect("(");
-    Expr a = readExpr();
+    const Expr left = readExpr();
     expect(",");
-    Expr b = readExpr();
+    const Expr right = readExpr();
     expect(")");
-    return combine(tok, a, b);
+    return combine(tok, left, right);
   }
   if (tok == "ORIGIN" || tok == "LENGTH") {
-    string_view name = readParenName();
-    if (const MemoryRegion *r = findRegion(ctx, name))
-      return tok == "ORIGIN" ? r->origin : r->length;
+    const string_view name = readParenName();
+    if (const MemoryRegion *region = findRegion(ctx, name))
+      return tok == "ORIGIN" ? region->origin : region->length;
     setError("memory region not defined: " + str(name));
     return [] { return 0; };
   }
-  if (tok == "SEGMENT_START") { // the default, whatever the options say
+  if (tok == "SEGMENT_START") {
+    // This is the default, whatever the options say.
     expect("(");
     next();
     expect(",");
-    Expr e = readExpr();
+    const Expr expr = readExpr();
     expect(")");
-    return e;
+    return expr;
+  }
+  if (tok == "SIZEOF") {
+    const u32 cls = internClass(ctx, readParenName());
+    return [=, &ctx] {
+      const OutSec *out = outOf(ctx, cls);
+      return out ? out->size : 0;
+    };
   }
   if (tok == "SIZEOF_HEADERS")
     return [&ctx] { return ctx.headerSize; };
 
   if (tok != ".") {
-    if (std::optional<u64> v = parseInt(tok))
-      return [v = *v] { return v; };
+    const std::optional<u64> number = parseInt(tok);
+    if (number)
+      return [value = *number] { return value; };
     if (tok.starts_with('"'))
       tok = unquote(tok);
     else if (!isSymbolName(tok))
@@ -722,43 +892,48 @@ Expr ScriptParser::readPrimary() {
 void ScriptParser::readSections() {
   expect("{");
   const size_t first = script.commands.size();
-  for (string_view tok; until("}", tok);)
+  string_view tok;
+  while (until("}", tok))
     readSectionsStatement(tok);
-  const std::span<Command> read = std::span(script.commands).subspan(first);
-  forEachOf<OutputDesc>(read, [&](OutputDesc &o) { o.mayBeRelro &= script.seenRelroEnd; });
-  if (atEnd() || !consume("INSERT"))
-    script.hasSections = true;
+  const std::span<Command> commands = std::span(script.commands).subspan(first);
+  if (!script.seenRelroEnd)
+    forEachOf<OutputDesc>(commands, [](OutputDesc &out) { out.mayBeRelro = false; });
+  if (!atEnd() && consume("INSERT"))
+    readInsertion(commands);
   else
-    readInsertion(read);
+    script.hasSections = true;
 }
 
-// AFTER .text
-void ScriptParser::readInsertion(std::span<Command> read) {
-  Insertion in;
-  in.isAfter = consume("AFTER");
-  if (!in.isAfter && !consume("BEFORE"))
+// Reads what follows INSERT: AFTER .text
+void ScriptParser::readInsertion(std::span<Command> commands) {
+  Insertion insertion;
+  insertion.isAfter = consume("AFTER");
+  if (!insertion.isAfter && !consume("BEFORE"))
     setError("expected AFTER/BEFORE, but got '" + str(next()) + "'");
-  in.where = readName();
-  forEachOf<OutputDesc>(read, [&](OutputDesc &o) { in.names.push_back(o.name); });
-  if (!in.names.empty())
-    script.insertions.push_back(in);
+  insertion.where = readName();
+  forEachOf<OutputDesc>(commands, [&](const OutputDesc &out) { insertion.names.push_back(out.name); });
+  if (!insertion.names.empty())
+    script.insertions.push_back(insertion);
 }
 
 void ScriptParser::readOverwrites() {
   expect("{");
-  for (string_view tok; until("}", tok);)
+  string_view tok;
+  while (until("}", tok))
     script.overwrites.push_back(readOutput(tok));
 }
 
 void ScriptParser::readNoCrossRefs(bool toFirst) {
   expect("(");
-  NoCrossRefs no{{}, toFirst};
-  for (string_view tok; until(")", tok);)
-    no.names.push_back(unquote(tok));
-  if (no.names.size() < 2)
+  NoCrossRefs noCrossRefs;
+  noCrossRefs.toFirst = toFirst;
+  string_view tok;
+  while (until(")", tok))
+    noCrossRefs.names.push_back(unquote(tok));
+  if (noCrossRefs.names.size() < 2)
     warn(ctx, location() + ": ignored with fewer than 2 output sections");
   else
-    script.noCrossRefs.push_back(no);
+    script.noCrossRefs.push_back(noCrossRefs);
 }
 
 void ScriptParser::readSectionsStatement(string_view tok) {
@@ -768,17 +943,23 @@ void ScriptParser::readSectionsStatement(string_view tok) {
     unsupported(ctx, str(cur.path) + ": linker script command CLASS");
   else if (tok == "INCLUDE")
     readInclude(&ScriptParser::readSectionsStatement);
-  else if (Assignment *a = readAssignment(tok))
-    script.commands.push_back(a);
+  else if (Assignment *assignment = readAssignment(tok))
+    script.commands.push_back(assignment);
   else
     script.commands.push_back(readOutput(tok));
 }
 
 OutputDesc *ScriptParser::addOutput(string_view name) {
+  // A second description with the same name has a class of its own.
   int cls = internClass(ctx, name);
-  if (!script.describedClasses.insert(cls).second)
+  const bool isNew = script.describedClasses.insert(cls).second;
+  if (!isNew)
     cls = newClass(ctx, name);
-  return new OutputDesc{name, savedLocation(), cls, {}, {}, {}, {}, {}, {}, {}};
+  OutputDesc *out = new OutputDesc{};
+  out->name = name;
+  out->loc = savedLocation();
+  out->cls = cls;
+  return out;
 }
 
 // OVERLAY 0x1000 : AT(0x4000) { .a { *(.a) } .b { *(.b) } }. All sections have the same address. In load addresses,
@@ -791,73 +972,85 @@ void ScriptParser::readOverlay() {
     expect(":");
   }
   const bool noCrossRefs = consume("NOCROSSREFS");
-  Expr lma = consume("AT") ? readParenExpr() : Expr();
+  Expr lma;
+  if (consume("AT"))
+    lma = readParenExpr();
+
   expect("{");
   std::vector<OutputDesc *> outputs;
   while (!ctx.e.count && !consume("}")) {
-    OutputDesc *o = addOutput(readName());
-    o->inOverlay = true;
+    OutputDesc *out = addOutput(readName());
+    out->inOverlay = true;
     expect("{");
-    SaveAndRestore saved(output, o);
-    for (string_view tok; until("}", tok);)
+    SaveAndRestore saved(output, out);
+    string_view tok;
+    while (until("}", tok))
       readOutputStatement(tok);
     readPhdrNames();
-    o->addr = addr;
-    o->lma = lma;
-    lma = [&ctx, cls = o->cls] {
-      const OutSec *o = outOf(ctx, cls);
-      return o ? loadAddress(ctx, *o) + o->size : 0;
+    out->addr = addr;
+    out->lma = lma;
+    lma = [&ctx, cls = out->cls] {
+      const OutSec *previous = outOf(ctx, cls);
+      return previous ? loadAddress(ctx, *previous) + previous->size : 0;
     };
-    if (outputs.empty()) { // The others take its address, even if it is empty.
-      o->startsOverlay = true;
-      script.usedClasses.insert(o->cls);
-      addr = [cls = o->cls] { return ExprValue(cls, 0, ""); };
+    if (outputs.empty()) {
+      // The others take its address, even if it is empty.
+      out->startsOverlay = true;
+      script.usedClasses.insert(out->cls);
+      addr = [cls = out->cls] { return ExprValue(cls, 0, ""); };
     }
-    outputs.push_back(o);
-    script.commands.push_back(o);
+    outputs.push_back(out);
+    script.commands.push_back(out);
   }
-  if (consume(">"))
-    for (string_view name = readName(); OutputDesc *o : outputs)
-      o->regionName = name;
+
+  if (consume(">")) {
+    const string_view regionName = readName();
+    for (OutputDesc *out : outputs)
+      out->regionName = regionName;
+  }
   if (noCrossRefs) {
-    NoCrossRefs &no = script.noCrossRefs.emplace_back();
-    for (OutputDesc *o : outputs)
-      no.names.push_back(o->name);
+    std::vector<string_view> &names = script.noCrossRefs.emplace_back().names;
+    for (const OutputDesc *out : outputs)
+      names.push_back(out->name);
   }
-  Expr end = [=, &ctx] {
-    u64 max = 0;
+
+  // `.` moves to the end of the largest section.
+  const Expr end = [=, &ctx] {
+    if (!addr)
+      return ctx.script->dot;
+    u64 maxSize = 0;
     for (const OutputDesc *desc : outputs)
-      if (const OutSec *o = outOf(ctx, desc->cls))
-        max = std::max(max, o->size);
-    return addr ? valueOf(ctx, addr()) + max : ctx.script->dot;
+      if (const OutSec *out = outOf(ctx, desc->cls))
+        maxSize = std::max(maxSize, out->size);
+    return valueOf(ctx, addr()) + maxSize;
   };
-  script.commands.push_back(new Assignment{".", end, 0, savedLocation(), {}});
+  script.commands.push_back(new Assignment{.name = ".", .expr = end, .order = 0, .loc = savedLocation(), .text = {}});
 }
 
-// (NOLOAD), (COPY), (INFO), (OVERLAY) or (TYPE=SHT_NOTE), after the parenthesis; false if it is something else
+// (NOLOAD), (COPY), (INFO), (OVERLAY) or (TYPE=SHT_NOTE), after the parenthesis. Returns false if it is something else.
 bool ScriptParser::readType() {
   static constexpr std::pair<string_view, u32> types[] = {
       {"SHT_PROGBITS", SHT_PROGBITS},     {"SHT_NOTE", SHT_NOTE},
       {"SHT_NOBITS", SHT_NOBITS},         {"SHT_INIT_ARRAY", SHT_INIT_ARRAY},
-      {"SHT_FINI_ARRAY", SHT_FINI_ARRAY}, {"SHT_PREINIT_ARRAY", SHT_PREINIT_ARRAY}};
-  if (consume("NOLOAD"))
+      {"SHT_FINI_ARRAY", SHT_FINI_ARRAY}, {"SHT_PREINIT_ARRAY", SHT_PREINIT_ARRAY},
+  };
+  if (consume("NOLOAD")) {
     output->type = SHT_NOBITS;
-  else if (consume("COPY") || consume("INFO") || consume("OVERLAY"))
+  } else if (consume("COPY") || consume("INFO") || consume("OVERLAY")) {
     output->nonAlloc = true;
-  else if (consume("TYPE")) {
+  } else if (consume("TYPE")) {
     expect("=");
-    string_view name = peek();
-    for (auto [s, type] : types)
-      if (name == s)
-        output->type = type;
+    const string_view name = peek();
+    output->type = lookUp(types, name);
     if (output->type)
       next();
     else if (name.starts_with("SHT_"))
       setError("unknown section type " + str(name));
     else
       output->type = valueOf(ctx, readExpr()());
-  } else
+  } else {
     return false;
+  }
   expect(")");
   return true;
 }
@@ -866,68 +1059,81 @@ bool ScriptParser::readType() {
 void ScriptParser::readAddressAndType() {
   SaveAndRestore saved(state, state);
   if (consume("(")) {
-    state = Expression; // for TYPE=<value> without spaces
+    // For TYPE=<value> without spaces
+    state = Expression;
     if (readType())
       return;
     output->addr = readExpr();
     expect(")");
     state = saved.old;
-  } else
+  } else {
     output->addr = readExpr();
+  }
   if (consume("(")) {
     state = Expression;
-    if (string_view tok = peek(); !readType())
+    const string_view tok = peek();
+    if (!readType())
       setError("unknown section directive: " + str(tok));
   }
 }
 
+// lld: ScriptParser::readOutputSectionDescription
 OutputDesc *ScriptParser::readOutput(string_view name) {
   Ctx &ctx = this->ctx;
-  OutputDesc *o = addOutput(unquote(name));
-  SaveAndRestore saved(output, o);
-  o->mayBeRelro = script.seenDataAlign && !script.seenRelroEnd;
+  OutputDesc *out = addOutput(unquote(name));
+  SaveAndRestore saved(output, out);
+  out->mayBeRelro = script.seenDataAlign && !script.seenRelroEnd;
   const size_t numReferenced = script.referencedSymbols.size();
   if (peek() != ":")
     readAddressAndType();
   expect(":");
-  string_view loc = savedLocation();
-  auto readAlignment = [&]() -> Expr { return [&ctx, e = readParenExpr(), loc] { return alignmentOf(ctx, e, loc); }; };
+
+  const string_view loc = savedLocation();
+  auto readAlignment = [&]() -> Expr {
+    return [&ctx, expr = readParenExpr(), loc] { return alignmentOf(ctx, expr, loc); };
+  };
   if (consume("AT"))
-    o->lma = readParenExpr();
+    out->lma = readParenExpr();
   if (consume("ALIGN"))
-    o->align = readAlignment();
+    out->align = readAlignment();
   if (consume("SUBALIGN"))
-    o->subalign = readAlignment();
+    out->subalign = readAlignment();
   if (consume("ONLY_IF_RO"))
-    o->when = OutputDesc::IfReadOnly;
+    out->when = OutputDesc::IfReadOnly;
   if (consume("ONLY_IF_RW"))
-    o->when = OutputDesc::IfWritable;
+    out->when = OutputDesc::IfWritable;
+
   expect("{");
-  for (string_view tok; until("}", tok);)
+  string_view tok;
+  while (until("}", tok))
     readOutputStatement(tok);
+
   if (consume(">"))
-    o->regionName = readName();
+    out->regionName = readName();
   if (consume("AT")) {
     expect(">");
-    o->lmaRegionName = readName();
-    if (o->lma)
+    out->lmaRegionName = readName();
+    if (out->lma)
       error(ctx, "section can't have both LMA and a load region");
   }
   readPhdrNames();
   if (peek().starts_with("=")) {
+    // No space needs to follow the operator.
     state = Expression;
     consume("=");
-    o->filler = readFiller();
+    out->filler = readFiller();
     state = Script;
   }
   consume(",");
-  o->usesSymbols = script.referencedSymbols.size() > numReferenced;
-  return o;
+  out->usesSymbols = script.referencedSymbols.size() > numReferenced;
+  return out;
 }
 
+// :text :data
 void ScriptParser::readPhdrNames() {
   while (!ctx.e.count && peek().starts_with(":")) {
-    string_view tok = next();
+    const string_view tok = next();
+    // A space may follow the colon.
     output->phdrs.push_back(tok.size() == 1 ? readName() : tok.substr(1));
   }
 }
@@ -936,45 +1142,48 @@ void ScriptParser::readPhdrNames() {
 
 void ScriptParser::readPhdrs() {
   expect("{");
-  for (string_view tok; until("}", tok);) {
-    PhdrDesc p{tok, readPhdrType()};
+  string_view tok;
+  while (until("}", tok)) {
+    PhdrDesc phdr{tok, readPhdrType()};
     while (!ctx.e.count && !consume(";")) {
       if (consume("FILEHDR"))
-        p.hasFileHeader = true;
+        phdr.hasFileHeader = true;
       else if (consume("PHDRS"))
-        p.hasPhdrs = true;
+        phdr.hasPhdrs = true;
       else if (consume("AT"))
-        p.lma = readParenExpr();
+        phdr.lma = readParenExpr();
       else if (consume("FLAGS"))
-        p.flags = valueOf(ctx, readParenExpr()());
+        phdr.flags = valueOf(ctx, readParenExpr()());
       else
         setError("unexpected header attribute: " + str(next()));
     }
-    script.phdrs.push_back(p);
+    script.phdrs.push_back(phdr);
   }
 }
 
 u32 ScriptParser::readPhdrType() {
-  static constexpr std::pair<string_view, u32> types[] = {{"PT_NULL", PT_NULL},
-                                                          {"PT_LOAD", PT_LOAD},
-                                                          {"PT_DYNAMIC", PT_DYNAMIC},
-                                                          {"PT_INTERP", PT_INTERP},
-                                                          {"PT_NOTE", PT_NOTE},
-                                                          {"PT_SHLIB", PT_SHLIB},
-                                                          {"PT_PHDR", PT_PHDR},
-                                                          {"PT_TLS", PT_TLS},
-                                                          {"PT_GNU_EH_FRAME", PT_GNU_EH_FRAME},
-                                                          {"PT_GNU_STACK", PT_GNU_STACK},
-                                                          {"PT_GNU_RELRO", PT_GNU_RELRO},
-                                                          {"PT_OPENBSD_MUTABLE", 0x65a3dbe5},
-                                                          {"PT_OPENBSD_RANDOMIZE", 0x65a3dbe6},
-                                                          {"PT_OPENBSD_WXNEEDED", 0x65a3dbe7},
-                                                          {"PT_OPENBSD_SYSCALLS", 0x65a3dbe9},
-                                                          {"PT_OPENBSD_BOOTDATA", 0x65a41be6}};
-  string_view tok = next();
-  if (std::optional<u64> v = parseInt(tok))
-    return *v;
-  if (std::optional<u32> type = lookUp(types, tok))
+  static constexpr std::pair<string_view, u32> types[] = {
+      {"PT_NULL", PT_NULL},
+      {"PT_LOAD", PT_LOAD},
+      {"PT_DYNAMIC", PT_DYNAMIC},
+      {"PT_INTERP", PT_INTERP},
+      {"PT_NOTE", PT_NOTE},
+      {"PT_SHLIB", PT_SHLIB},
+      {"PT_PHDR", PT_PHDR},
+      {"PT_TLS", PT_TLS},
+      {"PT_GNU_EH_FRAME", PT_GNU_EH_FRAME},
+      {"PT_GNU_STACK", PT_GNU_STACK},
+      {"PT_GNU_RELRO", PT_GNU_RELRO},
+      {"PT_OPENBSD_MUTABLE", 0x65a3dbe5},
+      {"PT_OPENBSD_RANDOMIZE", 0x65a3dbe6},
+      {"PT_OPENBSD_WXNEEDED", 0x65a3dbe7},
+      {"PT_OPENBSD_SYSCALLS", 0x65a3dbe9},
+      {"PT_OPENBSD_BOOTDATA", 0x65a41be6},
+  };
+  const string_view tok = next();
+  if (const std::optional<u64> number = parseInt(tok))
+    return *number;
+  if (const std::optional<u32> type = lookUp(types, tok))
     return *type;
   setError("invalid program header type: " + str(tok));
   return PT_NULL;
@@ -984,83 +1193,91 @@ u32 ScriptParser::readPhdrType() {
 
 void ScriptParser::readMemory() {
   expect("{");
-  for (string_view tok; until("}", tok);)
+  string_view tok;
+  while (until("}", tok))
     readRegion(tok);
 }
 
 void ScriptParser::readRegion(string_view name) {
-  if (name == "INCLUDE")
-    return readInclude(&ScriptParser::readRegion);
-  auto *r = new MemoryRegion{.name = name};
+  if (name == "INCLUDE") {
+    readInclude(&ScriptParser::readRegion);
+    return;
+  }
+  MemoryRegion *region = new MemoryRegion{.name = name};
   if (consume("(")) {
-    readAttributes(*r);
+    readAttributes(*region);
     expect(")");
   }
-  auto readValue = [&](const char *a, const char *b, const char *c) -> Expr {
-    if (!consume(a) && !consume(b) && !consume(c)) {
-      setError("expected one of: " + str(a) + ", " + b + ", or " + c);
+
+  // The keyword has two short forms.
+  auto readValue = [&](const char *keyword, const char *shorter, const char *shortest) -> Expr {
+    if (!consume(keyword) && !consume(shorter) && !consume(shortest)) {
+      setError("expected one of: " + str(keyword) + ", " + shorter + ", or " + shortest);
       return [] { return 0; };
     }
     expect("=");
     return readExpr();
   };
   expect(":");
-  r->origin = readValue("ORIGIN", "org", "o");
+  region->origin = readValue("ORIGIN", "org", "o");
   expect(",");
-  r->length = readValue("LENGTH", "len", "l");
+  region->length = readValue("LENGTH", "len", "l");
   if (findRegion(ctx, name))
     setError("region '" + str(name) + "' already defined");
-  script.regions.push_back({name, r});
+  script.regions.push_back({name, region});
 }
 
 // (rwx!a): the flags of the sections that may be in the region without its name
-void ScriptParser::readAttributes(MemoryRegion &r) {
-  auto *to = &r.allowed;
-  for (char c : next())
+void ScriptParser::readAttributes(MemoryRegion &region) {
+  MemoryRegion::Attributes *attributes = &region.allowed;
+  for (char c : next()) {
     switch (tolower(c)) {
     case '!':
-      to = to == &r.allowed ? &r.forbidden : &r.allowed;
+      attributes = attributes == &region.allowed ? &region.forbidden : &region.allowed;
       break;
     case 'w':
-      to->set |= SHF_WRITE;
+      attributes->set |= SHF_WRITE;
       break;
     case 'x':
-      to->set |= SHF_EXECINSTR;
+      attributes->set |= SHF_EXECINSTR;
       break;
     case 'a':
-      to->set |= SHF_ALLOC;
+      attributes->set |= SHF_ALLOC;
       break;
     case 'r':
-      to->clear |= SHF_WRITE;
+      attributes->clear |= SHF_WRITE;
       break;
     default:
       setError("invalid memory region attribute");
     }
+  }
 }
 
 void ScriptParser::readRegionAlias() {
   expect("(");
-  string_view alias = readName();
+  const string_view alias = readName();
   expect(",");
-  string_view name = readName();
+  const string_view name = readName();
   expect(")");
   if (findRegion(ctx, alias))
     setError("redefinition of memory region '" + str(alias) + "'");
-  MemoryRegion *r = findRegion(ctx, name);
-  if (!r)
+  MemoryRegion *region = findRegion(ctx, name);
+  if (!region)
     setError("memory region '" + str(name) + "' is not defined");
-  script.regions.push_back({alias, r});
+  script.regions.push_back({alias, region});
 }
 
+// Reads a statement in the braces of an output section.
 void ScriptParser::readOutputStatement(string_view tok) {
-  auto &to = output->commands;
+  auto &commands = output->commands;
   if (tok == ";" || tok == "CONSTRUCTORS")
     return;
-  if (Assignment *a = readAssignment(tok))
-    to.push_back(a);
-  else if (DataCommand *d = readData(tok))
-    to.push_back(d);
-  else if (tok == "FILL") { // as in lld, the same as =fillexp
+  if (Assignment *assignment = readAssignment(tok)) {
+    commands.push_back(assignment);
+  } else if (DataCommand *data = readData(tok)) {
+    commands.push_back(data);
+  } else if (tok == "FILL") {
+    // As in lld, this is the same as =fillexp.
     if (peek() != "(")
       setError("( expected, but got " + str(peek()));
     output->filler = readFiller();
@@ -1068,54 +1285,64 @@ void ScriptParser::readOutputStatement(string_view tok) {
     expect("(");
     expect("CONSTRUCTORS");
     expect(")");
-  } else if (tok == "INCLUDE")
+  } else if (tok == "INCLUDE") {
     readInclude(&ScriptParser::readOutputStatement);
-  else if (tok == "(" || tok == ")")
+  } else if (tok == "(" || tok == ")") {
     setError("expected filename pattern");
-  else if (peek() == "(")
-    to.push_back(readInputDesc(tok));
-  else { // all sections of a file
-    auto *in = new InputDesc{.file = pattern(tok, false)};
-    in->patterns.push_back({{}, {pattern("*", true)}});
-    to.push_back(in);
+  } else if (peek() == "(") {
+    commands.push_back(readInputDesc(tok));
+  } else {
+    // All sections of a file
+    InputDesc *in = new InputDesc{.file = parsePattern(tok, /*isSectionName=*/false)};
+    in->patterns.push_back({{}, {parsePattern("*", /*isSectionName=*/true)}});
+    commands.push_back(in);
   }
 }
 
 // The number is big-endian. One with an operator needs parentheses.
 std::array<u8, 4> ScriptParser::readFiller() {
-  const u64 v = valueOf(ctx, readPrimary()());
-  if (v > UINT32_MAX)
-    setError("filler expression result does not fit 32-bit: " + hex(v));
-  return {u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v)};
+  const u64 value = valueOf(ctx, readPrimary()());
+  if (value > UINT32_MAX)
+    setError("filler expression result does not fit 32-bit: " + hex(value));
+  return {u8(value >> 24), u8(value >> 16), u8(value >> 8), u8(value)};
 }
 
+// Returns null if the statement is something else.
 DataCommand *ScriptParser::readData(string_view tok) {
-  const u32 size = tok == "BYTE" ? 1 : tok == "SHORT" ? 2 : tok == "LONG" ? 4 : tok == "QUAD" ? 8 : 0;
+  static constexpr std::pair<string_view, u32> sizes[] = {{"BYTE", 1}, {"SHORT", 2}, {"LONG", 4}, {"QUAD", 8}};
+  const std::optional<u32> size = lookUp(sizes, tok);
   if (!size)
     return nullptr;
-  const char *begin = cur.prevTok.data();
-  Expr e = readParenExpr();
-  return new DataCommand{e, size, squeezeSpaces({begin, size_t(cur.rest.data() - begin)})};
+  const char *textBegin = cur.prevTok.data();
+  const Expr value = readParenExpr();
+  const string_view text = squeezeSpaces({textBegin, size_t(cur.rest.data() - textBegin)});
+  return new DataCommand{.expr = value, .size = *size, .text = text};
 }
 
-NamePattern ScriptParser::pattern(string_view tok, bool isName) {
-  NamePattern p{tok, false, {}};
-  if (!isName && tok.size() > 1 && tok[0] == '"' && tok.back() == '"')
-    return {unquote(tok), true, {}};
-  if (string problem = p.glob.parse(p.text); !problem.empty())
+// Names of files in quotes are no patterns.
+NamePattern ScriptParser::parsePattern(string_view tok, bool isSectionName) {
+  const bool isQuoted = tok.size() > 1 && tok.front() == '"' && tok.back() == '"';
+  if (!isSectionName && isQuoted)
+    return {.text = unquote(tok), .isExact = true, .glob = {}};
+  NamePattern pattern{.text = tok, .isExact = false, .glob = {}};
+  const string problem = pattern.glob.parse(tok);
+  if (!problem.empty())
     error(ctx, problem + ": " + str(tok));
-  return p;
+  return pattern;
 }
 
 SortBy ScriptParser::peekSort() {
-  static constexpr std::pair<string_view, SortBy> table[] = {{"REVERSE", SortBy::Reverse},
-                                                             {"SORT", SortBy::Name},
-                                                             {"SORT_BY_NAME", SortBy::Name},
-                                                             {"SORT_BY_ALIGNMENT", SortBy::Alignment},
-                                                             {"SORT_BY_INIT_PRIORITY", SortBy::Priority},
-                                                             {"SORT_NONE", SortBy::None}};
+  static constexpr std::pair<string_view, SortBy> table[] = {
+      {"REVERSE", SortBy::Reverse},
+      {"SORT", SortBy::Name},
+      {"SORT_BY_NAME", SortBy::Name},
+      {"SORT_BY_ALIGNMENT", SortBy::Alignment},
+      {"SORT_BY_INIT_PRIORITY", SortBy::Priority},
+      {"SORT_NONE", SortBy::None},
+  };
   return lookUp(table, peek()).value_or(SortBy::Default);
 }
+
 SortBy ScriptParser::readSort() {
   const SortBy by = peekSort();
   if (by != SortBy::Default)
@@ -1125,6 +1352,7 @@ SortBy ScriptParser::readSort() {
 
 // SHF_ALLOC & !SHF_WRITE
 void ScriptParser::readInputFlags(InputDesc &in) {
+  constexpr u64 purecode = 0x20000000;
   static constexpr std::pair<string_view, u64> flags[] = {
       {"SHF_WRITE", SHF_WRITE},           {"SHF_ALLOC", SHF_ALLOC},
       {"SHF_EXECINSTR", SHF_EXECINSTR},   {"SHF_MERGE", SHF_MERGE},
@@ -1132,19 +1360,24 @@ void ScriptParser::readInputFlags(InputDesc &in) {
       {"SHF_LINK_ORDER", SHF_LINK_ORDER}, {"SHF_OS_NONCONFORMING", SHF_OS_NONCONFORMING},
       {"SHF_GROUP", SHF_GROUP},           {"SHF_TLS", SHF_TLS},
       {"SHF_COMPRESSED", SHF_COMPRESSED}, {"SHF_EXCLUDE", SHF_EXCLUDE},
-      {"SHF_ARM_PURECODE", 0x20000000},   {"SHF_AARCH64_PURECODE", 0x20000000}};
+      {"SHF_ARM_PURECODE", purecode},     {"SHF_AARCH64_PURECODE", purecode},
+  };
   expect("(");
   while (!ctx.e.count) {
     string_view tok = readName();
-    const bool without = tok.starts_with("!");
-    tok.remove_prefix(without);
-    std::optional<u64> v = parseInt(tok);
-    if (!v)
-      v = lookUp(flags, tok);
-    if (!v)
+    const bool isNegated = tok.starts_with("!");
+    if (isNegated)
+      tok.remove_prefix(1);
+    std::optional<u64> flag = parseInt(tok);
+    if (!flag)
+      flag = lookUp(flags, tok);
+    if (!flag)
       setError("unrecognised flag: " + str(tok));
+    else if (isNegated)
+      in.withoutFlags |= *flag;
     else
-      (without ? in.withoutFlags : in.withFlags) |= *v;
+      in.withFlags |= *flag;
+
     if (consume(")"))
       break;
     if (!consume("&")) {
@@ -1155,27 +1388,31 @@ void ScriptParser::readInputFlags(InputDesc &in) {
 }
 
 // EXCLUDE_FILE(a.o) .foo .bar EXCLUDE_FILE(b.o) .baz, up to a parenthesis or SORT*
+// (lld: ScriptParser::readInputSectionsList)
 void ScriptParser::readPatterns(InputDesc &in) {
   while (!ctx.e.count && peek() != ")") {
-    SectionPattern p;
+    SectionPattern pattern;
+    string_view tok;
     if (consume("EXCLUDE_FILE")) {
       expect("(");
-      for (string_view tok; until(")", tok);)
-        p.excludedFiles.push_back(pattern(tok, false));
+      while (until(")", tok))
+        pattern.excludedFiles.push_back(parsePattern(tok, /*isSectionName=*/false));
     }
     while (!ctx.e.count && peekSort() == SortBy::Default) {
-      string_view tok = peek();
+      tok = peek();
       if (tok == ")" || tok == "EXCLUDE_FILE")
         break;
       if (!tok.empty() && strchr("(){}", tok[0])) {
         next();
-        return setError("section pattern is expected");
+        setError("section pattern is expected");
+        return;
       }
-      p.names.push_back(pattern(readName(), true));
+      pattern.names.push_back(parsePattern(readName(), /*isSectionName=*/true));
     }
-    if (!p.names.empty())
-      in.patterns.push_back(std::move(p));
-    else if (p.excludedFiles.empty())
+
+    if (!pattern.names.empty())
+      in.patterns.push_back(std::move(pattern));
+    else if (pattern.excludedFiles.empty())
       return;
     else
       setError("section pattern is expected");
@@ -1184,7 +1421,7 @@ void ScriptParser::readPatterns(InputDesc &in) {
 
 // KEEP(INPUT_SECTION_FLAGS(SHF_ALLOC) a.o(.foo SORT(SORT_BY_ALIGNMENT(.bar))))
 InputDesc *ScriptParser::readInputDesc(string_view tok) {
-  auto *in = new InputDesc;
+  InputDesc *in = new InputDesc;
   in->keep = tok == "KEEP";
   if (in->keep) {
     expect("(");
@@ -1203,25 +1440,28 @@ InputDesc *ScriptParser::readInputDesc(string_view tok) {
     in->fileKind = InputDesc::NoArchive;
     tok.remove_prefix(1);
   }
-  in->file = pattern(tok, false);
+  in->file = parsePattern(tok, /*isSectionName=*/false);
+
   expect("(");
   while (peek() != ")" && !atEnd()) {
+    // SORT*(SORT*(patterns))
     const SortBy outer = readSort();
     SortBy inner = SortBy::Default;
-    const size_t first = in->patterns.size();
     if (outer != SortBy::Default) {
       expect("(");
       inner = readSort();
       if (inner != SortBy::Default)
         expect("(");
     }
+    const size_t first = in->patterns.size();
     readPatterns(*in);
-    for (SortBy by : {outer, inner})
-      if (by != SortBy::Default)
-        expect(")");
-    for (size_t i = first; i < in->patterns.size(); ++i) {
-      in->patterns[i].outer = outer;
-      in->patterns[i].inner = inner;
+    if (outer != SortBy::Default)
+      expect(")");
+    if (inner != SortBy::Default)
+      expect(")");
+    for (SectionPattern &pattern : std::span(in->patterns).subspan(first)) {
+      pattern.outer = outer;
+      pattern.inner = inner;
     }
   }
   expect(")");
@@ -1230,21 +1470,26 @@ InputDesc *ScriptParser::readInputDesc(string_view tok) {
   return in;
 }
 
-void yauld::readLinkerScript(Ctx &ctx, const Arg &a) {
-  ScriptParser(ctx, save(a.file.path), a.file).readLinkerScript(a);
+void yauld::readLinkerScript(Ctx &ctx, const Arg &arg) {
+  ScriptParser(ctx, save(arg.file.path), arg.file).readLinkerScript(arg);
 }
+
 void yauld::readDefsym(Ctx &ctx, string_view text) { ScriptParser(ctx, text).readDefsym(); }
 
 void yauld::readVersionScripts(Ctx &ctx) {
-  auto read = [&](const string &path, void (ScriptParser::*parse)()) {
-    if (Mapped m{path}; mapInput(ctx, m))
-      (ScriptParser(ctx, save(path), m).*parse)();
-  };
-  for (const string &path : ctx.arg.dynamicLists)
-    read(path, &ScriptParser::readDynamicList);
-  for (const string &path : ctx.arg.versionScripts)
-    if (string found = findScript(ctx, path); !found.empty())
-      read(found, &ScriptParser::readVersionScript);
-    else
+  for (const string &path : ctx.arg.dynamicLists) {
+    Mapped file{path};
+    if (mapInput(ctx, file))
+      ScriptParser(ctx, save(path), file).readDynamicList();
+  }
+  for (const string &path : ctx.arg.versionScripts) {
+    const string found = findScript(ctx, path);
+    if (found.empty()) {
       error(ctx, "cannot find version script " + path);
+      continue;
+    }
+    Mapped file{found};
+    if (mapInput(ctx, file))
+      ScriptParser(ctx, save(found), file).readVersionScript();
+  }
 }
