@@ -260,7 +260,10 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
     const bool mayNeedThunks =
         ctx.arch->thunkSpacing && (ctx.hasFarBranch || ctx.arg.fixCortexA53Errata843419 || isWide(ctx));
     if (mayNeedThunks || numThunkPasses) {
-      assignValues(ctx);
+      // Later passes look at few branches, for which the thunks compute the values.
+      ctx.hasOldValues = numThunkPasses && !ctx.hasFarBranch && !ctx.arg.fixCortexA53Errata843419;
+      if (!ctx.hasOldValues)
+        assignValues(ctx);
       isResized = thunks.run();
       if (++numThunkPasses >= maxThunkPasses && isResized) {
         errorOrWarn(ctx, "address assignment did not converge");
@@ -495,6 +498,7 @@ static void assignLinkerValues(Ctx &ctx, const std::vector<u64> &classAddr) {
 
 // Sets symVA and localVA of all symbols, once output sections have their addresses.
 void yauld::assignValues(Ctx &ctx) {
+  ctx.hasOldValues = false;
   for (const auto &[sec, kept] : ctx.folded) {
     ObjFile &file = *ctx.objs[sec->file];
     file.secOff[file.indexOf(sec)] = offsetOf(ctx, *kept);

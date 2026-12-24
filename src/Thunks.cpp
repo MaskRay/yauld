@@ -17,8 +17,18 @@ static bool fitsBranch(i64 distance) { return -(1ll << 27) <= distance && distan
 
 static u64 valueOf(Ctx &ctx, const Destination &destination) {
   const ObjFile &file = *destination.file;
-  return destination.sym < file.firstGlobal ? file.localVA[destination.sym]
-                                            : ctx.symVA[file.symId[destination.sym - file.firstGlobal]];
+  const bool isLocal = destination.sym < file.firstGlobal;
+  const u32 id = isLocal ? 0 : file.symId[destination.sym - file.firstGlobal];
+  const u64 value = isLocal ? file.localVA[destination.sym] : ctx.symVA[id];
+  if (likely(!ctx.hasOldValues) || value & (slowVA | pcOnlyVA))
+    return value;
+
+  const ElfSym &sym = isLocal ? file.syms[destination.sym] : elfSym(ctx, id);
+  const Sec &sec = isLocal ? file.secs[file.secOf(sym)] : *ctx.symSec[id];
+  const ObjFile &definer = *ctx.objs[sec.file];
+  // The value of a common symbol is its alignment.
+  const u64 offset = &definer == ctx.commonFile ? 0 : sym.value;
+  return symVAOf(outOf(ctx, sec.osec)->addr + offsetInOutput(ctx, definer, sec, offset));
 }
 
 // Returns the PLT entry that calls of the symbol go to, or 0.

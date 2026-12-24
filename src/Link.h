@@ -824,6 +824,7 @@ struct Ctx {
   atomic<bool> needsTlsLd{false};
   atomic<bool> definesShared{false}; // the scan needs a copy relocation or a canonical PLT entry
   atomic<bool> needsGotBase{false};
+  bool hasOldValues = false;        // symVA and localVA are from before the last change of addresses.
   atomic<bool> hasFarBranch{false}; // A branch may leave the output sections: it needs thunks at any image size.
   atomic<bool> gotRelaxed{false};   // some CGotRelaxed relocation does not use its GOT slot
   atomic<bool> hasStartStop{false}; // some file has ObjFile::startStop
