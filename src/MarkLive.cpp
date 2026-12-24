@@ -997,8 +997,12 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
     if (cls == CUnsupported)
       unsupported(ctx, locationOf(ctx, file, sec, rel.offset) + ": relocation " + ctx.arch->relocName(rel.type));
     if (cls == CUnknown || cls == CTlsDebug) {
+      // lld does not find the place in a synthetic section, or past the end of a section.
+      const bool hasPlace = !(sec->flags & (SEh | SPieces)) && rel.offset < sec->size;
+      const string place = hasPlace ? locationOf(ctx, file, sec, rel.offset) + ": " : "";
       diag(ctx, key,
-           "unknown relocation (" + std::to_string(rel.type) + ") against symbol " + symbolName(ctx, file, rel.sym));
+           place + "unknown relocation (" + std::to_string(rel.type) + ") against symbol " +
+               symbolName(ctx, file, rel.sym));
       ignore();
       continue;
     }

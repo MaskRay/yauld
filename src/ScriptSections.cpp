@@ -625,6 +625,23 @@ static string typeName(u32 type) {
     CASE(SHT_GNU_verdef)
     CASE(SHT_GNU_verneed)
     CASE(SHT_RELR)
+    CASE(SHT_SYMTAB_SHNDX)
+    CASE(SHT_LLVM_ODRTAB)
+    CASE(SHT_LLVM_LINKER_OPTIONS)
+    CASE(SHT_LLVM_CALL_GRAPH_PROFILE)
+    CASE(SHT_LLVM_ADDRSIG)
+    CASE(SHT_LLVM_DEPENDENT_LIBRARIES)
+    CASE(SHT_LLVM_SYMPART)
+    CASE(SHT_LLVM_PART_EHDR)
+    CASE(SHT_LLVM_PART_PHDR)
+    CASE(SHT_LLVM_BB_ADDR_MAP)
+    CASE(SHT_LLVM_OFFLOADING)
+    CASE(SHT_LLVM_LTO)
+    CASE(SHT_LLVM_JT_SIZES)
+    CASE(SHT_LLVM_CFI_JUMP_TABLE)
+    CASE(SHT_LLVM_CALL_GRAPH)
+    CASE(SHT_GNU_SFRAME)
+    CASE(SHT_GNU_ATTRIBUTES)
 #undef CASE
   default:
     return "Unknown";
@@ -1396,6 +1413,8 @@ void yauld::printMemoryUsage(Ctx &ctx) {
 
 // Returns the output section that a relocation refers to, or null.
 static const OutSec *targetOutput(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  if (isCanonical(ctx, file, symIndex))
+    return synOut(ctx, SynIplt);
   if (symIndex < file.firstGlobal) {
     const u32 secIndex = file.secOf(file.syms[symIndex]);
     return secIndex < firstSec ? nullptr : outOf(ctx, file.secs[secIndex].osec);

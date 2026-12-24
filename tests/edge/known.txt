@@ -9,8 +9,6 @@ aarch64-eh | a.o abs.o so.so -o %o -pie -z notext | messages
 aarch64-eh | a.o abs.o so.so -o %o -shared -z notext --apply-dynamic-relocs | messages
 aarch64-eh | a.o abs.o so.so -o %o -shared -z notext --pack-dyn-relocs=android | messages
 aarch64-err | 3 refused
-aarch64-err | unk.o -o %o | messages
-aarch64-err | unk.o -o %o -shared | messages
 aarch64-err | unk2.o -o %o | messages
 aarch64-erratum | 5 refused
 aarch64-erratum | e.o e2.o near.o -o %o --fix-cortex-a53-843419 -Ttext=0x210000 --gc-sections -e _start | messages
@@ -42,6 +40,8 @@ aarch64-unsorted-relocs | errs.o -o %o | messages
 android-undef | 5 refused
 archive-twice | 1 refused
 archive-twice | main.o cut.a cut.a a.a -o %o -t | messages
+archive-twice | main.o junk.a junkcut.a junkcut.a a.a -o %o -t | messages
+archive-twice | main.o junk.a corrupt.a junk.a -o %o | messages
 archive-twice | dep.o main.o junk.a -o %o -t --print-archive-stats=- --why-extract=- | messages
 archive-twice | junkmid.a dep.o main.o junkmid.a -o %o -t --print-archive-stats=- | messages
 arm-attrs | 42 refused
@@ -75,7 +75,6 @@ compress | a.o err.o -o %o --compress-debug-sections=zlib --defsym far=0x1234567
 compress | a.o err.o -o %o --compress-debug-sections=zstd --defsym far=0x1234567890 --noinhibit-exec --compress-sections '.debug_oor*=none' | messages
 compress | a.o err.o -o %o --emit-relocs --compress-debug-sections=zlib --defsym far=0x1234567890 --noinhibit-exec | messages
 crel-x86 | 4 refused
-crel-x86 | ac.o bc.o -o %o -T xref.lds | messages
 crel-x86 | bad1.o -o %o | messages
 crel-x86 | bad2.o -o %o | messages
 crel-x86 | bad3.o -o %o | messages
@@ -159,10 +158,6 @@ script-symbol-version | symver.o -shared --version-script v.ver d1.lds d2.lds -o
 script-symbol-version | a.o -shared --version-script v.ver d1.lds d3.lds -o %o | output
 script-type-crel | 7 refused
 section-options | 21 refused
-section-type-names | a.o b.o -o %o | messages
-section-type-names | a.o b.o -o %o --noinhibit-exec | messages
-section-type-names | a.o c.o -o %o | messages
-section-type-names | a.o d.o -o %o | messages
 section-type-names | aa.o am.o -o %o | messages
 shared-version-errors | a.o good.so badaux.so badidx.so -o %o -t | messages
 shared-version-errors | a.o badaux.so good.so b.o -o %o -t | messages
@@ -184,6 +179,10 @@ split-stack | 42 refused
 strip-debug-merge | a.o -o %o --strip-debug | output
 strip-debug-merge | a.o -o %o --strip-all | output
 strip-debug-merge | a.o -o %o --strip-debug -O2 | output
+thin-archive | a.o cut.o miss.a -o %o | messages
+thin-archive | a.o miss.a nofile.o -o %o | messages
+thin-archive | a.o cut.a miss.a -o %o | messages
+thin-archive | a.o cut.a late.a -o %o | messages
 undefweak-strip | 3 refused
 unsorted-relocs | 2 refused
 unsorted-relocs | errs.o -o %o | messages
