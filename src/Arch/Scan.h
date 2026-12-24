@@ -1,4 +1,4 @@
-//===- Scan.h - Relocation types for the marking loop --------*- C++ -*-===//
+//===- Scan.h - Relocation types for the marking loop -----------*- C++ -*-===//
 
 // What the marking loop needs of a target, so that it is compiled for each: a call per relocation would cost 2%.
 #pragma once

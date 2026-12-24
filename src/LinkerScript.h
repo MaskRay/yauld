@@ -1,4 +1,4 @@
-//===- LinkerScript.h --------------------------------------------*- C++ -*-===//
+//===- LinkerScript.h -------------------------------------------*- C++ -*-===//
 
 // Linker scripts and --defsym. ScriptParser.cpp reads them, LinkerScript.cpp evaluates expressions and assigns symbols,
 // and ScriptSections.cpp does the layout.

@@ -1,4 +1,4 @@
-//===- SyntheticSections.cpp - Sections of the linker -------------------===//
+//===- SyntheticSections.cpp - Sections of the linker ---------------------===//
 
 // Creates the sections that have no input, gives them sizes and places in the output, and computes .dynamic.
 
@@ -96,6 +96,7 @@ static u64 countDynRelocs(Ctx &ctx) {
   return count;
 }
 
+// Whether .got.plt has the entries of the dynamic linker. What refers to _GLOBAL_OFFSET_TABLE_ needs them, too.
 static bool needsGotPltHeader(Ctx &ctx) {
   if (ctx.pltSyms.size || ctx.needsGotBase)
     return true;

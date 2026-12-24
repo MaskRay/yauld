@@ -805,6 +805,7 @@ static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
   return phdr;
 }
 
+// Writes the ELF header, the program headers and the section headers.
 static void writeHeaders(Ctx &ctx) {
   writeElfHeader(ctx);
 
@@ -1227,6 +1228,7 @@ static void addFileTasks(Ctx &ctx, Vec<Task> &tasks, Task::Kind kind, u64 off, u
   }
 }
 
+// Divides what is to be written into tasks, in the order of the file.
 static Vec<Task> makeTasks(Ctx &ctx) {
   constexpr u64 small = 64 << 10;
   Vec<Task> tasks;

@@ -164,7 +164,8 @@ struct Binder {
   // Symbols whose definition is in a section that has been discarded
   PerThread<Vec<u32>> nonPrevailing;
   // Buffers of splitMerge()
-  PerThread<Vec<u32>> offsets, hashes;
+  PerThread<Vec<u32>> offsets;
+  PerThread<Vec<u32>> hashes;
   // A definition that is not the first one of its symbol.
   struct Duplicate {
     ObjFile *file;
@@ -211,6 +212,7 @@ void Binder::splitFile(ObjFile &file) {
       splitEh(ctx, file, eh);
 }
 
+// Splits the sections of a file into pieces, and sets symSec and symFlags of the symbols that it defines.
 void Binder::bindFile(u32 pos) {
   ObjFile &file = *ctx.liveObjs[pos];
   splitFile(file);
@@ -859,6 +861,7 @@ void yauld::printGcSections(Ctx &ctx) {
 
 // Exact scan
 
+// symFlags answers for most symbols.
 Target yauld::targetOf(Ctx &ctx, u32 id) {
   Target target{};
   target.id = id;
@@ -866,7 +869,8 @@ Target yauld::targetOf(Ctx &ctx, u32 id) {
   if (flags & Plain)
     return target;
 
-  const u32 kind = kindOf(ctx, id), type = typeOf(ctx, id);
+  const u32 kind = kindOf(ctx, id);
+  const u32 type = typeOf(ctx, id);
   target.preempt = flags & Preempt;
   target.undef = kind != KDefined && kind != KShared;
   target.tls = type == STT_TLS;
@@ -980,7 +984,10 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       setFlag(ctx.needsGotBase);
       if (cls == CGotBasePc)
         continue;
-      cls = cls == CGotBaseRel ? CPc : cls == CGotBaseGot ? CGot : CPlt;
+      if (cls == CGotBaseRel)
+        cls = CPc;
+      else
+        cls = cls == CGotBaseGot ? CGot : CPlt;
     }
 
     // The code of an executable may refer to a symbol of a shared library as if it were its own. Then the output has a

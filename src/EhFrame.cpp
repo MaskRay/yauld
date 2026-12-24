@@ -1,4 +1,4 @@
-//===- EhFrame.cpp - Layout of .eh_frame --------------------------------===//
+//===- EhFrame.cpp - Layout of .eh_frame ----------------------------------===//
 
 // Merges equal CIEs and gives CIEs and live FDEs offsets. All CIEs precede the FDEs.
 
@@ -99,6 +99,7 @@ void EhReader::skipPersonality() {
     pos += size;
 }
 
+// Returns the DW_EH_PE_* that the augmentation has for the addresses. (lld: EhReader::getFdeEncoding)
 u8 EhReader::fdeEncoding() {
   const string_view augmentation = readAugmentation();
   for (char c : augmentation) {

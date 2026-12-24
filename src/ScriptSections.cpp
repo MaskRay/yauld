@@ -130,6 +130,7 @@ struct Match {
 using MatchIter = std::vector<Match>::iterator;
 } // namespace
 
+// Sorts the sections that one pattern matches. (lld: sortSections)
 static void sortMatches(MatchIter begin, MatchIter end, SortBy by) {
   switch (by) {
   case SortBy::Default:
@@ -281,6 +282,7 @@ private:
 };
 } // namespace
 
+// Finds the first pattern that matches each section.
 void Matcher::findMatches() {
   std::vector<ObjFile *> files(ctx.liveObjs.begin(), ctx.liveObjs.end());
   files.push_back(&synFile);
@@ -577,6 +579,7 @@ std::vector<Merge *> yauld::mergesInOrder(Ctx &ctx) {
 
 // Attributes of output sections
 
+// Returns the name of a section type for messages. (lld: getELFSectionTypeName)
 static string typeName(u32 type) {
   constexpr u32 shtRelr = 19; // SHT_RELR
   switch (type) {
@@ -1184,6 +1187,7 @@ void AddressAssigner::updateLmaOffset(OutSec &out, bool isSameRegion) {
   }
 }
 
+// Places the input sections of a description at the location counter.
 void AddressAssigner::placeInputs(OutSec &out, const InputDesc &in) {
   // Without descriptions, Layout.cpp has computed the offsets.
   if (!script.hasDescriptions) {

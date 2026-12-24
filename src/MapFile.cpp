@@ -136,6 +136,7 @@ static void writeEhPieces(Ctx &ctx, Text &text) {
   flush();
 }
 
+// Writes the lines for a section of the linker.
 static void writeSynthetic(Ctx &ctx, Text &text, Synthetic syn, u32 align) {
   auto addSection = [&](u64 offset, u64 size) {
     text.addSection(synAddr(ctx, syn) + offset, size, align, "<internal>", ctx.synFile->names[firstSec + syn]);
@@ -234,6 +235,7 @@ static void writeRun(Ctx &ctx, Text &text, const OutSec &out, const RunRef &run,
   }
 }
 
+// -Map (lld: writeMapFile)
 static void writeMap(Ctx &ctx, FILE *file) {
   SymbolsOfFiles symbols(ctx.liveObjs.size);
   parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) { symbols[pos] = collectSymbols(ctx, *ctx.liveObjs[pos]); });

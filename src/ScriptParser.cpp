@@ -280,6 +280,7 @@ void ScriptParser::readStatement(string_view tok) {
   }
 }
 
+// INCLUDE: reads the statements of another file as if they were here.
 void ScriptParser::readInclude(Statement read) {
   const string_view name = readName();
   if (std::count(activeFiles.begin(), activeFiles.end(), name)) {
@@ -471,6 +472,7 @@ Assignment *ScriptParser::readProvide(bool provide, bool hidden) {
   return assignment;
 }
 
+// Reads the rest of an assignment to a symbol, which may be a compound one.
 Assignment *ScriptParser::readSymbolAssignment(string_view name) {
   Ctx &ctx = this->ctx;
   const string_view op = next();
@@ -1161,6 +1163,7 @@ void ScriptParser::readPhdrs() {
   }
 }
 
+// Reads the type of a segment, a name or a number.
 u32 ScriptParser::readPhdrType() {
   static constexpr std::pair<string_view, u32> types[] = {
       {"PT_NULL", PT_NULL},
@@ -1198,6 +1201,7 @@ void ScriptParser::readMemory() {
     readRegion(tok);
 }
 
+// Reads a memory region, or INCLUDE, in MEMORY.
 void ScriptParser::readRegion(string_view name) {
   if (name == "INCLUDE") {
     readInclude(&ScriptParser::readRegion);

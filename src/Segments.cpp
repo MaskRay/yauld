@@ -1,4 +1,4 @@
-//===- Segments.cpp - Segments and file offsets -------------------------===//
+//===- Segments.cpp - Segments and file offsets ---------------------------===//
 
 // The order of the output sections, the program headers without PHDRS, and where everything is in the file.
 
@@ -237,6 +237,7 @@ bool PhdrCreator::startsLoad(int out, u32 flags) const {
   return phdr.last >= 0 && (sec.desc->lma || sec.desc->lmaRegion != lmaRegion);
 }
 
+// Creates the PT_LOAD segments. Each has consecutive output sections.
 void PhdrCreator::addLoads() {
   for (int i = 0; i < numOuts; ++i) {
     OutSec &out = ctx.outs[i];

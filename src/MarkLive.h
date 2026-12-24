@@ -1,4 +1,4 @@
-//===- MarkLive.h - What relocations refer to ----------------*- C++ -*-===//
+//===- MarkLive.h - What relocations refer to -------------------*- C++ -*-===//
 
 #pragma once
 #include "Arch.h"

@@ -236,7 +236,8 @@ static string functionName(string_view mangled) {
 namespace {
 // The words around the name of a suggested symbol
 struct Phrase {
-  const char *before = ": ", *after = "";
+  const char *before = ": ";
+  const char *after = "";
 };
 
 // Looks for a symbol with a name similar to that of an undefined one. The functions return the lines that suggest it,
@@ -535,6 +536,7 @@ static void warnBackrefs(Ctx &ctx) {
   }
 }
 
+// --print-archive-stats
 static void printArchiveStats(Ctx &ctx) {
   const string &path = ctx.arg.printArchiveStats;
   FILE *out = openReport(ctx, path, "--print-archive-stats=: cannot open ");

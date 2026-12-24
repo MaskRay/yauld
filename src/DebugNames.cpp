@@ -65,7 +65,9 @@ struct Name {
   u32 stringOffset;
   // Relative to the entries of the shard
   u32 entryOffset;
-  Entry *first, *last;
+  // A linked list
+  Entry *first;
+  Entry *last;
 
   void append(Entry *begin, Entry *end) {
     if (first)

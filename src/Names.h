@@ -1,4 +1,4 @@
-//===- Names.h - Lookup of symbol names in batches ----------*- C++ -*-===//
+//===- Names.h - Lookup of symbol names in batches --------------*- C++ -*-===//
 
 #pragma once
 #include "Link.h"

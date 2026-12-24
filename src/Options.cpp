@@ -208,6 +208,7 @@ static int matchOption(const std::vector<string> &argv, size_t i, const Option &
   return 0;
 }
 
+// Splits a command line into options and input files.
 static std::vector<OptArg> parse(const std::vector<string> &argv, std::vector<string> &errors) {
   std::vector<OptArg> args;
   args.reserve(argv.size());
@@ -526,6 +527,7 @@ static void parsePackageMetadata(Ctx &ctx, const OptArg &arg) {
   ctx.arg.packageMetadata = metadata;
 }
 
+// --build-id=style
 static void parseBuildId(Ctx &ctx, string_view style) {
   Config &config = ctx.arg;
   if (style == "none")

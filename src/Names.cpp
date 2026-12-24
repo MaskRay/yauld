@@ -1,4 +1,4 @@
-//===- Names.cpp - Names of symbols and output sections -----------------===//
+//===- Names.cpp - Names of symbols and output sections -------------------===//
 
 // Symbols are numbered by a hash table that all threads insert into without locks. A bucket is a linked list of ids,
 // and new ones are inserted at its head. Names of output sections, which are few, are numbered under a lock.
@@ -85,6 +85,7 @@ static u32 lookUp(Ctx &ctx, string_view name, u32 tag, u32 first, u32 end) {
   return 0;
 }
 
+// Returns the id of a name, for which hash is that of intern().
 static u32 internHashed(Ctx &ctx, string_view name, u64 hash) {
   atomic<u32> &bucket = bucketOf(ctx, hash);
   const u32 tag = tagOf(hash);

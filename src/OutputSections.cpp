@@ -1,4 +1,4 @@
-//===- OutputSections.cpp - Output sections from input sections ---------===//
+//===- OutputSections.cpp - Output sections from input sections -----------===//
 
 // Without the descriptions of a linker script: which output sections there are, and where the input sections are in
 // them. An output section has a class, the number of its name. Its input sections are in the order of the input, except
@@ -227,6 +227,7 @@ void InputLayout::addToRun(Run &run, u64 size, u8 p2align, const ObjFile &file) 
   run.segs[run.numSegs++] = {size, p2align};
 }
 
+// Finds the sections of a file in classes that are ordered by priority or by SHF_LINK_ORDER.
 void InputLayout::collectOrdered(ObjFile &file, Vec<OrderedSection> &ordered) {
   for (u32 header = 1; header < file.numShdrs; ++header) {
     const u32 secIndex = file.secIdx[header];
@@ -246,6 +247,7 @@ void InputLayout::collectOrdered(ObjFile &file, Vec<OrderedSection> &ordered) {
   }
 }
 
+// Computes the runs of a file, and what it contributes to the attributes of output sections.
 void InputLayout::summarize(u32 filePos) {
   ObjFile &file = *ctx.liveObjs[filePos];
   Vec<Run> &runs = fileRuns[filePos];
@@ -283,6 +285,7 @@ void InputLayout::summarize(u32 filePos) {
     collectOrdered(file, info.ordered);
 }
 
+// Creates the output sections, in the order of their first input sections.
 void InputLayout::createOutputs() {
   std::vector<ClassInfo> classes(numCls);
   threadInfos.each([&](ThreadInfo &info) {
@@ -329,6 +332,7 @@ void InputLayout::placeRuns() {
     }
 }
 
+// Gives the sections of a file offsets, now that the starts of its runs are known.
 void InputLayout::setOffsets(u32 filePos) {
   ObjFile &file = *ctx.liveObjs[filePos];
   Vec<Run> &runs = fileRuns[filePos];

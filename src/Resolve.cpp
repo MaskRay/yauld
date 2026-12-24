@@ -1,4 +1,4 @@
-//===- Resolve.cpp - Symbol resolution ----------------------------------===//
+//===- Resolve.cpp - Symbol resolution ------------------------------------===//
 
 // The main thread resolves the symbols of one file after another, exactly in the order of lld, while other threads
 // digest the files. An undefined symbol may extract a member of an archive at once, in the middle of a file. A stack

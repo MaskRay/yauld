@@ -1,4 +1,4 @@
-//===- InputFiles.cpp - Finding and opening input files -----------------===//
+//===- InputFiles.cpp - Finding and opening input files -------------------===//
 
 // Opens the files of the command line, of linker scripts and of dependent libraries, and lists the members of archives.
 // Digest.cpp reads what is in them.
@@ -415,6 +415,7 @@ static void addDso(Ctx &ctx, const Arg &arg) {
   ctx.dsos.push_back(file);
 }
 
+// Adds the members of an archive as lazy objects or, with --whole-archive, as ordinary ones.
 static void addArchive(Ctx &ctx, const Arg &arg) {
   const Mapped &archive = arg.file;
   const bool wholeArchive = arg.state.wholeArchive;

@@ -426,7 +426,8 @@ private:
     // The section that the cluster started with, whose index is that of the cluster.
     const Sec *sec;
     // The clusters that have been merged form a ring, which has their sections in order.
-    int next, prev;
+    int next;
+    int prev;
     // 0 if the cluster has been merged into another one.
     u64 size;
     // How often the sections are called: now, and before any cluster was merged.
@@ -454,6 +455,7 @@ private:
 };
 } // namespace
 
+// Returns the index of the cluster that starts with the section, which it creates if necessary.
 int ClusterSort::clusterOf(const Sec *sec) {
   const int index = clusters.size();
   auto [it, isNew] = clusterIndices.try_emplace(sec, index);
@@ -462,6 +464,7 @@ int ClusterSort::clusterOf(const Sec *sec) {
   return it->second;
 }
 
+// Computes the weights of the clusters and the most frequent caller of each.
 void ClusterSort::addCalls() {
   for (const Call &call : ctx.calls) {
     if (!haveSameOutput(ctx, call))
@@ -494,7 +497,8 @@ int ClusterSort::findLeader(int cluster) {
 bool ClusterSort::shouldMerge(int intoIndex, int fromIndex) const {
   constexpr u64 maxClusterSize = 1024 * 1024;
   constexpr double maxDensityDegradation = 8;
-  const Cluster &into = clusters[intoIndex], &from = clusters[fromIndex];
+  const Cluster &into = clusters[intoIndex];
+  const Cluster &from = clusters[fromIndex];
   if (intoIndex == fromIndex || into.size + from.size > maxClusterSize)
     return false;
   const double newDensity = double(into.weight + from.weight) / double(into.size + from.size);
@@ -503,7 +507,8 @@ bool ClusterSort::shouldMerge(int intoIndex, int fromIndex) const {
 
 // Appends the sections of one cluster to those of another one.
 void ClusterSort::merge(int intoIndex, int fromIndex) {
-  Cluster &into = clusters[intoIndex], &from = clusters[fromIndex];
+  Cluster &into = clusters[intoIndex];
+  Cluster &from = clusters[fromIndex];
   leaders[fromIndex] = intoIndex;
   clusters[into.prev].next = fromIndex;
   clusters[from.prev].next = intoIndex;
@@ -573,6 +578,7 @@ static void warnAboutMissingSymbols(Ctx &ctx, const std::vector<bool> &isFound) 
       warn(ctx, "symbol ordering file: no such symbol: " + str(ctx.symbolOrder[i]));
 }
 
+// Gives sections the priorities of their symbols in --symbol-ordering-file.
 static void sortBySymbols(Ctx &ctx, Priorities &priorities) {
   const std::vector<string_view> &names = ctx.symbolOrder;
   std::unordered_map<string_view, u32> nameIndices;
@@ -663,6 +669,7 @@ void Shuffler::addSyntheticSections() {
   }
 }
 
+// Changes the order of the sections that match, among their positions.
 void Shuffler::shuffle(const GlobPattern &pattern, u32 seed) {
   std::vector<Candidate> matched;
   for (const Candidate &candidate : candidates)
@@ -710,6 +717,7 @@ void Shuffler::run(Priorities &priorities) {
 
 // Sorting the input section descriptions
 
+// Sorts the sections of a description by priority. Those without one follow. (lld: sortISDBySectionOrder)
 static void sortDescription(InputDesc &desc, const Priorities &priorities) {
   std::vector<std::pair<RunRef, int>> ordered;
   std::vector<RunRef> unordered;

@@ -1,4 +1,4 @@
-//===- Digest.cpp - One pass over the metadata of each input file -------===//
+//===- Digest.cpp - One pass over the metadata of each input file ---------===//
 
 // Any thread digests a file: it creates the sections, checks and links them, and interns the names of global symbols.
 // The main thread resolves the symbols at the same time. A problem of an object matters only if it becomes part of the
@@ -220,6 +220,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readSymtab(c
   return file.strtab ? nullptr : "invalid string table";
 }
 
+// Reads the section header indices of symbols with SHN_XINDEX. (lld: ObjFile::parse)
 template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readSymtabShndx(const Shdr &shdr) {
   if (!isInFile(shdr))
     return "a section extends past the end of the file";
@@ -517,6 +518,8 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::linkRelocs(u
   return nullptr;
 }
 
+// Links the members of a section group for --gc-sections, and records the group. resolveSymbols() decides which group
+// with a signature is kept.
 template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(const Shdr &shdr) {
   if (!isInFile(shdr))
     return "a section extends past the end of the file";
@@ -558,6 +561,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(co
   return nullptr;
 }
 
+// Reads the sections that refer to other sections, once all of those exist.
 template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinks() {
   for (u32 header = 1; header < file.numShdrs; ++header) {
     const u32 type = file.shdrs[header].type;
@@ -574,6 +578,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinks() 
   return nullptr;
 }
 
+// Records sections with SHF_LINK_ORDER as dependents of the ones that they are linked to.
 template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinkOrder() {
   for (u32 header = 1; header < file.numShdrs; ++header) {
     const Shdr &shdr = file.shdrs[header];
@@ -723,6 +728,7 @@ static u8 symInfoOf(const ElfSym &sym) {
   return info;
 }
 
+// Checks the global symbols, computes ObjFile::symInfo and interns the names.
 static void digestGlobals(Ctx &ctx, ObjFile &file) {
   const u32 numGlobals = file.numSyms - file.firstGlobal;
   const u32 plainEnd = plainEndOf(file);
@@ -787,6 +793,7 @@ static void digestSymbols(Ctx &ctx, ObjFile &file) {
   }
 }
 
+// Finds the tables of an object, then reads its sections and symbols.
 static const char *digest(Ctx &ctx, ObjFile &file) {
   const Ehdr &ehdr = *(const Ehdr *)file.data;
   if (file.size > UINT32_MAX)
@@ -846,6 +853,7 @@ private:
 };
 } // namespace
 
+// Finds the symbol table and the sections for dynamic linking.
 const char *DsoDigester::findSections() {
   const Ehdr &ehdr = *(const Ehdr *)file.data;
   if (!isInFile(ehdr.shoff, u64(ehdr.shnum) * sizeof(Shdr), file.size))
@@ -887,6 +895,7 @@ const char *DsoDigester::findSections() {
   return nullptr;
 }
 
+// Reads DT_NEEDED and DT_SONAME.
 const char *DsoDigester::readDynamic() {
   constexpr u32 entrySize = 16;
   const string section = "section [index " + std::to_string(dynamic - shdrs) + "] has ";
@@ -960,6 +969,7 @@ void DsoDigester::addVersioned(NameBatch &batch, string_view name, string_view v
   batch.add(fullName, len, out);
 }
 
+// Interns the names of the global symbols: name, name@version or both, depending on what can refer to them.
 void DsoDigester::readSymbols() {
   const u32 numGlobals = file.numSyms - file.firstGlobal;
   file.symId = alloc<u32>(numGlobals);
@@ -1015,6 +1025,7 @@ static const char *digest(Ctx &ctx, DsoFile &file) { return DsoDigester(ctx, fil
 
 // Scheduling
 
+// Whichever thread claims the file first digests it.
 template <class T> bool yauld::digestNow(Ctx &ctx, T &file) {
   u8 expected = DigestNone;
   if (file.digestState.load(relaxed) != DigestNone ||

@@ -1,4 +1,4 @@
-//===- MergeSections.cpp - Contents of SHF_MERGE sections ---------------===//
+//===- MergeSections.cpp - Contents of SHF_MERGE sections -----------------===//
 
 // Finds the equal pieces of the sections that are merged and gives the different ones offsets. The pieces have been
 // hashed when the files were read. Shards, which are chosen by the hash, are independent of each other.
@@ -89,6 +89,7 @@ private:
 };
 } // namespace
 
+// Makes an array of all pieces. The key of a string has its last 8 bytes, so that most comparisons are of integers.
 void TailMerger::collectTails() {
   for (u32 i = 0; i < numShards; ++i)
     firstTail[i + 1] = firstTail[i] + merged.shards[i].pieces.size;
@@ -163,6 +164,7 @@ void TailMerger::findBounds() {
   }
 }
 
+// Places the sorted strings first to last in a shard. One that ends the previous string has no space of its own.
 void TailMerger::placeTails(Shard &shard, u32 first, u32 last) {
   const u64 align = 1ull << merged.p2align;
   shard.pieces.reserve(last - first);
@@ -267,6 +269,7 @@ void Merger::addMembers() {
         addMember(member);
 }
 
+// Divides the members of a merged section into chunks of similar numbers of pieces, for the threads.
 void Merger::createChunks(Merged &merged) {
   constexpr u32 minPieces = 4096;
   const u32 firstChunk = chunks.size();

@@ -1,4 +1,4 @@
-//===- ICF.cpp - identical code folding ------------------------------------===//
+//===- ICF.cpp - identical code folding -----------------------------------===//
 
 // --icf: folds equal read-only sections into the first one in input order. Starts with the classes of sections that
 // have one hash, and splits them until the references of equal sections lead to equal ones. (lld: ICF.cpp)
@@ -451,10 +451,13 @@ bool Folder::haveEqualContents(const Sec &a, const Sec &b) const {
 
 // Compares what the relocations refer to. Sections of one class count as equal.
 bool Folder::haveEqualPlaces(const Sec &a, const Sec &b) const {
-  const ObjFile &fileA = *ctx.objs[a.file], &fileB = *ctx.objs[b.file];
-  const std::span<const Rela> relsA = relocationsOf(a), relsB = relocationsOf(b);
+  const ObjFile &fileA = *ctx.objs[a.file];
+  const ObjFile &fileB = *ctx.objs[b.file];
+  const std::span<const Rela> relsA = relocationsOf(a);
+  const std::span<const Rela> relsB = relocationsOf(b);
   return std::equal(relsA.begin(), relsA.end(), relsB.begin(), [&](const Rela &relA, const Rela &relB) {
-    const Place placeA = resolve(ctx, fileA, relA), placeB = resolve(ctx, fileB, relB);
+    const Place placeA = resolve(ctx, fileA, relA);
+    const Place placeB = resolve(ctx, fileB, relB);
     if (placeA == placeB)
       return true;
     if (placeA.kind != Place::Section || placeB.kind != Place::Section || placeA.offset != placeB.offset)

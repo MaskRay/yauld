@@ -1,4 +1,4 @@
-//===- Base.h ----------------------------------------------------*- C++ -*-===//
+//===- Base.h ---------------------------------------------------*- C++ -*-===//
 
 // Types, memory, the thread pool and diagnostics: what does not depend on the data model of Link.h.
 
@@ -101,7 +101,8 @@ static_assert(sizeof(Ehdr) == 64 && sizeof(Shdr) == 64 && sizeof(Phdr) == 56 && 
 
 // The part of the arena that a thread allocates from
 struct ArenaChunk {
-  char *pos, *end;
+  char *pos;
+  char *end;
 };
 extern thread_local ArenaChunk arenaChunk;
 

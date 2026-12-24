@@ -1,4 +1,4 @@
-//===- RelativeRelocs.cpp - Relative relocations ------------------------===//
+//===- RelativeRelocs.cpp - Relative relocations --------------------------===//
 
 // Collects the words that the dynamic loader adds the load base to, for .relr.dyn and .rela.dyn. They are found one
 // input section at a time, with offsets that remain valid while the addresses change.
@@ -55,6 +55,7 @@ static void sortRelativeSections(Ctx &ctx) {
   }
 }
 
+// Whether the output has a relative relocation for this one
 static bool isRelative(Ctx &ctx, const ObjFile &file, const Rela &rel) {
   if (rel.type != ctx.arch->symbolicRel || !ctx.arg.pic)
     return false;
@@ -91,6 +92,7 @@ u32 yauld::gotRelType(Ctx &ctx, const GotEntry &entry) {
   }
 }
 
+// Finds the relative relocations of a section, in the order of their offsets.
 static void collectWords(Ctx &ctx, RelativeWords &words) {
   const Sec &sec = *words.sec;
   const ObjFile &file = *ctx.objs[sec.file];
@@ -193,6 +195,7 @@ private:
 };
 } // namespace
 
+// Adds an address, which is greater than the previous one.
 void RelrEncoder::add(u64 addr) {
   for (;;) {
     const u64 off = addr - base;

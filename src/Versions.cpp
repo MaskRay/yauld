@@ -166,7 +166,8 @@ void Versioner::scanVersions() {
           assignExact(pattern, defs[version], isLocal ? u16(VER_NDX_LOCAL) : version);
 
   // Of the globs, the last definition takes precedence, and "*" comes after all others.
-  std::vector<Matcher> matchers, asterisks;
+  std::vector<Matcher> matchers;
+  std::vector<Matcher> asterisks;
   bool isInGlobal = false;
   bool isInLocal = false;
   bool hasWarned = false;

@@ -1,4 +1,4 @@
-//===- SymbolTables.cpp - Symbol tables and what symbols need -----------===//
+//===- SymbolTables.cpp - Symbol tables and what symbols need -------------===//
 
 // Decides which symbols .symtab and .dynsym have, and gives symbols GOT and PLT entries and copy relocations. .symtab
 // has the local symbols of the files, those of output sections and resolvers, localized symbols, and global symbols.
@@ -277,6 +277,7 @@ static void allocateSlots(Ctx &ctx, u32 id, LocalSym local, bool isIfunc, u16 fl
   }
 }
 
+// Gives the symbols that the scan has found entries in the GOT and the PLT.
 static void allocateGotAndPlt(Ctx &ctx, const FoundSymbols &found) {
   // This has to be the first entry.
   if (ctx.needsTlsLd)
@@ -549,6 +550,7 @@ static void createVerdef(Ctx &ctx) {
   }
 }
 
+// Collects the versions of each shared library, and adds their names to .dynstr.
 static std::vector<Verneed> collectVerneeds(Ctx &ctx, const NeededVersions &needed, u32 &lastVersion) {
   constexpr const char *relrVersion = "GLIBC_ABI_DT_RELR";
   std::vector<Verneed> verneeds;

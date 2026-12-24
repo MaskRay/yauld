@@ -1,4 +1,4 @@
-//===- InputFiles.h - Arguments and input files -------------*- C++ -*-===//
+//===- InputFiles.h - Arguments and input files -----------------*- C++ -*-===//
 
 #pragma once
 #include "Link.h"

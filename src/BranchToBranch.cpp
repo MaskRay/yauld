@@ -95,6 +95,7 @@ static void redirect(Ctx &ctx, Sec *sec, u32 rel) {
   ctx.redirects[sec].push_back(last);
 }
 
+// Finds the branches to a jump, and gives them the relocation of the jump. (lld: applyBranchToBranchOptImpl)
 void yauld::redirectBranches(Ctx &ctx) {
   // Only relocations to a jump can change, and few are.
   struct Candidate {

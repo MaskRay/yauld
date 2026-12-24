@@ -1,4 +1,4 @@
-//===- Arch.h - The interface of a target -------------------*- C++ -*-===//
+//===- Arch.h - The interface of a target -----------------------*- C++ -*-===//
 
 #pragma once
 #include "Link.h"

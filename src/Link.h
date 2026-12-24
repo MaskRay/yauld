@@ -1,4 +1,4 @@
-//===- Link.h - The data model shared by all phases ---------*- C++ -*-===//
+//===- Link.h - The data model shared by all phases -------------*- C++ -*-===//
 
 #pragma once
 #include "Base.h"
@@ -271,7 +271,7 @@ struct DsoFile {
   // Version names by index
   Vec<const char *> verdefs;
   Vec<const char *> verneeds;
-  Vec<const char *> dtNeeded;
+  Vec<const char *> dtNeeded; // sonames
   // Version index -> identifier in the output, 0 if not used
   u32 *vernaux;
 

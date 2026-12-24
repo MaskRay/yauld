@@ -24,6 +24,7 @@ static u64 nanoseconds() {
   return u64(time.tv_sec) * 1000000000 + time.tv_nsec;
 }
 
+// Makes the pages of a block present, unless another thread does or has done so.
 void OutputFile::prepareBlock(u64 block) {
   u8 expected = Untouched;
   if (!blockState[block].compare_exchange_strong(expected, InProgress, acquire)) {

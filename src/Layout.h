@@ -1,4 +1,4 @@
-//===- Layout.h - Places in the output -----------------------*- C++ -*-===//
+//===- Layout.h - Places in the output --------------------------*- C++ -*-===//
 
 #pragma once
 #include "MarkLive.h"

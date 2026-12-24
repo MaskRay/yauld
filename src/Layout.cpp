@@ -1,4 +1,4 @@
-//===- Layout.cpp - Addresses and the values of symbols -----------------===//
+//===- Layout.cpp - Addresses and the values of symbols -------------------===//
 
 // Runs the phases that make the output sections, assigns addresses, and computes the values of all symbols.
 
@@ -350,6 +350,7 @@ static void assignIfuncValues(Ctx &ctx) {
   }
 }
 
+// Sets the base of TLS offsets and the thread pointer, which are relative to PT_TLS.
 static void computeTlsBase(Ctx &ctx) {
   const auto tls = std::find_if(ctx.phdrs.begin(), ctx.phdrs.end(),
                                 [](const OutPhdr &phdr) { return phdr.type == PT_TLS && phdr.first >= 0; });
@@ -376,6 +377,7 @@ static void computeTlsBase(Ctx &ctx) {
     }
 }
 
+// Sets the values of the symbols that the linker defines. classAddr: addresses of output sections by class
 static void assignLinkerValues(Ctx &ctx, const std::vector<u64> &classAddr) {
   for (const LinkerSym &sym : ctx.linkerSyms) {
     u64 va = offsetOf(ctx, sym);
@@ -397,6 +399,7 @@ static void assignLinkerValues(Ctx &ctx, const std::vector<u64> &classAddr) {
   }
 }
 
+// Sets symVA and localVA of all symbols, once output sections have their addresses.
 static void assignValues(Ctx &ctx) {
   for (const auto &[sec, kept] : ctx.folded) {
     ObjFile &file = *ctx.objs[sec->file];
