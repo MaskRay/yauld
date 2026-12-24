@@ -218,6 +218,8 @@ static void localizeLibs(Ctx &ctx) {
 
 void yauld::assignVersions(Ctx &ctx) {
   ctx.symVersion = allocBound<u16>(ctx.symBound);
+  if (ctx.arg.relocatable) // foo@v remains as it is
+    return;
   Versioner v{ctx, {}, {}};
   v.scanVersions();
   v.scanDynamicList();

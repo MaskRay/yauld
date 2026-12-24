@@ -142,14 +142,20 @@ struct Binder {
 // Discards the members of lost groups and splits sections. Needs nothing from other files.
 void Binder::splitFile(ObjFile &f) {
   for (Group &g : f.groups)
-    if (!g.kept)
+    if (!g.kept) {
       for (u32 i = 0; i < g.n; ++i)
         if (u32 s = f.secIdx[read<u32>(f.data + g.off + 4 * i)]; s >= firstSec)
           f.state[s].store(Discarded, relaxed);
-  if (ctx.arg.emitRelocs)
-    for (Dependent d : f.dependents)
-      if (f.secs[d.sec].type == SHT_RELA && f.state[d.on].load(relaxed) & Discarded)
-        f.state[d.sec].store(Discarded, relaxed);
+    }
+  const Group *g = f.groups.begin(); // --just-symbols files have none
+  for (u32 h = 1; !ctx.arg.resolveGroups && g != f.groups.end(); ++h)
+    if (f.shdrs[h].type == SHT_GROUP && !g++->kept) {
+      f.state[f.secIdx[h]].store(Discarded, relaxed);
+      f.secIdx[h] = noSec; // so that a local signature, which the assembler defines in the group, becomes absolute
+    }
+  for (Dependent d : f.dependents)
+    if (f.secs[d.sec].type == SHT_RELA && f.state[d.on].load(relaxed) & Discarded)
+      f.state[d.sec].store(Discarded, relaxed);
   for (Merge &m : f.merges)
     if (!(f.stateOf(m.sec) & Discarded) && !splitMerge(ctx, f, m, *offs, *hashes))
       (*unterminated).push(&m);
@@ -240,7 +246,8 @@ void yauld::bindSymbols(Ctx &ctx) {
     }
   });
   declareSymbols(ctx);
-  addSymbolsOfLinker(ctx);
+  if (!ctx.arg.relocatable)
+    addSymbolsOfLinker(ctx);
   assignVersions(ctx);
   reportExtractions(ctx);
   checkErrors(ctx);
@@ -326,13 +333,13 @@ static inline void need(Ctx &ctx, u32 id, u16 flags, u16 flag) {
     markTarget(f, t, off, sym.type() == STT_SECTION, stack);
 }
 
-// For sections without SHF_ALLOC, whose references need no GOT or PLT entries, and sections with dependents. Returns
-// whether the relocations are left to scan().
+// For sections whose references need no GOT or PLT entries, without SHF_ALLOC or with -r, and sections with dependents.
+// Returns whether the relocations are left to scan().
 [[gnu::noinline]] static bool followUnusual(Ctx &ctx, ObjFile &f, const Sec *s, Vec<Sec *> &stack) {
   if (s->flags & SHasDependents)
     for (Dependent d : dependentsOf(f, f.indexOf(s)))
       markSection(f, d.sec, stack);
-  if (s->flags & SAlloc)
+  if (s->flags & SAlloc && !ctx.arg.relocatable)
     return true;
   for (const Rela &r : std::span(f.rels(s), s->numRel))
     follow(ctx, f, r, false, stack);
@@ -516,6 +523,7 @@ template <class Scan, bool Pic> void Marker::run() {
 }
 
 template <class Scan, bool Pic> static void markAll(Ctx &ctx) {
+  const bool relocatable = ctx.arg.relocatable;
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
     ObjFile &f = *ctx.liveObjs[i];
     Vec<Sec *> stack; // stays empty
@@ -524,7 +532,7 @@ template <class Scan, bool Pic> static void markAll(Ctx &ctx) {
         continue;
       f.state[s].store(Live, relaxed);
       Sec &sec = f.secs[s];
-      if (sec.numRel && (sec.flags & (SAlloc | SEh)) == SAlloc)
+      if (sec.numRel && (sec.flags & (SAlloc | SEh)) == SAlloc && !relocatable)
         scan<Scan, false, Pic>(ctx, &sec, stack);
     }
   });
@@ -558,17 +566,28 @@ static bool isInterposable(Ctx &ctx, u32 id) {
   }
 }
 
-// lld: markUsedSymbols. Relocations in the output keep the local symbols that --discard-* and others would remove.
-static void keepUsedLocals(Ctx &ctx) {
+// lld: markUsedSymbols. Relocations in the output keep the local symbols that --discard-* and others would remove, and
+// the undefined ones that only sections without SHF_ALLOC refer to.
+static void keepUsedSymbols(Ctx &ctx) {
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t i) {
     ObjFile &f = *ctx.liveObjs[i];
-    for (u32 s = firstSec; s < f.numSecs; ++s)
-      if (f.state[s].load(relaxed) & Live && !(f.secs[s].flags & SPieces))
-        for (const Rela &r : std::span(f.rels(&f.secs[s]), f.secs[s].numRel))
-          if (r.sym < f.firstGlobal && f.localLen[r.sym] == noName)
-            if (const ElfSym &sym = f.syms[r.sym]; sym.type() != STT_SECTION && sym.shndx != SHN_UNDEF)
-              if ((f.localLen[r.sym] = std::min<size_t>(strlen(f.strtab + sym.name), noName)) == noName)
-                unsupported(ctx, f.name() + ": a symbol name longer than 65534 bytes");
+    for (u32 s = firstSec; s < f.numSecs; ++s) {
+      const Sec &sec = f.secs[s];
+      if (!(f.state[s].load(relaxed) & Live) || sec.flags & SPieces)
+        continue;
+      const bool keepsUndefined = !(sec.flags & (SAlloc | SLinkOrder)) && ctx.arg.discard != Config::DiscardNone;
+      for (const Rela &r : std::span(f.rels(&sec), sec.numRel)) {
+        if (r.sym >= f.firstGlobal) {
+          if (keepsUndefined && r.sym < f.numSyms)
+            ctx.symFlags[f.symId[r.sym - f.firstGlobal]].fetch_or(Marked, relaxed);
+          continue;
+        }
+        const ElfSym &sym = f.syms[r.sym];
+        if (f.localLen[r.sym] == noName && sym.type() != STT_SECTION && sym.shndx != SHN_UNDEF &&
+            (f.localLen[r.sym] = std::min<size_t>(strlen(f.strtab + sym.name), noName)) == noName)
+          unsupported(ctx, f.name() + ": a symbol name longer than 65534 bytes");
+      }
+    }
   });
 }
 
@@ -631,8 +650,8 @@ void yauld::markLive(Ctx &ctx) {
     withScan(*ctx.arch, [&]<class Scan>(Scan) { ctx.arg.pic ? markAll<Scan, true>(ctx) : markAll<Scan, false>(ctx); });
   }
   gather(ctx.relative, ctx.relativeSections);
-  if (ctx.arg.emitRelocs)
-    keepUsedLocals(ctx);
+  if (ctx.arg.copyRelocs)
+    keepUsedSymbols(ctx);
 }
 
 void yauld::printGcSections(Ctx &ctx) {
@@ -640,7 +659,7 @@ void yauld::printGcSections(Ctx &ctx) {
   if (!out)
     return;
   for (u32 i = 0; i < ctx.commonSyms.n; ++i)
-    if (!ctx.liveObjs[0]->state[firstSec + i].load(relaxed))
+    if (!ctx.commonFile->state[firstSec + i].load(relaxed))
       fprintf(out, "removing unused section %s:(COMMON)\n", fileOf(ctx, ctx.commonSyms[i]).c_str());
   for (ObjFile *f : ctx.liveObjs)
     for (u32 h = 1; h < f->numShdrs; ++h)
@@ -918,6 +937,8 @@ void ExactScanner::scanEhFrames(ObjFile &f) {
 }
 
 void yauld::scanExact(Ctx &ctx) {
+  if (ctx.arg.relocatable)
+    return;
   if (ctx.rescan)
     ctx.tagged.each([](Vec<Sec *> &v) { v.n = 0; });
   for (ObjFile *f : ctx.liveObjs)

@@ -26,6 +26,7 @@ struct X86_64 final : Arch {
     copyRel = R_X86_64_COPY;
     irelativeRel = R_X86_64_IRELATIVE;
     abs32Rel = R_X86_64_32;
+    unwindType = SHT_X86_64_UNWIND;
     maxPageSize = commonPageSize = 4096;
     imageBase = 0x200000;
     pltSec = sec;

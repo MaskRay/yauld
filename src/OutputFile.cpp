@@ -105,7 +105,7 @@ void OutputFile::close(Ctx &ctx) {
   munmap(buf, size);
   mode_t mask = umask(0);
   umask(mask);
-  if (fchmod(fd, 0777 & ~mask) ||
+  if (fchmod(fd, (ctx.arg.relocatable ? 0666 : 0777) & ~mask) ||
       (overwriting ? futimens(fd, nullptr) : rename(tempPath.c_str(), ctx.arg.output.c_str())))
     failed();
   ::close(fd); // or the helper of exitFast() has it open for writing, and running the file fails

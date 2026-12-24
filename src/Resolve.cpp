@@ -305,6 +305,8 @@ ObjFile *yauld::addInternalObj(Ctx &ctx, u32 n) {
 
 // lld's version string is the last input of .comment.
 static void addVersionString(Ctx &ctx) {
+  if (ctx.arg.relocatable)
+    return;
   const char *env = getenv("LLD_VERSION");
   string_view s = save(env && *env ? env : "Linker: LLD 24.0.0");
   ObjFile *f = addInternalObj(ctx, 1);
@@ -333,7 +335,7 @@ void yauld::addCommonSections(Ctx &ctx) {
           ctx.commonSyms.push(id);
         }
   }
-  ObjFile *f = addInternalObj(ctx, ctx.commonSyms.n);
+  ObjFile *f = ctx.commonFile = addInternalObj(ctx, ctx.commonSyms.n);
   for (u32 i = 0; i < ctx.commonSyms.n; ++i) {
     u32 id = ctx.commonSyms[i];
     const Common &c = ctx.commons[id];
@@ -463,7 +465,7 @@ void yauld::redirectSymbols(Ctx &ctx) {
     redirected[real] = sym;
   }
   map = redirected;
-  if (ctx.arg.versions.size() > 2)
+  if (ctx.arg.versions.size() > 2 && !ctx.arg.relocatable)
     combineVersions(ctx, map);
   ctx.redirected = std::move(redirected);
   if (map.empty())

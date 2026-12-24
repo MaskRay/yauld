@@ -1401,6 +1401,156 @@ call .Lg
          "relocs.t": "SECTIONS { .rela.text : { *(.rela.text*) BYTE(1) } .rela.dyn : { *(.rela*) } .text : { *(.text*) } .rela.data : { *(.rela.dyn) } .data : { *(.data) } }",
          "eh.t": "SECTIONS { .text : { *(.text*) } .eh : { *(custom) *(.eh_frame) } . = 0x400000; .data : { *(.data) } }",
          "insert.t": "SECTIONS { .foo : { *(custom) } } INSERT AFTER .rela.text; SECTIONS { .foo2 : { *(nonalloc) } } INSERT BEFORE .debug_info;"}),
+    "relocatable": (["""
+.globl _start, f, tls, ver, ifunc
+.hidden hidden
+.internal internal
+.globl hidden, internal
+.section .text.a,"ax",@progbits
+_start: .cfi_startproc
+call f
+call weak
+lea .Lstr(%rip), %rax
+lea lstr+1(%rip), %rax
+mov .data@gotpcrel(%rip), %rax
+mov tls@gottpoff(%rip), %rax
+call ifunc
+.cfi_endproc
+local: call local
+hidden: ret
+internal: ret
+.type ifunc,@gnu_indirect_function
+.set ifunc, hidden
+ver: ret
+.symver ver, ver1@v1
+.symver ver, ver2@@v2
+.section .rodata.str1.1,"aMS",@progbits,1
+.asciz "unused"
+.Lstr: lstr: .asciz "abc"
+.data
+.quad local, .Lstr, .rodata.str1.1+7, .bss+4, undefined
+.section .debug_info,"",@progbits
+.quad .text.a, local, .Lstr, tls@dtpoff, .debug_str+1, dead2
+.long undefined
+.section .debug_str,"MS",@progbits,1
+.asciz "ab"
+.section .tdata,"awT",@progbits
+tls: .quad 1
+.bss
+.space 8
+.comm common, 16, 8
+.local localcommon
+.comm localcommon, 4, 4
+.weak weak
+.section .excluded,"axe",@progbits
+.byte 1
+.section .note.GNU-stack,"x"
+.section .init_array.5,"aw",@init_array
+.quad f
+.section .init_array.3,"aw",@init_array
+.quad f
+.type gnuunique,@gnu_unique_object
+gnuunique:
+.addrsig
+.addrsig_sym f
+""", """.file "2.c"
+.globl f
+.section .text.f,"ax",@progbits
+.p2align 4
+f: .cfi_startproc
+.cfi_personality 0x1b, person
+.cfi_lsda 0x1b, .Lexc
+call .text.f+4
+call hidden
+lea common(%rip), %rax
+.cfi_endproc
+.section .gcc_except_table,"a",@progbits
+.Lexc: .long .text.f-., 0
+.text
+person: ret
+.section .rodata.str1.1,"aMS",@progbits,1
+.asciz "abc"
+.Lxyz: .asciz "xyz"
+.data
+.quad .Lxyz
+.section custom,"aw"
+.quad custom, f
+.section .debug_info,"",@progbits
+.quad .text.f, .Lxyz, custom
+.section .debug_ranges,"",@progbits
+.quad undefined, f
+.section nonalloc
+.quad 0, undefined, f
+.section .plt,"ax",@progbits
+.quad f
+.section .text.jt,"ax",@llvm_cfi_jump_table,8
+jmp f
+.balign 8, 0xcc
+.section retained,"aR"
+.quad f
+.comm common, 8, 16
+.section .note.gnu.property,"a",@note
+.long 4, 16, 5
+.asciz "GNU"
+.long 0xc0000002, 4, 3, 0
+.section .deplibs,"MS",@llvm_dependent_libraries,1
+.asciz "a"
+.addrsig
+.addrsig_sym custom
+""", """.data
+.quad g
+.section .text.nocomdat,"axG",@progbits,n
+n: call g
+.section .text.g,"axG",@progbits,g,comdat
+.weak g
+g: .cfi_startproc
+call .Lg
+.Lg: ret
+glocal: .quad common
+.cfi_endproc
+.section .rodata.g,"aG",@progbits,g,comdat
+.quad g, glocal
+.section .meta2,"aoG",@progbits,.text.g,g,comdat
+.quad .text.g
+.section .meta,"ao",@progbits,.data
+.quad .data
+.section .meta,"ao",@progbits,.text.nocomdat
+.quad 5
+.section .data.signature,"awG",@progbits,signature,comdat
+.byte 1
+.section .data.n,"awG",@progbits,n
+.quad n
+.section .gcc_except_table,"a",@progbits
+.quad .text.g
+.section .debug_x
+.quad .text.g, .rodata.g
+""", """.globl ext
+ext: ret
+.section .text.h,"axG",@progbits,h,comdat
+h: ret
+.section .meta,"ao",@progbits,.text.h
+.quad 1
+"""], [f"-r {o} 1.o 2.o 3.o 3.o" for o in ("", "--gc-sections -e _start", "--gc-sections -e _start --print-gc-sections", "--gc-sections", "--gc-sections -u g", "--discard-all", "--discard-locals",
+        "--discard-none", "--strip-debug", "--strip-all", "--emit-relocs", "-O0", "-O2", "--unique", "--unique --gc-sections -e g", "-Map=- --cref", "--print-map --unique",
+        "--force-group-allocation", "--force-group-allocation --gc-sections -e g", "--build-id", "--build-id=0x1234", "--compress-debug-sections=zlib", "--compress-sections=nonalloc=zlib",
+        "--defsym new=f --defsym abs=5", "--wrap f --defsym __wrap_f=0", "-z dead-reloc-in-nonalloc=nonalloc=5 -z dead-reloc-in-nonalloc=.debug*=7", "--no-gnu-unique", "--orphan-handling=warn", "--image-base=0x10000",
+        "-shared", "-pie", "--export-dynamic", "-z nosectionheader", "-shared -pie -E --icf=none", "--emit-relocs --strip-all", "--no-undefined", "-z defs --noinhibit-exec", "-d --warn-common",
+        "-T default.t", "-T default.t --unique", "-T default.t --gc-sections -e f --orphan-handling=warn", "-T discard.t", "-T relocs.t", "-T groups.t", "-T eh.t", "-T got.t", "-T default.t -Map=-", "-T regions.t", "insert.t", "-T relro.t",
+        "--version-script=v.ver", "-dynamic-linker=/ld.so", "--package-metadata=x", "-z execstack", "-z nognustack", "-z max-page-size=4096 -z separate-code", "--no-rosegment -z norelro", "--entry=nothing",
+        "-Ttext=0x1000", "--section-start=custom=0x100", "--hash-style=both", "-z force-ibt -z cet-report=error", "--no-merge-exidx-entries", "--color-diagnostics=never -z rel -z rela", "--threads=1")] + [
+        f"-r {o}" for o in ("3.o 1.o", "2.o", "4.o", "4.o 4.o", "-T relro.t 4.o 4.o", "-T default.t 4.o 4.o --noinhibit-exec", "3.o 2.o --whole-archive -Lroot/lib -la", "-u ext 3.o -Lroot/lib -la", "2.o 1.o -b binary default.t", "2.o 1.o --start-lib 3.o --end-lib", "2.o -u g --start-lib 3.o --end-lib", "1.o lib.so",
+        "1.o -Bdynamic -L. -l:lib.so", "nothing.o", "1.o 1.o", "1.o -b binary discard.t default.t --unique", "2.o 3.o -e f", "--just-symbols=3.o 2.o", "4.o 1.o -init=f -fini=ext", "-T default.t 4.o", "-T assign.t 4.o 1.o", "2.o -T default.t -Map=-")],
+        {"default.t": "SECTIONS { . = 0x10000; .text : { *(.text .text.*) } .data : { *(.data) . = ALIGN(64); sym = .; } .rodata : { *(.rodata .rodata.*) } .bss : { *(.bss COMMON) } }",
+         "discard.t": "SECTIONS { /DISCARD/ : { *(.debug_info) *(custom) *(.comment) *(.meta) *(.data.n) } .data : { *(.data) *(.tdata) } .text : { *(.text*) } }",
+         "relocs.t": "SECTIONS { .rela.text : { *(.rela.text*) BYTE(1) } .rela.foo : { *(.rela*) } .text : { *(.text*) } .rela.data : { *(.rela.dyn) } .data : { *(.data) } }",
+         "groups.t": "SECTIONS { .meta : { *(.meta*) } .rodata.g : { *(.text.n*) } .init_array : { *(SORT_BY_INIT_PRIORITY(.init_array.*)) } }",
+         "eh.t": "SECTIONS { .text : { *(.text*) } .eh : { *(custom) *(.eh_frame) } . = 0x400000; .data : { *(.data) } }",
+         "got.t": "SECTIONS { .x : { *(.got) *(.rodata*) } .y : { *(.plt) *(custom) } .z : { *(.got.plt .iplt .rela.plt) } }",
+         "regions.t": "MEMORY { m : ORIGIN = 0x1000, LENGTH = 0x100000 } PHDRS { p PT_LOAD; } SECTIONS { .text : { *(.text*) } > m : p .data : { *(.data) } }",
+         "insert.t": "SECTIONS { .foo : { *(custom) } } INSERT AFTER .data; SECTIONS { .foo2 : { *(nonalloc) } } INSERT BEFORE .debug_info;",
+         "relro.t": "SECTIONS { . = SIZEOF_HEADERS; .text : { *(.text*) } . = DATA_SEGMENT_ALIGN(4096, 4096); .data : { *(.data) LONG(SIZEOF(.text)) } empty : {} e2 : { e2sym = .; } ASSERT(. < 5, \"dot\") }",
+         "assign.t": "a = 5; SECTIONS { b = .; .text : AT(0x5000) { c = .; *(.text) d = .; QUAD(e) } PROVIDE(ext2 = 1); PROVIDE_HIDDEN(weak = 2); e = . + 1; __bss_start = ADDR(.bss); }",
+         "v.ver": "v3 { global: f; local: *; };"}),
     "insert": ([START + """call f
 call ext@plt
 mov c@gotpcrel(%rip), %rax

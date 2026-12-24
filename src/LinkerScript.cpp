@@ -205,6 +205,8 @@ u32 yauld::changedSymbol(Ctx &ctx, const SymbolValues &old) {
 }
 
 void yauld::checkScriptConditions(Ctx &ctx) {
+  if (ctx.e.count)
+    return;
   for (const string &message : ctx.script->recordedErrors)
     errorOrWarn(ctx, message);
   checkRegions(ctx);

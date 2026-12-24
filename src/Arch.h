@@ -39,6 +39,7 @@ struct Arch {
   u32 symbolicRel, relativeRel, gotRel, pltRel, tlsGotRel, tlsModuleRel, tlsOffsetRel, tlsDescRel, copyRel,
       irelativeRel;
   u32 abs32Rel;                    // stores an unsigned 32-bit address
+  u32 unwindType;                  // the section type that .eh_frame can have in addition to SHT_PROGBITS, or 0
   u32 maxPageSize, commonPageSize; // the defaults, as imageBase
   u64 imageBase;
   bool pltSec; // Symbols have the address of an entry in .plt.sec. .plt only binds lazily.
@@ -74,6 +75,11 @@ struct Arch {
   virtual u32 addedFeatures(const Config &c) const = 0;
   virtual u32 featuresOf(Ctx &ctx, const ObjFile &f) const = 0;
 };
+// Input sections of these types can be mixed in an output section, which then has type SHT_PROGBITS.
+inline bool mergesToProgbits(Ctx &ctx, u32 t) {
+  return t == SHT_NOBITS || t == SHT_PROGBITS || t == SHT_INIT_ARRAY || t == SHT_PREINIT_ARRAY || t == SHT_FINI_ARRAY ||
+         t == SHT_NOTE || t == shtLlvmCfiJumpTable || (t && t == ctx.arch->unwindType);
+}
 
 const Arch *getX86_64();
 const Arch *findArch(const Ehdr &eh); // null if it is not supported

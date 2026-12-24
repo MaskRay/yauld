@@ -245,7 +245,6 @@ static constexpr struct {
 };
 // Options without any effect on the links that are supported.
 static constexpr OptId noEffect[] = {
-    OPT_force_group_allocation, // without -r
     OPT_ignored,
     OPT_plugin,
     OPT_merge_exidx_entries,
@@ -448,6 +447,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     c.output = a->value;
   c.ehFrameHdr = flag(OPT_eh_frame_hdr, OPT_no_eh_frame_hdr, false);
   c.gcSections = flag(OPT_gc_sections, OPT_no_gc_sections, false);
+  c.relocatable = last({OPT_relocatable});
   c.pie = flag(OPT_pie, OPT_no_pie, false);
   c.shared = last({OPT_shared});
   c.pic = c.pie || c.shared;
@@ -484,7 +484,8 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   ctx.e.vsDiagnostics = last({OPT_visual_studio_diagnostics_format});
   c.warnBackrefs = flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
   c.unique = last({OPT_unique});
-  c.emitRelocs = last({OPT_emit_relocs});
+  c.copyRelocs = last({OPT_emit_relocs}) || c.relocatable;
+  c.resolveGroups = last({OPT_force_group_allocation}) || !c.relocatable;
   c.printMemoryUsage = last({OPT_print_memory_usage});
   c.warnCommon = flag(OPT_warn_common, OPT_no_warn_common, false);
   if (OptArg *a = last({OPT_entry}); a && !a->value.empty())
@@ -682,6 +683,13 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     if (a->value != "relr" && a->value != "none" && a->value != "android" && a->value != "android+relr")
       error(ctx, "unknown --pack-dyn-relocs format: " + a->value);
   }
+  if (c.relocatable) { // These have no effect.
+    c.zRelro = c.branchToBranch = c.stripAll = c.stripDebug = c.ehFrameHdr = c.relrPack = false;
+    c.gnuUnique = true;
+    c.optimize = std::max(c.optimize, 1); // -O0 merges, too
+    c.interp.clear();
+    c.packageMetadata.clear();
+  }
 
   for (auto [option, byDefault] : unsupportedOr)
     if (OptArg *a = last({option, byDefault}))
@@ -714,6 +722,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
   auto positionalError = [&](const string &message) { args.push_back({.name = "", .error = message}); };
   std::vector<InputState> states;
   InputState state;
+  state.isStatic = c.relocatable;
   bool inGroup = false, inLib = false;
   for (OptArg &a : opts)
     switch (a.id) {
@@ -744,7 +753,7 @@ std::vector<Arg> yauld::parseCommandLine(Ctx &ctx, int argc, char **argv) {
     case OPT_Bdynamic:
     case OPT_nmagic:
     case OPT_omagic:
-      state.isStatic = a.id != OPT_Bdynamic;
+      state.isStatic = a.id != OPT_Bdynamic || c.relocatable;
       break;
     case OPT_format:
       state.isBinary = a.value == "binary";
@@ -827,8 +836,8 @@ void yauld::setPageSizes(Ctx &ctx) {
 void yauld::checkOptions(Ctx &ctx) {
   Config &c = ctx.arg;
   // The files may have ENTRY and OUTPUT.
-  c.warnMissingEntry = !c.entry.empty() || !c.shared;
-  if (c.entry.empty())
+  c.warnMissingEntry = !c.entry.empty() || (!c.shared && !c.relocatable);
+  if (c.entry.empty() && !c.relocatable)
     c.entry = "_start";
   if (c.output.empty())
     c.output = "a.out";
@@ -838,11 +847,17 @@ void yauld::checkOptions(Ctx &ctx) {
     error(ctx, "-F may not be used without -shared");
   if (!c.shared && !c.auxiliaries.empty())
     error(ctx, "-f may not be used without -shared");
-  if (c.stripAll && c.emitRelocs)
+  if (c.stripAll && c.copyRelocs)
     error(ctx, "--strip-all and --emit-relocs may not be used together");
+  for (auto [isGiven, option] : {std::pair(c.shared, "-shared"),
+                                 {c.pie, "-pie"},
+                                 {c.exportDynamic, "--export-dynamic"},
+                                 {!c.sectionHeader, "-z nosectionheader"}})
+    if (c.relocatable && isGiven)
+      error(ctx, string("-r and ") + option + " may not be used together");
   if (c.zRetpolineplt && c.zForceIbt)
     error(ctx, "-z force-ibt may not be used with -z retpolineplt");
   checkErrors(ctx);
-  if (c.emitRelocs && c.branchToBranch) // ld.lld loses relocations
+  if (c.copyRelocs && c.branchToBranch) // ld.lld loses relocations
     unsupported(ctx, "--emit-relocs with --branch-to-branch, which -O2 implies,");
 }

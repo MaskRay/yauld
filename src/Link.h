@@ -40,18 +40,20 @@ struct Sec {
 };
 static_assert(sizeof(Sec) == 32);
 
-constexpr u64 shfLarge = 0x10000000;  // SHF_X86_64_LARGE, unused on the other targets
-constexpr u32 shtSframe = 0x6ffffff4; // SHT_GNU_SFRAME
-// Sec::type is the lowest byte of a type. For GNU types that is 0xf0 or more.
-inline u32 secType(u8 t) { return t >= 0xf0 ? 0x6fffff00 | t : t; }
-// Input sections of these types can be mixed in an output section, which then has type SHT_PROGBITS.
-inline bool mergesToProgbits(u32 t) {
-  return t == SHT_NOBITS || t == SHT_PROGBITS || t == SHT_INIT_ARRAY || t == SHT_PREINIT_ARRAY || t == SHT_FINI_ARRAY ||
-         t == SHT_NOTE;
+constexpr u64 shfLarge = 0x10000000; // SHF_X86_64_LARGE, unused on the other targets
+constexpr u32 shtLlvmCfiJumpTable = 0x6fff4c0e;
+// Sec::type is the type, or 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types and 0xf0 | n for SHT_GNU_*.
+inline u32 secType(u8 t) {
+  if (likely(t < 0xc0))
+    return t;
+  return t >= 0xf0 ? 0x6fffff00 | t : t >= 0xe0 ? SHT_LOPROC | (t & 15) : 0x6fff4c00 | (t & 31);
 }
-
+inline u8 secTypeCode(u32 type) {
+  return likely(type < SHT_LOOS) ? type : type | (type >= SHT_LOPROC ? 0xe0 : type >> 8 == 0x6fff4c ? 0xc0 : 0);
+}
 // ObjFile::state bits.
-enum : u8 { Live = 1, Discarded = 2 };
+// Orphan: still without an output section, while matchSections() runs
+enum : u8 { Live = 1, Discarded = 2, Orphan = 4 };
 
 // Indices into ObjFile::secs that name no section: symbols in them are absolute or undefined.
 constexpr u32 noSec = 0, discardedSec = 1, firstSec = 2;
@@ -95,7 +97,7 @@ namespace dwarf {
 class DWARFCache;
 }
 
-// A SHF_LINK_ORDER section and the section its sh_link refers to, or a section with relocations for --emit-relocs and
+// A SHF_LINK_ORDER section and the section its sh_link refers to, or a section with relocations for the output and
 // the section that they apply to. Indices in ObjFile::secs
 struct Dependent {
   u32 on, sec;
@@ -123,9 +125,10 @@ struct ObjFile {
   string_view *names; // the names of secs instead
   const char *shstrtab;
   u32 numShdrs, numSecs;
-  const u32 *shndxTable; // of the SHT_SYMTAB_SHNDX section: section header indices of the symbols with SHN_XINDEX
-  u32 *secIdx;           // section header index -> index into secs
-  Sec *secs;             // in section header order, from firstSec on
+  const u32 *shndxTable;  // of the SHT_SYMTAB_SHNDX section: section header indices of the symbols with SHN_XINDEX
+  u32 *headers = nullptr; // with copyRelocs, by index in secs: that of the section header
+  u32 *secIdx;            // section header index -> index into secs
+  Sec *secs;              // in section header order, from firstSec on
   atomic<u8> *state;
   u64 *secOff; // offset in the output section
 
@@ -133,11 +136,12 @@ struct ObjFile {
   const char *strtab;
   u64 strtabSize;
   u32 numSyms, firstGlobal;
-  u32 *symId;      // per global: symbol id
-  u8 *symInfo;     // per global
-  u16 *localLen;   // per local: name length, or noName if it never goes to .symtab
-  u64 *localVA;    // per local: address with the flag bits of symVA
-  u32 *localIndex; // with --emit-relocs, per local: index in .symtab, or 0
+  u32 *symId;          // per global: symbol id
+  u8 *symInfo;         // per global
+  u16 *localLen;       // per local: name length, or noName if it never goes to .symtab
+  u64 *localVA;        // per local: address with the flag bits of symVA
+  string_view fileSym; // the name of the STT_FILE symbol that -r adds
+  u32 *localIndex;     // with copyRelocs, per local: index in .symtab, or 0
 
   Vec<Group> groups;
   Vec<Merge> merges;
@@ -326,6 +330,7 @@ enum Synthetic {
   SynPltSec, // what calls use with IBT
   SynIplt,
   SynGnuProperty,
+  SynGnuStack,
   SynSymtab,
   SynShstrtab,
   SynStrtab,
@@ -538,7 +543,9 @@ struct Config {
   bool ignoreFunctionAddress = false, ignoreDataAddress = false;
   bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
   bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
-  bool branchToBranch = false, emitRelocs = false;
+  bool branchToBranch = false;
+  bool relocatable = false, copyRelocs = false; // -r; either -r or --emit-relocs
+  bool resolveGroups = true;                    // section groups are not in the output
   bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
        relrGlibc = false, tagAll = false, time = false, demangle = true, allowMultipleDefinition = false,
        warnCommon = false, warnBackrefs = false;
@@ -673,6 +680,7 @@ struct Ctx {
   std::vector<Vec<RunRef>> classRuns;
   std::vector<int> outOfClass;   // class -> index into outs
   std::vector<u32> shndxOfClass; // class -> section index of symbols
+  ObjFile *commonFile = nullptr; // of the sections of commonSyms
   ObjFile *synFile = nullptr;    // has the synthetic sections
   ObjFile *copyFile = nullptr;   // has the sections for copy relocations
   SynPlace syn[numSynthetics];
@@ -710,10 +718,9 @@ struct Ctx {
   std::unordered_map<u32, u8> fdeEncodings; // DW_EH_PE_* by the output offset of the CIE
   // .symtab
   Vec<SymChunk> symChunks;
-  std::vector<u32> sectionSyms; // with --emit-relocs: the classes of the output sections that have a symbol
-  u32 firstSectionSym = 0;      // the index of the first one, before it takes its place in localOrder
+  std::vector<u32> sectionSyms; // with copyRelocs: the classes of the output sections that have a symbol
   std::vector<u32> localOrder;  // the final indices of the local symbols, if they differ
-  u32 *symIndex = nullptr;      // with --emit-relocs, by symbol id: index, or 0
+  u32 *symIndex = nullptr;      // with copyRelocs, by symbol id: index, or 0
   u32 numLocalSyms = 0, numSymtab = 0;
   u64 strtabSize = 0;
   bool hasFileSym = false;
@@ -798,6 +805,7 @@ u32 numClasses(Ctx &ctx);
 string_view className(Ctx &ctx, u32 c);
 u32 internClass(Ctx &ctx, string_view name);
 u32 newClass(Ctx &ctx, string_view name); // another one of the name
+u64 outFlags(Ctx &ctx, const ObjFile &f, const Sec &s);
 inline u64 mergeKey(const Sec &s) {
   return u64(s.osec) << 48 | u64(s.entsize) << 32 |
          (s.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain)) << 8 | (s.flags & SStrings ? s.p2align : 0);

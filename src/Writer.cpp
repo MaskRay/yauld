@@ -103,19 +103,36 @@ void yauld::rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, 
 
 // Input sections
 
+// The address of what is not in the output
+static std::optional<u64> tombstoneIn(Ctx &ctx, const ObjFile &f, const Sec &s) {
+  string_view name = className(ctx, s.osec);
+  std::optional<u64> v;
+  if (name.starts_with(".debug"))
+    v = name == ".debug_loc" || name == ".debug_ranges" ? 1 : name == ".debug_names" ? ~0ull : 0;
+  for (auto &[glob, value] : ctx.arg.deadRelocValues) // the last one that matches wins
+    if (glob.match(f.secName(&s)))
+      v = value;
+  return v;
+}
+
+static bool isAbsolute(RelClass c) { return c == CAbs || c == CWord || c == CTlsOff; }
+static bool isDefined(Ctx &ctx, const Target &t) { return !t.undef && (!t.id || kindOf(ctx, t.id) == KDefined); }
+
+// The part of relocateNonAlloc() for -r
+static void writeTombstones(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
+  const std::optional<u64> tombstone = tombstoneIn(ctx, f, s);
+  for (const Rela &r : std::span(f.rels(&s), tombstone ? s.numRel : 0)) {
+    if (unlikely(r.sym >= f.numSyms))
+      failFile(ctx, f, "invalid symbol index");
+    if (isAbsolute(ctx.arch->classOf(r.type)) && !isDefined(ctx, targetOf(ctx, f, r.sym)))
+      ctx.arch->store(ctx, f, s, r, at + r.offset, r.type == ctx.arch->abs32Rel ? u32(*tombstone) : *tombstone);
+  }
+}
+
 // lld: InputSection::relocateNonAlloc
 static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   const Arch &arch = *ctx.arch;
-  string_view name = className(ctx, s.osec);
-  bool isDebug = name.starts_with(".debug");
-  // The address of what is not in the output
-  u64 tombstone = name == ".debug_loc" || name == ".debug_ranges" ? 1 : name == ".debug_names" ? ~0ull : 0;
-  bool hasTombstone = isDebug;
-  for (auto &[glob, value] : ctx.arg.deadRelocValues) // the last one that matches wins
-    if (glob.match(f.secName(&s))) {
-      hasTombstone = true;
-      tombstone = value;
-    }
+  const std::optional<u64> tombstone = tombstoneIn(ctx, f, s);
   // References to strings mostly go to the piece after the last one.
   const Merge *last = nullptr;
   u64 lastVA = 0;
@@ -158,12 +175,11 @@ static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
     if (cls == CNone)
       continue;
     Target t = targetOf(ctx, f, r.sym);
-    bool defined = !t.undef && (!t.id || kindOf(ctx, t.id) == KDefined),
-         isAbs = cls == CAbs || cls == CWord || cls == CTlsOff;
+    bool defined = isDefined(ctx, t), isAbs = isAbsolute(cls);
     DiagKey key{u64(loc - ctx.out.buf)};
     v = defined ? targetVA(ctx, f, r, sva) - (t.tls && !t.absolute ? ctx.tlsBase : 0) : r.addend;
-    if (isAbs && hasTombstone && !defined)
-      v = r.type == arch.abs32Rel ? u32(tombstone) : tombstone;
+    if (isAbs && tombstone && !defined)
+      v = r.type == arch.abs32Rel ? u32(*tombstone) : *tombstone;
     else if (cls == CSize) {
       // lld reads a stale field for a symbol that is not in the output.
       if (t.undef)
@@ -196,27 +212,21 @@ static void copyRelocs(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
     r.offset = addr + offsetInOutput(ctx, f, to, r.offset);
     if (unlikely(r.sym >= f.numSyms))
       failFile(ctx, f, "invalid symbol index");
-    if (r.sym >= f.firstGlobal)
-      r.sym = ctx.symIndex[f.symId[r.sym - f.firstGlobal]];
-    else {
-      const ElfSym &sym = f.syms[r.sym];
-      if (sym.type() == STT_SECTION) {
-        const u32 i = f.secOf(sym);
-        const Sec &t = f.secs[i];
-        if (f.state[i].load(relaxed) & Live)
-          r.addend = offsetInOutput(ctx, f, t, sym.value + r.addend);
-        else {
-          const string name = f.secName(&to);
-          if (!(!(to.flags & SAlloc) && name.starts_with(".debug")) && !(to.flags & SEh) && name != ".gcc_except_table")
-            diag(ctx, {u64((u8 *)out - ctx.out.buf)},
-                 "relocation refers to a discarded section: " + str(f.shstrtab + f.shdrs[f.headerOf(sym)].name) +
-                     "\n>>> referenced by " + placeOf(ctx, f, &s, r.offset),
-                 true);
-          r.type = 0;
-        }
+    if (const ElfSym &sym = f.syms[r.sym]; r.sym < f.firstGlobal && sym.type() == STT_SECTION) {
+      const u32 i = f.secOf(sym);
+      if (f.state[i].load(relaxed) & Live)
+        r.addend = offsetInOutput(ctx, f, f.secs[i], sym.value + r.addend);
+      else {
+        const string name = f.secName(&to);
+        if ((to.flags & SAlloc || !name.starts_with(".debug")) && name != ".eh_frame" && name != ".gcc_except_table")
+          diag(ctx, {u64((u8 *)out - ctx.out.buf)},
+               "relocation refers to a discarded section: " + str(f.shstrtab + f.shdrs[f.headerOf(sym)].name) +
+                   "\n>>> referenced by " + placeOf(ctx, f, &s, r.offset),
+               true);
+        r.type = 0;
       }
-      r.sym = f.localIndex[r.sym];
     }
+    r.sym = symtabIndex(ctx, f, r.sym);
     *out++ = r;
   }
 }
@@ -228,6 +238,12 @@ static void copyRelocs(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   }
   if (s.type == SHT_RELA)
     return copyRelocs(ctx, f, s, at);
+  if (s.type == SHT_GROUP) {
+    memcpy(at, f.data + s.off, 4); // GRP_COMDAT
+    for (u32 out : membersInOutput(ctx, f, s))
+      write<u32>(at += 4, out);
+    return;
+  }
   if (!(s.flags & SCompressed))
     memcpy(at, f.data + s.off, s.size);
   else if (const char *e = decompress(f, f.headerOf(&s), at)) {
@@ -235,6 +251,8 @@ static void copyRelocs(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
     decompress(f, f.headerOf(&s), at);
     diag(ctx, {u64(at - ctx.out.buf)}, f.place(&s) + ": decompress failed: " + e);
   }
+  if (ctx.arg.relocatable)
+    return s.flags & SAlloc ? void() : writeTombstones(ctx, f, s, at);
   if (!(s.flags & SAlloc))
     return relocateNonAlloc(ctx, f, s, at);
   if (s.flags & SRedirected)
@@ -243,8 +261,8 @@ static void copyRelocs(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
   ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
 }
 
-static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
-  if (unlikely((s.flags & (SAlloc | SNobits | SCompressed | SRedirected)) != SAlloc))
+static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u16 mask, u8 *at, u64 va) {
+  if (unlikely((s.flags & mask) != SAlloc))
     return writeUnusual(ctx, f, s, at, va);
   memcpy(at, f.data + s.off, s.size);
   const Rela *r = f.rels(&s);
@@ -266,6 +284,7 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
   Vec<RunRef> &runs = ctx.classRuns[o.cls];
   // Sections of the run before may be empty and start where it ends.
   RunRef *run = std::partition_point(runs.begin(), runs.end(), [&](const RunRef &r) { return r.end < begin; });
+  const u16 mask = ctx.arg.relocatable ? 0 : SAlloc | SNobits | SCompressed | SRedirected;
   bool started = !begin;
   u64 pos = 0;
   auto fillGap = [&](u64 from, u64 to) {
@@ -290,7 +309,7 @@ static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
       started = true;
       if (!(s.flags & SPieces) && &f != ctx.synFile) {
         ctx.out.prepare(o.off + off, s.size);
-        writeSection(ctx, f, s, base + off, o.addr + off);
+        writeSection(ctx, f, s, mask, base + off, o.addr + off);
       }
       pos = off + placedSize(ctx, f, s);
     }
@@ -403,7 +422,7 @@ static void writeEhFrameHdr(Ctx &ctx) {
 // Symbol tables
 
 static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
-  if (!ctx.threadPointer)
+  if (!ctx.threadPointer && !ctx.arg.relocatable)
     diag(ctx, {f.pos}, f.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
   return ctx.tlsBase;
 }
@@ -415,23 +434,30 @@ static void setCanonical(Ctx &ctx, ElfSym &s) {
   s.size = 0;
 }
 
+// Appends a name to .strtab and returns its offset, 0 for an empty one.
+static u32 addName(char *names, auto &at, string_view s) {
+  if (s.empty())
+    return 0;
+  const u32 off = at;
+  memcpy(names + off, s.data(), s.size());
+  names[off + s.size()] = 0;
+  at += s.size() + 1;
+  return off;
+}
+
 static void writeLocals(Ctx &ctx, const ObjFile &f) {
   ElfSym *out = (ElfSym *)(synAt(ctx, SynSymtab)) + f.localStart;
   char *names = (char *)synAt(ctx, SynStrtab);
   u32 name = f.localName;
   ctx.out.prepare((u8 *)out - ctx.out.buf, f.numLocals * sizeof(ElfSym));
   ctx.out.prepare((u8 *)names + name - ctx.out.buf, f.localNameSize);
+  if (!f.fileSym.empty())
+    *out++ = {addName(names, name, f.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
   for (u32 i = 1; i < f.firstGlobal; ++i) {
     if (!localInSymtab(f, i))
       continue;
     ElfSym s = f.syms[i];
-    if (u32 len = f.localLen[i]) {
-      memcpy(names + name, f.strtab + s.name, len);
-      names[name + len] = 0;
-      s.name = name;
-      name += len + 1;
-    } else
-      s.name = 0;
+    s.name = addName(names, name, {f.strtab + s.name, f.localLen[i]});
     if (u32 sec = f.secOf(f.syms[i])) {
       s.shndx = sec < firstSec ? u16(SHN_ABS) : ctx.shndxOfClass[f.secs[sec].osec];
       s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
@@ -475,6 +501,12 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
     }
   } else if (defined) {
     const Sec *sec = ctx.symSec[id];
+    if (ctx.arg.relocatable && sec && ctx.objs[sec->file] == ctx.commonFile) {
+      s.shndx = SHN_COMMON;
+      s.value = 1ull << sec->p2align;
+      s.size = def.size;
+      return s;
+    }
     s.shndx = sec ? ctx.shndxOfClass[sec->osec] : u16(SHN_ABS);
     s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
     s.size = def.size;
@@ -498,14 +530,8 @@ static void writeGlobals(Ctx &ctx, u32 c) {
     SymtabPart part = symtabPart(ctx, id);
     if (part == NotInSymtab)
       continue;
-    string_view n = symName(ctx, id);
-    tab[part == Global ? s.global++ : s.localized++] =
-        symbolEntry(ctx, id, n.empty() ? 0 : u32(s.name), part == Localized);
-    if (n.empty())
-      continue;
-    memcpy(names + s.name, n.data(), n.size());
-    names[s.name + n.size()] = 0;
-    s.name += n.size() + 1;
+    const u32 name = addName(names, s.name, nameInSymtab(ctx, id));
+    tab[part == Global ? s.global++ : s.localized++] = symbolEntry(ctx, id, name, part == Localized);
   }
 }
 
@@ -517,13 +543,13 @@ static void writeHeaders(Ctx &ctx) {
   Ehdr h{};
   memcpy(h.ident, ident, 16);
   h.ident[EI_OSABI] = ctx.osabi;
-  h.type = ctx.arg.pic ? ET_DYN : ET_EXEC;
+  h.type = ctx.arg.relocatable ? ET_REL : ctx.arg.pic ? ET_DYN : ET_EXEC;
   h.machine = ctx.arch->machine;
   h.version = EV_CURRENT;
   h.entry = ctx.entryVA;
-  h.phoff = sizeof(Ehdr);
+  h.phoff = ctx.arg.relocatable ? 0 : sizeof(Ehdr);
   h.ehsize = sizeof(Ehdr);
-  h.phentsize = sizeof(Phdr);
+  h.phentsize = ctx.arg.relocatable ? 0 : sizeof(Phdr);
   h.phnum = ctx.phdrs.size();
   h.shentsize = sizeof(Shdr);
   if (ctx.arg.sectionHeader) {
@@ -725,11 +751,11 @@ static void writeSmall(Ctx &ctx) {
   copy(SynHash, ctx.sysvHash.p, 4 * ctx.sysvHash.n);
   copy(SynRelrDyn, ctx.relr.p, 8 * ctx.relr.n);
   copy(SynDynamic, ctx.dynamicEntries.p, 16 * ctx.dynamicEntries.n);
-  ctx.out.prepare(ctx.syn[SynSymtab].off + ctx.firstSectionSym * sizeof(ElfSym),
-                  ctx.sectionSyms.size() * sizeof(ElfSym));
-  for (u32 i = ctx.firstSectionSym; u32 cls : ctx.sectionSyms)
-    ((ElfSym *)at(SynSymtab))[i++] = {0, STT_SECTION, 0, u16(ctx.shndxOfClass[cls]), ctx.outs[ctx.outOfClass[cls]].addr,
-                                      0};
+  u32 sectionSym = ctx.firstResolver - ctx.sectionSyms.size();
+  ctx.out.prepare(ctx.syn[SynSymtab].off + sectionSym * sizeof(ElfSym), ctx.sectionSyms.size() * sizeof(ElfSym));
+  for (u32 cls : ctx.sectionSyms)
+    ((ElfSym *)at(SynSymtab))[sectionSym++] = {
+        0, STT_SECTION, 0, u16(ctx.shndxOfClass[cls]), ctx.outs[ctx.outOfClass[cls]].addr, 0};
   if (ctx.hasFileSym) {
     u32 i = ctx.symChunks[0].localized - 1;
     ctx.out.prepare(ctx.syn[SynSymtab].off + i * sizeof(ElfSym), sizeof(ElfSym));

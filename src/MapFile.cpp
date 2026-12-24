@@ -67,7 +67,7 @@ static void writeRun(Ctx &ctx, Text &t, const OutSec &o, const RunRef &run, cons
     if (s.osec != o.cls || !hasPlace(ctx, f, i))
       continue;
     u64 va = o.addr + f.secOff[i];
-    if (&f == ctx.liveObjs[0] && i - firstSec < ctx.commonSyms.n) {
+    if (&f == ctx.commonFile) {
       u32 id = ctx.commonSyms[i - firstSec];
       const u64 size = placedSize(ctx, f, s);
       t.section(va, size, 1u << s.p2align, fileOf(ctx, id), "COMMON");

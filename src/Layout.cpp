@@ -344,7 +344,7 @@ struct ClassInfos {
 };
 } // namespace
 
-static void commit(ClassInfo &c, const ClassInfo &d) {
+static void commit(Ctx &ctx, ClassInfo &c, const ClassInfo &d) {
   if (c.entsize < 0) {
     u64 first = std::min(c.first, d.first);
     c = d;
@@ -353,7 +353,7 @@ static void commit(ClassInfo &c, const ClassInfo &d) {
   }
   c.first = std::min(c.first, d.first);
   if (c.type != d.type) {
-    c.badType |= !mergesToProgbits(c.type) || !mergesToProgbits(d.type);
+    c.badType |= !mergesToProgbits(ctx, c.type) || !mergesToProgbits(ctx, d.type);
     c.type = SHT_PROGBITS;
   }
   c.badType |= d.badType;
@@ -439,7 +439,7 @@ static void append(Ctx &ctx, ObjFile &f, u32 i, bool needed = true) {
     o.type = type;
     o.entsize = s.entsize;
   } else {
-    if (o.type != type && (!mergesToProgbits(o.type) || !mergesToProgbits(type)))
+    if (o.type != type && (!mergesToProgbits(ctx, o.type) || !mergesToProgbits(ctx, type)))
       failTypes(ctx, s.osec);
     o.type = o.type == type ? type : u32(SHT_PROGBITS);
     o.entsize = o.entsize == s.entsize ? s.entsize : 0;
@@ -495,7 +495,7 @@ static void layoutInputs(Ctx &ctx) {
         continue;
       const Sec &s = f.secs[i];
       u8 p2 = placedAlign(ctx, f, s);
-      commit(info[s.osec], {u64(pos) << 32 | i, secType(s.type), s.flags, s.entsize, p2, false});
+      commit(ctx, info[s.osec], {u64(pos) << 32 | i, secType(s.type), s.flags, s.entsize, p2, false});
       if (!of[s.osec]) {
         if (isOrdered[s.osec]) {
           anyOrdered = true;
@@ -532,7 +532,7 @@ static void layoutInputs(Ctx &ctx) {
   infos.each([&](ClassInfos &c) {
     for (u32 i = 0; i < c.v.size(); ++i)
       if (c.v[i].entsize >= 0)
-        commit(info[i], c.v[i]);
+        commit(ctx, info[i], c.v[i]);
   });
   std::vector<u32> order;
   for (u32 c = 0; c < nc; ++c)
@@ -734,19 +734,19 @@ static void defineSharedSymbols(Ctx &ctx) {
     ctx.symSec[c.id] = &f.secs[c.sec];
 }
 
-// lld: addSectionSymbols. Returns the id of the file of the symbol: 0, the linker, for .interp and merged sections. An
-// output section with other synthetic sections only has no symbol.
+// lld: addSectionSymbols. Returns the id of the file of the symbol: that of the first section of the last description
+// with one, or 0, the linker, for .interp and merged sections. An output section with other synthetic sections only has
+// no symbol.
 static std::optional<u32> fileOfSectionSym(Ctx &ctx, const OutSec &o) {
   std::optional<u32> file;
   forEachOf<InputDesc>(o.desc->commands, [&](InputDesc &in) {
     for (const RunRef &r : in.sections) {
       const Sec &s = r.file->secs[r.first];
-      if (file)
-        continue;
-      if (&s == &synSec(ctx, SynInterp)) // not live yet, but it will be
-        file = 0;
-      else if (s.type != SHT_RELA && hasPlace(ctx, *r.file, r.first) && (r.file->shdrs || s.flags & SPieces))
-        file = s.flags & SPieces ? 0 : r.file->id;
+      const bool isInterp = &s == &synSec(ctx, SynInterp); // not live yet, but it will be
+      if (isInterp || (s.type != SHT_RELA && hasPlace(ctx, *r.file, r.first) && (r.file->shdrs || s.flags & SPieces))) {
+        file = isInterp || s.flags & SPieces ? 0 : r.file->id;
+        break;
+      }
     }
   });
   return file;
@@ -798,11 +798,11 @@ static void indexSymbols(Ctx &ctx) {
   });
   std::vector<u32> ofClass(numClasses(ctx));
   for (u32 i = 0; i < ctx.sectionSyms.size(); ++i)
-    ofClass[ctx.sectionSyms[i]] = final(ctx.firstSectionSym + i);
+    ofClass[ctx.sectionSyms[i]] = final(ctx.firstResolver - ctx.sectionSyms.size() + i);
   parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
     ObjFile &f = *ctx.liveObjs[pos];
     f.localIndex = alloc<u32>(f.firstGlobal);
-    u32 next = f.localStart;
+    u32 next = f.localStart + !f.fileSym.empty();
     for (u32 i = 1; i < f.firstGlobal; ++i)
       if (localInSymtab(f, i))
         f.localIndex[i] = final(next++);
@@ -827,6 +827,12 @@ static void countSymbols(Ctx &ctx) {
           ++n;
           names += f.localLen[i] ? f.localLen[i] + 1 : 0;
         }
+      if (ctx.arg.relocatable && n && !f.hasFile && ctx.arg.discard != Config::DiscardAll) {
+        f.fileSym = f.member.empty() ? f.path : f.member;
+        f.fileSym.remove_prefix(f.fileSym.rfind('/') + 1);
+        ++n;
+        names += f.fileSym.size() + 1;
+      }
       f.numLocals = n;
       f.localNameSize = names;
       return;
@@ -841,7 +847,7 @@ static void countSymbols(Ctx &ctx) {
       if (part == NotInSymtab)
         continue;
       ++(part == Global ? s.global : s.localized);
-      u32 len = symName(ctx, id).size();
+      u32 len = nameInSymtab(ctx, id).size();
       s.name += len ? len + 1 : 0;
       if (part == Global && (ctx.symState[id] & Exported || fl & Preempt))
         dyn[c].push(id);
@@ -902,9 +908,8 @@ static void countSymbols(Ctx &ctx) {
     name += f->localNameSize;
     anyFile |= f->hasFile;
   }
-  ctx.firstSectionSym = index;
   std::vector<u32> sectionFiles;
-  for (u32 i = 0; ctx.arg.emitRelocs && i < ctx.outs.size(); ++i)
+  for (u32 i = 0; ctx.arg.copyRelocs && i < ctx.outs.size(); ++i)
     if (auto file = fileOfSectionSym(ctx, ctx.outs[i])) {
       ctx.sectionSyms.push_back(ctx.outs[i].cls);
       sectionFiles.push_back(*file);
@@ -932,9 +937,9 @@ static void countSymbols(Ctx &ctx) {
   if (name > UINT32_MAX)
     unsupported(ctx, "a string table of 4 GiB or more");
   ctx.strtabSize = name;
-  if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers || ctx.arg.emitRelocs))
+  if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers || ctx.arg.copyRelocs))
     orderLocals(ctx, sectionFiles);
-  if (ctx.arg.emitRelocs)
+  if (ctx.arg.copyRelocs)
     indexSymbols(ctx);
 
   u32 lastVersion = ctx.arg.versions.size() - 1;
@@ -1450,7 +1455,8 @@ static void resolveLinkOrder(Ctx &ctx) {
       v.push_back({key, r});
     }
     std::stable_sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first < b.first; });
-    for (size_t i = 0; i < v.size() && !ctx.e.count; ++i) // lld's map has them unsorted after an error
+    // lld's map has them unsorted after an error. With -r, their offsets remain, so that the order has no effect.
+    for (size_t i = 0; i < v.size() && !ctx.e.count && !ctx.arg.relocatable; ++i)
       runs[i] = v[i].second;
     if (!std::get<0>(v[0].first) && runs.data() == ctx.classRuns[o.cls].p) // as in lld, the first section counts
       o.link = std::get<2>(v[0].first) + 1;
@@ -1463,6 +1469,32 @@ static void resolveLinkOrder(Ctx &ctx) {
   }
   for (OutSec *o : outs)
     o->size = placeOrdered(ctx, o->cls);
+}
+
+// lld: finalizeShtGroup. Members may be in the same output section, or in none.
+std::vector<u32> yauld::membersInOutput(Ctx &ctx, const ObjFile &f, const Sec &group) {
+  std::vector<u32> v;
+  for (u32 i = 4; i < group.size; i += 4)
+    if (u32 s = f.secIdx[read<u32>(f.data + group.off + i)]; s >= firstSec && f.state[s].load(relaxed) & Live)
+      if (u32 out = ctx.outOfClass[f.secs[s].osec] + 1; std::find(v.begin(), v.end(), out) == v.end())
+        v.push_back(out);
+  return v;
+}
+
+// Relocation sections and groups. lld: OutputSection::finalize
+static void linkCopiedSections(Ctx &ctx) {
+  for (OutSec &o : ctx.outs) {
+    const auto &runs = ctx.classRuns[o.cls];
+    const ObjFile *f = ctx.arg.copyRelocs && runs.n && runs[0].file->shdrs ? runs[0].file : nullptr;
+    if (o.type == SHT_GROUP || (o.type == SHT_RELA && f))
+      o.link = ctx.syn[SynSymtab].out + 1;
+    if (o.type == SHT_GROUP && f)
+      o.info = symtabIndex(ctx, *f, f->shdrs[f->headerOf(&f->secs[runs[0].first])].info);
+    else if (o.type == SHT_RELA && f) {
+      o.info = ctx.outOfClass[f->secs[f->secs[runs[0].first].relOff].osec] + 1;
+      o.flags |= SHF_INFO_LINK;
+    }
+  }
 }
 
 static string rangeToString(u64 start, u64 size) {
@@ -1493,6 +1525,8 @@ static void checkSections(Ctx &ctx) {
       errorOrWarn(ctx, "section " + str(o.name) + " at " + hex(o.addr) + " of size " + hex(o.size) +
                            " exceeds available address space");
   check("file", [](const OutSec &o) { return o.off; }, true, false);
+  if (ctx.arg.relocatable)
+    return;
   check("virtual address", [](const OutSec &o) { return o.addr; }, false, true);
   check("load address", [&](const OutSec &o) { return loadAddress(ctx, o); }, false, false);
 }
@@ -1830,6 +1864,21 @@ static void finalizeAddresses(Ctx &ctx) {
   assignAddresses(ctx);
   if (ctx.hasLinkOrder)
     resolveLinkOrder(ctx);
+  if (ctx.arg.relocatable) {
+    for (OutSec &o : ctx.outs) {
+      o.addr = 0;
+      const auto &runs = ctx.classRuns[o.cls];
+      if (o.type != SHT_GROUP || !runs.n)
+        continue;
+      const Sec &s = runs[0].file->secs[runs[0].first];
+      if (runs.n > 1 || s.type != SHT_GROUP) // ld.lld has them overlap others
+        unsupported(ctx, "an output section with a section group and other sections");
+      else
+        o.size = 4 + 4 * membersInOutput(ctx, *runs[0].file, s).size();
+    }
+    placeSynthetics(ctx);
+    return;
+  }
   const bool hasDescriptions = ctx.script->hasDescriptions;
   if (!hasDescriptions)
     orderRelative(ctx);
@@ -1866,7 +1915,6 @@ static void finalizeAddresses(Ctx &ctx) {
       errorOrWarn(ctx, "section '" + str(o.name) + "' address (" + hex(o.addr) + ") is smaller than image base (" +
                            hex(ctx.imageBase) + "); specify --image-base");
   }
-  checkScriptConditions(ctx);
 }
 
 // .dynamic
@@ -2028,7 +2076,8 @@ static void assignValues(Ctx &ctx) {
       break;
     }
   // PHDRS may lack PT_TLS, which is an error where a symbol is written. Go on with zeros.
-  if (!ctx.threadPointer && std::any_of(ctx.outs.begin(), ctx.outs.end(), [](auto &o) { return o.flags & SHF_TLS; }))
+  if (!ctx.threadPointer && !ctx.arg.relocatable &&
+      std::any_of(ctx.outs.begin(), ctx.outs.end(), [](auto &o) { return o.flags & SHF_TLS; }))
     for (ObjFile *f : ctx.liveObjs)
       for (u32 i = 1; i < f->numSyms; ++i)
         if (f->syms[i].type() == STT_TLS)
@@ -2088,10 +2137,10 @@ static void createSyntheticSections(Ctx &ctx) {
   create(dyn && c.sysvHash, SynHash, ".hash", SHT_HASH, A, 2, 4);
   create(dyn, SynDynamic, ".dynamic", SHT_DYNAMIC, c.zRodynamic ? A : AW, 3, 16);
   create(dyn, SynDynstr, ".dynstr", SHT_STRTAB, A, 0, 0);
-  create(true, SynRelaDyn, ".rela.dyn", SHT_RELA, A, 3, 24);
+  create(!c.relocatable, SynRelaDyn, ".rela.dyn", SHT_RELA, A, 3, 24);
   create(c.relrPack, SynRelrDyn, ".relr.dyn", 19 /*SHT_RELR*/, A, 3, 8);
   create(c.ehFrameHdr, SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 2, 0);
-  create(true, SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 0, 0);
+  create(!c.relocatable, SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 0, 0);
   create(!c.packageMetadata.empty(), SynPackageNote, ".note.package", SHT_NOTE, A, 2, 0);
   create(true, SynGot, ".got", SHT_PROGBITS, AW, 3, 0);
   create(true, SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 3, 0);
@@ -2102,6 +2151,7 @@ static void createSyntheticSections(Ctx &ctx) {
   create(ctx.arch->pltSec, SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 4, 0);
   create(true, SynIplt, ".iplt", SHT_PROGBITS, AX, 4, 0);
   create(ctx.features, SynGnuProperty, ".note.gnu.property", SHT_NOTE, A, 3, 0);
+  create(c.relocatable, SynGnuStack, ".note.GNU-stack", SHT_PROGBITS, 0, 0, 0);
   create(!c.stripAll, SynSymtab, ".symtab", SHT_SYMTAB, 0, 3, 24);
   create(c.sectionHeader, SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 0, 0);
   create(!c.stripAll, SynStrtab, ".strtab", SHT_STRTAB, 0, 0, 0);
@@ -2120,7 +2170,8 @@ void yauld::layoutOutput(Ctx &ctx) {
   else
     layoutInputs(ctx);
   phase(ctx, "runs");
-  addSymbolsOfSections(ctx);
+  if (!ctx.arg.relocatable)
+    addSymbolsOfSections(ctx);
   demoteSymbols(ctx);
   defineSymbols(ctx);
   phase(ctx, "demote");
@@ -2200,6 +2251,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   add(SynPltSec, arch.pltSecHeaderSize + arch.pltEntrySize * u64(numPlt), usesHeader);
   add(SynIplt, arch.pltEntrySize * u64(ctx.ifuncs.n), ctx.ifuncs.n);
   add(SynGnuProperty, 32);
+  add(SynGnuStack, 0);
   add(SynSymtab, 24 * u64(ctx.numSymtab));
   add(SynShstrtab, 0);
   add(SynStrtab, ctx.strtabSize);
@@ -2249,16 +2301,7 @@ void yauld::layoutOutput(Ctx &ctx) {
     link(SynRelaDyn, SynDynsym);
   link(SynRelaPlt, SynDynsym);
   link(SynSymtab, SynStrtab);
-  for (OutSec &o : ctx.outs) {
-    const RunRef *first = ctx.arg.emitRelocs && ctx.classRuns[o.cls].n ? &ctx.classRuns[o.cls][0] : nullptr;
-    if (o.type == SHT_RELA && first && first->file->shdrs) {
-      const ObjFile &f = *first->file;
-      o.link = ctx.syn[SynSymtab].out + 1;
-      o.info = ctx.outOfClass[f.secs[f.secs[first->first].relOff].osec] + 1;
-      o.flags |= SHF_INFO_LINK;
-    } else if (o.type == SHT_GROUP) // TYPE=SHT_GROUP
-      o.link = ctx.syn[SynSymtab].out + 1;
-  }
+  linkCopiedSections(ctx);
   if (OutSec *o = synOut(ctx, SynDynsym))
     o->info = 1;
   if (OutSec *o = synOut(ctx, SynVerdef))
@@ -2272,7 +2315,8 @@ void yauld::layoutOutput(Ctx &ctx) {
     o->flags |= SHF_INFO_LINK;
   }
 
-  ctx.script->phdrs.empty() ? createPhdrs(ctx) : createDescribedPhdrs(ctx);
+  if (!ctx.arg.relocatable)
+    ctx.script->phdrs.empty() ? createPhdrs(ctx) : createDescribedPhdrs(ctx);
   ctx.headerSize = sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr);
   if (ctx.hasDynsym) {
     computeDynamic(ctx);
@@ -2282,6 +2326,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   placeLinkerSyms(ctx);
   checkCrossRefs(ctx);
   finalizeAddresses(ctx);
+  checkScriptConditions(ctx);
   if (ctx.script->hasSections)
     allocateHeaders(ctx);
   removeEmptyLoads(ctx);

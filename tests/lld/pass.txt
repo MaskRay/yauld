@@ -31,6 +31,7 @@ ELF/comdat-binding.s
 ELF/comdat-binding2.s
 ELF/comdat-discarded-error.s
 ELF/comdat-discarded-lazy.s
+ELF/comdat-discarded-reloc.s
 ELF/comdat-local-signature.s
 ELF/comdat.s
 ELF/comment-gc.s
@@ -64,6 +65,7 @@ ELF/copy-rel-version.s
 ELF/copy-relocation-zero-addr.s
 ELF/cref.s
 ELF/ctors_dtors_priority.s
+ELF/debug-dead-reloc-relocatable.s
 ELF/debug-dead-reloc-tls.s
 ELF/debug-gc.s
 ELF/debug-line-obj.s
@@ -77,6 +79,7 @@ ELF/defsym.s
 ELF/dependency-file.s
 ELF/deplibs-colon-prefix.s
 ELF/deplibs-corrupt.s
+ELF/deplibs.s
 ELF/diagnostic-options.test
 ELF/discard-locals.s
 ELF/discard-merge-locals.s
@@ -89,6 +92,7 @@ ELF/dt_flags.s
 ELF/dt_tags.s
 ELF/duplicated-plt-entry.s
 ELF/duplicated-synthetic-sym.s
+ELF/dynamic-linker.s
 ELF/dynamic-list-archive.s
 ELF/dynamic-list-empty.s
 ELF/dynamic-list-extern.s
@@ -108,6 +112,7 @@ ELF/dynamic.s
 ELF/dynstr-no-rosegment.s
 ELF/dynsym-no-rosegment.s
 ELF/dynsym-pie.s
+ELF/edata-etext.s
 ELF/edata-no-bss.s
 ELF/eh-frame-fde-encoding.s
 ELF/eh-frame-hdr-abs-fde.s
@@ -127,6 +132,8 @@ ELF/eh-frame-nonzero-offset-x86.s
 ELF/eh-frame-padding-no-rosegment.s
 ELF/eh-frame-plt.s
 ELF/eh-frame-relocation.s
+ELF/eh-frame-type.test
+ELF/ehdr_start.s
 ELF/ehframe-relocation.s
 ELF/elf-header.s
 ELF/emit-relocs-debug.s
@@ -147,6 +154,8 @@ ELF/end-abs.s
 ELF/end-dso-defined.s
 ELF/end-preserve.s
 ELF/end-update.s
+ELF/end.s
+ELF/entry.s
 ELF/error-handling-script-linux.test
 ELF/error-limit-no-newlines.s
 ELF/error-limit.test
@@ -154,12 +163,15 @@ ELF/exclude-discarded-error.s
 ELF/exclude-discarded-error2.s
 ELF/exclude-libs-undef.s
 ELF/exclude-libs-versym.s
+ELF/exclude.s
 ELF/executable-undefined-ignoreall.s
 ELF/executable-undefined-protected-ignoreall.s
 ELF/export-dynamic-symbol.s
 ELF/export-symbols.s
+ELF/file-access.s
 ELF/fill-trap.s
 ELF/filter.s
+ELF/format-binary.test
 ELF/gc-absolute.s
 ELF/gc-collect-undefined.s
 ELF/gc-merge-local-sym.s
@@ -181,6 +193,7 @@ ELF/gc-sections-no-undef-error.s
 ELF/gc-sections-non-alloc-to-merge.s
 ELF/gc-sections-print.s
 ELF/gc-sections-protected.s
+ELF/gc-sections-retain.s
 ELF/gc-sections-shared.s
 ELF/gc-sections-startstop-hint.s
 ELF/gc-sections-startstop.s
@@ -208,6 +221,7 @@ ELF/gnu-ifunc-nosym.s
 ELF/gnu-ifunc-shared.s
 ELF/gnu-property-align.s
 ELF/gnu-unique.s
+ELF/gnustack.s
 ELF/got.s
 ELF/help.s
 ELF/hidden-shared-err.s
@@ -252,6 +266,7 @@ ELF/invalid/merge-writable.s
 ELF/invalid/merge-zero-size.test
 ELF/invalid/multiple-relocations-sections.test
 ELF/invalid/non-terminated-string.test
+ELF/invalid/sht-group-merge.test
 ELF/invalid/symbol-name.test
 ELF/invalid/symtab-sh-info.s
 ELF/invalid/symtab-symbols.test
@@ -264,12 +279,14 @@ ELF/just-symbols.s
 ELF/keep-data-section-prefix.s
 ELF/lazy-arch-conflict.s
 ELF/lazy-undef.s
+ELF/libsearch.s
 ELF/linkerscript/absolute-expr.test
 ELF/linkerscript/absolute.s
 ELF/linkerscript/absolute2.s
 ELF/linkerscript/addr.test
 ELF/linkerscript/address-expr-symbols.s
 ELF/linkerscript/align-empty.test
+ELF/linkerscript/align-r.test
 ELF/linkerscript/align-section-offset.test
 ELF/linkerscript/align-section.test
 ELF/linkerscript/align1.test
@@ -316,6 +333,7 @@ ELF/linkerscript/discard-phdr.s
 ELF/linkerscript/discard-plt.s
 ELF/linkerscript/discard-print-gc.s
 ELF/linkerscript/discard-section-err.s
+ELF/linkerscript/discard-section.s
 ELF/linkerscript/dot-is-not-abs.s
 ELF/linkerscript/double-bss.test
 ELF/linkerscript/dynamic-sym.s
@@ -328,9 +346,11 @@ ELF/linkerscript/eh-frame-merge.s
 ELF/linkerscript/eh-frame-reloc-out-of-range.test
 ELF/linkerscript/eh-frame.s
 ELF/linkerscript/ehdr_start.s
+ELF/linkerscript/emit-reloc-section-names.s
 ELF/linkerscript/emit-reloc.s
 ELF/linkerscript/emit-relocs-discard.s
 ELF/linkerscript/emit-relocs-ehframe-discard.s
+ELF/linkerscript/emit-relocs-multiple.s
 ELF/linkerscript/emit-relocs-rela-dyn.s
 ELF/linkerscript/empty-load.s
 ELF/linkerscript/empty-relaplt-dyntags.test
@@ -372,6 +392,7 @@ ELF/linkerscript/insert-not-exist.test
 ELF/linkerscript/lazy-symbols.test
 ELF/linkerscript/linker-script-in-search-path.s
 ELF/linkerscript/linkerscript.s
+ELF/linkerscript/linkorder-linked-to.s
 ELF/linkerscript/linkorder.s
 ELF/linkerscript/lma-align.test
 ELF/linkerscript/lma-align2.test
@@ -425,6 +446,7 @@ ELF/linkerscript/orphan-live-only.s
 ELF/linkerscript/orphan-memory.test
 ELF/linkerscript/orphan-phdrs.s
 ELF/linkerscript/orphan-phdrs2.test
+ELF/linkerscript/orphan-relocation.s
 ELF/linkerscript/orphan.s
 ELF/linkerscript/out-of-order-section-in-region.test
 ELF/linkerscript/out-of-order.s
@@ -450,6 +472,7 @@ ELF/linkerscript/provide-shared.s
 ELF/linkerscript/pt-interp.test
 ELF/linkerscript/quoted-section-name.test
 ELF/linkerscript/region-alias.s
+ELF/linkerscript/relocatable-discard.s
 ELF/linkerscript/repsection-symbol.s
 ELF/linkerscript/repsection-va.s
 ELF/linkerscript/rosegment.test
@@ -519,7 +542,9 @@ ELF/linkerscript/wildcards2.s
 ELF/linkorder-err.s
 ELF/linkorder-err2.s
 ELF/linkorder-forward-ref.test
+ELF/linkorder-group.test
 ELF/linkorder-mixed.s
+ELF/linkorder-mixed2.s
 ELF/linkorder-script.s
 ELF/llvm33-rela-outside-group.s
 ELF/local-dynamic.s
@@ -534,9 +559,12 @@ ELF/map-file.s
 ELF/map-gc-sections.s
 ELF/merge-addr.s
 ELF/merge-align.s
+ELF/merge-align2.s
 ELF/merge-entsize.s
+ELF/merge-entsize2.s
 ELF/merge-gc-piece.s
 ELF/merge-gc-piece2.s
+ELF/merge-reloc.s
 ELF/merge-string-align.s
 ELF/merge-string-align2.s
 ELF/merge-string-empty.s
@@ -546,6 +574,7 @@ ELF/merge-sym-gc.s
 ELF/merge-sym.s
 ELF/merge.s
 ELF/mergeable-errors.s
+ELF/multiple-cu.s
 ELF/new-dtags.test
 ELF/no-discard-this_module.s
 ELF/no-inhibit-exec.s
@@ -571,6 +600,7 @@ ELF/obj-preempt-dso.s
 ELF/output-section.s
 ELF/pack-dyn-relocs-glibc.s
 ELF/package-metadata.s
+ELF/partitions.s
 ELF/phdr-align.s
 ELF/pie.s
 ELF/pr34872.s
@@ -587,6 +617,28 @@ ELF/push-state.s
 ELF/rel-offset.s
 ELF/relative-dynamic-reloc-pie.s
 ELF/relative-dynamic-reloc.s
+ELF/relocatable-bss.s
+ELF/relocatable-build-id.s
+ELF/relocatable-comdat-multiple.s
+ELF/relocatable-comdat.s
+ELF/relocatable-comdat2.s
+ELF/relocatable-comment.s
+ELF/relocatable-common.s
+ELF/relocatable-discard-locals.s
+ELF/relocatable-eh-frame-hdr.s
+ELF/relocatable-ehframe.s
+ELF/relocatable-empty-archive.s
+ELF/relocatable-gc.s
+ELF/relocatable-non-alloc.s
+ELF/relocatable-reloc.s
+ELF/relocatable-script.s
+ELF/relocatable-sections.s
+ELF/relocatable-symbol-name.s
+ELF/relocatable-symbols.s
+ELF/relocatable-tls.s
+ELF/relocatable-versioned.s
+ELF/relocatable-visibility.s
+ELF/relocatable.s
 ELF/relocation-absolute.s
 ELF/relocation-common.s
 ELF/relocation-copy-align-common.s
@@ -594,6 +646,7 @@ ELF/relocation-copy-align.s
 ELF/relocation-copy-flags.s
 ELF/relocation-copy-relro.s
 ELF/relocation-copy.s
+ELF/relocation-group.test
 ELF/relocation-in-merge.s
 ELF/relocation-nocopy.s
 ELF/relocation-non-alloc.s
@@ -617,6 +670,7 @@ ELF/rodynamic.s
 ELF/section-align-0.test
 ELF/section-layout.s
 ELF/section-name.s
+ELF/section-symbol-gap.s
 ELF/section-symbol.s
 ELF/section-symbols.test
 ELF/sectionstart-noallochdr.s
@@ -624,9 +678,11 @@ ELF/sectionstart.s
 ELF/segments.s
 ELF/separate-segments.s
 ELF/shared-lazy.s
+ELF/shf-info-link.test
 ELF/shlib-undefined-archive.s
 ELF/shlib-undefined-local.s
 ELF/shlib-undefined-shared.s
+ELF/sht-group-empty.test
 ELF/silent-ignore.test
 ELF/soname.s
 ELF/soname2.s
@@ -641,7 +697,9 @@ ELF/startstop.s
 ELF/static-error.s
 ELF/stdout.s
 ELF/string-table.s
+ELF/strip-all.s
 ELF/strip-debug.s
+ELF/strtab-nodedup.s
 ELF/symbols.s
 ELF/symver-archive.s
 ELF/symver-non-default.s
@@ -678,6 +736,7 @@ ELF/undef.s
 ELF/undefined-glob.s
 ELF/undefined-opt.s
 ELF/unique-orphans.s
+ELF/unresolved-symbols.s
 ELF/user_def_init_array_start.s
 ELF/verdef-defaultver.s
 ELF/verdef-dependency.s
@@ -720,6 +779,7 @@ ELF/vs-diagnostics-versionscript.s
 ELF/warn-backrefs.s
 ELF/warn-common.s
 ELF/warn-unresolved-symbols-hidden.s
+ELF/warn-unresolved-symbols.s
 ELF/warnings.s
 ELF/weak-and-strong-undef.s
 ELF/weak-entry.s
@@ -753,6 +813,7 @@ ELF/x86-64-combined-dynrel.s
 ELF/x86-64-dyn-rel-error.s
 ELF/x86-64-dyn-rel-error3.s
 ELF/x86-64-dyn-rel-error5.s
+ELF/x86-64-feature-cet.s
 ELF/x86-64-got-plt-header.s
 ELF/x86-64-gotpc-no-relax-err.s
 ELF/x86-64-gotpc-offset.s
@@ -800,10 +861,13 @@ ELF/x86-64-tls-le-undef.s
 ELF/x86-64-tls-opt-noplt.s
 ELF/x86-64-tls-pie.s
 ELF/x86-64-tlsdesc-gd-mixed.s
+ELF/x86-64-tlsdesc-ld.s
+ELF/x86-property-relocatable.s
 ELF/zdefs.s
 ELF/znotext-copy-relocation.s
 ELF/znotext-plt-relocations-protected.s
 ELF/znotext-plt-relocations.s
 ELF/znotext-weak-undef.s
+ELF/zsectionheader.s
 ELF/zstack-size.s
 ELF/ztext.s

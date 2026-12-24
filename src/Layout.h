@@ -115,6 +115,13 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
 // loc: the place of the relocation in the output
 [[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,
                               u64 max);
+inline u32 symtabIndex(Ctx &ctx, const ObjFile &f, u32 sym) { // with copyRelocs
+  return sym < f.firstGlobal ? f.localIndex[sym] : ctx.symIndex[f.symId[sym - f.firstGlobal]];
+}
+inline string_view nameInSymtab(Ctx &ctx, u32 id) { // with -r, foo@v remains
+  return ctx.arg.relocatable ? fullName(ctx, id) : symName(ctx, id);
+}
+std::vector<u32> membersInOutput(Ctx &ctx, const ObjFile &f, const Sec &group); // section header indices
 [[gnu::always_inline]] inline SymtabPart symtabPart(Ctx &ctx, u32 id) {
   u32 st = ctx.symState[id];
   if (!(st & UsedInObj))
@@ -128,7 +135,7 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
     }
   } else if (ctx.arg.gcSections && !(ctx.symFlags[id].load(relaxed) & Marked))
     return NotInSymtab;
-  return isLocalized(st) ? Localized : Global;
+  return isLocalized(st) && !ctx.arg.relocatable ? Localized : Global;
 }
 
 // For ScriptSections.cpp

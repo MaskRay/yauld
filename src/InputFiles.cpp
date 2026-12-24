@@ -33,19 +33,13 @@ static bool isSectionPrefix(string_view prefix, string_view name) {
   return name.starts_with(prefix) && (name.size() == prefix.size() || name[prefix.size()] == '.');
 }
 
-static void checkNumClasses(Ctx &ctx) {
-  if (ctx.classNames.size() >= SHN_LORESERVE - 64) // The linker adds less than 64 output sections.
-    unsupported(ctx, "an output file with about 65280 or more sections");
-}
-
 u32 yauld::internClass(Ctx &ctx, string_view name) {
   auto [cached, isNew] = (*ctx.classCache).try_emplace(name);
   if (isNew) {
     ctx.classMutex.lock();
     auto [it, inserted] = ctx.classOf.try_emplace(name, ctx.classNames.size());
     if (inserted)
-      ctx.classNames.push_back(name);
-    checkNumClasses(ctx);
+      newClass(ctx, name);
     cached->second = it->second;
     ctx.classMutex.unlock();
   }
@@ -54,7 +48,8 @@ u32 yauld::internClass(Ctx &ctx, string_view name) {
 
 u32 yauld::newClass(Ctx &ctx, string_view name) {
   ctx.classNames.push_back(name);
-  checkNumClasses(ctx);
+  if (ctx.classNames.size() >= SHN_LORESERVE - 64) // The linker adds less than 64 output sections.
+    unsupported(ctx, "an output file with about 65280 or more sections");
   return ctx.classNames.size() - 1;
 }
 
@@ -84,7 +79,7 @@ static string_view keptPrefix(Ctx &ctx, string_view s) {
   return {};
 }
 
-static u32 classify(Ctx &ctx, const char *s) {
+[[gnu::always_inline]] static inline u32 classify(Ctx &ctx, const char *s) {
   if (unlikely(ctx.arg.zKeepTextPrefix || ctx.arg.zKeepDataPrefix))
     if (string_view name = keptPrefix(ctx, s); !name.empty())
       return internClass(ctx, name);
@@ -297,8 +292,17 @@ static void mapThin(Ctx &ctx, ObjFile &f) {
 
 // Digest
 
+// Those of the output section for the input section. With -r, it also keeps flags without meaning to the linker.
+u64 yauld::outFlags(Ctx &ctx, const ObjFile &f, const Sec &s) {
+  if (!ctx.arg.relocatable || !f.shdrs)
+    return outFlags(s.flags);
+  return f.shdrs[f.headerOf(&s)].flags & ~(SHF_INFO_LINK | SHF_COMPRESSED | (ctx.arg.resolveGroups ? SHF_GROUP : 0));
+}
+
 u32 ObjFile::headerOf(const Sec *s) const {
   const u32 i = indexOf(s);
+  if (headers)
+    return headers[i];
   u32 h = 1;
   while (secIdx[h] != i) // The indices of sections increase with those of their headers.
     h += secIdx[h] < firstSec ? 1 : i - secIdx[h];
@@ -337,7 +341,8 @@ static u32 readGnuProperty(u32 featureAnd, const u8 *p, const u8 *end) {
   return features;
 }
 
-constexpr u32 shtLlvmDependentLibraries = 0x6fff4c04, shtLlvmCallGraphProfile = 0x6fff4c09, shtCrel = 0x40000014;
+constexpr u32 shtLlvmDependentLibraries = 0x6fff4c04, shtLlvmCallGraphProfile = 0x6fff4c09, shtLlvmLto = 0x6fff4c0c,
+              shtLlvmDyndbg = 0x6fff4c10, shtCrel = 0x40000014;
 
 static void fail(ObjFile &f, const string &what) {
   if (!f.problem)
@@ -382,25 +387,30 @@ static const char *decompressAllocated(ObjFile &f, u64 extra) {
 }
 
 // Fills f.secs. Returns what is invalid, or null.
-static const char *digestSections(Ctx &ctx, ObjFile &f) {
+// CopyRelocs is Config::copyRelocs, so that ordinary links do nothing for it.
+template <bool CopyRelocs> static const char *digestSections(Ctx &ctx, ObjFile &f) {
   u32 n = f.numShdrs, numGroups = 0, numMerges = 0;
   u64 extra = 0; // size of compressed sections with SHF_ALLOC
   bool hasLinkOrder = false;
-  const bool keeps = ctx.script->keeps;
+  const bool keeps = ctx.script->keeps, relocatable = CopyRelocs && ctx.arg.relocatable;
   const char *names = f.shstrtab;
   f.secIdx = alloc<u32>(n);
   f.secs = alloc<Sec>(n + firstSec);
+  if (CopyRelocs)
+    f.headers = alloc<u32>(n + firstSec);
   u32 num = firstSec;
   for (u32 i = 1; i < n; ++i) {
     const Shdr &sh = f.shdrs[i];
     u32 type = sh.type;
-    if ((type == SHT_RELA && !ctx.arg.emitRelocs) || type == SHT_NULL || type == SHT_STRTAB ||
+    if ((type == SHT_RELA && !CopyRelocs) || type == SHT_NULL || type == SHT_STRTAB ||
         (f.justSymbols && type != SHT_SYMTAB && type != SHT_SYMTAB_SHNDX))
       continue;
     if (type == SHT_GROUP) {
       ++numGroups;
-      f.secIdx[i] = discardedSec;
-      continue;
+      if (!CopyRelocs || ctx.arg.resolveGroups) {
+        f.secIdx[i] = relocatable ? noSec : discardedSec; // what a local signature is relative to
+        continue;
+      }
     }
     if (type == SHT_SYMTAB) {
       if (f.syms)
@@ -433,16 +443,16 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         f.shndxTable = (const u32 *)(f.data + sh.offset);
       continue;
     }
-    if (type == shtLlvmDependentLibraries) {
+    if (type == shtLlvmDependentLibraries && !relocatable) {
       f.hasDependentLibraries = true;
       f.secIdx[i] = discardedSec;
       continue;
     }
     const char *name = names + sh.name;
-    if (type == SHT_X86_64_UNWIND && !strcmp(name, ".eh_frame"))
+    if (type == ctx.arch->unwindType && !relocatable && !strcmp(name, ".eh_frame"))
       type = SHT_PROGBITS;
-    u64 shf = sh.flags;
-    if (shf & SHF_EXCLUDE) {
+    u64 shf = CopyRelocs && type == SHT_GROUP ? 0 : sh.flags;
+    if ((shf & SHF_EXCLUDE && !relocatable) || (type == shtLlvmLto && relocatable)) {
       if (type == shtLlvmCallGraphProfile)
         fail(f, ".llvm.call-graph-profile");
       f.secIdx[i] = discardedSec;
@@ -450,13 +460,15 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     }
     if (!inFile(sh.offset, type == SHT_NOBITS ? 0 : sh.size, f.size))
       return "a section extends past the end of the file";
-    if (name[0] == '.' && name[1] == 'n') {
+    if (name[0] == '.' && name[1] == 'n' && !(CopyRelocs && type == SHT_GROUP)) {
       bool stack = isName(name, ".note.GNU-stack"), property = !strcmp(name, ".note.gnu.property"),
            split = !strcmp(name, ".note.GNU-split-stack");
       if (stack || property || split || !strcmp(name, ".note.GNU-no-split-stack") ||
           !strcmp(name, ".note.gnu.build-id")) {
-        f.needsExecStack |= stack && shf & SHF_EXECINSTR && ctx.arg.gnuStack != Config::ExecStack;
-        if (split)
+        f.needsExecStack |= stack && shf & SHF_EXECINSTR && ctx.arg.gnuStack != Config::ExecStack && !relocatable;
+        if (split && relocatable)
+          error(ctx, "cannot mix split-stack and non-split-stack in a relocatable link");
+        else if (split)
           fail(f, "-fsplit-stack");
         if (property)
           f.features |= readGnuProperty(ctx.arch->featureAnd, f.data + sh.offset, f.data + sh.offset + sh.size);
@@ -469,12 +481,15 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     s.off = sh.offset;
     s.size = sh.size;
     s.file = f.id;
-    s.osec = type == SHT_RELA ? OText : classify(ctx, name); // matchSections replaces the former
+    s.osec = CopyRelocs && type == SHT_RELA ? OText : classify(ctx, name); // matchSections replaces the former
     s.entsize = sh.entsize;
     s.p2align = sh.addralign ? __builtin_ctzll(sh.addralign) : 0;
-    s.type = u8(type);
-    if (type != shtSframe && !mergesToProgbits(type) && type != SHT_RELA)
+    s.type = secTypeCode(type);
+    if (type != SHT_PROGBITS && !mergesToProgbits(ctx, type) && type != SHT_RELA && type != SHT_GROUP &&
+        (type < SHT_LOOS || secType(s.type) != type || (type == shtLlvmDyndbg && !strcmp(name, ".debug_llvm_dyndbg"))))
       fail(f, "section type " + hex(type) + " of " + name);
+    if (type == shtLlvmCfiJumpTable && ctx.arg.branchToBranch)
+      fail(f, "--branch-to-branch with a CFI jump table");
     if (sh.size >= UINT32_MAX || sh.entsize > UINT16_MAX || (sh.addralign & (sh.addralign - 1)) ||
         sh.addralign > UINT32_MAX)
       fail(f, "the size or alignment of a section");
@@ -484,7 +499,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     constexpr u64 usual =
         SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS;
     if (unlikely(shf & ~usual)) {
-      if (shf & ~(usual | SHF_GNU_RETAIN | shfLarge | SHF_LINK_ORDER | SHF_COMPRESSED))
+      if (shf & ~(usual | SHF_GNU_RETAIN | shfLarge | SHF_LINK_ORDER | SHF_COMPRESSED | SHF_EXCLUDE))
         fail(f, "a section flag");
       flags |= (shf & SHF_GNU_RETAIN ? SRetain | SRoot : 0) | (shf & shfLarge ? SLarge : 0) |
                (shf & SHF_LINK_ORDER ? SLinkOrder : 0);
@@ -495,7 +510,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
         flags |= SCompressed;
         if (shf & SHF_ALLOC)
           extra += alignTo(s.size, 16);
-        else if (s.osec == OEhFrame)
+        else if (s.osec == OEhFrame && !relocatable)
           fail(f, "SHF_COMPRESSED without SHF_ALLOC in .eh_frame");
       }
     }
@@ -505,7 +520,7 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
       s.type = SHT_PROGBITS;
       s.osec = OStripped;
     }
-    if (s.osec == OEhFrame) {
+    if (s.osec == OEhFrame && !relocatable) {
       flags |= SEh;
     } else if (flags & SMerge && s.size && sh.entsize && !(flags & SLinkOrder) && ctx.arg.optimize) {
       flags |= SPieces;
@@ -528,6 +543,8 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (unlikely(keeps) && isKept(ctx, f, name, outFlags(flags)))
       flags |= SRoot;
     s.flags = flags;
+    if (CopyRelocs)
+      f.headers[num] = i;
     f.secIdx[i] = num++;
   }
   f.numSecs = num;
@@ -546,9 +563,9 @@ static const char *digestSections(Ctx &ctx, ObjFile &f) {
     if (likely(sh.type == SHT_PROGBITS))
       continue;
     if (sh.type == SHT_RELA) {
-      if (sh.flags & SHF_EXCLUDE)
+      if (sh.flags & SHF_EXCLUDE && !relocatable)
         continue;
-      const u32 own = f.secIdx[i]; // with --emit-relocs
+      const u32 own = CopyRelocs ? f.secIdx[i] : noSec;
       if (sh.info >= n || !f.secIdx[sh.info])
         return save("relocation section (index " + std::to_string(i) + ") has invalid sh_info (" +
                     std::to_string(sh.info) + ")")
@@ -775,7 +792,7 @@ static const char *digest(Ctx &ctx, ObjFile &f) {
   for (u32 i = 0; i < f.numShdrs; ++i)
     if (f.shdrs[i].name >= namesSize)
       return "invalid section name";
-  if (const char *problem = digestSections(ctx, f))
+  if (const char *problem = (ctx.arg.copyRelocs ? digestSections<true> : digestSections<false>)(ctx, f))
     return problem;
   return f.syms ? digestSymbols(ctx, f) : nullptr;
 }
