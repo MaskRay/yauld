@@ -89,7 +89,7 @@ static void addSymbolsOfSections(Ctx &ctx) {
            hasStart ? LinkerSym::RelaDynEnd : LinkerSym::Header);
   }
   const char *tlsName = "_TLS_MODULE_BASE_";
-  const u32 tlsSym = findSymbol(ctx, tlsName);
+  const u32 tlsSym = ctx.arch->machine == EM_X86_64 ? findSymbol(ctx, tlsName) : 0;
   if (tlsSym && ctx.symState[tlsSym] & UsedInObj && kindOf(ctx, tlsSym) == KUndef)
     if (define(ctx, tlsName, STV_HIDDEN, LinkerSym::TlsBase, absoluteBase))
       ctx.symState[tlsSym] = withType(ctx.symState[tlsSym], STT_TLS);
