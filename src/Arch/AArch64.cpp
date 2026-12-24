@@ -430,6 +430,8 @@ public:
       : ctx(ctx), arch(arch), file(file), sec(sec), at(at), va(va) {}
   void run(const Rela *rel, const Rela *end);
 
+  std::span<const Redirect> redirects; // of the section
+
 private:
   u64 symVAOf(const Rela &rel) const {
     return rel.sym >= file.firstGlobal ? ctx.symVA[file.symId[rel.sym - file.firstGlobal]] : file.localVA[rel.sym];
@@ -437,6 +439,7 @@ private:
   const Rela *nextOf(const Rela *rel) const;
   bool isPair(const Rela &first, const Rela &second) const;
   bool canRelaxGot(const Rela &adrp, const Rela &ldr) const;
+  bool isRedirected(const Rela &rel) const;
   void findKeptGotSymbols();
   bool relaxGot(const Rela &adrp, const Rela *ldr);
   bool relaxPage(const Rela &adrp, const Rela *add);
@@ -478,10 +481,17 @@ bool Relocator::isPair(const Rela &first, const Rela &second) const {
   return (read<u32>(at + first.offset) & adrpMask) == 0x90000000;
 }
 
+// Whether the instruction is in a patch for an erratum. (Relocations of branches do not matter here.)
+bool Relocator::isRedirected(const Rela &rel) const {
+  const u32 index = &rel - file.rels(&sec);
+  return std::binary_search(redirects.begin(), redirects.end(), Redirect{0, index, 0, {}},
+                            [](const Redirect &a, const Redirect &b) { return a.index < b.index; });
+}
+
 // Whether adrp and ldr can compute the address of the symbol instead of loading it from the GOT. (lld:
 // isLegalAdrpLdrRelaxationCandidate)
 bool Relocator::canRelaxGot(const Rela &adrp, const Rela &ldr) const {
-  if (ldr.type != R_AARCH64_LD64_GOT_LO12_NC || !isPair(adrp, ldr))
+  if (ldr.type != R_AARCH64_LD64_GOT_LO12_NC || !isPair(adrp, ldr) || isRedirected(ldr))
     return false;
   const Target target = targetOf(ctx, file, adrp.sym);
   if (target.undef || target.preempt || target.ifunc || (ctx.arg.pic && target.absolute))
@@ -514,7 +524,7 @@ void Relocator::findKeptGotSymbols() {
         rel = next;
       else
         keptGotSymbols.push_back(rel->sym);
-    } else if (rel->type == R_AARCH64_LD64_GOT_LO12_NC) {
+    } else if (rel->type == R_AARCH64_LD64_GOT_LO12_NC && !isRedirected(*rel)) {
       keptGotSymbols.push_back(rel->sym);
     }
   }
@@ -723,10 +733,12 @@ void AArch64::relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, 
   Relocator relocator(ctx, *this, file, sec, at, va);
   const Rela *rels = file.rels(&sec);
   const Rela *next = rels;
-  for (const Redirect &redirect : redirectsOf(file, file.indexOf(&sec))) {
-    relocator.run(next, rels + redirect.index);
+  relocator.redirects = redirectsOf(file, file.indexOf(&sec));
+  for (const Redirect &redirect : relocator.redirects) {
+    // Those after the last relocation of the section replace none.
+    relocator.run(next, rels + std::min(redirect.index, sec.numRel));
     relocate(ctx, *ctx.objs[redirect.file], sec, &redirect.rela, &redirect.rela + 1, at, va);
-    next = rels + redirect.index + 1;
+    next = rels + std::min(redirect.index + 1, sec.numRel);
   }
   relocator.run(next, rels + sec.numRel);
 }

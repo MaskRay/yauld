@@ -291,6 +291,9 @@ void linkCopiedSections(Ctx &ctx);
 void demoteSymbols(Ctx &ctx);
 // Gives symbols places in the symbol tables, the GOT and the PLT.
 void layoutSymbolTables(Ctx &ctx);
+// Orders the local symbols, and finds the final indices of all for relocations in the output. This is after the last
+// symbols have been added, those of thunks.
+void finishLocalSymbols(Ctx &ctx);
 Slots &addSlots(Ctx &ctx, u32 id);
 constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux); // of an entry of .gnu.version_d
 

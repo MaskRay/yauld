@@ -587,6 +587,15 @@ OPTIONS = {  # the files, and the command lines that link them
         '.section .text.far.end,"ax"\nend:\n.type ifn,%gnu_indirect_function\nifn: ret\n' + PROPERTY.replace("0xc0000002,4,3", "0xc0000000,4,1")],
         [f"{o} -T t{n} 1.o" for o in ("", "-pie", "--pic-veneer --icf=all", "-Map=-") for n in range(3)],
         {f"t{n}": THUNK_SCRIPT.format(to) for n, to in enumerate(("0x8010000", "0x800ffd0", "0x10000000"))}),
+    # Each page ends with the start of the erratum's sequence. The third one loads from the GOT, the fourth has data in the middle.
+    "aarch64-erratum": ([A64_FAR + ".globl _start, d\n_start: bl far\n.balign 4096\n" + "".join(f".space {gap}\n{code}\n" for gap, code in (
+        (4088, "adrp x0, d\nldr x1, [x1]\nldr x0, [x0, :lo12:d]"), (4076, "adrp x0, d\nstr x1, [x1]\nnop\nldr x0, [x0]"),
+        (4080, "adrp x0, d\nstr x1, [x1]\nadrp x0, :got:d\nldr x0, [x0, :got_lo12:d]\nadrp x2, :got:d\nldr x2, [x2, :got_lo12:d]"),
+        (4072, "adrp x0, d\nldr x1, [x1]\n.word 0\nldr x0, [x0]"), (4080, "adrp x0, :gottprel:t\nldr x1, [x1]\nldr x0, [x0, :gottprel_lo12:t]"))) +
+        "".join(f'.section .text.f{i},"ax"\n.space 4088\nadrp x0, d\nldr x1, [x1]\nldr x0, [x0, :lo12:d]\nret\n' for i in range(2)) +
+        '.section .text.far,"ax"\nfar: bl _start\n.data\nd: .quad 1\n.section .tdata,"awT"\nt: .quad 1\n', A64_SO], [
+        f"--fix-cortex-a53-843419 {o} 1.o" for o in ("-verbose", "-pie", "-no-pie --no-relax", "--icf=all -Map=-", "--emit-relocs", "-s", "-r", "--gc-sections", "-T near", "-T far -Map=-", "-T far -pie --emit-relocs")],
+        {"near": THUNK_SCRIPT.format("0x40000"), "far": THUNK_SCRIPT.format("0x8010000")}),
     "aarch64-thunk-overlay": ([A64_FAR + ".globl _start\n_start: bl far\n" + "".join(f'.section .text.o{i},"ax"\nbl far\nbl _start\n' for i in range(3)) + '.section .text.far,"ax"\nfar: bl _start\n'],
         ["-T t 1.o", "-pie -T t 1.o"], {"t": "SECTIONS { .text 0x10000 : { *(.text) } OVERLAY 0x20000 : { .o0 { *(.text.o0) } .o1 { *(.text.o1) } .o2 { *(.text.o2) } } .rodata : { *(.rodata) } .far 0x10000000 : { *(.text.far) } }"}),
     "aarch64-thunk-xo": ([A64_FAR + '.section .text.xo,"axy"\n.globl _start\n_start: bl far\nb far\n.section .text.far,"axy"\nfar: bl _start\n'],

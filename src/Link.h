@@ -857,9 +857,11 @@ struct Ctx {
   std::unordered_map<u32, u8> fdeEncodings; // DW_EH_PE_* by the output offset of the CIE
   // .symtab
   Vec<SymChunk> symChunks;
-  std::vector<u32> sectionSyms; // with copyRelocs: the classes of the output sections that have a symbol
-  std::vector<u32> localOrder;  // the final indices of the local symbols, if they differ
-  u32 *symIndex = nullptr;      // with copyRelocs, by symbol id: index, or 0
+  std::vector<u32> sectionSyms;     // with copyRelocs: the classes of the output sections that have a symbol
+  std::vector<u32> sectionSymFiles; // the ids of the files that they belong to
+  std::vector<u32> thunkSymFiles;   // the same for the symbols of thunkFile
+  std::vector<u32> localOrder;      // the final indices of the local symbols, if they differ
+  u32 *symIndex = nullptr;          // with copyRelocs, by symbol id: index, or 0
   u32 numLocalSyms = 0;
   u32 numSymtab = 0;
   u64 strtabSize = 0;

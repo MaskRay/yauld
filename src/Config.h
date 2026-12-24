@@ -147,6 +147,7 @@ struct Config {
   bool omagic = false;
   bool roSegment = true;
   bool xoSegment = false; // for code that is not readable
+  bool fixCortexA53Errata843419 = false;
   bool picVeneer = false; // position-independent thunks also in an executable
   bool zRelro = true;
   bool zLrodataAfterBss = true;

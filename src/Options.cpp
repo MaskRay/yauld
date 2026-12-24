@@ -777,7 +777,7 @@ static void readListOptions(Ctx &ctx, const OptArgList &args) {
 static void readThreads(Ctx &ctx, const OptArgList &args) {
   const OptArg *arg = args.last({OPT_threads});
   if (!arg) {
-    constexpr u32 defaultMaxThreads = 16;
+    constexpr int defaultMaxThreads = 16;
     ctx.arg.threads = std::thread::hardware_concurrency();
     if (ctx.arg.threads > defaultMaxThreads) {
       log(ctx, "set maximum concurrency to 16, specify --threads= to change");
@@ -864,6 +864,7 @@ static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
   config.nmagic = args.flag(OPT_nmagic, OPT_no_nmagic, false);
   config.omagic = args.flag(OPT_omagic, OPT_no_omagic, false);
   config.roSegment = args.flag(OPT_rosegment, OPT_no_rosegment, true);
+  config.fixCortexA53Errata843419 = args.has(OPT_fix_cortex_a53_843419) && !config.relocatable;
   config.picVeneer = args.last({OPT_pic_veneer});
   config.xoSegment = args.flag(OPT_xosegment, OPT_no_xosegment, false);
   config.executeOnly = args.flag(OPT_execute_only, OPT_no_execute_only, false);
@@ -1369,6 +1370,7 @@ void yauld::checkOptions(Ctx &ctx) {
 
   const std::pair<bool, const char *> aarch64Options[] = {
       {config.executeOnly, "--execute-only is only supported on AArch64 targets"},
+      {config.fixCortexA53Errata843419, "--fix-cortex-a53-843419 is only supported on AArch64"},
       {config.zPacPlt, "-z pac-plt only supported on AArch64"},
       {config.zForceBti, "-z force-bti only supported on AArch64"},
       {config.zBtiReport, "-z bti-report only supported on AArch64"},

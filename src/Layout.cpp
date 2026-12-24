@@ -234,6 +234,11 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
         errorOrWarn(ctx, "address assignment did not converge");
         return;
       }
+      if (ctx.arg.fixCortexA53Errata843419) {
+        if (isResized)
+          assignAddresses(ctx);
+        isResized |= thunks.patchErrata();
+      }
     }
     if (hasDescriptions)
       orderRelative(ctx);
@@ -273,6 +278,7 @@ static void finalizeAddresses(Ctx &ctx) {
   ctx.thunks = new ThunkCreator(ctx);
   iterateAddresses(ctx, *ctx.thunks);
   ctx.thunks->finish();
+  finishLocalSymbols(ctx);
   for (const OutSec &out : ctx.outs) {
     if (out.addr % out.align)
       warn(ctx, "address (" + hex(out.addr) + ") of section " + str(out.name) + " is not a multiple of alignment (" +
