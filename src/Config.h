@@ -229,6 +229,8 @@ struct Config {
   bool printMemoryUsage = false;
 
   int threads = 0;
-  bool time = false; // YAULD_TIME
+  bool time = false;               // YAULD_TIME
+  std::optional<string> timeTrace; // --time-trace, empty: next to the output
+  u64 timeTraceGranularity = 500;  // shorter phases are left out
 };
 } // namespace yauld

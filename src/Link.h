@@ -723,6 +723,12 @@ struct Call {
   u64 count;
 };
 
+struct Phase {
+  const char *name;
+  double start;
+  double end;
+};
+
 // Everything that belongs to a link. Phases fill it in order.
 struct Ctx {
   ErrorHandler e;
@@ -730,7 +736,10 @@ struct Ctx {
   Config arg;
   const Arch *arch = nullptr; // from -m or the first file
   LinkerScript *script;
-  double lastPhase = 0;
+  // In milliseconds
+  double startTime;
+  double lastPhase;
+  std::vector<Phase> phases; // for --time-trace
 
   std::unordered_map<const ObjFile *, dwarf::DWARFCache *> dwarfCaches; // for messages; guarded by e.mutex
 
@@ -1085,8 +1094,13 @@ void foldSections(Ctx &ctx);
 void layoutOutput(Ctx &ctx);
 void writeOutput(Ctx &ctx);
 void writeBuildId(Ctx &ctx);
-// With YAULD_TIME, reports the time since the last call.
+
+// TimeTrace.cpp
+
+void startPhases(Ctx &ctx);
+// Tells the end of a phase. If the environment variable YAULD_TIME is set, prints its time.
 void phase(Ctx &ctx, const char *name);
+void writeTimeTrace(Ctx &ctx);
 
 // SectionOrder.cpp
 

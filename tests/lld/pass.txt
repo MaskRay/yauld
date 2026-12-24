@@ -951,6 +951,7 @@ ELF/sysv-hash-no-rosegment.s
 ELF/tail-merge-string-align.s
 ELF/text-section-prefix.s
 ELF/threads.s
+ELF/time-trace.s
 ELF/tls-got-entry.s
 ELF/tls-nobits-offset.s
 ELF/tls-offset.s

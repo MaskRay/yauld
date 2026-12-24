@@ -727,6 +727,19 @@ static void readZEnum(Ctx &ctx, const OptArgList &args, const string &key, T &va
   });
 }
 
+// lld: args::getInteger
+static u64 integerOf(Ctx &ctx, const OptArgList &args, OptId id, u64 byDefault) {
+  const OptArg *arg = args.last({id});
+  if (!arg)
+    return byDefault;
+  u64 value = 0;
+  if (!toInteger(arg->value, value, 10)) {
+    const string option = arg->text.substr(0, arg->text.find(' '));
+    error(ctx, option + ": number expected, but got '" + arg->value + "'");
+  }
+  return value;
+}
+
 // lld: getMemtagMode
 static void readMemtag(Ctx &ctx, const OptArgList &args) {
   Config &config = ctx.arg;
@@ -758,6 +771,9 @@ static void readReportOptions(Ctx &ctx, const OptArgList &args) {
   if (args.hasZ("muldefs"))
     config.allowMultipleDefinition = true;
   readMemtag(ctx, args);
+  config.timeTraceGranularity = integerOf(ctx, args, OPT_time_trace_granularity, config.timeTraceGranularity);
+  if (const OptArg *arg = args.last({OPT_time_trace_eq}))
+    config.timeTrace = arg->value;
   config.warnBackrefs = args.flag(OPT_warn_backrefs, OPT_no_warn_backrefs, false);
   config.warnCommon = args.flag(OPT_warn_common, OPT_no_warn_common, false);
   readUnresolvedPolicy(ctx, args);
@@ -1058,14 +1074,7 @@ static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
       config.gnuStack = Config::NoGnuStack;
   }
 
-  if (const OptArg *arg = args.last({OPT_O})) {
-    u64 level = 0;
-    if (!toInteger(arg->value, level, 10)) {
-      const string option = arg->text.substr(0, arg->text.find(' '));
-      error(ctx, option + ": number expected, but got '" + arg->value + "'");
-    }
-    config.optimize = std::min<u64>(level, 2);
-  }
+  config.optimize = std::min<u64>(integerOf(ctx, args, OPT_O, config.optimize), 2);
   config.branchToBranch = args.flag(OPT_branch_to_branch, OPT_no_branch_to_branch, config.optimize == 2);
   if (const OptArg *arg = args.last({OPT_orphan_handling})) {
     if (arg->value == "warn")

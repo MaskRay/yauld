@@ -2,21 +2,9 @@
 
 #include "Arch.h"
 #include "LinkerScript.h"
-#include <ctime>
+#include <cstdlib>
 
 using namespace yauld;
-
-// Prints the time since the last call if the environment variable YAULD_TIME is set.
-void yauld::phase(Ctx &ctx, const char *name) {
-  if (!ctx.arg.time)
-    return;
-  timespec time;
-  clock_gettime(CLOCK_MONOTONIC, &time);
-  const double now = time.tv_sec * 1e3 + time.tv_nsec / 1e6;
-  if (ctx.lastPhase)
-    fprintf(stderr, "%-12s %7.2f ms\n", name, now - ctx.lastPhase);
-  ctx.lastPhase = now;
-}
 
 int main(int argc, char **argv) {
   arenaInit();
@@ -24,7 +12,7 @@ int main(int argc, char **argv) {
   Ctx &ctx = *new Ctx;
   ctx.script = new LinkerScript;
   ctx.arg.time = getenv("YAULD_TIME");
-  phase(ctx, "");
+  startPhases(ctx);
 
   // Read the options and the inputs.
   std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
@@ -56,5 +44,7 @@ int main(int argc, char **argv) {
 
   layoutOutput(ctx);
   writeOutput(ctx);
+  if (ctx.arg.timeTrace)
+    writeTimeTrace(ctx);
   exitFast();
 }

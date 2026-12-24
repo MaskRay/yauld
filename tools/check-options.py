@@ -59,6 +59,8 @@ t.a -o x
 -ox t.o
 -oxx --output=x t.o --output x
 --time-phases t.o
+--time-trace-granularity=x t.o
+--time-trace=/nonexistent/x t.o
 --hash-style= t.o
 -hash-style sysv --hash-style=gnu t.o -o x
 --no-dynamic-linkr t.o
