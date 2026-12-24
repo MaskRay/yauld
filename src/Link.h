@@ -840,7 +840,7 @@ struct Ctx {
   struct GdbIndex *gdbIndex = nullptr;     // --gdb-index
   struct DebugNames *debugNames = nullptr; // --debug-names
   std::vector<Call> calls;                 // the call graph profile
-  Vec<FoldedSec> folded;                   // --icf, by the position of kept in the input
+  Vec<FoldedSec> folded;                   // --icf. With -Map, by the position of kept in the input
   std::vector<OutSec> outs;
   std::vector<OutPhdr> phdrs;
   // By class, in address order. Has one section per entry if that is not the order of the input.

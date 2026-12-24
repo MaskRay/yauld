@@ -582,7 +582,7 @@ void Folder::printClasses() const {
 
 // Folds the sections of each class into the first one.
 void Folder::fold() {
-  // Ctx::folded is in the order of the kept sections. Give each class a part of it.
+  // Give each class a part of Ctx::folded.
   std::vector<u32> firstFolded;
   u32 numFolded = 0;
   for (Range range : ranges) {
@@ -633,8 +633,9 @@ void Folder::run() {
 
   parallelFor(ctx, candidates.size, [&](size_t i) { candidateId(ctx, *candidates[i]) = 0; }, 1024);
 
-  // So far, the order depends on the hashes.
-  std::sort(ranges.begin(), ranges.end(), [&](Range a, Range b) { return order[a.begin] < order[b.begin]; });
+  // So far, the order depends on the hashes. Only --print-icf-sections and -Map need that of the sections.
+  if (ctx.arg.printIcfSections || !ctx.arg.mapFile.empty())
+    std::sort(ranges.begin(), ranges.end(), [&](Range a, Range b) { return order[a.begin] < order[b.begin]; });
   if (ctx.arg.printIcfSections)
     printClasses();
   fold();
