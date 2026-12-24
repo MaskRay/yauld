@@ -508,7 +508,7 @@ void yauld::linkCopiedSections(Ctx &ctx) {
         const Sec &group = file->secs[runs[0].first];
         out.info = symtabIndex(ctx, *file, file->shdrs[file->headerOf(&group)].info);
       }
-    } else if (out.type == SHT_RELA && file) {
+    } else if (isRelocType(out.type) && file) {
       const Sec &target = file->secs[file->secs[runs[0].first].relOff];
       out.link = ctx.syn[SynSymtab].out + 1;
       out.info = ctx.outOfClass[target.osec] + 1;

@@ -149,12 +149,6 @@ static u32 shardOf(u32 hash) { return hash >> (32 - std::countr_zero(numShards))
 
 u32 DebugNames::entryOffsetOf(const Name &name) const { return poolOff[shardOf(name.hash)] + name.entryOffset; }
 
-static void appendULEB(string &s, u32 value) {
-  for (; value >= 0x80; value >>= 7)
-    s += char(value | 0x80);
-  s += char(value);
-}
-
 static u32 sizeOfULEB(u32 value) { return (std::bit_width(value | 1) + 6) / 7; }
 
 // Returns the size of a unit index in the output. The forms of the input, often DW_FORM_data1, may be too small.

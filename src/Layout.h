@@ -185,7 +185,7 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &file, const Rela &rel, u64 symVA) {
   if (off < sec.size)
     return ctx.outs[ctx.outOfClass[sec.osec]].addr + mergedOffset(ctx, file, sec, off);
   if (off > sec.size) {
-    const u64 relOff = (const u8 *)&rel - file.data;
+    const u64 relOff = (const u8 *)&rel - file.relBase;
     diag(ctx, {file.pos, relOff}, file.place(&sec) + ": offset " + hex(off) + " is outside the section");
   }
   // As in lld

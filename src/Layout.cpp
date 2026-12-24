@@ -4,6 +4,7 @@
 
 #include "Layout.h"
 #include "Compress.h"
+#include "Crel.h"
 #include "LinkerScript.h"
 #include "Thunks.h"
 #include <algorithm>
@@ -555,6 +556,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   assignValues(ctx);
   if (sizeOfDebugNames(ctx))
     relocateDebugNames(ctx);
+  encodeCrels(ctx);
   if (!ctx.e.count)
     compressSections(ctx);
   assignFileOffsets(ctx);

@@ -10,6 +10,12 @@ namespace yauld {
 namespace dwarf {
 // Decodes at p without reading at or past end. *n receives the bytes read and, on failure only, *error a static
 // message; the result is then 0.
+inline void appendULEB(string &s, u64 value) {
+  for (; value >= 0x80; value >>= 7)
+    s += char(value | 0x80);
+  s += char(value);
+}
+
 inline u64 decodeULEB128(const u8 *p, unsigned *n, const u8 *end, const char **error) {
   if (likely(p != end && *p < 128)) {
     *n = 1;

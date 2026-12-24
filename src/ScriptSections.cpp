@@ -219,7 +219,7 @@ static void discard(Ctx &ctx, ObjFile &file, u32 secIndex) {
 }
 
 // Whether it is a relocation section that is there due to Config::copyRelocs.
-static bool isRelocs(const ObjFile &file, const Sec &sec) { return sec.type == SHT_RELA && file.shdrs; }
+static bool isRelocs(const ObjFile &file, const Sec &sec) { return sec.isRelocs() && file.shdrs; }
 
 // Calls fn(index, name) for the live sections that descriptions may match, and all .rela.eh_frame: a dropped one, too,
 // tells where .eh_frame is.
@@ -439,7 +439,8 @@ void Matcher::addOrphan(ObjFile &file, u32 secIndex) {
   if (isCopiedRelocs) {
     const Sec &target = file.secs[sec.relOff];
     linkedTo = target.flags & SEh ? synSec(ctx, SynEhFrame).osec : target.osec;
-    cls = internClass(ctx, save(".rela" + str(className(ctx, linkedTo))));
+    const string prefix = sec.type == SHT_RELA ? ".rela" : ".crel";
+    cls = internClass(ctx, save(prefix + str(className(ctx, linkedTo))));
   } else if (script.hasSections || ctx.arg.relocatable) {
     // The class so far is that of the default layout, which does not keep the names of sections.
     string_view name;
@@ -459,7 +460,9 @@ void Matcher::addOrphan(ObjFile &file, u32 secIndex) {
 
   const u64 flags = outFlags(ctx, file, sec);
   const bool isAlone = ctx.arg.unique || sec.type == SHT_GROUP || flags & SHF_GROUP;
-  auto keyOf = [&](int linkedTo) { return u64(cls) << 32 | u32(linkedTo); };
+  // Relocations of both kinds share an output section.
+  const u32 keyClass = isCopiedRelocs ? none : cls;
+  auto keyOf = [&](int linkedTo) { return u64(keyClass) << 32 | u32(linkedTo); };
   const auto [described, isFirstOfClass] = describedOf.try_emplace(cls);
   OutputDesc *out = nullptr;
   if (described->second && !ctx.arg.unique) {
@@ -602,6 +605,8 @@ static string typeName(u32 type) {
     CASE(SHT_SYMTAB)
     CASE(SHT_DYNSYM)
     CASE(SHT_RELA)
+  case shtCrel:
+    return "SHT_CREL";
     CASE(SHT_HASH)
     CASE(SHT_GROUP)
     CASE(SHT_X86_64_UNWIND)
@@ -627,6 +632,10 @@ static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
   if (out.type != type) {
     if (!desc.hasInputs && !desc.type) {
       out.type = type;
+    } else if (isRelocType(out.type) && isRelocType(type)) {
+      out.type = shtCrel;
+      if (out.name.starts_with(".rela"))
+        out.name = save(".crel" + str(out.name.substr(strlen(".rela"))));
     } else {
       const bool canMerge = !desc.type && mergesToProgbits(ctx, out.type) && mergesToProgbits(ctx, type);
       if (!canMerge && out.type != SHT_NOBITS)

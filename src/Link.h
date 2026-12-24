@@ -28,6 +28,8 @@ enum : u16 {
   SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
+constexpr u8 crelCode = 0xdf; // Sec::type of SHT_CREL
+
 // An input section, or one of the linker
 struct Sec {
   // Contents in the file
@@ -44,6 +46,8 @@ struct Sec {
   u16 flags;
   u8 p2align;
   u8 type; // SHT_*, see secType()
+
+  bool isRelocs() const { return type == SHT_RELA || type == crelCode; }
 };
 static_assert(sizeof(Sec) == 32);
 
@@ -62,10 +66,13 @@ constexpr u32 shtLlvmLto = 0x6fff4c0c;
 constexpr u32 shtLlvmCfiJumpTable = 0x6fff4c0e;
 constexpr u32 shtLlvmDyndbg = 0x6fff4c10;
 
-// Sec::type is the type, or 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types and 0xf0 | n for SHT_GNU_*.
+// Sec::type is the type, or crelCode, 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types and 0xf0 | n for
+// SHT_GNU_*.
 inline u32 secType(u8 code) {
   if (likely(code < 0xc0))
     return code;
+  if (code == crelCode)
+    return shtCrel;
   if (code >= 0xf0)
     return 0x6fffff00 | code;
   if (code >= 0xe0)
@@ -73,12 +80,15 @@ inline u32 secType(u8 code) {
   return 0x6fff4c00 | (code & 31);
 }
 inline u8 secTypeCode(u32 type) {
-  if (likely(type < SHT_LOOS))
+  if (likely(type < shtCrel))
     return type;
+  if (type == shtCrel)
+    return crelCode;
   if (type >= SHT_LOPROC)
     return type | 0xe0;
   return type >> 8 == 0x6fff4c ? type | 0xc0 : type;
 }
+inline bool isRelocType(u32 type) { return type == SHT_RELA || type == shtCrel; }
 
 // ObjFile::state bits
 enum : u8 {
@@ -169,6 +179,7 @@ enum DigestState : u8 { DigestNone, DigestClaimed, DigestDone, DigestIncompatibl
 // A relocatable object file, or a file of the linker
 struct ObjFile {
   const u8 *data;
+  const u8 *relBase; // what Sec::relOff is relative to: data, or the array of decodeCrels()
   u64 size;
   string_view path;
   string_view member; // name in the archive `path`, or empty
@@ -227,6 +238,7 @@ struct ObjFile {
   bool hasFile; // has an STT_FILE symbol
   bool hasDependentLibraries;
   bool needsExecStack;
+  bool hasCrel; // has relocations in SHT_CREL sections
 
   // The local symbols in the output .symtab: their number, the index of the first one, and the offset and size of
   // their names in .strtab
@@ -240,7 +252,7 @@ struct ObjFile {
       return str(path);
     return str(path) + "(" + str(thin ? member : member.substr(member.rfind('/') + 1)) + ")";
   }
-  const Rela *rels(const Sec *sec) const { return (const Rela *)(data + sec->relOff); }
+  const Rela *rels(const Sec *sec) const { return (const Rela *)(relBase + sec->relOff); }
   u32 indexOf(const Sec *sec) const { return u32(sec - secs); }
   u8 stateOf(const Sec *sec) const { return state[indexOf(sec)].load(relaxed); }
   // Returns the section header index of an element of syms, or 0.
@@ -481,12 +493,12 @@ struct OutSec {
   u64 addr = 0;
   u64 off = 0;
   u64 size = 0;
-  int load = -1;                       // the index of its PT_LOAD in Ctx::phdrs
-  bool relro = false;                  // see isRelro()
-  bool hasThunks = false;              // Ctx::classRuns has sections of Ctx::thunkFile
-  OutputDesc *desc = nullptr;          // from orderOutputs() or describeOutputs() on
-  const u64 *startVA = nullptr;        // from --section-start
-  std::vector<string_view> compressed; // the contents, if it has SHF_COMPRESSED
+  int load = -1;                    // the index of its PT_LOAD in Ctx::phdrs
+  bool relro = false;               // see isRelro()
+  bool hasThunks = false;           // Ctx::classRuns has sections of Ctx::thunkFile
+  OutputDesc *desc = nullptr;       // from orderOutputs() or describeOutputs() on
+  const u64 *startVA = nullptr;     // from --section-start
+  std::vector<string_view> encoded; // the contents, if it has SHF_COMPRESSED or is an SHT_CREL section
 };
 
 // A segment

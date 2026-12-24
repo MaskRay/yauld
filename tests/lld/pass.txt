@@ -112,6 +112,7 @@ ELF/cgprofile-icf.s
 ELF/cgprofile-obj.s
 ELF/cgprofile-orderfile.s
 ELF/cgprofile-print.s
+ELF/cgprofile-rela.test
 ELF/cgprofile-reproduce.s
 ELF/cgprofile-shared-warn.s
 ELF/cgprofile-txt.s
@@ -158,6 +159,7 @@ ELF/copy-rel-tls.s
 ELF/copy-rel-version.s
 ELF/copy-relocation-zero-addr.s
 ELF/cref.s
+ELF/crel.s
 ELF/ctors_dtors_priority.s
 ELF/dead-reloc-in-nonalloc.s
 ELF/debug-dead-reloc-icf.s
@@ -176,6 +178,7 @@ ELF/debug-names-multi-cus.s
 ELF/debug-names-nonames.s
 ELF/debug-names-parent-idx.s
 ELF/debug-names-type-units.s
+ELF/debug-names.s
 ELF/debug-relocation-none.test
 ELF/default-output.s
 ELF/defined-tls_get_addr.s
@@ -320,6 +323,7 @@ ELF/gc-sections-tls.s
 ELF/gc-sections-undefined.s
 ELF/gc-sections-weak.s
 ELF/gc-sections-with-provide.s
+ELF/gc-sections.s
 ELF/gdb-index-base-addr.s
 ELF/gdb-index-dwarf5-low-high.s
 ELF/gdb-index-dwarf5-type-unit.s
@@ -588,6 +592,7 @@ ELF/linkerscript/no-filename-spec.s
 ELF/linkerscript/no-pt-load.test
 ELF/linkerscript/no-space.s
 ELF/linkerscript/nobits-offset.s
+ELF/linkerscript/nocrossrefs.test
 ELF/linkerscript/noload.s
 ELF/linkerscript/non-absolute.s
 ELF/linkerscript/non-absolute2.test
@@ -789,6 +794,7 @@ ELF/relocatable-comdat.s
 ELF/relocatable-comdat2.s
 ELF/relocatable-comment.s
 ELF/relocatable-common.s
+ELF/relocatable-crel.s
 ELF/relocatable-discard-locals.s
 ELF/relocatable-eh-frame-hdr.s
 ELF/relocatable-ehframe.s

@@ -5,6 +5,7 @@
 // description. (lld: buildSectionOrder in Writer.cpp, CallGraphSort.cpp)
 
 #include "CodeLayout.h"
+#include "Crel.h"
 #include "InputFiles.h"
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -292,12 +293,24 @@ static void readCallGraphFile(Ctx &ctx, CallGraph &graph) {
 
 // Returns the symbols of the first relocation section of .llvm.call-graph-profile: a caller and a callee for each
 // count.
-static std::vector<u32> getProfileSymbols(const ObjFile &file) {
+static std::vector<u32> getProfileSymbols(Ctx &ctx, const ObjFile &file) {
   std::vector<u32> symIndices;
   for (u32 h = 1; h < file.numShdrs && symIndices.empty(); ++h) {
     const Shdr &shdr = file.shdrs[h];
-    if (shdr.info != file.callGraph || (shdr.type != SHT_REL && shdr.type != SHT_RELA))
+    if (shdr.info != file.callGraph || (shdr.type != SHT_REL && !isRelocType(shdr.type)))
       continue;
+    if (shdr.offset > file.size || shdr.size > file.size - shdr.offset)
+      failFile(ctx, file, "a section extends past the end of the file");
+    if (shdr.type == shtCrel) {
+      const std::span contents(file.data + shdr.offset, shdr.size);
+      const u64 count = countCrel(contents);
+      std::vector<Rela> rels(count == malformedCrel ? 0 : count);
+      if (count == malformedCrel || !decodeCrel(contents, rels.data()))
+        failFile(ctx, file, "malformed SHT_CREL section");
+      for (const Rela &rel : rels)
+        symIndices.push_back(rel.sym);
+      continue;
+    }
     // Both kinds of relocations start with r_offset and r_info.
     const u32 relSize = shdr.type == SHT_REL ? 16 : sizeof(Rela);
     for (u64 off = 0; off + relSize <= shdr.size; off += relSize) {
@@ -319,7 +332,7 @@ static void readCallGraphSections(Ctx &ctx, CallGraph &graph) {
       fatal(ctx, "section [index " + std::to_string(file->callGraph) +
                      "] has invalid sh_entsize: expected 8, but got " + std::to_string(shdr.entsize));
 
-    const std::vector<u32> symIndices = getProfileSymbols(*file);
+    const std::vector<u32> symIndices = getProfileSymbols(ctx, *file);
     if (symIndices.empty()) {
       warn(ctx, "SHT_LLVM_CALL_GRAPH_PROFILE exists, but relocation section doesn't");
       continue;

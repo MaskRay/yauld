@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
-usage: check-asm.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION]"""
+usage: check-asm.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION] [--crel]"""
 import argparse, concurrent.futures, os, re, resource, shlex, struct, subprocess, tempfile, zlib
 
 
@@ -52,6 +52,7 @@ local8:
 .p2align 3
 """
 M32 = "# for i386\n"
+CREL = "# with SHT_CREL\n"
 A64 = "# for aarch64\n"  # The first file of a case has it for all files.
 G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
@@ -1230,6 +1231,24 @@ nl: .quad nl
                        '.section .text.f,"axG",@progbits,f,comdat\n.globl f\nf: ret\nx: ret\n.data\n.quad f\n', ""], [
         f"--unresolved-symbols=ignore-all {o}" for o in (
             "1.o", "2.o 1.o", "--gc-sections 1.o", "--gc-sections --print-gc-sections 2.o 1.o", "-pie -z notext 1.o", "1.o 1.o")] + ["2.o 1.o"]),
+    # Without addends, a shift, a number that is longer than necessary, an invalid symbol of R_X86_64_NONE. Each file has
+    # SHT_RELA sections as well.
+    "crel-header": ([*(START + 'call f\n.data\n.quad f\n.quad _start+8\n.section .rodata,"a"\n.long f-.\n# PATCH crel=' + t for t in (
+        "080b0304", "088b000304", "0d0f03047c", "0c970003047c", "0c178300047c", "0c113f")), ".globl f\nnop\nf: ret\n"],
+        [f"{i}.o 7.o {o}" for i in range(1, 7) for o in ("", "-pie --gc-sections")]),
+    "crel-output": ([
+        START + 'call f\ncall t\n.section .text.t,"ax"\nt: call _start\n.section .rodata,"a"\n.quad .text.t+1, f-.\n'
+        '.section .g,"aG",@progbits,g,comdat\n.quad f\n.section .debug_x,"",@progbits\n.quad .text.t+1, f, .text\n',
+        CREL + '.globl f\nf: call _start\n.section .text.t,"ax"\nt: call f\n.section .rodata,"a"\n.quad .text.t+2, _start-.\n.zero 999\n.quad t\n'
+        '.section .g,"aG",@progbits,h,comdat\n.quad f\n.section .debug_x,"",@progbits\n.quad .text.t+2, f, .text\n.section .rodata.n,"a"\n.quad 1\n',
+        CREL + '.section .rodata,"a"\n.section .text.t,"ax"\nnop\n'], [
+        f"{o} {i}" for i in ("1.o 2.o", "2.o 1.o", "1.o 2.o 1.o 3.o -z muldefs", "3.o 2.o 1.o")
+        for o in ("-r", "--emit-relocs -pie -z notext", "-r --unique", "--emit-relocs --gc-sections", "-r -T discard.t", "-r -T rela.t",
+                  "-r -T crel.t", "-r -T moved.t", "--emit-relocs -T moved.t", "-r --force-group-allocation", "-r -S",
+                  "--emit-relocs --icf=all -M --threads=1", "-r -z nosectionheader")],
+        {"discard.t": "SECTIONS { /DISCARD/ : { *(.text.t) } }", "rela.t": "SECTIONS { .rela.rodata : { *(.rela.rodata) } }",
+         "crel.t": "SECTIONS { .crel.rodata : { *(.crel.rodata) } }",
+         "moved.t": "SECTIONS { .a : { *(.rodata .text.t) } .debug_y 0 : { *(.debug_x) } }"}),
     # "# PATCH" changes st_shndx and adds a SHT_SYMTAB_SHNDX section, see patch().
     "reserved-index": ([*(START + "l: ret\n.globl g\ng: ret\n.data\n.quad l, g\n# PATCH " + t for t in (
         "l=0xff05", "g=0xff05", "l=0xfff2", "l=0xffff", "g=0xffff", "l=0xffff g=0xffff", "l=0xffff:2 g=0xffff:2", "l=0xffff:0 g=0xffff:0",
@@ -2419,7 +2438,8 @@ ENV = {**os.environ, "LLVM_DISABLE_SYMBOLIZATION": "1"}
 
 def patch(path, edits):
     """Sets st_shndx of symbols: SYMBOL=ST_SHNDX[:ENTRY], where ENTRY is for a new SHT_SYMTAB_SHNDX section. entries=N sets
-    the number of its entries, member=N the first member of the first section group."""
+    the number of its entries, member=N the first member of the first section group, and crel=HEX the contents of the
+    first section with relocations, which becomes an SHT_CREL section."""
     with open(path, "rb") as f:
         b = bytearray(f.read())
     shoff, n = struct.unpack_from("<Q", b, 0x28)[0], struct.unpack_from("<H", b, 0x3c)[0]
@@ -2434,6 +2454,13 @@ def patch(path, edits):
     for name, value, entry in re.findall(r"(\w+)=(\w+)(?::(\d+))?", edits):
         if name == "member":
             struct.pack_into("<I", b, next(h[4] for h in headers if h[1] == 17) + 4, int(value))
+            continue
+        if name == "crel":
+            rela = next(i for i in range(n) if headers[i][1] in (4, 0x40000014))
+            contents = bytes.fromhex(value)
+            struct.pack_into("<I", b, shoff + 64 * rela + 4, 0x40000014)
+            struct.pack_into("<QQ", b, shoff + 64 * rela + 24, len(b), len(contents))
+            b += contents
             continue
         if name == "entries":
             table = (table + [0] * int(value))[:int(value)]
@@ -2459,7 +2486,8 @@ def check(a, name, files, lines, scripts={}):
     with tempfile.TemporaryDirectory() as d:
         target = "--target=aarch64-linux-gnu" if files[0].startswith(A64) else "-m64"
         for i, text in enumerate(["", *files]):
-            subprocess.run([a.cc, "-m32" if text.startswith(M32) else target, "-c", "-x", "assembler", "-", "-o",
+            crel = ["-Wa,--crel,--allow-experimental-crel"] if a.crel or CREL in text else []
+            subprocess.run([a.cc, "-m32" if text.startswith(M32) else target, *crel, "-c", "-x", "assembler", "-", "-o",
                             f"{d}/{i}.o"], input=text, text=True, check=True)
             if "# PATCH " in text:
                 patch(f"{d}/{i}.o", text.split("# PATCH ")[1])
@@ -2506,6 +2534,7 @@ def main():
     p.add_argument("--reference", default=os.environ.get("YAULD_ORACLE", "/tmp/out/custom1/bin/ld.lld"))
     p.add_argument("--cc", default="/home/ray/Stable/bin/clang")
     p.add_argument("--extra", action="append", default=[], help="an option for LINKER only")
+    p.add_argument("--crel", action="store_true", help="use SHT_CREL in all files")
     p.add_argument("-j", type=int, default=8)
     a = p.parse_args()
     with open(__file__) as f:

@@ -5,6 +5,7 @@
 // headers and all small sections of the linker. A task writes only bytes that belong to it, and the gaps between them.
 
 #include "Compress.h"
+#include "Crel.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "OutputFile.h"
@@ -329,38 +330,98 @@ void NonAllocRelocator::run() {
   }
 }
 
-// Writes a relocation section for -r and --emit-relocs. (lld: InputSection::copyRelocations)
-static void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at) {
-  // The section that the relocations apply to
-  const Sec &sec = file.secs[relSec.relOff];
+// Calls fn(rel, discarded) for relocations of an input section as -r and --emit-relocs write them. discarded: null, or
+// the section symbol of a section that is not in the output, which the relocation refers to.
+template <class F>
+static void forEachCopiedRel(Ctx &ctx, const ObjFile &file, const Sec &sec, std::span<const Rela> rels, F fn) {
   const u64 addr = ctx.outs[ctx.outOfClass[sec.osec]].addr;
-  for (Rela rel : std::span(file.rels(&sec), sec.numRel)) {
+  for (Rela rel : rels) {
     rel.offset = addr + offsetInOutput(ctx, file, sec, rel.offset);
     if (unlikely(rel.sym >= file.numSyms))
       failFile(ctx, file, "invalid symbol index");
 
     // Section symbols are not copied: the addend is relative to the output section.
     const ElfSym &sym = file.syms[rel.sym];
+    const ElfSym *discarded = nullptr;
     if (rel.sym < file.firstGlobal && sym.type() == STT_SECTION) {
       const u32 secIndex = file.secOf(sym);
-      if (file.state[secIndex].load(relaxed) & Live) {
+      if (file.state[secIndex].load(relaxed) & Live)
         rel.addend = offsetInOutput(ctx, file, file.secs[secIndex], sym.value + rel.addend);
-      } else {
-        rel.type = 0;
-        const string name = file.secName(&sec);
-        const bool isDebug = !(sec.flags & SAlloc) && name.starts_with(".debug");
-        if (!isDebug && name != ".eh_frame" && name != ".gcc_except_table") {
-          const string target = str(file.shstrtab + file.shdrs[file.headerOf(sym)].name);
-          diag(ctx, {u64(at - ctx.out.buf)},
-               "relocation refers to a discarded section: " + target + "\n>>> referenced by " +
-                   placeOf(ctx, file, &relSec, rel.offset),
-               /*isWarning=*/true);
-        }
-      }
+      else
+        discarded = &sym;
     }
     rel.sym = symtabIndex(ctx, file, rel.sym);
+    fn(rel, discarded);
+  }
+}
+
+// Writes a relocation section for -r and --emit-relocs. (lld: InputSection::copyRelocations)
+static void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at) {
+  // The section that the relocations apply to
+  const Sec &sec = file.secs[relSec.relOff];
+  forEachCopiedRel(ctx, file, sec, {file.rels(&sec), sec.numRel}, [&](Rela rel, const ElfSym *discarded) {
+    if (discarded) {
+      rel.type = 0;
+      const string name = file.secName(&sec);
+      const bool isDebug = !(sec.flags & SAlloc) && name.starts_with(".debug");
+      if (!isDebug && name != ".eh_frame" && name != ".gcc_except_table") {
+        const string target = str(file.shstrtab + file.shdrs[file.headerOf(*discarded)].name);
+        diag(ctx, {u64(at - ctx.out.buf)},
+             "relocation refers to a discarded section: " + target + "\n>>> referenced by " +
+                 placeOf(ctx, file, &relSec, rel.offset),
+             /*isWarning=*/true);
+      }
+    }
     write<Rela>(at, rel);
     at += sizeof(Rela);
+  });
+}
+
+// Encodes the relocations of the SHT_CREL sections for -r and --emit-relocs, whose sizes depend on them.
+// (lld: OutputSection::finalizeNonAllocCrel)
+void yauld::encodeCrels(Ctx &ctx) {
+  for (OutSec &out : ctx.outs) {
+    if (out.type != shtCrel)
+      continue;
+    if (out.desc->commands.size() != 1)
+      unsupported(ctx, "commands in the output section " + str(out.name));
+
+    // The relocations of an input section, and the one before the first
+    struct Part {
+      const ObjFile *file;
+      const Sec *sec;
+      std::span<const Rela> rels;
+      Rela previous;
+    };
+    // Calls fn(rel) for relocations as they are written.
+    auto forEach = [&](const Part &part, std::span<const Rela> rels, auto fn) {
+      forEachCopiedRel(ctx, *part.file, *part.sec, rels, [&](const Rela &rel, const ElfSym *discarded) {
+        fn(discarded ? Rela{rel.offset, 0, 0, 0} : rel);
+      });
+    };
+    std::vector<Part> parts;
+    u64 count = 0;
+    Rela previous{};
+    for (const RunRef &run : ctx.classRuns[out.cls]) {
+      const Sec &sec = run.file->secs[run.file->secs[run.first].relOff];
+      if (!sec.numRel)
+        continue;
+      const Part part{run.file, &sec, {run.file->rels(&sec), sec.numRel}, previous};
+      parts.push_back(part);
+      count += part.rels.size();
+      forEach(part, part.rels.last(1), [&](const Rela &rel) { previous = rel; });
+    }
+
+    out.encoded.resize(parts.size() + 1);
+    out.encoded[0] = save(crelHeader(count));
+    parallelFor(ctx, parts.size(), [&](size_t i) {
+      CrelEncoder encoder(parts[i].previous);
+      forEach(parts[i], parts[i].rels, [&](const Rela &rel) { encoder.add(rel); });
+      out.encoded[i + 1] = save(encoder.contents);
+    });
+    out.size = 0;
+    for (string_view part : out.encoded)
+      out.size += part.size();
   }
 }
 
@@ -1150,8 +1211,8 @@ struct Task {
     Range,
     // Shard `begin` of ctx.mergedSecs[index]
     ShardOf,
-    // Part `begin` of the compressed ctx.outs[index]
-    Compressed,
+    // Part `begin` of OutSec::encoded of ctx.outs[index]
+    Encoded,
     // .eh_frame of the files [begin, end) of ctx.liveObjs
     Eh,
     // The local symbols of the files [begin, end) of ctx.liveObjs
@@ -1189,11 +1250,11 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
     const OutSec &out = ctx.outs[i];
     if (isSkipped(out) || isSynthetic(ctx, out))
       continue;
-    if (!out.compressed.empty()) {
+    if (!out.encoded.empty()) {
       u64 off = out.off;
-      for (u32 part = 0; part < out.compressed.size(); ++part) {
-        tasks.push({off, Task::Compressed, i, part, 0});
-        off += out.compressed[part].size();
+      for (u32 part = 0; part < out.encoded.size(); ++part) {
+        tasks.push({off, Task::Encoded, i, part, 0});
+        off += out.encoded[part].size();
       }
       continue;
     }
@@ -1211,7 +1272,7 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
     const Merged &merged = *ctx.mergedSecs[i];
     // With -z nosectionheader, it is SHT_NOBITS if it is not allocated.
     const OutSec &out = ctx.outs[ctx.outOfClass[merged.leader->osec]];
-    if (isSkipped(out) || !out.compressed.empty())
+    if (isSkipped(out) || !out.encoded.empty())
       continue;
     for (u32 shard = 0; shard < std::size(merged.shards); ++shard)
       if (merged.shards[shard].size)
@@ -1221,7 +1282,7 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
   // SECTIONS may have placed an index among other sections.
   auto addIndexTasks = [&](Synthetic index, Task::Kind kind, u32 numTasks) {
     const OutSec &out = *synOut(ctx, index);
-    if (isSkipped(out) || !out.compressed.empty())
+    if (isSkipped(out) || !out.encoded.empty())
       return;
     const u64 off = out.off + offsetOf(ctx, synSec(ctx, index));
     for (u32 task = 0; task < numTasks; ++task)
@@ -1286,7 +1347,7 @@ static Vec<Task> makeTasks(Ctx &ctx) {
 
 // Writes the BYTE and similar commands of an output section over the gaps that they are in.
 static void writeData(Ctx &ctx, const OutSec &out) {
-  if (out.type == SHT_NOBITS || !out.compressed.empty())
+  if (out.type == SHT_NOBITS || !out.encoded.empty())
     return;
   // An expression may add commands.
   for (size_t i = 0; i < out.desc->commands.size(); ++i) {
@@ -1345,6 +1406,8 @@ void yauld::compressSections(Ctx &ctx) {
     }
     if (ctx.e.count)
       continue;
+    if (!out.encoded.empty())
+      unsupported(ctx, "--compress-sections for " + str(out.name));
     // addSectionTasks() has no tasks for the other sections of the linker.
     for (int i = 0; i < numSynthetics; ++i)
       if (synOut(ctx, Synthetic(i)) == &out && i != SynDebugNames && i != SynGdbIndex)
@@ -1360,13 +1423,13 @@ void yauld::compressSections(Ctx &ctx) {
     addSectionTasks(ctx, tasks, &out);
     parallelFor(ctx, tasks.size, [&](size_t i) { writeContents(ctx, tasks[i]); });
     writeData(ctx, out);
-    out.compressed = compress(ctx, {(char *)ctx.out.buf, out.size}, compression);
+    out.encoded = compress(ctx, {(char *)ctx.out.buf, out.size}, compression);
     munmap(ctx.out.buf, out.size + 1);
     // It stays as it is if compression does not make it smaller.
-    if (out.compressed.empty())
+    if (out.encoded.empty())
       continue;
     out.size = 0;
-    for (string_view part : out.compressed)
+    for (string_view part : out.encoded)
       out.size += part.size();
     out.flags |= SHF_COMPRESSED;
   }
@@ -1427,8 +1490,8 @@ void yauld::writeOutput(Ctx &ctx) {
     case Task::DebugNames:
       writeContents(ctx, task);
       break;
-    case Task::Compressed: {
-      const string_view part = ctx.outs[task.index].compressed[task.begin];
+    case Task::Encoded: {
+      const string_view part = ctx.outs[task.index].encoded[task.begin];
       ctx.out.prepare(task.off, part.size());
       memcpy(ctx.out.buf + task.off, part.data(), part.size());
       break;

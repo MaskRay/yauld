@@ -6,6 +6,7 @@
 
 #include "Arch.h"
 #include "Compress.h"
+#include "Crel.h"
 #include "LinkerScript.h"
 #include "Names.h"
 #include <algorithm>
@@ -312,6 +313,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
   case SHT_SYMTAB_SHNDX:
     return readSymtabShndx(shdr);
   case SHT_RELA:
+  case shtCrel:
     if (!CopyRelocs)
       return nullptr;
     break;
@@ -330,9 +332,6 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
       discard(header);
     else
       setUnsupported(file, "SHT_REL");
-    return nullptr;
-  case shtCrel:
-    setUnsupported(file, "SHT_CREL");
     return nullptr;
   case shtLlvmDependentLibraries:
     if (relocatable)
@@ -372,7 +371,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
 // Records what is not supported about a section.
 template <bool CopyRelocs>
 void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, u32 type, const char *name) {
-  const bool isOrdinary = type == SHT_PROGBITS || mergesToProgbits(ctx, type) || type == SHT_RELA || type == SHT_GROUP;
+  const bool isOrdinary = type == SHT_PROGBITS || mergesToProgbits(ctx, type) || isRelocType(type) || type == SHT_GROUP;
   if (!isOrdinary) {
     const bool isEncodable = type >= SHT_LOOS && secType(secTypeCode(type)) == type;
     if (!isEncodable || (type == shtLlvmDyndbg && !strcmp(name, ".debug_llvm_dyndbg")))
@@ -449,7 +448,7 @@ const char *SectionDigester<CopyRelocs>::addSection(u32 header, u32 type, u64 sh
   sec.size = shdr.size;
   sec.file = file.id;
   // matchSections() replaces the class of relocation sections.
-  sec.osec = CopyRelocs && type == SHT_RELA ? OText : classify(ctx, name);
+  sec.osec = CopyRelocs && isRelocType(type) ? OText : classify(ctx, name);
   sec.entsize = shdr.entsize;
   sec.p2align = shdr.addralign ? __builtin_ctzll(shdr.addralign) : 0;
   sec.type = secTypeCode(type);
@@ -547,6 +546,13 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::linkRelocs(u
   }
   target.relOff = shdr.offset;
   target.numRel = shdr.size / sizeof(Rela);
+  if (shdr.type == shtCrel) {
+    const u64 count = countCrel({file.data + shdr.offset, shdr.size});
+    if (count == malformedCrel)
+      return "malformed SHT_CREL section";
+    target.numRel = count;
+    file.hasCrel = true;
+  }
 
   if (relaIndex) {
     Sec &rela = file.secs[relaIndex];
@@ -617,7 +623,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinks() 
     if (likely(type == SHT_PROGBITS))
       continue;
     const char *invalid = nullptr;
-    if (type == SHT_RELA)
+    if (isRelocType(type))
       invalid = linkRelocs(header);
     else if (type == SHT_GROUP)
       invalid = readGroup(file.shdrs[header]);
@@ -849,6 +855,7 @@ static const char *digest(Ctx &ctx, ObjFile &file) {
     return nullptr;
   if (ehdr.shentsize != sizeof(Shdr) || !isInFile(ehdr.shoff, sizeof(Shdr), file.size))
     return "invalid section headers";
+  file.relBase = file.data;
   file.shdrs = (const Shdr *)(file.data + ehdr.shoff);
   file.numShdrs = ehdr.shnum ? ehdr.shnum : file.shdrs[0].size;
   const u32 namesHeader = ehdr.shstrndx == SHN_XINDEX ? u32(file.shdrs[0].link) : ehdr.shstrndx;

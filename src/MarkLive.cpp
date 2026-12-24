@@ -7,6 +7,7 @@
 #include "MarkLive.h"
 #include "Arch/Scan.h"
 #include "Compress.h"
+#include "Crel.h"
 #include "LinkerScript.h"
 #include <algorithm>
 #include <span>
@@ -100,6 +101,37 @@ u32 yauld::pieceAt(const Merge &merge, u64 offset) {
   for (u32 n = merge.numPieces; n > 1; n -= n / 2)
     first = first[n / 2] <= offset ? first + n / 2 : first;
   return first - merge.off;
+}
+
+// Decodes the SHT_CREL sections of the sections that are not discarded. Copies the SHT_RELA ones, so that all have the
+// same base.
+static void decodeCrels(Ctx &ctx, ObjFile &file) {
+  // Calls fn(header, target) for the relocation sections of SectionDigester::linkRelocs().
+  auto forEach = [&](auto fn) {
+    for (const Shdr &shdr : std::span(file.shdrs, file.numShdrs)) {
+      if (!isRelocType(shdr.type) || (shdr.flags & SHF_EXCLUDE && !ctx.arg.relocatable))
+        continue;
+      const u32 target = file.secIdx[shdr.info];
+      if (!(file.state[target].load(relaxed) & Discarded))
+        fn(shdr, file.secs[target]);
+    }
+  };
+
+  u64 numRels = 0;
+  forEach([&](const Shdr &, const Sec &sec) { numRels += sec.numRel; });
+  if (numRels > UINT32_MAX / sizeof(Rela))
+    unsupported(ctx, file.name() + ": 4 GiB or more of relocations");
+  Rela *rels = alloc<Rela>(numRels);
+  file.relBase = (const u8 *)rels;
+  forEach([&](const Shdr &shdr, Sec &sec) {
+    const u8 *contents = file.data + shdr.offset;
+    sec.relOff = (const u8 *)rels - file.relBase;
+    if (shdr.type == SHT_RELA)
+      memcpy(rels, contents, sec.numRel * sizeof(Rela));
+    else if (!decodeCrel({contents, shdr.size}, rels))
+      failFile(ctx, file, "malformed SHT_CREL section");
+    rels += sec.numRel;
+  });
 }
 
 // Splits an .eh_frame section into CIEs and FDEs. (lld: EhInputSection::split)
@@ -206,9 +238,11 @@ void Binder::splitFile(ObjFile &file) {
     }
 
   for (Dependent dependent : file.dependents)
-    if (file.secs[dependent.sec].type == SHT_RELA && file.state[dependent.on].load(relaxed) & Discarded)
+    if (file.secs[dependent.sec].isRelocs() && file.state[dependent.on].load(relaxed) & Discarded)
       file.state[dependent.sec].store(Discarded, relaxed);
 
+  if (file.hasCrel)
+    decodeCrels(ctx, file);
   for (Merge &merge : file.merges)
     if (!(file.stateOf(merge.sec) & Discarded) && !splitMerge(ctx, file, merge, *offsets, *hashes))
       (*unterminated).push(&merge);
@@ -558,7 +592,7 @@ static void markRoots(Ctx &ctx, ObjFile &file, Vec<Sec *> &stack) {
   for (u32 i = firstSec; i < file.numSecs; ++i) {
     Sec &sec = file.secs[i];
     if (!(sec.flags & (SAlloc | SRetain | SLinkOrder)) && !sec.group) {
-      if (unlikely(file.state[i].load(relaxed) & Discarded) || sec.type == SHT_RELA)
+      if (unlikely(file.state[i].load(relaxed) & Discarded) || sec.isRelocs())
         continue;
       // Sections that are not allocated, such as debug sections, are live. They keep nothing that they refer to.
       file.state[i].store(Live, relaxed);
