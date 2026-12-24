@@ -603,6 +603,9 @@ OPTIONS = {  # the files, and the command lines that link them
     # Not even a thunk reaches these.
     "aarch64-thunk-range": ([A64_FAR + ".globl _start\n_start: bl far\nb far+4\n.word %pltpcrel(far)\n" + '.section .text.far,"ax"\nfar: bl _start\n.data\n.word %pltpcrel(far)\n'],
         [f"--threads=1 {o} -T t 1.o" for o in ("", "-pie")], {"t": THUNK_SCRIPT.format("0x200000000")}),
+    # So many different strings that the hash tables grow
+    "many-strings": (['.globl _start\n_start: ret\n.section .debug_str,"MS",@progbits,1\n' + "".join(f'.asciz "{i}"\n' for i in range(k, 150000)) for k in (0, 75000)],
+        ["1.o 2.o -z muldefs", "2.o 1.o -z muldefs", "-O2 1.o 2.o -z muldefs"]),
     # Small outputs in which one branch goes far beyond the sections
     "aarch64-far-branch": ([A64 + f".globl _start, g\n_start: {text}\n.section .text.g,\"ax\"\ng: nop\nl: ret\n" for text in (
         "bl g+0x10000000", "b l-0x9000000", "bl far\n.globl far\n.set far, g+0x9000000", "bl far\nbl far\n.globl far\n.set far, g-0x9000000",

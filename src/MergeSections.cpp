@@ -311,12 +311,42 @@ void Merger::collectRefs(Chunk &chunk) {
   }
 }
 
-// Puts the different pieces of a shard into it, with a hash table that uses linear probing.
-void Merger::mergeShard(const ShardTask &task) {
+namespace {
+// The different pieces of a shard by hash, with linear probing
+class PieceTable {
+public:
   struct Slot {
     u32 hash;
     u32 piece; // index + 1, or 0
   };
+
+  PieceTable(u32 numSlots) : slots(alloc<Slot>(numSlots)), mask(numSlots - 1) {}
+  Slot &firstOf(u32 hash) const { return slots[hash >> 1 & mask]; }
+  Slot &after(const Slot &slot) const { return slots[(&slot - slots + 1) & mask]; }
+  bool isFull(u32 numPieces) const { return u64(numPieces) * 4 > u64(mask) * 3; }
+  PieceTable enlarged() const;
+
+private:
+  Slot *slots;
+  u32 mask;
+};
+} // namespace
+
+PieceTable PieceTable::enlarged() const {
+  PieceTable larger((mask + 1) * 4);
+  for (const Slot &slot : std::span(slots, mask + 1)) {
+    if (!slot.piece)
+      continue;
+    Slot *place = &larger.firstOf(slot.hash);
+    while (place->piece)
+      place = &larger.after(*place);
+    *place = slot;
+  }
+  return larger;
+}
+
+// Puts the different pieces of a shard into it.
+void Merger::mergeShard(const ShardTask &task) {
   Shard &shard = task.merged->shards[task.shard];
   const u64 align = u64(1) << task.merged->p2align;
   const bool keepsIndex = mergesTails(*task.merged);
@@ -326,17 +356,20 @@ void Merger::mergeShard(const ShardTask &task) {
   if (!numRefs)
     return;
 
-  const u32 mask = std::bit_ceil(numRefs * 3 / 2) - 1;
-  Slot *slots = alloc<Slot>(mask + 1);
+  // Most debug strings are equal to another one. A small table stays in the cache.
+  constexpr u32 minSlots = 1 << 12;
+  PieceTable table(std::bit_ceil(std::max(numRefs / 4, std::min(numRefs * 2, minSlots))));
   shard.pieces.reserve(numRefs);
   for (u32 i = task.firstChunk; i < task.lastChunk; ++i) {
     Vec<Ref> &refs = chunks[i].refs[task.shard];
     for (u32 k = 0; k < refs.size; ++k) {
       if (k + 8 < refs.size)
-        prefetch(&slots[refs[k + 8].hash >> 1 & mask]);
+        prefetch(&table.firstOf(refs[k + 8].hash));
       Ref &ref = refs[k];
-      for (u32 pos = ref.hash >> 1 & mask;; pos = (pos + 1) & mask) {
-        Slot &slot = slots[pos];
+      if (unlikely(table.isFull(shard.pieces.size)))
+        table = table.enlarged();
+      for (PieceTable::Slot *place = &table.firstOf(ref.hash);; place = &table.after(*place)) {
+        PieceTable::Slot &slot = *place;
         if (!slot.piece) {
           shard.size = alignTo(shard.size, align);
           shard.pieces.push({ref.data, ref.len, u32(shard.size)});
