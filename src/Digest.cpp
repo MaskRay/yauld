@@ -21,6 +21,30 @@ static const char *sectionProblem(const char *name, const string &what) {
   return problem(string(":(") + name + "): " + what);
 }
 
+// The message of arrayProblem()
+[[gnu::cold, gnu::noinline]] static const char *describeArrayProblem(const Shdr &shdr, u32 index, u32 entrySize,
+                                                                     u64 fileSize) {
+  auto section = [&] { return "section [index " + std::to_string(index) + "] has "; };
+  if (shdr.entsize != entrySize && entrySize != 1)
+    return problem(section() + "invalid sh_entsize: expected " + std::to_string(entrySize) + ", but got " +
+                   std::to_string(shdr.entsize));
+  if (shdr.size % entrySize)
+    return problem(section() + "an invalid sh_size (" + std::to_string(shdr.size) +
+                   ") which is not a multiple of its sh_entsize (" + std::to_string(shdr.entsize) + ")");
+  const bool isOverflow = shdr.offset + shdr.size < shdr.offset;
+  return problem(section() + "a sh_offset (" + hex(shdr.offset) + ") + sh_size (" + hex(shdr.size) + ") that " +
+                 (isOverflow ? "cannot be represented" : "is greater than the file size (" + hex(fileSize) + ")"));
+}
+
+// Returns what is wrong with a section that has entries of that size, or null. entrySize 1: of any size (LLVM:
+// ELFFile::getSectionContentsAsArray)
+static inline const char *arrayProblem(const Shdr &shdr, u32 index, u32 entrySize, u64 fileSize) {
+  const bool isSizeValid = (shdr.entsize == entrySize || entrySize == 1) && shdr.size % entrySize == 0;
+  if (likely(isSizeValid && isInFile(shdr.offset, shdr.size, fileSize)))
+    return nullptr;
+  return describeArrayProblem(shdr, index, entrySize, fileSize);
+}
+
 void yauld::setUnsupported(ObjFile &file, const string &what) {
   if (!file.problem)
     file.problem = problem(what + " is not supported yet");
@@ -221,7 +245,7 @@ private:
   const char *decompressAllocated();
   const char *readLinks();
   const char *linkRelocs(u32 header);
-  const char *readGroup(const Shdr &shdr);
+  const char *readGroup(u32 header);
   const char *readLinkOrder();
   void createPieces();
 
@@ -636,9 +660,10 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::linkRelocs(u
 
 // Links the members of a section group for --gc-sections, and records the group. resolveSymbols() decides which group
 // with a signature is kept.
-template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(const Shdr &shdr) {
-  if (!isInFile(shdr))
-    return "a section extends past the end of the file";
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(u32 header) {
+  const Shdr &shdr = file.shdrs[header];
+  if (const char *invalid = arrayProblem(shdr, header, sizeof(u32), file.size))
+    return invalid;
   if (shdr.info >= file.numSyms)
     return "invalid symbol index";
   if (shdr.size < sizeof(u32))
@@ -693,7 +718,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinks() 
     if (isRelocType(type))
       invalid = linkRelocs(header);
     else if (type == SHT_GROUP)
-      invalid = readGroup(file.shdrs[header]);
+      invalid = readGroup(header);
     if (invalid)
       return invalid;
   }
@@ -862,7 +887,8 @@ static void digestGlobals(Ctx &ctx, ObjFile &file) {
   for (u32 i = 0; i < numGlobals; ++i) {
     const ElfSym &sym = file.syms[file.firstGlobal + i];
     if (sym.name >= file.strtabSize)
-      failInvalid(ctx, file, "symbol name offset");
+      fatal(ctx, withoutRecovery(ctx, file.name() + ": st_name (" + hex(sym.name) +
+                                          ") is past the end of the string table of size " + hex(file.strtabSize)));
     const u32 binding = sym.binding();
     const u32 type = sym.type();
     const bool isUndefined = sym.shndx == SHN_UNDEF;
@@ -913,6 +939,26 @@ static void digestSymbols(Ctx &ctx, ObjFile &file) {
   }
 }
 
+// Finds the names of the sections. header: that of the string table
+static const char *readSectionNames(Ctx &ctx, ObjFile &file, u32 header) {
+  if (header < file.numShdrs)
+    file.shstrtab = stringTable(file.data, file.size, file.shdrs[header]);
+  if (!file.shstrtab)
+    return "invalid section headers";
+
+  // The names are visited in random order: read them once in memory order.
+  const u64 size = file.shdrs[header].size;
+  for (u64 off = 0; off < size; off += 64)
+    (void)*(volatile const char *)(file.shstrtab + off);
+  for (const Shdr &shdr : std::span(file.shdrs, file.numShdrs))
+    if (unlikely(shdr.name >= size)) {
+      const bool isUnused = shdr.type == SHT_GROUP && ctx.arg.resolveGroups;
+      if (!isUnused)
+        return "invalid section name";
+    }
+  return nullptr;
+}
+
 // Finds the tables of an object, then reads its sections and symbols.
 static const char *digest(Ctx &ctx, ObjFile &file) {
   const Ehdr &ehdr = *(const Ehdr *)file.data;
@@ -926,19 +972,12 @@ static const char *digest(Ctx &ctx, ObjFile &file) {
   file.shdrs = (const Shdr *)(file.data + ehdr.shoff);
   file.numShdrs = ehdr.shnum ? ehdr.shnum : file.shdrs[0].size;
   const u32 namesHeader = ehdr.shstrndx == SHN_XINDEX ? u32(file.shdrs[0].link) : ehdr.shstrndx;
-  if (!isInFile(ehdr.shoff, u64(file.numShdrs) * sizeof(Shdr), file.size) || namesHeader >= file.numShdrs)
+  if (!isInFile(ehdr.shoff, u64(file.numShdrs) * sizeof(Shdr), file.size))
     return "invalid section headers";
-  file.shstrtab = stringTable(file.data, file.size, file.shdrs[namesHeader]);
-  if (!file.shstrtab)
-    return "invalid section headers";
-
-  // Section names are visited in random order: read them once in memory order.
-  const u64 namesSize = file.shdrs[namesHeader].size;
-  for (u64 off = 0; off < namesSize; off += 64)
-    (void)*(volatile const char *)(file.shstrtab + off);
-  for (const Shdr &shdr : std::span(file.shdrs, file.numShdrs))
-    if (shdr.name >= namesSize)
-      return "invalid section name";
+  // The files of --just-symbols have no sections.
+  if (!file.justSymbols)
+    if (const char *invalid = readSectionNames(ctx, file, namesHeader))
+      return invalid;
 
   const char *invalid =
       ctx.arg.copyRelocs ? SectionDigester<true>(ctx, file).run() : SectionDigester<false>(ctx, file).run();
@@ -956,7 +995,6 @@ public:
   const char *run();
 
 private:
-  const char *checkRange(u32 index);
   const char *findSections();
   const char *readDynamic();
   void readVerdefs();
@@ -976,17 +1014,6 @@ private:
 };
 } // namespace
 
-// llvm: ELFFile::getSectionContentsAsArray
-const char *DsoDigester::checkRange(u32 index) {
-  const Shdr &shdr = shdrs[index];
-  if (shdr.type == SHT_NOBITS || isInFile(shdr.offset, shdr.size, file.size))
-    return nullptr;
-  const bool isOverflow = shdr.offset + shdr.size < shdr.offset;
-  return problem("section [index " + std::to_string(index) + "] has a sh_offset (" + hex(shdr.offset) +
-                 ") + sh_size (" + hex(shdr.size) + ") that " +
-                 (isOverflow ? "cannot be represented" : "is greater than the file size (" + hex(file.size) + ")"));
-}
-
 // Finds the symbol table and the sections for dynamic linking.
 const char *DsoDigester::findSections() {
   const Ehdr &ehdr = *(const Ehdr *)file.data;
@@ -996,8 +1023,9 @@ const char *DsoDigester::findSections() {
     return "65280 or more section headers in a shared library are not supported yet";
   shdrs = (const Shdr *)(file.data + ehdr.shoff);
   for (const Shdr &shdr : std::span(shdrs, ehdr.shnum)) {
-    if (const char *invalid = checkRange(&shdr - shdrs))
-      return invalid;
+    if (shdr.type != SHT_NOBITS)
+      if (const char *invalid = arrayProblem(shdr, &shdr - shdrs, 1, file.size))
+        return invalid;
     switch (shdr.type) {
     case SHT_DYNSYM:
       file.syms = (const ElfSym *)(file.data + shdr.offset);
@@ -1032,12 +1060,8 @@ const char *DsoDigester::findSections() {
 // Reads DT_NEEDED and DT_SONAME.
 const char *DsoDigester::readDynamic() {
   constexpr u32 entrySize = 16;
-  const string section = "section [index " + std::to_string(dynamic - shdrs) + "] has ";
-  if (dynamic->entsize != entrySize)
-    return problem(section + "invalid sh_entsize: expected 16, but got " + std::to_string(dynamic->entsize));
-  if (dynamic->size % entrySize)
-    return problem(section + "an invalid sh_size (" + std::to_string(dynamic->size) +
-                   ") which is not a multiple of its sh_entsize (16)");
+  if (const char *invalid = arrayProblem(*dynamic, dynamic - shdrs, entrySize, file.size))
+    return invalid;
   for (u64 off = 0; off < dynamic->size; off += entrySize) {
     const u8 *entry = file.data + dynamic->offset + off;
     const u64 tag = read<u64>(entry);

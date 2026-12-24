@@ -103,14 +103,8 @@ eh-frame-hdr-sort | 1 refused
 errorloc-dwarf | 3 refused
 errorloc-dwarf | a.o -o %o | messages
 errorloc-dwarf | a.o -o %o -pie | messages
-group-invalid | stname.o -o %o | messages
-group-invalid | entsize.o -o %o | exit status, messages, output
-group-invalid | size.o -o %o | exit status, messages, output
-group-invalid | offset.o -o %o | messages
-group-invalid | name.o -o %o | exit status, messages, output
 group-invalid | name.o -o %o -r | messages
 group-invalid | deplibs1.o -o %o | messages
-group-invalid | deplibs2.o -o %o | messages
 i386 | 99 refused
 icf-rel | 7 refused
 incompatible-emulation | 5 refused
