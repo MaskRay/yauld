@@ -161,4 +161,45 @@ bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym); // the address of an ifun
 inline u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {
   return s.flags & SPieces ? mergedOf(ctx, f, s).p2align : s.p2align;
 }
+
+// MergeSections.cpp
+void mergeSections(Ctx &ctx);
+
+// OutputSections.cpp
+void appendSection(Ctx &ctx, ObjFile &f, u32 i, bool needed = true);
+u32 checkedSize(Ctx &ctx, u64 size, string_view name);
+void resizeSynthetic(Ctx &ctx, Synthetic s, u64 size);
+void layoutInputs(Ctx &ctx);
+void resolveLinkOrder(Ctx &ctx);
+void linkCopiedSections(Ctx &ctx);
+
+// SymbolTables.cpp
+void demoteSymbols(Ctx &ctx);
+constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux);
+Slots &addSlots(Ctx &ctx, u32 id);
+void countSymbols(Ctx &ctx);
+void buildGnuHash(Ctx &ctx);
+void buildSysvHash(Ctx &ctx);
+
+// EhFrame.cpp
+u64 layoutEhFrame(Ctx &ctx);
+u64 ehOffset(const ObjFile &f, const Sec &s, u64 off);
+
+// Segments.cpp
+const u64 *startOption(Ctx &ctx, string_view name);
+bool isRelro(Ctx &ctx, const OutSec &o);
+void createPhdrs(Ctx &ctx);
+void removeEmptyLoads(Ctx &ctx);
+void assignFileOffsets(Ctx &ctx);
+void checkSections(Ctx &ctx);
+void checkSupported(Ctx &ctx);
+
+// RelativeRelocs.cpp
+void collectRelative(Ctx &ctx);
+void orderRelative(Ctx &ctx);
+bool encodeRelr(Ctx &ctx);
+
+// SyntheticSections.cpp
+void createSyntheticSections(Ctx &ctx);
+void computeDynamic(Ctx &ctx);
 } // namespace yauld
