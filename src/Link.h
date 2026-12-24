@@ -41,7 +41,17 @@ struct Sec {
 static_assert(sizeof(Sec) == 32);
 
 constexpr u64 shfLarge = 0x10000000; // SHF_X86_64_LARGE, unused on the other targets
+// The usual sh_flags. SectionDigester::addUnusualFlags() is for the others.
+constexpr u64 usualFlags =
+    SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS;
+// Section types that elf.h lacks
+constexpr u32 shtCrel = 0x40000014;
+constexpr u32 shtLlvmAddrsig = 0x6fff4c03;
+constexpr u32 shtLlvmDependentLibraries = 0x6fff4c04;
+constexpr u32 shtLlvmCallGraphProfile = 0x6fff4c09;
+constexpr u32 shtLlvmLto = 0x6fff4c0c;
 constexpr u32 shtLlvmCfiJumpTable = 0x6fff4c0e;
+constexpr u32 shtLlvmDyndbg = 0x6fff4c10;
 // Sec::type is the type, or 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types and 0xf0 | n for SHT_GNU_*.
 inline u32 secType(u8 t) {
   if (likely(t < 0xc0))
@@ -105,6 +115,8 @@ struct Dependent {
   u32 on, sec;
 };
 
+enum DigestState : u8 { DigestNone, DigestClaimed, DigestDone, DigestIncompatible /* with the target */ };
+
 struct ObjFile {
   const u8 *data;
   u64 size;
@@ -112,13 +124,13 @@ struct ObjFile {
   u32 id;
   u32 order; // files in one group have the same number
   bool extracted;
-  bool justSymbols;       // from --just-symbols: no sections, so all symbols are absolute
-  bool isBinary;          // made of a file for --format=binary
-  bool thin;              // a member of a thin archive; digest() maps it
-  bool checkGlobals;      // bindFile() checks the type and binding of each global symbol
-  bool definesTls;        // a global STT_TLS symbol
-  bool definesIfunc;      // a global STT_GNU_IFUNC symbol
-  atomic<u8> digestState; // 0: free, 1: claimed, 2: done, 3: for another target
+  bool justSymbols;  // from --just-symbols: no sections, so all symbols are absolute
+  bool isBinary;     // made of a file for --format=binary
+  bool thin;         // a member of a thin archive; digest() maps it
+  bool checkGlobals; // bindFile() checks the type and binding of each global symbol
+  bool definesTls;   // a global STT_TLS symbol
+  bool definesIfunc; // a global STT_GNU_IFUNC symbol
+  atomic<u8> digestState;
   const char *problem;    // what makes the file unsupported
   u32 features;           // Arch::featureAnd
   u32 pos;                // in liveObjs
@@ -176,6 +188,8 @@ struct ObjFile {
   bool isObject() const { return shdrs && !isBinary; } // in lld's objectFiles
 };
 constexpr u16 noName = 0xffff;
+// Of an element of .gnu.version. The other bit means that the version is hidden.
+constexpr u16 versionMask = 0x7fff;
 
 struct DsoFile {
   const u8 *data;
@@ -840,6 +854,10 @@ inline u32 typeOf(Ctx &ctx, u32 id) {
   return ctx.symDef[id].file ? elfSym(ctx, id).type() : (ctx.symState[id] & TypeMask) >> TypeShift;
 }
 
+// Threads take this many symbol ids at a time.
+constexpr u32 symIdBatch = 256;
+
+void addKnownClasses(Ctx &ctx);
 u32 numClasses(Ctx &ctx);
 string_view className(Ctx &ctx, u32 c);
 u32 internClass(Ctx &ctx, string_view name);

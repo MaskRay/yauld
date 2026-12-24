@@ -1,0 +1,1073 @@
+//===- Digest.cpp - One pass over the metadata of each input file -------===//
+
+// Any thread digests a file: it creates the sections, checks and links them, and interns the names of global symbols.
+// The main thread resolves the symbols at the same time. A problem of an object matters only if it becomes part of the
+// link, so that what is not supported is recorded in ObjFile::problem. Functions return what is invalid, or null.
+
+#include "Arch.h"
+#include "Compress.h"
+#include "LinkerScript.h"
+#include "Names.h"
+#include <algorithm>
+#include <span>
+
+using namespace yauld;
+
+static bool isInFile(u64 off, u64 size, u64 fileSize) { return off <= fileSize && size <= fileSize - off; }
+
+static const char *problem(const string &what) { return save(what).data(); }
+static const char *sectionProblem(const char *name, const string &what) {
+  return problem(string(":(") + name + "): " + what);
+}
+
+static void setUnsupported(ObjFile &file, const string &what) {
+  if (!file.problem)
+    file.problem = problem(what + " is not supported yet");
+}
+
+// Returns a string table that ends with a null and has 16 readable bytes after it, or null if it is invalid.
+static const char *stringTable(const u8 *data, u64 size, const Shdr &shdr) {
+  constexpr u32 padding = 16;
+  if (!isInFile(shdr.offset, shdr.size, size) || !shdr.size || data[shdr.offset + shdr.size - 1])
+    return nullptr;
+  if (shdr.offset + shdr.size + padding <= size)
+    return (const char *)data + shdr.offset;
+  char *copy = alloc<char>(shdr.size + padding);
+  memcpy(copy, data + shdr.offset, shdr.size);
+  return copy;
+}
+
+// Names of input sections. Those from stringTable() can be compared without regard to their length.
+
+template <size_t N> static bool startsWith(const char *name, const char (&prefix)[N]) {
+  return !memcmp(name, prefix, N - 1);
+}
+// Whether the name is the prefix, or continues with '.'
+template <size_t N> static bool hasPrefix(const char *name, const char (&prefix)[N]) {
+  return startsWith(name, prefix) && (!name[N - 1] || name[N - 1] == '.');
+}
+static bool hasPrefix(string_view name, string_view prefix) {
+  return name.starts_with(prefix) && (name.size() == prefix.size() || name[prefix.size()] == '.');
+}
+template <size_t N> static bool isName(const char *name, const char (&other)[N]) { return !memcmp(name, other, N); }
+
+// The output section with -z keep-text-section-prefix and -z keep-data-section-prefix, or an empty string if they do
+// not affect the section (lld: LinkerScript::getOutputSectionName)
+static string_view keptPrefix(Ctx &ctx, string_view name) {
+  if (ctx.arg.zKeepTextPrefix)
+    for (string_view prefix : {".text", ".ltext"}) {
+      if (!hasPrefix(name, prefix))
+        continue;
+      for (string_view kind : {".hot", ".unknown", ".unlikely", ".startup", ".exit", ".split"})
+        if (hasPrefix(name.substr(prefix.size()), kind))
+          return name.substr(0, prefix.size() + kind.size());
+    }
+  if (ctx.arg.zKeepDataPrefix)
+    for (string_view prefix : {".data.rel.ro", ".data", ".rodata", ".bss.rel.ro", ".bss"}) {
+      if (!name.starts_with(prefix))
+        continue;
+      for (string_view kind : {".hot.", ".unlikely."}) {
+        if (name.substr(prefix.size()).starts_with(kind))
+          return name.substr(0, prefix.size() + kind.size() - 1);
+        // .rodata.<string size>.<alignment>.hot.
+        if (prefix == ".rodata" && name.ends_with(kind))
+          return kind == ".hot." ? ".rodata.hot" : ".rodata.unlikely";
+      }
+    }
+  return {};
+}
+
+// Returns the class of the output section for a section name. (lld: LinkerScript::getOutputSectionName)
+[[gnu::always_inline]] static inline u32 classify(Ctx &ctx, const char *name) {
+  if (unlikely(ctx.arg.zKeepTextPrefix || ctx.arg.zKeepDataPrefix)) {
+    const string_view kept = keptPrefix(ctx, name);
+    if (!kept.empty())
+      return internClass(ctx, kept);
+  }
+  if (name[0] == '.')
+    switch (name[1]) {
+    case 't':
+      if (hasPrefix(name, ".text"))
+        return OText;
+      if (hasPrefix(name, ".tbss"))
+        return OTbss;
+      if (hasPrefix(name, ".tdata"))
+        return OTdata;
+      break;
+    case 'r':
+      if (hasPrefix(name, ".rodata"))
+        return ORodata;
+      break;
+    case 'd':
+      if (hasPrefix(name, ".data"))
+        return hasPrefix(name, ".data.rel.ro") ? ODataRelRo : OData;
+      break;
+    case 'b':
+      if (hasPrefix(name, ".bss"))
+        return hasPrefix(name, ".bss.rel.ro") ? OBssRelRo : OBss;
+      break;
+    case 'g':
+      if (startsWith(name, ".gcc_except_tab") && hasPrefix(name + strlen(".gcc_except_tab"), "le"))
+        return OGccExceptTable;
+      break;
+    case 'e':
+      if (isName(name, ".eh_frame"))
+        return OEhFrame;
+      break;
+    case 'i':
+      if (hasPrefix(name, ".init_array"))
+        return OInitArray;
+      break;
+    case 'f':
+      if (hasPrefix(name, ".fini_array"))
+        return OFiniArray;
+      break;
+    case 'c':
+      if (isName(name, ".comment"))
+        return OComment;
+      break;
+    }
+  for (string_view prefix : {".ltext", ".ldata", ".lrodata", ".lbss", ".sbss", ".sdata", ".srodata",
+                             ".gnu.build.attributes", ".ctors", ".dtors"})
+    if (hasPrefix(string_view(name), prefix))
+      return internClass(ctx, prefix);
+  return internClass(ctx, name);
+}
+
+// Returns the bits of the GNU property of type featureAnd in .note.gnu.property. (lld: readGnuProperty)
+static u32 readGnuProperty(u32 featureAnd, std::span<const u8> contents) {
+  constexpr u32 headerSize = 12;
+  u32 features = 0;
+  const u8 *end = contents.data() + contents.size();
+  for (const u8 *note = contents.data(); end - note >= 16;) {
+    const u32 nameSize = read<u32>(note);
+    const u32 descSize = read<u32>(note + 4);
+    const u32 type = read<u32>(note + 8);
+    const u32 descOff = headerSize + alignTo(nameSize, 4);
+    const u8 *next = note + alignTo(descOff + descSize, 8);
+    if (next > end)
+      break;
+    if (type == NT_GNU_PROPERTY_TYPE_0 && nameSize == 4 && !memcmp(note + headerSize, "GNU", 4)) {
+      const u8 *descEnd = note + descOff + descSize;
+      for (const u8 *property = note + descOff; descEnd - property >= 8;) {
+        const u32 dataSize = read<u32>(property + 4);
+        if (read<u32>(property) == featureAnd && dataSize >= 4 && descEnd - property >= 12)
+          features |= read<u32>(property + 8);
+        property += 8 + alignTo(dataSize, 8);
+      }
+    }
+    note = next;
+  }
+  return features;
+}
+
+// Sections of objects
+
+namespace {
+// Fills in ObjFile::secs and what belongs to them. CopyRelocs is Config::copyRelocs, so that ordinary links do nothing
+// for it.
+template <bool CopyRelocs> class SectionDigester {
+public:
+  SectionDigester(Ctx &ctx, ObjFile &file)
+      : ctx(ctx), file(file), relocatable(CopyRelocs && ctx.arg.relocatable), scriptKeeps(ctx.script->keeps) {}
+  const char *run();
+
+private:
+  const char *readHeader(u32 header);
+  const char *readSymtab(const Shdr &shdr);
+  const char *readSymtabShndx(const Shdr &shdr);
+  bool readNote(const Shdr &shdr, const char *name);
+  const char *addSection(u32 header, u32 type, u64 shFlags, const char *name);
+  void checkSection(const Shdr &shdr, u32 type, const char *name);
+  const char *addUnusualFlags(Sec &sec, u16 &flags, u64 shFlags, const char *name);
+  bool isRoot(const Sec &sec, u32 type, const char *name);
+  const char *decompressAllocated();
+  const char *readLinks();
+  const char *linkRelocs(u32 header);
+  const char *readGroup(const Shdr &shdr);
+  const char *readLinkOrder();
+  void createPieces();
+
+  const char *nameOf(const Shdr &shdr) const { return file.shstrtab + shdr.name; }
+  bool isInFile(const Shdr &shdr) const { return ::isInFile(shdr.offset, shdr.size, file.size); }
+  void discard(u32 header) { file.secIdx[header] = discardedSec; }
+
+  Ctx &ctx;
+  ObjFile &file;
+  const bool relocatable;
+  const bool scriptKeeps; // KEEP may match
+  u32 numSecs = firstSec;
+  u32 numGroups = 0;
+  u32 numMerges = 0;
+  u64 decompressedSize = 0; // of the compressed sections with SHF_ALLOC
+  bool hasLinkOrder = false;
+};
+} // namespace
+
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readSymtab(const Shdr &shdr) {
+  if (file.syms)
+    return "more than one symbol table";
+  if (!isInFile(shdr) || shdr.link >= file.numShdrs)
+    return "invalid symbol table";
+  if (!shdr.info || shdr.info > shdr.size / sizeof(ElfSym))
+    return "invalid sh_info in symbol table";
+  file.syms = (const ElfSym *)(file.data + shdr.offset);
+  file.numSyms = shdr.size / sizeof(ElfSym);
+  file.firstGlobal = shdr.info;
+  const Shdr &strtab = file.shdrs[shdr.link];
+  file.strtab = stringTable(file.data, file.size, strtab);
+  file.strtabSize = strtab.size;
+  return file.strtab ? nullptr : "invalid string table";
+}
+
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readSymtabShndx(const Shdr &shdr) {
+  if (!isInFile(shdr))
+    return "a section extends past the end of the file";
+  if (shdr.link >= file.numShdrs || file.shdrs[shdr.link].type != SHT_SYMTAB) {
+    setUnsupported(file, "a SHT_SYMTAB_SHNDX section that is not linked with SHT_SYMTAB");
+    return nullptr;
+  }
+  const u64 numEntries = shdr.size / sizeof(u32);
+  const u64 numSyms = file.shdrs[shdr.link].size / sizeof(ElfSym);
+  if (numEntries != numSyms)
+    error(ctx, file.name() + ": SHT_SYMTAB_SHNDX has " + std::to_string(numEntries) +
+                   " entries, but the symbol table associated has " + std::to_string(numSyms));
+  else
+    file.shndxTable = (const u32 *)(file.data + shdr.offset);
+  return nullptr;
+}
+
+// Reads a section whose name starts with ".n". Returns whether it is a note for the linker, which is dropped.
+template <bool CopyRelocs> bool SectionDigester<CopyRelocs>::readNote(const Shdr &shdr, const char *name) {
+  if (isName(name, ".note.GNU-stack")) {
+    if (shdr.flags & SHF_EXECINSTR && ctx.arg.gnuStack != Config::ExecStack && !relocatable)
+      file.needsExecStack = true;
+    return true;
+  }
+  if (!strcmp(name, ".note.gnu.property")) {
+    file.features |= readGnuProperty(ctx.arch->featureAnd, {file.data + shdr.offset, shdr.size});
+    return true;
+  }
+  if (!strcmp(name, ".note.GNU-split-stack")) {
+    if (relocatable)
+      error(ctx, "cannot mix split-stack and non-split-stack in a relocatable link");
+    else
+      setUnsupported(file, "-fsplit-stack");
+    return true;
+  }
+  return !strcmp(name, ".note.GNU-no-split-stack") || !strcmp(name, ".note.gnu.build-id");
+}
+
+// Creates the section for a section header, or decides that there is none.
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u32 header) {
+  const Shdr &shdr = file.shdrs[header];
+  u32 type = shdr.type;
+  if (file.justSymbols && type != SHT_SYMTAB && type != SHT_SYMTAB_SHNDX)
+    return nullptr;
+  switch (type) {
+  case SHT_NULL:
+  case SHT_STRTAB:
+    return nullptr;
+  case SHT_SYMTAB:
+    return readSymtab(shdr);
+  case SHT_SYMTAB_SHNDX:
+    return readSymtabShndx(shdr);
+  case SHT_RELA:
+    if (!CopyRelocs)
+      return nullptr;
+    break;
+  case SHT_GROUP:
+    ++numGroups;
+    if (!CopyRelocs || ctx.arg.resolveGroups) {
+      // A local signature is relative to this section.
+      file.secIdx[header] = relocatable ? noSec : discardedSec;
+      return nullptr;
+    }
+    break;
+  case SHT_REL:
+    // readCallGraphSections() reads these.
+    if (!relocatable && shdr.info < file.numShdrs && file.shdrs[shdr.info].type == shtLlvmCallGraphProfile &&
+        isInFile(shdr))
+      discard(header);
+    else
+      setUnsupported(file, "SHT_REL");
+    return nullptr;
+  case shtCrel:
+    setUnsupported(file, "SHT_CREL");
+    return nullptr;
+  case shtLlvmDependentLibraries:
+    if (relocatable)
+      break;
+    file.hasDependentLibraries = true;
+    discard(header);
+    return nullptr;
+  }
+
+  const char *name = nameOf(shdr);
+  if (type == ctx.arch->unwindType && !relocatable && !strcmp(name, ".eh_frame"))
+    type = SHT_PROGBITS;
+  const bool isGroup = CopyRelocs && type == SHT_GROUP;
+  const u64 shFlags = isGroup ? 0 : shdr.flags;
+  if ((shFlags & SHF_EXCLUDE && !relocatable) || (type == shtLlvmLto && relocatable)) {
+    if (type == shtLlvmCallGraphProfile && isInFile(shdr))
+      file.callGraph = header;
+    if (type == shtLlvmAddrsig && isInFile(shdr))
+      file.addrsig = header;
+    discard(header);
+    return nullptr;
+  }
+  if (!::isInFile(shdr.offset, type == SHT_NOBITS ? 0 : shdr.size, file.size))
+    return "a section extends past the end of the file";
+  if (name[0] == '.' && name[1] == 'n' && !isGroup && readNote(shdr, name)) {
+    discard(header);
+    return nullptr;
+  }
+  return addSection(header, type, shFlags, name);
+}
+
+// Records what is not supported about a section.
+template <bool CopyRelocs>
+void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, u32 type, const char *name) {
+  const bool isOrdinary = type == SHT_PROGBITS || mergesToProgbits(ctx, type) || type == SHT_RELA || type == SHT_GROUP;
+  if (!isOrdinary) {
+    const bool isEncodable = type >= SHT_LOOS && secType(secTypeCode(type)) == type;
+    if (!isEncodable || (type == shtLlvmDyndbg && !strcmp(name, ".debug_llvm_dyndbg")))
+      setUnsupported(file, "section type " + hex(type) + " of " + name);
+  }
+  if (type == shtLlvmCfiJumpTable && ctx.arg.branchToBranch)
+    setUnsupported(file, "--branch-to-branch with a CFI jump table");
+  if (shdr.size >= UINT32_MAX || shdr.entsize > UINT16_MAX || (shdr.addralign & (shdr.addralign - 1)) ||
+      shdr.addralign > UINT32_MAX)
+    setUnsupported(file, "the size or alignment of a section");
+}
+
+// Gives a section with SHF_COMPRESSED its size and alignment without compression.
+static const char *readCompressionHeader(ObjFile &file, Sec &sec, const char *name) {
+  if (sec.size < sizeof(Elf64_Chdr))
+    return sectionProblem(name, "corrupted compressed section");
+  const Elf64_Chdr header = read<Elf64_Chdr>(file.data + sec.off);
+  if (header.ch_type != ELFCOMPRESS_ZLIB && header.ch_type != ELFCOMPRESS_ZSTD)
+    return sectionProblem(name, "unsupported compression type (" + std::to_string(header.ch_type) + ")");
+  const u32 align = header.ch_addralign;
+  if (header.ch_size >= UINT32_MAX || (align & (align - 1)))
+    setUnsupported(file, "the size or alignment of a compressed section");
+  sec.size = header.ch_size;
+  sec.p2align = align ? __builtin_ctz(align) : 0;
+  return nullptr;
+}
+
+// Adds the flags that few sections have.
+template <bool CopyRelocs>
+const char *SectionDigester<CopyRelocs>::addUnusualFlags(Sec &sec, u16 &flags, u64 shFlags, const char *name) {
+  if (shFlags & ~(usualFlags | SHF_GNU_RETAIN | shfLarge | SHF_LINK_ORDER | SHF_COMPRESSED | SHF_EXCLUDE))
+    setUnsupported(file, "a section flag");
+  if (shFlags & SHF_GNU_RETAIN)
+    flags |= SRetain | SRoot;
+  if (shFlags & shfLarge)
+    flags |= SLarge;
+  if (shFlags & SHF_LINK_ORDER) {
+    flags |= SLinkOrder;
+    hasLinkOrder = true;
+  }
+  if (!(shFlags & SHF_COMPRESSED))
+    return nullptr;
+
+  if (const char *invalid = readCompressionHeader(file, sec, name))
+    return invalid;
+  flags |= SCompressed;
+  if (shFlags & SHF_ALLOC)
+    decompressedSize += alignTo(sec.size, 16);
+  else if (sec.osec == OEhFrame && !relocatable)
+    setUnsupported(file, "SHF_COMPRESSED without SHF_ALLOC in .eh_frame");
+  return nullptr;
+}
+
+// Whether --gc-sections keeps the section because of its name or type. (lld: isReserved)
+template <bool CopyRelocs> bool SectionDigester<CopyRelocs>::isRoot(const Sec &sec, u32 type, const char *name) {
+  const bool hasReservedType = type >= SHT_INIT_ARRAY && type <= SHT_PREINIT_ARRAY;
+  // The names below have one of these classes.
+  if (sec.osec < OInit && sec.osec != OInitArray)
+    return hasReservedType;
+  // glibc before 2.34 needs __libc_atexit and others.
+  if (ctx.arg.gcSections && (!ctx.arg.zStartStopGC || startsWith(name, "__libc_")) && isCIdentifier(name)) {
+    file.startStop.push(numSecs);
+    setFlag(ctx.hasStartStop);
+  }
+  return hasReservedType || isName(name, ".init") || isName(name, ".fini") || startsWith(name, ".init_array") ||
+         isName(name, ".jcr") || startsWith(name, ".ctors") || startsWith(name, ".dtors");
+}
+
+template <bool CopyRelocs>
+const char *SectionDigester<CopyRelocs>::addSection(u32 header, u32 type, u64 shFlags, const char *name) {
+  const Shdr &shdr = file.shdrs[header];
+  Sec &sec = file.secs[numSecs];
+  sec.off = shdr.offset;
+  sec.size = shdr.size;
+  sec.file = file.id;
+  // matchSections() replaces the class of relocation sections.
+  sec.osec = CopyRelocs && type == SHT_RELA ? OText : classify(ctx, name);
+  sec.entsize = shdr.entsize;
+  sec.p2align = shdr.addralign ? __builtin_ctzll(shdr.addralign) : 0;
+  sec.type = secTypeCode(type);
+  checkSection(shdr, type, name);
+
+  u16 flags = 0;
+  flags |= shFlags & SHF_ALLOC ? SAlloc : 0;
+  flags |= shFlags & SHF_WRITE ? SWrite : 0;
+  flags |= shFlags & SHF_EXECINSTR ? SExec : 0;
+  flags |= shFlags & SHF_TLS ? STls : 0;
+  flags |= shFlags & SHF_MERGE ? SMerge : 0;
+  flags |= shFlags & SHF_STRINGS ? SStrings : 0;
+  flags |= type == SHT_NOBITS ? SNobits : 0;
+  if (unlikely(shFlags & ~usualFlags))
+    if (const char *invalid = addUnusualFlags(sec, flags, shFlags, name))
+      return invalid;
+
+  if (ctx.arg.stripDebug && !(shFlags & SHF_ALLOC) && startsWith(name, ".debug")) {
+    flags = 0;
+    sec.size = 0;
+    sec.entsize = 0;
+    sec.p2align = 0;
+    sec.type = SHT_PROGBITS;
+    sec.osec = OStripped;
+  }
+  if (sec.osec == OEhFrame && !relocatable) {
+    flags |= SEh;
+  } else if (flags & SMerge && sec.size && shdr.entsize && !(flags & SLinkOrder) && ctx.arg.optimize) {
+    flags |= SPieces;
+    ++numMerges;
+    if (flags & SNobits)
+      setUnsupported(file, "a SHF_MERGE section without contents");
+  }
+  if (isRoot(sec, type, name))
+    flags |= SRoot;
+  if (unlikely(scriptKeeps) && isKept(ctx, file, name, outFlags(flags)))
+    flags |= SRoot;
+  sec.flags = flags;
+  if (CopyRelocs)
+    file.headers[numSecs] = header;
+  file.secIdx[header] = numSecs++;
+  return nullptr;
+}
+
+// What reads sections with SHF_ALLOC expects their contents in the file, so this appends them to a copy of it.
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::decompressAllocated() {
+  u64 off = alignTo(file.size, 16);
+  if (off + decompressedSize > UINT32_MAX) {
+    setUnsupported(file, "a file of 4 GiB or more with compressed sections that have SHF_ALLOC");
+    return nullptr;
+  }
+  u8 *copy = alloc<u8>(off + decompressedSize);
+  memcpy(copy, file.data, file.size);
+  for (u32 header = 1; header < file.numShdrs; ++header) {
+    const u32 secIndex = file.secIdx[header];
+    Sec &sec = file.secs[secIndex];
+    if (secIndex < firstSec || !(sec.flags & SAlloc) || !(sec.flags & SCompressed))
+      continue;
+    if (const char *reason = decompress(file, header, copy + off))
+      return sectionProblem(nameOf(file.shdrs[header]), string("decompress failed: ") + reason);
+    sec.flags &= ~SCompressed;
+    sec.off = off;
+    off += alignTo(sec.size, 16);
+  }
+  file.data = copy;
+  file.size = off;
+  return nullptr;
+}
+
+// Links a relocation section with the section that it applies to.
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::linkRelocs(u32 header) {
+  const Shdr &shdr = file.shdrs[header];
+  if (shdr.flags & SHF_EXCLUDE && !relocatable)
+    return nullptr;
+  const u32 relaIndex = CopyRelocs ? file.secIdx[header] : noSec;
+  if (shdr.info >= file.numShdrs || !file.secIdx[shdr.info])
+    return problem("relocation section (index " + std::to_string(header) + ") has invalid sh_info (" +
+                   std::to_string(shdr.info) + ")");
+  const u32 targetIndex = file.secIdx[shdr.info];
+  if (targetIndex == discardedSec) {
+    if (relaIndex)
+      file.state[relaIndex].store(Discarded, relaxed);
+    return nullptr;
+  }
+  if (!isInFile(shdr))
+    return "a section extends past the end of the file";
+  Sec &target = file.secs[targetIndex];
+  if (target.relOff)
+    return sectionProblem(nameOf(file.shdrs[shdr.info]),
+                          "multiple relocation sections to one section are not supported");
+  // Pieces with relocations are not merged.
+  if (target.flags & SPieces) {
+    target.flags &= ~SPieces;
+    --numMerges;
+  }
+  target.relOff = shdr.offset;
+  target.numRel = shdr.size / sizeof(Rela);
+
+  if (relaIndex) {
+    Sec &rela = file.secs[relaIndex];
+    if (rela.flags)
+      setUnsupported(file, "a flag of a section with relocations");
+    rela.relOff = targetIndex;
+    if (target.osec == OStripped)
+      rela.osec = OStripped;
+    target.flags |= SHasDependents;
+    file.dependents.push({targetIndex, relaIndex});
+  }
+  return nullptr;
+}
+
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(const Shdr &shdr) {
+  if (!isInFile(shdr))
+    return "a section extends past the end of the file";
+  if (shdr.info >= file.numSyms)
+    return "invalid symbol index";
+  if (shdr.size < sizeof(u32))
+    return "empty SHT_GROUP";
+  const u8 *words = file.data + shdr.offset;
+  const u32 numMembers = shdr.size / sizeof(u32) - 1;
+  const u32 groupFlags = read<u32>(words);
+  if (groupFlags > GRP_COMDAT)
+    setUnsupported(file, "a section group flag");
+  auto member = [&](u32 i) { return read<u32>(words + sizeof(u32) * (i + 1)); };
+  bool hasAlloc = false;
+  for (u32 i = 0; i < numMembers; ++i) {
+    if (member(i) >= file.numShdrs)
+      return problem("invalid section index in group: " + std::to_string(member(i)));
+    hasAlloc |= file.secs[file.secIdx[member(i)]].flags & SAlloc;
+  }
+
+  // --gc-sections keeps or drops the members together, unless they are all without SHF_ALLOC.
+  u32 first = 0;
+  u32 previous = 0;
+  for (u32 i = 0; hasAlloc && i < numMembers; ++i) {
+    const u32 secIndex = file.secIdx[member(i)];
+    if (secIndex < firstSec)
+      continue;
+    if (previous)
+      file.secs[previous].group = secIndex;
+    else
+      first = secIndex;
+    previous = secIndex;
+  }
+  if (previous)
+    file.secs[previous].group = first;
+  // The signature becomes a symbol id once the symbols have theirs.
+  const u32 signature = groupFlags ? u32(shdr.info) : 0;
+  file.groups.push({signature, true, u32(shdr.offset + sizeof(u32)), numMembers});
+  return nullptr;
+}
+
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinks() {
+  for (u32 header = 1; header < file.numShdrs; ++header) {
+    const u32 type = file.shdrs[header].type;
+    if (likely(type == SHT_PROGBITS))
+      continue;
+    const char *invalid = nullptr;
+    if (type == SHT_RELA)
+      invalid = linkRelocs(header);
+    else if (type == SHT_GROUP)
+      invalid = readGroup(file.shdrs[header]);
+    if (invalid)
+      return invalid;
+  }
+  return nullptr;
+}
+
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinkOrder() {
+  for (u32 header = 1; header < file.numShdrs; ++header) {
+    const Shdr &shdr = file.shdrs[header];
+    if (!(shdr.flags & SHF_LINK_ORDER) || !shdr.link || file.secIdx[header] < firstSec)
+      continue;
+    const u32 linked = shdr.link < file.numShdrs ? file.secIdx[shdr.link] : noSec;
+    if (linked == noSec)
+      return problem("invalid sh_link index: " + std::to_string(shdr.link));
+    file.secs[linked].flags |= SHasDependents;
+    file.dependents.push({linked, file.secIdx[header]});
+    setFlag(ctx.hasLinkOrder);
+  }
+  return nullptr;
+}
+
+// Creates the elements of merges and ehs, and does what depends on all sections.
+template <bool CopyRelocs> void SectionDigester<CopyRelocs>::createPieces() {
+  file.merges.reserve(numMerges);
+  for (Sec &sec : std::span(file.secs + firstSec, file.secs + numSecs)) {
+    if (sec.type == SHT_NOTE && !sec.group)
+      sec.flags |= SRoot;
+    // The section that it is linked to decides.
+    if (unlikely(hasLinkOrder) && (sec.flags & (SLinkOrder | SRetain)) == SLinkOrder)
+      sec.flags &= ~SRoot;
+    if (sec.flags & SPieces) {
+      sec.relOff = file.merges.n;
+      file.merges.push({&sec, file.data + sec.off, 0, 0, nullptr, nullptr, nullptr, 0, 0});
+    } else if (sec.flags & SEh) {
+      file.ehs.push({&sec, {}, {}});
+    }
+  }
+}
+
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::run() {
+  file.secIdx = alloc<u32>(file.numShdrs);
+  file.secs = alloc<Sec>(file.numShdrs + firstSec);
+  if (CopyRelocs)
+    file.headers = alloc<u32>(file.numShdrs + firstSec);
+  for (u32 header = 1; header < file.numShdrs; ++header)
+    if (const char *invalid = readHeader(header))
+      return invalid;
+  file.numSecs = numSecs;
+  if (decompressedSize)
+    if (const char *invalid = decompressAllocated())
+      return invalid;
+  file.state = alloc<atomic<u8>>(numSecs);
+  file.state[discardedSec].store(Discarded, relaxed);
+  file.secOff = alloc<u64>(numSecs);
+  if (file.justSymbols)
+    return nullptr;
+
+  file.groups.reserve(numGroups);
+  if (const char *invalid = readLinks())
+    return invalid;
+  if (hasLinkOrder)
+    if (const char *invalid = readLinkOrder())
+      return invalid;
+  std::sort(file.dependents.begin(), file.dependents.end(),
+            [](const Dependent &a, const Dependent &b) { return std::tie(a.on, a.sec) < std::tie(b.on, b.sec); });
+  createPieces();
+  return nullptr;
+}
+
+// Symbols of objects
+
+template <class T> [[noreturn]] static void failInvalid(Ctx &ctx, const T &file, const string &what) {
+  fatal(ctx, withoutRecovery(ctx, file.name() + ": invalid " + what));
+}
+
+// Returns the section header index of a symbol, or 0, for a st_shndx that is reserved or invalid. After this,
+// SHN_XINDEX is only used by symbols that have a section, and others have SHN_ABS as in lld.
+[[gnu::noinline]] static u32 resolveIndex(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  const ElfSym &sym = file.syms[symIndex];
+  u32 shndx = sym.shndx < SHN_LORESERVE ? sym.shndx : 0;
+  if (sym.shndx == SHN_XINDEX) {
+    if (file.shndxTable)
+      shndx = file.shndxTable[symIndex];
+    else
+      error(ctx, file.name() + ": found an extended symbol index (" + std::to_string(symIndex) +
+                     "), but unable to locate the extended symbol index table");
+  }
+  if (shndx >= file.numShdrs) {
+    fatalOrWarn(ctx, file.name() + ": invalid section index: " + std::to_string(shndx));
+    shndx = 0;
+  }
+  if (!shndx && sym.shndx != SHN_ABS)
+    overwrite(&sym.shndx, u16(SHN_ABS));
+  return shndx;
+}
+
+// A st_shndx less than this is a section header index. resolveIndex() is for the others.
+static u32 plainEndOf(const ObjFile &file) { return std::min<u32>(file.numShdrs, SHN_LORESERVE); }
+
+// Decides which local symbols .symtab has.
+static void digestLocals(Ctx &ctx, ObjFile &file) {
+  const u32 numLocals = file.firstGlobal;
+  const u32 plainEnd = plainEndOf(file);
+  const bool discardsAll = ctx.arg.discard == Config::DiscardAll || ctx.arg.stripAll;
+  bool hasAt;
+  file.localLen = alloc<u16>(numLocals);
+  file.localVA = alloc<u64>(numLocals);
+  for (u32 i = 0; i < numLocals; ++i) {
+    const ElfSym &sym = file.syms[i];
+    if (sym.name >= file.strtabSize) {
+      fatalOrWarn(ctx, file.name() + ": invalid symbol name offset");
+      overwrite(&sym.name, 0u);
+    }
+    const bool isUndefined = sym.shndx == SHN_UNDEF;
+    u32 shndx = sym.shndx;
+    if (unlikely(shndx >= plainEnd))
+      shndx = resolveIndex(ctx, file, i);
+    // This is also true of all symbols that are not local.
+    if (unlikely(sym.info >= STT_GNU_IFUNC)) {
+      if (sym.binding() != STB_LOCAL)
+        fatal(ctx, file.name() + ": non-local symbol (" + std::to_string(i) + ") found at index < .symtab's sh_info (" +
+                       std::to_string(numLocals) + ")");
+      if (sym.type() == STT_GNU_IFUNC && !shndx)
+        setUnsupported(file, "an STT_GNU_IFUNC symbol without a section");
+    }
+    file.localLen[i] = noName;
+    if (sym.type() == STT_SECTION || isUndefined || discardsAll)
+      continue;
+    file.hasFile |= sym.type() == STT_FILE;
+
+    // lld: shouldKeepInSymtab
+    const char *name = file.strtab + sym.name;
+    const bool isTemporary = name[0] == '.' && name[1] == 'L';
+    if (isTemporary && ctx.arg.discard != Config::DiscardNone) {
+      if (ctx.arg.discard == Config::DiscardLocals || file.secs[file.secIdx[shndx]].flags & SMerge)
+        continue;
+    }
+    const u32 len = scanName(name, hasAt);
+    if (len >= noName)
+      setUnsupported(file, "a symbol name longer than 65534 bytes");
+    file.localLen[i] = len;
+  }
+}
+
+static u8 symInfoOf(const ElfSym &sym) {
+  u8 info = sym.other & IVis;
+  if (sym.binding() == STB_WEAK)
+    info |= IWeak;
+  else if (sym.binding() == STB_GNU_UNIQUE)
+    info |= IUnique;
+  info |= sym.shndx != SHN_UNDEF ? IDefined : 0;
+  info |= sym.type() == STT_TLS ? ITls : 0;
+  return info;
+}
+
+static void digestGlobals(Ctx &ctx, ObjFile &file) {
+  const u32 numGlobals = file.numSyms - file.firstGlobal;
+  const u32 plainEnd = plainEndOf(file);
+  file.symId = alloc<u32>(numGlobals);
+  file.symInfo = alloc<u8>(numGlobals);
+  NameBatch batch(ctx);
+  for (u32 i = 0; i < numGlobals; ++i) {
+    const ElfSym &sym = file.syms[file.firstGlobal + i];
+    if (sym.name >= file.strtabSize)
+      failInvalid(ctx, file, "symbol name offset");
+    const u32 binding = sym.binding();
+    const u32 type = sym.type();
+    const bool isUndefined = sym.shndx == SHN_UNDEF;
+    const bool isCommon = sym.shndx == SHN_COMMON;
+    file.symInfo[i] = symInfoOf(sym);
+    if (sym.other & ~3)
+      setUnsupported(file, "a value of st_other");
+    if (type == STT_SECTION)
+      setUnsupported(file, "a global section symbol");
+    if (binding != STB_GLOBAL && binding != STB_WEAK && binding != STB_GNU_UNIQUE)
+      file.checkGlobals = true;
+    if (isUndefined && type != STT_NOTYPE && type != STT_TLS)
+      file.checkGlobals = true;
+
+    u32 header = sym.shndx;
+    if (unlikely(header >= plainEnd)) {
+      header = isCommon ? 0 : resolveIndex(ctx, file, file.firstGlobal + i);
+      if (isCommon)
+        file.symInfo[i] |= ICommon;
+    }
+    if (unlikely(type >= STT_TLS)) {
+      if (type == STT_TLS && !isUndefined)
+        file.definesTls = true;
+      if (type == STT_TLS && isCommon)
+        setUnsupported(file, "a common STT_TLS symbol");
+      if (type == STT_GNU_IFUNC)
+        file.definesIfunc = true;
+      if (type == STT_GNU_IFUNC && !header)
+        setUnsupported(file, "an STT_GNU_IFUNC symbol without a section");
+    }
+
+    const char *name = file.strtab + sym.name;
+    bool hasAt;
+    const u32 len = scanName(name, hasAt);
+    // insertGlobal() interns the others.
+    if (likely(!hasAt))
+      batch.add(name, len, &file.symId[i]);
+  }
+  batch.flush();
+}
+
+static void digestSymbols(Ctx &ctx, ObjFile &file) {
+  digestLocals(ctx, file);
+  digestGlobals(ctx, file);
+  for (Group &group : file.groups) {
+    if (!group.sig)
+      continue;
+    if (group.sig >= file.firstGlobal)
+      group.sig = file.symId[group.sig - file.firstGlobal];
+    else
+      group.sig = intern(ctx, file.strtab + file.syms[group.sig].name);
+  }
+}
+
+static const char *digest(Ctx &ctx, ObjFile &file) {
+  const Ehdr &ehdr = *(const Ehdr *)file.data;
+  if (file.size > UINT32_MAX)
+    return "a file of 4 GiB or more is not supported yet";
+  if (!ehdr.shoff)
+    return nullptr;
+  if (ehdr.shentsize != sizeof(Shdr) || !isInFile(ehdr.shoff, sizeof(Shdr), file.size))
+    return "invalid section headers";
+  file.shdrs = (const Shdr *)(file.data + ehdr.shoff);
+  file.numShdrs = ehdr.shnum ? ehdr.shnum : file.shdrs[0].size;
+  const u32 namesHeader = ehdr.shstrndx == SHN_XINDEX ? u32(file.shdrs[0].link) : ehdr.shstrndx;
+  if (!isInFile(ehdr.shoff, u64(file.numShdrs) * sizeof(Shdr), file.size) || namesHeader >= file.numShdrs)
+    return "invalid section headers";
+  file.shstrtab = stringTable(file.data, file.size, file.shdrs[namesHeader]);
+  if (!file.shstrtab)
+    return "invalid section headers";
+
+  // Section names are visited in random order: read them once in memory order.
+  const u64 namesSize = file.shdrs[namesHeader].size;
+  for (u64 off = 0; off < namesSize; off += 64)
+    (void)*(volatile const char *)(file.shstrtab + off);
+  for (const Shdr &shdr : std::span(file.shdrs, file.numShdrs))
+    if (shdr.name >= namesSize)
+      return "invalid section name";
+
+  const char *invalid =
+      ctx.arg.copyRelocs ? SectionDigester<true>(ctx, file).run() : SectionDigester<false>(ctx, file).run();
+  if (!invalid && file.syms)
+    digestSymbols(ctx, file);
+  return invalid;
+}
+
+// Shared libraries
+
+namespace {
+class DsoDigester {
+public:
+  DsoDigester(Ctx &ctx, DsoFile &file) : ctx(ctx), file(file) {}
+  const char *run();
+
+private:
+  const char *findSections();
+  const char *readDynamic();
+  void readVerdefs();
+  void readVerneeds();
+  void readSymbols();
+  // Interns name@version.
+  void addVersioned(NameBatch &batch, string_view name, string_view version, u32 *out);
+
+  Ctx &ctx;
+  DsoFile &file;
+  const Shdr *shdrs = nullptr;
+  u64 strtabSize = 0;
+  const Shdr *verdef = nullptr;
+  const Shdr *verneed = nullptr;
+  const Shdr *dynamic = nullptr;
+};
+} // namespace
+
+const char *DsoDigester::findSections() {
+  const Ehdr &ehdr = *(const Ehdr *)file.data;
+  if (!isInFile(ehdr.shoff, u64(ehdr.shnum) * sizeof(Shdr), file.size))
+    return "invalid section headers";
+  if (ehdr.shoff && !ehdr.shnum)
+    return "65280 or more section headers in a shared library are not supported yet";
+  shdrs = (const Shdr *)(file.data + ehdr.shoff);
+  for (const Shdr &shdr : std::span(shdrs, ehdr.shnum)) {
+    if (shdr.type != SHT_NOBITS && !isInFile(shdr.offset, shdr.size, file.size))
+      return "invalid shared library";
+    switch (shdr.type) {
+    case SHT_DYNSYM:
+      file.syms = (const ElfSym *)(file.data + shdr.offset);
+      file.numSyms = shdr.size / sizeof(ElfSym);
+      file.firstGlobal = shdr.info;
+      if (!file.firstGlobal || file.firstGlobal > file.numSyms)
+        return "invalid sh_info in symbol table";
+      if (shdr.link >= ehdr.shnum)
+        return "invalid shared library";
+      strtabSize = shdrs[shdr.link].size;
+      file.strtab = stringTable(file.data, file.size, shdrs[shdr.link]);
+      if (!file.strtab)
+        return "invalid shared library";
+      break;
+    case SHT_GNU_versym:
+      file.versym = (const u16 *)(file.data + shdr.offset);
+      break;
+    case SHT_GNU_verdef:
+      verdef = &shdr;
+      break;
+    case SHT_GNU_verneed:
+      verneed = &shdr;
+      break;
+    case SHT_DYNAMIC:
+      dynamic = &shdr;
+      break;
+    }
+  }
+  return nullptr;
+}
+
+const char *DsoDigester::readDynamic() {
+  constexpr u32 entrySize = 16;
+  const string section = "section [index " + std::to_string(dynamic - shdrs) + "] has ";
+  if (dynamic->entsize != entrySize)
+    return problem(section + "invalid sh_entsize: expected 16, but got " + std::to_string(dynamic->entsize));
+  if (dynamic->size % entrySize)
+    return problem(section + "an invalid sh_size (" + std::to_string(dynamic->size) +
+                   ") which is not a multiple of its sh_entsize (16)");
+  for (u64 off = 0; off < dynamic->size; off += entrySize) {
+    const u8 *entry = file.data + dynamic->offset + off;
+    const u64 tag = read<u64>(entry);
+    const u64 value = read<u64>(entry + 8);
+    if (tag != DT_NEEDED && tag != DT_SONAME)
+      continue;
+    if (value >= strtabSize)
+      failInvalid(ctx, file, tag == DT_NEEDED ? "DT_NEEDED entry" : "DT_SONAME entry");
+    if (tag == DT_NEEDED)
+      file.dtNeeded.push(file.strtab + value);
+    else
+      file.soname = file.strtab + value;
+  }
+  return nullptr;
+}
+
+static void setVersion(Vec<const char *> &versions, u32 index, const char *name) {
+  while (versions.n <= index)
+    versions.push(nullptr);
+  versions[index] = name;
+}
+
+// lld: parseVerdefs
+void DsoDigester::readVerdefs() {
+  const u8 *entry = file.data + verdef->offset;
+  for (u32 i = 0; i < verdef->info; ++i) {
+    const Elf64_Verdef version = read<Elf64_Verdef>(entry);
+    const u32 name = read<u32>(entry + version.vd_aux);
+    setVersion(file.verdefs, version.vd_ndx, file.strtab + name);
+    entry += version.vd_next;
+  }
+}
+
+// lld: SharedFile::parseVerneed
+void DsoDigester::readVerneeds() {
+  const u8 *entry = file.data + verneed->offset;
+  const u8 *end = entry + verneed->size;
+  auto fail = [&](const char *what) { fatal(ctx, withoutRecovery(ctx, file.name() + what)); };
+  for (u32 i = 0; i < verneed->info; ++i) {
+    if (entry + sizeof(Elf64_Verneed) > end)
+      fail(" has an invalid Verneed");
+    const Elf64_Verneed library = read<Elf64_Verneed>(entry);
+    const u8 *aux = entry + library.vn_aux;
+    for (u32 k = 0; k < library.vn_cnt; ++k) {
+      if (aux + sizeof(Elf64_Vernaux) > end)
+        fail(" has an invalid Vernaux");
+      const Elf64_Vernaux version = read<Elf64_Vernaux>(aux);
+      if (version.vna_name >= strtabSize)
+        fail(" has a Vernaux with an invalid vna_name");
+      setVersion(file.verneeds, version.vna_other & versionMask, file.strtab + version.vna_name);
+      aux += version.vna_next;
+    }
+    entry += library.vn_next;
+  }
+}
+
+void DsoDigester::addVersioned(NameBatch &batch, string_view name, string_view version, u32 *out) {
+  const u32 len = name.size() + 1 + version.size();
+  char *fullName = alloc<char>(len + 1);
+  memcpy(fullName, name.data(), name.size());
+  fullName[name.size()] = '@';
+  memcpy(fullName + name.size() + 1, version.data(), version.size());
+  batch.add(fullName, len, out);
+}
+
+void DsoDigester::readSymbols() {
+  const u32 numGlobals = file.numSyms - file.firstGlobal;
+  file.symId = alloc<u32>(numGlobals);
+  file.versionedId = alloc<u32>(numGlobals);
+  NameBatch batch(ctx);
+  for (u32 i = 0; i < numGlobals; ++i) {
+    const u32 symIndex = file.firstGlobal + i;
+    const ElfSym &sym = file.syms[symIndex];
+    const char *namePtr = file.strtab + sym.name;
+    if (sym.binding() == STB_LOCAL)
+      failInvalid(ctx, file, string("local symbol '") + namePtr + "' in global part of symbol table");
+    if (sym.name >= strtabSize)
+      failInvalid(ctx, file, "symbol name offset");
+    bool hasAt;
+    const string_view name(namePtr, scanName(namePtr, hasAt));
+
+    const u16 versym = file.versionOf(symIndex);
+    const u16 version = versym & versionMask;
+    const bool isHidden = versym != version;
+    const bool isUndefined = sym.shndx == SHN_UNDEF;
+    const bool hasVersion = isUndefined ? versym > VER_NDX_GLOBAL : versym != VER_NDX_GLOBAL;
+    const Vec<const char *> &versions = isUndefined ? file.verneeds : file.verdefs;
+    if (hasVersion) {
+      // addShared() reports an invalid one.
+      if (!version || version >= versions.n || !versions[version])
+        continue;
+      addVersioned(batch, name, versions[version], isUndefined ? &file.symId[i] : &file.versionedId[i]);
+    }
+    // References without a version see definitions that are not hidden.
+    if (isUndefined ? !hasVersion : !isHidden)
+      batch.add(name.data(), name.size(), &file.symId[i]);
+  }
+  batch.flush();
+}
+
+const char *DsoDigester::run() {
+  if (const char *invalid = findSections())
+    return invalid;
+  if (file.versym && !file.numSyms)
+    fatal(ctx, "SHT_GNU_versym should be associated with symbol table");
+  if (dynamic)
+    if (const char *invalid = readDynamic())
+      return invalid;
+  if (verdef)
+    readVerdefs();
+  if (verneed)
+    readVerneeds();
+  readSymbols();
+  return nullptr;
+}
+
+static const char *digest(Ctx &ctx, DsoFile &file) { return DsoDigester(ctx, file).run(); }
+
+// Scheduling
+
+template <class T> bool yauld::digestNow(Ctx &ctx, T &file) {
+  u8 expected = DigestNone;
+  if (file.digestState.load(relaxed) != DigestNone ||
+      !file.digestState.compare_exchange_strong(expected, DigestClaimed, relaxed))
+    return false;
+  if constexpr (std::is_same_v<T, ObjFile>)
+    mapThin(ctx, file);
+  const bool isCompatible = ctx.arch->accepts(*(const Ehdr *)file.data);
+  if (isCompatible)
+    if (const char *invalid = digest(ctx, file))
+      failFile(ctx, file, invalid);
+  file.digestState.store(isCompatible ? DigestDone : DigestIncompatible, release);
+  return true;
+}
+template bool yauld::digestNow(Ctx &ctx, ObjFile &);
+template bool yauld::digestNow(Ctx &ctx, DsoFile &);
+
+// Shared libraries come first. One of them would otherwise be the last to finish.
+bool yauld::digestNext(Ctx &ctx) {
+  const u32 numDsos = ctx.dsos.size();
+  const u32 numFiles = numDsos + ctx.objs.size() - 1; // The first element of objs is null.
+  for (;;) {
+    const u32 next = ctx.nextDigest.fetch_add(1, relaxed);
+    if (next >= numFiles)
+      return false;
+    if (next < numDsos ? digestNow(ctx, *ctx.dsos[next]) : digestNow(ctx, *ctx.objs[next - numDsos + 1]))
+      return true;
+  }
+}
+
+// Section headers of sections
+
+// The flags of a section for its output section. With -r, it also keeps flags without meaning to the linker.
+u64 yauld::outFlags(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  if (!ctx.arg.relocatable || !file.shdrs)
+    return outFlags(sec.flags);
+  u64 dropped = SHF_INFO_LINK | SHF_COMPRESSED;
+  if (ctx.arg.resolveGroups)
+    dropped |= SHF_GROUP;
+  return file.shdrs[file.headerOf(&sec)].flags & ~dropped;
+}
+
+u32 ObjFile::headerOf(const Sec *sec) const {
+  const u32 secIndex = indexOf(sec);
+  if (headers)
+    return headers[secIndex];
+  // The indices of sections increase with those of their headers, by at most as much.
+  u32 header = 1;
+  while (secIdx[header] != secIndex)
+    header += secIdx[header] < firstSec ? 1 : secIndex - secIdx[header];
+  return header;
+}
+
+string ObjFile::secName(const Sec *sec) const {
+  return shdrs ? shstrtab + shdrs[headerOf(sec)].name : str(names[indexOf(sec)]);
+}

@@ -37,10 +37,10 @@ static u32 insertGlobal(Ctx &ctx, ObjFile &f, u32 i) {
 
 // Returns whether the file is for the target.
 template <class T> static bool waitDigest(Ctx &ctx, T &f) {
-  while (f.digestState.load(acquire) < 2)
+  while (f.digestState.load(acquire) < DigestDone)
     if (!digestNow(ctx, f) && !digestNext(ctx))
-      spinUntil([&] { return f.digestState.load(acquire) >= 2; });
-  if (likely(f.digestState.load(relaxed) == 2))
+      spinUntil([&] { return f.digestState.load(acquire) >= DigestDone; });
+  if (likely(f.digestState.load(relaxed) == DigestDone))
     return true;
   // lld: isCompatible
   const string &target = ctx.arg.bfdName.empty() ? ctx.arg.emulation : ctx.arg.bfdName;

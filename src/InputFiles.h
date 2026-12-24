@@ -1,41 +1,72 @@
+//===- InputFiles.h - Arguments and input files -------------*- C++ -*-===//
+
 #pragma once
 #include "Link.h"
 
 namespace yauld {
+// The contents of a file
 struct Mapped {
   string path;
   const u8 *data = nullptr;
   u64 size = 0;
-  int error = 0;
-  std::vector<ObjFile *> members; // of an archive
+  int error = 0; // errno
+  // Of an archive
+  std::vector<ObjFile *> members;
 };
 
+// Something on the command line that takes effect in order
 struct Arg {
-  string name; // a path, the name of a library, or an assignment
+  // A path, the name of a library, or an assignment
+  string name;
   enum Kind { File, JustSymbols, Library, Script, DefaultScript, Defsym } kind = File;
   InputState state = {};
-  bool inLib = false; // between --start-lib and --end-lib
-  u32 group = 0;      // counts --start-group and GROUP; 0: in none
-  string error = {};  // reported when its turn comes
+  // Between --start-lib and --end-lib
+  bool inLib = false;
+  // The number of the --start-group or GROUP that it is in, or 0
+  u32 group = 0;
+  // Reported when its turn comes
+  string error = {};
   Mapped file = {};
+
+  bool isScript() const { return kind == Script || kind == DefaultScript; }
 };
 
-string joinPath(const string &dir, string_view name);
-std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv); // does not return for --help, --version, and -v
-void checkOptions(Ctx &ctx);                                        // against each other
+// Options.cpp
+
+// Does not return for --help, --version, and -v.
+std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv);
+// Checks options against each other.
+void checkOptions(Ctx &ctx);
 void setPageSizes(Ctx &ctx);
-void mapFile(Mapped &m);
-bool mapInput(Ctx &ctx, Mapped &m); // that --dependency-file lists; reports an error
+
+// InputFiles.cpp
+
+void mapFile(Mapped &file);
+// Maps a file that --dependency-file lists. Reports an error.
+bool mapInput(Ctx &ctx, Mapped &file);
+// Maps a member of a thin archive.
+void mapThin(Ctx &ctx, ObjFile &file);
 bool fileExists(const string &path);
+string joinPath(const string &dir, string_view name);
+// Whether the directory is one of the parents of the path.
 bool isUnder(string path, const string &dir);
-string findLibrary(Ctx &ctx, const Arg &a); // empty if there is none
-void addInput(Ctx &ctx, Arg &a);
-string findScript(Ctx &ctx, const string &name); // empty if it does not exist
-void readVersionScripts(Ctx &ctx);
+// These return an empty string if there is none.
+string findLibrary(Ctx &ctx, const Arg &arg);
+string findScript(Ctx &ctx, const string &name);
+
+// Creates the files of all arguments, and what depends on the target and the size of the input.
 void readFiles(Ctx &ctx, std::vector<Arg> &args);
-void findDependentLibraries(Ctx &ctx, const ObjFile &f); // appends to ctx.dependentLibraries
+// Opens and adds one file.
+void addInput(Ctx &ctx, Arg &arg);
+void readVersionScripts(Ctx &ctx);
+// Appends to Ctx::dependentLibraries.
+void findDependentLibraries(Ctx &ctx, const ObjFile &file);
 void addDependentLibraries(Ctx &ctx);
 
-template <class T> bool digestNow(Ctx &ctx, T &f); // false if another thread has claimed the file
-bool digestNext(Ctx &ctx);                         // digests some file; false if none is left
+// Digest.cpp
+
+// Returns false if another thread has claimed the file.
+template <class T> bool digestNow(Ctx &ctx, T &file);
+// Digests some file. Returns false if none is left.
+bool digestNext(Ctx &ctx);
 } // namespace yauld

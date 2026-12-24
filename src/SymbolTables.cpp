@@ -510,7 +510,7 @@ static NeededVersions addDynamicSymbols(Ctx &ctx, const FoundSymbols &found, u32
       if (!isOfDso(ctx, id))
         continue;
       const DsoFile &dso = dsoOf(ctx, id);
-      const u32 versionIndex = dso.versionOf(ctx.symDef[id].sym) & 0x7fff;
+      const u32 versionIndex = dso.versionOf(ctx.symDef[id].sym) & versionMask;
       if (versionIndex == VER_NDX_GLOBAL)
         continue;
       needed[dso.id].resize(dso.verdefs.n);
