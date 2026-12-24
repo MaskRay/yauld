@@ -674,7 +674,7 @@ struct Ctx {
   atomic<bool> needsTlsLd{false}, definesShared{false}, needsGotBase{false};
   atomic<bool> gotRelaxed{false};                        // some CGotRelaxed relocation does not use its GOT slot
   atomic<bool> hasStartStop{false}, hasLinkOrder{false}; // some file has ObjFile::startStop, dependents
-  bool rescan = false;                                   // sections or symbols have changed since the scan
+  atomic<bool> rescan{false};                            // sections or symbols have changed since the scan
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 

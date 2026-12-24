@@ -50,6 +50,7 @@ class Folder {
   bool equalContents(const Sec &a, const Sec &b) const;
   bool equalTargets(const Sec &a, const Sec &b) const;
   bool split(bool comparesContents);
+  void apply();
 
 public:
   Folder(Ctx &ctx) : ctx(ctx) {}
@@ -173,12 +174,21 @@ void Folder::collect() {
         c.hash = mix(c.hash, XXH3_64bits(f.data + s.off, s.size));
   });
   dropUnique();
-  for (u32 pos = 0; pos < found.size(); ++pos)
-    for (auto [i, h] : found[pos]) {
-      secs.push(&ctx.liveObjs[pos]->secs[i]);
-      hashes.push_back(h);
-      ctx.liveObjs[pos]->secOff[i] = secs.n;
+  std::vector<u32> first; // by file: into secs
+  for (const auto &v : found) {
+    first.push_back(secs.n);
+    secs.n += v.size();
+  }
+  secs.p = alloc<Sec *>(secs.n);
+  hashes.resize(secs.n);
+  parallelFor(ctx, found.size(), [&](size_t pos) {
+    ObjFile &f = *ctx.liveObjs[pos];
+    for (u32 k = first[pos]; auto [i, h] : found[pos]) {
+      secs[k] = &f.secs[i];
+      hashes[k] = h;
+      f.secOff[i] = ++k;
     }
+  });
 }
 
 static u64 &indexOf(Ctx &ctx, const Sec &s) { return ctx.objs[s.file]->secOff[ctx.objs[s.file]->indexOf(&s)]; }
@@ -342,30 +352,39 @@ void Folder::run() {
   found.each([&](Vec<Range> &v) { ranges.insert(ranges.end(), v.begin(), v.end()); });
   for (bool changed = split(true); changed;)
     changed = split(false);
-  for (const Sec *s : secs)
-    indexOf(ctx, *s) = 0;
+  parallelFor(ctx, secs.n, [&](size_t i) { indexOf(ctx, *secs[i]) = 0; }, 1024);
+  apply();
+}
 
+void Folder::apply() {
   std::sort(ranges.begin(), ranges.end(), [&](Range a, Range b) { return order[a.begin] < order[b.begin]; });
+  std::vector<u32> first; // by range: into Ctx::folded
   for (auto [begin, end] : ranges) {
+    first.push_back(ctx.folded.n);
+    ctx.folded.n += end - begin - 1;
+    for (u32 k = begin; ctx.arg.printIcfSections && k < end; ++k)
+      printf("%s section %s\n", k == begin ? "selected" : "  removing identical",
+             ctx.objs[secs[order[k]]->file]->place(secs[order[k]]).c_str());
+  }
+  ctx.folded.p = alloc<Ctx::FoldedSec>(ctx.folded.n);
+  auto foldRange = [&](size_t i) {
+    auto [begin, end] = ranges[i];
     Sec &kept = *secs[order[begin]];
-    if (ctx.arg.printIcfSections)
-      printf("selected section %s\n", ctx.objs[kept.file]->place(&kept).c_str());
     for (u32 k = begin + 1; k < end; ++k) {
       Sec &s = *secs[order[k]];
       ObjFile &f = *ctx.objs[s.file];
-      if (ctx.arg.printIcfSections)
-        printf("  removing identical section %s\n", f.place(&s).c_str());
       kept.p2align = std::max(kept.p2align, s.p2align);
       f.state[f.indexOf(&s)].fetch_or(Folded, relaxed);
       for (Dependent d : dependentsOf(f, f.indexOf(&s))) {
         f.state[d.sec].store(Folded, relaxed);
-        ctx.rescan = true; // References to it are errors now.
+        setFlag(ctx.rescan); // References to it are errors now.
       }
-      s.relOff = ctx.folded.n;
+      s.relOff = first[i] + (k - begin - 1);
       s.numRel = 0; // spares scanExact() the section
-      ctx.folded.push({&s, &kept});
+      ctx.folded[s.relOff] = {&s, &kept};
     }
-  }
+  };
+  parallelFor(ctx, ranges.size(), foldRange, 16);
 }
 
 void yauld::foldSections(Ctx &ctx) {
