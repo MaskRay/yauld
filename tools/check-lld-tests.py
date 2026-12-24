@@ -86,7 +86,7 @@ def wrapper():
         conf = json.load(f)
     args = sys.argv[1:]
     if not any(re.match(r"-$|-v$|-V$|--?(version|help|reproduce)", a) for a in args):
-        d = tempfile.mkdtemp(dir=work + "/records")
+        d = tempfile.mkdtemp(dir=conf["records"])
         base = without_output(args)
         plain = any(re.match(r"-r$|--?(shared|relocatable|Bshareable|pie|no-pie)$", a) for a in args)
         rec = {"cwd": os.getcwd(), "args": args,
@@ -109,19 +109,21 @@ def main():
     a = p.parse_args()
     name = "yauld-replay-%d" % os.getpid()
     work = "/tmp/t/auld-lit-" + name
-    os.makedirs(work + "/records")
+    os.makedirs(work)
+    records_dir = tempfile.mkdtemp()  # the driver's directory may be in memory
     try:
         with open(work + "/replay.json", "w") as f:
-            json.dump({"linker": os.path.abspath(a.linker), "reference": a.reference}, f)
+            json.dump({"linker": os.path.abspath(a.linker), "reference": a.reference, "records": records_dir}, f)
         cmd = [sys.executable, a.driver, "--linker", os.path.abspath(__file__), "--name", name, "-j", a.j]
         r = subprocess.run(cmd + (["--filter", a.filter] if a.filter else []), capture_output=True, text=True)
         records = []
-        for f in os.listdir(work + "/records"):
+        for f in os.listdir(records_dir):
             if f.endswith(".json"):
-                with open(f"{work}/records/{f}") as g:
+                with open(f"{records_dir}/{f}") as g:
                     records.append(json.load(g))
     finally:
         shutil.rmtree(work)
+        shutil.rmtree(records_dir)
     if not records:
         sys.exit(r.stdout + r.stderr)
     bad = False
