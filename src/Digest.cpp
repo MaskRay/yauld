@@ -786,10 +786,10 @@ static void digestSymbols(Ctx &ctx, ObjFile &file) {
   for (Group &group : file.groups) {
     if (!group.signature)
       continue;
-    if (group.signature >= file.firstGlobal)
-      group.signature = file.symId[group.signature - file.firstGlobal];
-    else
-      group.signature = intern(ctx, file.strtab + file.syms[group.signature].name);
+    const u32 symIndex = group.signature;
+    const u32 id = symIndex >= file.firstGlobal ? file.symId[symIndex - file.firstGlobal] : 0;
+    // Local symbols and names with '@' have no ids. The signature foo@@v differs from foo.
+    group.signature = id ? id : intern(ctx, file.strtab + file.syms[symIndex].name);
   }
 }
 
