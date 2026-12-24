@@ -134,31 +134,51 @@ static string_view keptPrefix(Ctx &ctx, string_view name) {
   return internClass(ctx, name);
 }
 
-// Returns the bits of the GNU property of type featureAnd in .note.gnu.property. (lld: readGnuProperty)
-static u32 readGnuProperty(u32 featureAnd, std::span<const u8> contents) {
+// Reads .note.gnu.property: the bits of the property of type Arch::featureAnd. Returns what is wrong with it, or null.
+// (lld: readGnuProperty)
+static const char *readGnuProperty(Ctx &ctx, ObjFile &file, std::span<const u8> contents, u64 align) {
   constexpr u32 headerSize = 12;
-  u32 features = 0;
-  const u8 *end = contents.data() + contents.size();
-  for (const u8 *note = contents.data(); end - note >= 16;) {
+  constexpr u32 propertyHeaderSize = 8;
+  const u8 *begin = contents.data();
+  const u8 *end = begin + contents.size();
+  auto problemAt = [&](const u8 *at, const char *what) {
+    char place[60];
+    snprintf(place, sizeof place, ".note.gnu.property+0x%lX", at - begin);
+    return sectionProblem(place, what);
+  };
+
+  align = std::max<u64>(align, 1);
+  for (const u8 *note = begin; note != end;) {
+    if (end - note < headerSize)
+      return problemAt(note, "data is too short");
     const u32 nameSize = read<u32>(note);
     const u32 descSize = read<u32>(note + 4);
     const u32 type = read<u32>(note + 8);
-    const u32 descOff = headerSize + alignTo(nameSize, 4);
-    const u8 *next = note + alignTo(descOff + descSize, 8);
-    if (next > end)
-      break;
+    const u64 descOff = alignTo(u64(headerSize) + nameSize, align);
+    const u64 size = alignTo(descOff + descSize, align);
+    if (size > u64(end - note))
+      return problemAt(note, "data is too short");
     if (type == NT_GNU_PROPERTY_TYPE_0 && nameSize == 4 && !memcmp(note + headerSize, "GNU", 4)) {
       const u8 *descEnd = note + descOff + descSize;
-      for (const u8 *property = note + descOff; descEnd - property >= 8;) {
+      for (const u8 *property = note + descOff; property != descEnd;) {
+        if (descEnd - property < propertyHeaderSize)
+          return problemAt(property, "program property is too short");
+        const u32 propertyType = read<u32>(property);
         const u32 dataSize = read<u32>(property + 4);
-        if (read<u32>(property) == featureAnd && dataSize >= 4 && descEnd - property >= 12)
-          features |= read<u32>(property + 8);
-        property += 8 + alignTo(dataSize, 8);
+        const u64 propertySize = propertyHeaderSize + alignTo(u64(dataSize), 8);
+        if (propertySize > u64(descEnd - property))
+          return problemAt(property, "program property is too short");
+        if (propertyType == ctx.arch->featureAnd) {
+          if (dataSize < 4)
+            return problemAt(property, "FEATURE_1_AND entry is too short");
+          file.features |= read<u32>(property + propertyHeaderSize);
+        }
+        property += propertySize;
       }
     }
-    note = next;
+    note += size;
   }
-  return features;
+  return nullptr;
 }
 
 // Sections of objects
@@ -246,7 +266,8 @@ template <bool CopyRelocs> bool SectionDigester<CopyRelocs>::readNote(const Shdr
     return true;
   }
   if (!strcmp(name, ".note.gnu.property")) {
-    file.features |= readGnuProperty(ctx.arch->featureAnd, {file.data + shdr.offset, shdr.size});
+    if (const char *problem = readGnuProperty(ctx, file, {file.data + shdr.offset, shdr.size}, shdr.addralign))
+      file.problem = problem;
     return true;
   }
   if (!strcmp(name, ".note.GNU-split-stack")) {

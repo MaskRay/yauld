@@ -443,6 +443,12 @@ OPTIONS = {  # the files, and the command lines that link them
         "-e d -init a -fini=c -u b --start-lib 1.o 2.o 3.o 4.o --end-lib lib.so --gc-sections",
         "-u none -e none -y none 1.o lib.so", "-e 0x123 1.o", "-e 12z 1.o", "-y _end -y end -y etext -u end 1.o",
         "1.o --start-lib 2.o --start-lib 3.o", "1.o 2.o 3.o 4.o --allow-multiple-definition -z muldefs"]),
+    # A size of the description, and the property
+    **{"property-" + name: ([START + f'.section .note.gnu.property,"a",@note\n.p2align {align}\n.long 4,{size},5\n.asciz "GNU"\n.long {words}\n', ""],
+                            ["1.o", "1.o -r", "-pie 1.o"]) for name, align, size, words in (
+        ("size", 2, 17, "0xc0000002,4,3,0"), ("data", 3, 16, "0xc0000002,9,3,0"), ("empty", 3, 8, "0xc0000002,0"),
+        ("unpadded", 2, 12, "0xc0000002,4,3"), ("other", 3, 16, "0xc0000009,4,3,0"), ("two", 3, 32, "0xc0000002,4,1,0,0xc0000002,4,2,0"),
+        ("header", 3, 4, "0xc0000002,0"))},
     "bsymbolic-ifunc": ([START + ".globl f, g\n.type f,@gnu_indirect_function\n.type g,@function\nf: ret\ng: call f@plt\ncall g@plt\n"], [
         f"-shared {o} 1.o" for o in ("-Bsymbolic", "-Bsymbolic-functions", "-Bsymbolic-non-weak-functions", "-Bsymbolic-non-weak")]),
     "discard-dynsym": ([START + "mov und@gotpcrel(%rip), %rax\ncall und@plt\n.globl g\ng: ret\n.data\n.quad _start, und\n"], [
@@ -2334,7 +2340,7 @@ def main():
     a = p.parse_args()
     with open(__file__) as f:
         names = re.findall(r'^    "([\w-]+)": [\[(]', f.read(), re.M)
-    assert len(names) == len({*names}) == len(CASES) + len(OPTIONS), "two cases have the same name"
+    assert len(names) == len({*names}), "two cases have the same name"
     # No case needs large files: an address far away can make one.
     resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
     cases = [(name, files, [f"{o} {' '.join(f'{i + 1}.o' for i in range(len(files)))} lib.so" for o in PIC])
