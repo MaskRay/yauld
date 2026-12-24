@@ -20,7 +20,7 @@ static void sortRelativeSections(Ctx &ctx) {
   };
   constexpr u32 offsetBits = 40;
   constexpr u32 numRuns = 8;
-  const u32 numItems = ctx.relativeSections.n;
+  const u32 numItems = ctx.relativeSections.size;
   Item *items = alloc<Item>(numItems);
   Item *merged = alloc<Item>(numItems);
   auto startOfRun = [&](u64 run) { return numItems * run / numRuns; };
@@ -44,7 +44,7 @@ static void sortRelativeSections(Ctx &ctx) {
   }
 
   ctx.relativeWords.reserve(numItems + 1); // one more for .got
-  ctx.relativeWords.n = numItems;
+  ctx.relativeWords.size = numItems;
   parallelFor(ctx, numItems, [&](size_t i) { ctx.relativeWords[i].sec = items[i].sec; }, 1024);
   for (u32 first = 0; first < numItems;) {
     const u32 cls = items[first].key >> offsetBits;
@@ -111,16 +111,16 @@ static void collectWords(Ctx &ctx, RelativeWords &words) {
 }
 
 static void countWords(Ctx &ctx, const RelativeWords &words) {
-  if (words.relr.n)
+  if (words.relr.size)
     setFlag(ctx.hasRelr);
-  if (words.rela.n)
-    ctx.numRelative.fetch_add(words.rela.n, relaxed);
+  if (words.rela.size)
+    ctx.numRelative.fetch_add(words.rela.size, relaxed);
 }
 
 void yauld::collectRelative(Ctx &ctx) {
   sortRelativeSections(ctx);
   parallelFor(
-      ctx, ctx.relativeWords.n,
+      ctx, ctx.relativeWords.size,
       [&](size_t i) {
         collectWords(ctx, ctx.relativeWords[i]);
         countWords(ctx, ctx.relativeWords[i]);
@@ -128,7 +128,7 @@ void yauld::collectRelative(Ctx &ctx) {
       16);
 
   RelativeWords got{&synSec(ctx, SynGot), {}, {}, 0};
-  for (u32 i = 0; i < ctx.gotEntries.n; ++i) {
+  for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
     if (gotRelType(ctx, ctx.gotEntries[i]) != ctx.arch->relativeRel)
       continue;
     if (ctx.arg.relrPack)
@@ -136,10 +136,10 @@ void yauld::collectRelative(Ctx &ctx) {
     else
       got.rela.push(i);
   }
-  if (got.relr.n || got.rela.n) {
+  if (got.relr.size || got.rela.size) {
     countWords(ctx, got);
     ctx.relativeWords.push(got);
-    ctx.relativeParts.push_back({got.sec->osec, 0, ctx.relativeWords.n - 1, ctx.relativeWords.n, 0});
+    ctx.relativeParts.push_back({got.sec->osec, 0, ctx.relativeWords.size - 1, ctx.relativeWords.size, 0});
   }
 }
 
@@ -167,7 +167,7 @@ void yauld::orderRelative(Ctx &ctx) {
   for (const RelativePart &part : ctx.relativeParts)
     for (u32 i = part.first; i < part.last; ++i) {
       ctx.relativeWords[i].firstRela = numRela;
-      numRela += ctx.relativeWords[i].rela.n;
+      numRela += ctx.relativeWords[i].rela.size;
     }
 }
 
@@ -215,7 +215,7 @@ void RelrEncoder::add(u64 addr) {
 // .relr.dyn and returns true.
 static bool moveRelr(Ctx &ctx) {
   // The offsets in output sections may change with descriptions.
-  bool movedTogether = ctx.relr.n && !ctx.script->hasDescriptions;
+  bool movedTogether = ctx.relr.size && !ctx.script->hasDescriptions;
   u64 distance = 0;
   for (RelativePart &part : ctx.relativeParts) {
     const u64 addr = ctx.outs[part.out].addr;
@@ -238,8 +238,8 @@ static bool moveRelr(Ctx &ctx) {
 bool yauld::encodeRelr(Ctx &ctx) {
   if (moveRelr(ctx))
     return false;
-  const u32 oldSize = ctx.relr.n;
-  ctx.relr.n = 0;
+  const u32 oldSize = ctx.relr.size;
+  ctx.relr.size = 0;
   RelrEncoder encoder(ctx.relr);
   for (const RelativePart &part : ctx.relativeParts)
     for (u32 i = part.first; i < part.last; ++i) {
@@ -250,7 +250,7 @@ bool yauld::encodeRelr(Ctx &ctx) {
     }
   encoder.finish();
   // It must not shrink, or the addresses might never settle. Bitmaps without bits have no effect.
-  while (ctx.relr.n < oldSize)
+  while (ctx.relr.size < oldSize)
     ctx.relr.push(1);
-  return ctx.relr.n != oldSize;
+  return ctx.relr.size != oldSize;
 }

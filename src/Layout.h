@@ -50,8 +50,8 @@ constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
 
 inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
   const Arch &arch = *ctx.arch;
-  if (unlikely(slot > ctx.pltSyms.n))
-    return synAddr(ctx, SynIplt) + arch.pltEntrySize * u64(slot - 1 - ctx.pltSyms.n);
+  if (unlikely(slot > ctx.pltSyms.size))
+    return synAddr(ctx, SynIplt) + arch.pltEntrySize * u64(slot - 1 - ctx.pltSyms.size);
   const u64 off = arch.pltEntrySize * u64(slot - 1);
   if (arch.pltSec)
     return synAddr(ctx, SynPltSec) + arch.pltSecHeaderSize + off;
@@ -59,7 +59,7 @@ inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
 }
 // slot: that of the PLT entry
 inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) {
-  const u32 headerEntries = ctx.numGotPlt - ctx.pltSyms.n;
+  const u32 headerEntries = ctx.numGotPlt - ctx.pltSyms.size;
   return synAddr(ctx, SynGotPlt) + sizeof(u64) * (headerEntries + u64(slot - 1));
 }
 // A flag of a GOT slot: it is a PLT slot, whose .got.plt entry serves as the GOT entry.

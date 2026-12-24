@@ -192,7 +192,7 @@ u64 yauld::layoutEhFrame(Ctx &ctx) {
   }
   if (size > INT32_MAX)
     unsupported(ctx, ".eh_frame of 2 GiB or more");
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     for (EhSec &eh : ctx.liveObjs[pos]->ehs)
       for (EhPiece &fde : eh.fdes)
         if (fde.out != dead)

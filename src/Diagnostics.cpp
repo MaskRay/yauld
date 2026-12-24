@@ -177,7 +177,7 @@ string yauld::duplicateSymbol(Ctx &ctx, u32 id, const ObjFile &file, u32 symInde
 static const ObjFile *findPrevailingGroup(Ctx &ctx, u32 signature) {
   for (const ObjFile *file : ctx.liveObjs)
     for (const Group &group : file->groups)
-      if (group.sig == signature && group.kept)
+      if (group.signature == signature && group.kept)
         return file;
   return nullptr;
 }
@@ -202,15 +202,15 @@ static string discardedMessage(Ctx &ctx, const ObjFile &file, u32 symIndex) {
     return msg;
   for (const Group &group : file.groups) {
     bool isMember = false;
-    for (u32 i = 0; i < group.n; ++i)
+    for (u32 i = 0; i < group.numMembers; ++i)
       isMember |= read<u32>(file.data + group.off + 4 * i) == shndx;
-    if (!group.sig || !isMember)
+    if (!group.signature || !isMember)
       continue;
-    const ObjFile *prevailing = findPrevailingGroup(ctx, group.sig);
+    const ObjFile *prevailing = findPrevailingGroup(ctx, group.signature);
     if (!prevailing)
       continue;
-    msg += "\n>>> section group signature: " + str(symName(ctx, group.sig)) + "\n>>> prevailing definition is in " +
-           prevailing->name();
+    msg += "\n>>> section group signature: " + str(symName(ctx, group.signature)) +
+           "\n>>> prevailing definition is in " + prevailing->name();
     if (symIndex >= file.firstGlobal)
       msg += "\n>>> or the symbol in the prevailing group had STB_WEAK binding and the symbol in a "
              "non-prevailing group had STB_GLOBAL binding. Mixing groups with STB_WEAK and STB_GLOBAL binding "
@@ -339,7 +339,7 @@ string Speller::findOtherCase() const {
     for (u32 i = dso->firstGlobal; i < dso->numSyms; ++i) {
       const u16 versionId = dso->versionOf(i);
       const u16 version = versionId & ~hiddenBit;
-      if (!(versionId & hiddenBit) || version >= dso->verdefs.n || !dso->verdefs[version])
+      if (!(versionId & hiddenBit) || version >= dso->verdefs.size || !dso->verdefs[version])
         continue;
       const ElfSym &sym = dso->syms[i];
       const char *other = dso->strtab + sym.name;

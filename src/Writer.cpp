@@ -285,7 +285,7 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
 
 void NonAllocRelocator::run() {
   // The address of a folded function is that of another one, but breakpoints on it should work.
-  const bool seesFolding = ctx.folded.n && tombstone && className(ctx, sec.osec) != ".debug_line";
+  const bool seesFolding = ctx.folded.size && tombstone && className(ctx, sec.osec) != ".debug_line";
   for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
     u8 *loc = at + rel.offset;
     if (unlikely(rel.sym >= file.numSyms))
@@ -465,7 +465,7 @@ static void writeShard(Ctx &ctx, const Merged &merged, const Shard &shard) {
   u64 pos = 0;
   for (const Shard::Piece &piece : shard.pieces) {
     ctx.out.fillGap(shardOff + pos, shardOff + piece.off);
-    memcpy(at + piece.off, piece.p, piece.len);
+    memcpy(at + piece.off, piece.data, piece.len);
     pos = piece.off + piece.len;
   }
   ctx.out.fillGap(shardOff + pos, fileOffset(ctx, merged) + nextShard);
@@ -722,14 +722,14 @@ static void writeGlobals(Ctx &ctx, u32 chunkIndex) {
   char *strtab = (char *)synAt(ctx, SynStrtab);
   SymChunk pos = ctx.symChunks[chunkIndex];
   SymChunk end{ctx.numLocalSyms, ctx.numSymtab, synSec(ctx, SynStrtab).size};
-  if (chunkIndex + 1 < ctx.symChunks.n)
+  if (chunkIndex + 1 < ctx.symChunks.size)
     end = ctx.symChunks[chunkIndex + 1];
   ctx.out.prepare((u8 *)(symtab + pos.localized) - ctx.out.buf, (end.localized - pos.localized) * sizeof(ElfSym));
   ctx.out.prepare((u8 *)(symtab + pos.global) - ctx.out.buf, (end.global - pos.global) * sizeof(ElfSym));
   ctx.out.prepare((u8 *)strtab + pos.name - ctx.out.buf, end.name - pos.name);
 
   const size_t first = size_t(chunkIndex) * symChunkSize;
-  const size_t last = std::min<size_t>(ctx.symVector.n, first + symChunkSize);
+  const size_t last = std::min<size_t>(ctx.symVector.size, first + symChunkSize);
   for (size_t i = first; i < last; ++i) {
     const u32 id = ctx.symVector[i];
     const SymtabPart part = symtabPart(ctx, id);
@@ -860,7 +860,7 @@ static u64 gotValue(Ctx &ctx, const GotEntry &entry) {
 // Writes the R_*_RELATIVE relocations in .rela.dyn for the words of one section.
 static void writeRelative(Ctx &ctx, const RelativeWords &words) {
   Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + words.firstRela;
-  ctx.out.prepare((u8 *)out - ctx.out.buf, words.rela.n * sizeof(Rela));
+  ctx.out.prepare((u8 *)out - ctx.out.buf, words.rela.size * sizeof(Rela));
   const u32 type = ctx.arch->relativeRel;
   if (words.sec == &synSec(ctx, SynGot)) {
     for (u32 i : words.rela)
@@ -880,7 +880,7 @@ static void writeRelative(Ctx &ctx, const RelativeWords &words) {
 
 // Writes what the ifuncs have in .rela.dyn, .got.plt, .symtab and .strtab. `rela`: their first relocation
 static void writeIfuncs(Ctx &ctx, Rela *rela) {
-  ctx.out.prepare((u8 *)rela - ctx.out.buf, ctx.ifuncs.n * sizeof(Rela));
+  ctx.out.prepare((u8 *)rela - ctx.out.buf, ctx.ifuncs.size * sizeof(Rela));
   ElfSym *entry = ctx.arg.stripAll ? nullptr : (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = ctx.resolverNames;
@@ -918,7 +918,7 @@ static void writeGotAndDynRelocs(Ctx &ctx) {
       rela.push({addressOf(ctx.symVA[copied.id]), ctx.arch->copyRel, slotsOf(ctx, copied.id).dynsym, 0});
 
   u8 *got = synAt(ctx, SynGot);
-  for (u32 i = 0; i < ctx.gotEntries.n; ++i) {
+  for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
     const GotEntry &entry = ctx.gotEntries[i];
     const u32 type = gotRelType(ctx, entry);
     const u64 value = gotValue(ctx, entry);
@@ -938,12 +938,12 @@ static void writeGotAndDynRelocs(Ctx &ctx) {
 
   std::sort(rela.begin(), rela.end(),
             [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
-  if (rela.n) {
+  if (rela.size) {
     u8 *at = synAt(ctx, SynRelaDyn) + sizeof(Rela) * ctx.numRelative;
-    ctx.out.prepare(at - ctx.out.buf, sizeof(Rela) * rela.n);
-    memcpy(at, rela.p, sizeof(Rela) * rela.n);
+    ctx.out.prepare(at - ctx.out.buf, sizeof(Rela) * rela.size);
+    memcpy(at, rela.data, sizeof(Rela) * rela.size);
   }
-  writeIfuncs(ctx, (Rela *)synAt(ctx, SynRelaDyn) + ctx.numRelative + rela.n);
+  writeIfuncs(ctx, (Rela *)synAt(ctx, SynRelaDyn) + ctx.numRelative + rela.size);
 }
 
 // Gaps and small sections
@@ -1070,7 +1070,7 @@ static void writeSpecialSymbols(Ctx &ctx) {
 static void writeDynamicSymbols(Ctx &ctx) {
   ElfSym *dynsym = (ElfSym *)synAt(ctx, SynDynsym);
   u8 *versym = synAt(ctx, SynVersym);
-  for (u32 i = 0; i < ctx.dynSyms.n; ++i) {
+  for (u32 i = 0; i < ctx.dynSyms.size; ++i) {
     const u32 id = ctx.dynSyms[i].id;
     dynsym[i + 1] = symbolEntry(ctx, id, ctx.dynSyms[i].name, /*isLocal=*/false);
     if (!versym)
@@ -1104,19 +1104,19 @@ static void writeSmall(Ctx &ctx) {
   writeNotes(ctx);
   copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
   copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
-  copy(SynVerdef, ctx.verdef.p, ctx.verdef.n);
-  copy(SynVerneed, ctx.verneed.p, ctx.verneed.n);
-  copy(SynGnuHash, ctx.gnuHash.p, 4 * ctx.gnuHash.n);
-  copy(SynHash, ctx.sysvHash.p, 4 * ctx.sysvHash.n);
-  copy(SynRelrDyn, ctx.relr.p, 8 * ctx.relr.n);
-  copy(SynDynamic, ctx.dynamicEntries.p, 16 * ctx.dynamicEntries.n);
+  copy(SynVerdef, ctx.verdef.data, ctx.verdef.size);
+  copy(SynVerneed, ctx.verneed.data, ctx.verneed.size);
+  copy(SynGnuHash, ctx.gnuHash.data, 4 * ctx.gnuHash.size);
+  copy(SynHash, ctx.sysvHash.data, 4 * ctx.sysvHash.size);
+  copy(SynRelrDyn, ctx.relr.data, 8 * ctx.relr.size);
+  copy(SynDynamic, ctx.dynamicEntries.data, 16 * ctx.dynamicEntries.size);
   writeSpecialSymbols(ctx);
   writeDynamicSymbols(ctx);
   writeGotAndDynRelocs(ctx);
 
   ctx.arch->writePlt(ctx);
   Rela *relaPlt = (Rela *)synAt(ctx, SynRelaPlt);
-  for (u32 i = 0; i < ctx.pltSyms.n; ++i)
+  for (u32 i = 0; i < ctx.pltSyms.size; ++i)
     relaPlt[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0};
 }
 
@@ -1155,7 +1155,7 @@ struct Task {
 // Whether the output section consists of one section of the linker, for which there are other tasks.
 static bool isSynthetic(Ctx &ctx, const OutSec &out) {
   const Vec<RunRef> &runs = ctx.classRuns[out.cls];
-  if (runs.n != 1 || runs[0].file != ctx.synFile)
+  if (runs.size != 1 || runs[0].file != ctx.synFile)
     return false;
   return placedSize(ctx, *ctx.synFile, ctx.synFile->secs[runs[0].first]) == out.size;
 }
@@ -1186,7 +1186,7 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
     } while (begin < out.size);
   }
 
-  for (u32 i = 0; i < ctx.mergedSecs.n; ++i) {
+  for (u32 i = 0; i < ctx.mergedSecs.size; ++i) {
     const Merged &merged = *ctx.mergedSecs[i];
     // With -z nosectionheader, it is SHT_NOBITS if it is not allocated.
     const OutSec &out = ctx.outs[ctx.outOfClass[merged.leader->osec]];
@@ -1216,9 +1216,9 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
 static void addFileTasks(Ctx &ctx, Vec<Task> &tasks, Task::Kind kind, u64 off, u64 limit, auto sizeOf) {
   u64 size = 0;
   u32 first = 0;
-  for (u32 pos = 0; pos < ctx.liveObjs.n; ++pos) {
+  for (u32 pos = 0; pos < ctx.liveObjs.size; ++pos) {
     size += sizeOf(*ctx.liveObjs[pos]);
-    if (size < limit && pos + 1 < ctx.liveObjs.n)
+    if (size < limit && pos + 1 < ctx.liveObjs.size)
       continue;
     tasks.push({off, kind, 0, first, pos + 1});
     first = pos + 1;
@@ -1243,17 +1243,17 @@ static Vec<Task> makeTasks(Ctx &ctx) {
     const u64 symtabOff = ctx.syn[SynSymtab].off;
     addFileTasks(ctx, tasks, Task::Locals, symtabOff, small,
                  [](const ObjFile &file) { return file.numLocals * sizeof(ElfSym); });
-    for (u32 i = 0; i < ctx.symChunks.n; ++i)
+    for (u32 i = 0; i < ctx.symChunks.size; ++i)
       tasks.push({symtabOff + ctx.symChunks[i].global * sizeof(ElfSym), Task::Globals, i, 0, 0});
   }
 
   // Without --pack-dyn-relocs=relr, all relative relocations are in .rela.dyn.
   u32 first = 0;
-  while (first < ctx.relativeWords.n && ctx.numRelative) {
+  while (first < ctx.relativeWords.size && ctx.numRelative) {
     u32 end = first;
     u32 numRelocs = 0;
-    while (end < ctx.relativeWords.n && numRelocs < small / sizeof(Rela))
-      numRelocs += ctx.relativeWords[end++].rela.n;
+    while (end < ctx.relativeWords.size && numRelocs < small / sizeof(Rela))
+      numRelocs += ctx.relativeWords[end++].rela.size;
     if (numRelocs)
       tasks.push({ctx.syn[SynRelaDyn].off, Task::Relative, 0, first, end});
     first = end;
@@ -1336,7 +1336,7 @@ void yauld::compressSections(Ctx &ctx) {
       fatal(ctx, "cannot allocate memory to compress " + str(out.name));
     Vec<Task> tasks;
     addSectionTasks(ctx, tasks, &out);
-    parallelFor(ctx, tasks.n, [&](size_t i) { writeContents(ctx, tasks[i]); });
+    parallelFor(ctx, tasks.size, [&](size_t i) { writeContents(ctx, tasks[i]); });
     writeData(ctx, out);
     out.compressed = compress(ctx, {(char *)ctx.out.buf, out.size}, compression);
     munmap(ctx.out.buf, out.size + 1);
@@ -1389,7 +1389,7 @@ void yauld::writeOutput(Ctx &ctx) {
       writeEhFrameHdr(ctx);
   };
 
-  parallelFor(ctx, tasks.n + 1, [&](size_t i) {
+  parallelFor(ctx, tasks.size + 1, [&](size_t i) {
     if (i == 0) {
       writeSmall(ctx);
       finishEhTask();

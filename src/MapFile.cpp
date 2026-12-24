@@ -149,8 +149,8 @@ static void writeSynthetic(Ctx &ctx, Text &text, Synthetic syn, u32 align) {
     const u64 size = 8 * ctx.numGotPlt;
     if (ctx.numGotPlt)
       addSection(0, size);
-    if (ctx.ifuncs.n)
-      addSection(size, 8 * ctx.ifuncs.n);
+    if (ctx.ifuncs.size)
+      addSection(size, 8 * ctx.ifuncs.size);
     return;
   }
   addSection(0, synSec(ctx, syn).size);
@@ -165,7 +165,7 @@ static void writeSynthetic(Ctx &ctx, Text &text, Synthetic syn, u32 align) {
       text.addSymbol(pltEntryVA(ctx, ifunc.plt), 0, name);
     }
   if (syn == (ctx.arch->pltSec ? SynPltSec : SynPlt))
-    for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
+    for (u32 i = 0; i < ctx.pltSyms.size; ++i) {
       const u32 id = ctx.pltSyms[i];
       if (isOfDso(ctx, id) && kindOf(ctx, id) == KDefined)
         text.addSymbol(pltEntryVA(ctx, i + 1), 0, demangleId(ctx, id));
@@ -235,11 +235,11 @@ static void writeRun(Ctx &ctx, Text &text, const OutSec &out, const RunRef &run,
 }
 
 static void writeMap(Ctx &ctx, FILE *file) {
-  SymbolsOfFiles symbols(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) { symbols[pos] = collectSymbols(ctx, *ctx.liveObjs[pos]); });
+  SymbolsOfFiles symbols(ctx.liveObjs.size);
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) { symbols[pos] = collectSymbols(ctx, *ctx.liveObjs[pos]); });
 
   CopyOrder order;
-  if (ctx.copiedSyms.n)
+  if (ctx.copiedSyms.size)
     for (const ObjFile *obj : ctx.liveObjs)
       for (u32 i = obj->firstGlobal; i < obj->numSyms; ++i) {
         const u32 id = obj->symId[i - obj->firstGlobal];

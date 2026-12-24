@@ -1666,8 +1666,8 @@ Error DWARFDebugNames::extract(const DWARFDataExtractor &as, std::vector<NameInd
 }
 
 std::vector<FoundSection> dwarf::findSections(Ctx &ctx, std::initializer_list<string_view> names) {
-  std::vector<std::vector<FoundSection>> foundIn(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  std::vector<std::vector<FoundSection>> foundIn(ctx.liveObjs.size);
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     if (!file.shdrs)
       return;

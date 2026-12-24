@@ -94,10 +94,10 @@ constexpr u32 firstSec = 2;
 
 // A section group. Its members are section header indices.
 struct Group {
-  u32 sig; // symbol id; 0 if it is not a COMDAT group
+  u32 signature; // symbol id; 0 if it is not a COMDAT group
   bool kept;
   u32 off; // of the members in the file
-  u32 n;
+  u32 numMembers;
 };
 
 // A section whose contents are merged with others
@@ -523,7 +523,7 @@ struct RunRef {
 // The part of a merged section for some hashes
 struct Shard {
   struct Piece {
-    const u8 *p;
+    const u8 *data;
     u32 len;
     u32 off;
   };
@@ -912,7 +912,7 @@ template <class F> void parallelFor(Ctx &ctx, size_t n, F &&fn, size_t grain = 1
 }
 constexpr u32 symChunkSize = 4096;
 template <class F> void parallelForSymbols(Ctx &ctx, F &&fn) {
-  parallelFor(ctx, ctx.symVector.n, [&](size_t i) { fn(ctx.symVector[i]); }, symChunkSize);
+  parallelFor(ctx, ctx.symVector.size, [&](size_t i) { fn(ctx.symVector[i]); }, symChunkSize);
 }
 
 // Ends the link because of a file. problem: starts with ":(" if it names a section

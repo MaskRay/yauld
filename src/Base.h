@@ -146,27 +146,30 @@ inline string_view save(string_view s) {
 
 // A vector of trivially copyable elements in the arena
 template <class T> struct Vec {
-  T *p = nullptr;
-  u32 n = 0, cap = 0;
-  void reserve(u32 newCap) {
-    if (newCap <= cap)
+  T *data = nullptr;
+  u32 size = 0;
+  u32 capacity = 0;
+
+  void reserve(u32 newCapacity) {
+    if (newCapacity <= capacity)
       return;
-    T *newData = alloc<T>(newCap);
-    if (n)
-      memcpy((void *)newData, p, n * sizeof(T));
-    p = newData;
-    cap = newCap;
+    T *newData = alloc<T>(newCapacity);
+    if (size)
+      memcpy((void *)newData, data, size * sizeof(T));
+    data = newData;
+    capacity = newCapacity;
   }
-  void push(const T &v) {
-    if (unlikely(n == cap))
-      reserve(cap ? cap * 2 : 16);
-    p[n++] = v;
+  void push(const T &value) {
+    if (unlikely(size == capacity))
+      reserve(capacity ? capacity * 2 : 16);
+    data[size++] = value;
   }
-  T *begin() const { return p; }
-  T *end() const { return p + n; }
-  T &operator[](size_t i) const { return p[i]; }
-  T &back() const { return p[n - 1]; }
-  T pop() { return p[--n]; }
+  T pop() { return data[--size]; }
+
+  T *begin() const { return data; }
+  T *end() const { return data + size; }
+  T &operator[](size_t i) const { return data[i]; }
+  T &back() const { return data[size - 1]; }
 };
 
 // Threads

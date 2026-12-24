@@ -69,7 +69,7 @@ static void setVersion(Ctx &ctx, u32 id, u16 version) {
 
 // Sets `found` to the symbols with the name of the pattern, which is no glob. (lld: SymbolTable::findByVersion)
 void Versioner::find(const SymbolPattern &pattern) {
-  found.n = 0;
+  found.size = 0;
   if (!pattern.isCpp) {
     const u32 id = findSymbol(ctx, pattern.name);
     if (id && ctx.symState[id] & Inserted && canHaveVersion(id))
@@ -114,10 +114,10 @@ void Versioner::assignExact(const SymbolPattern &pattern, const VersionDef &def,
   }
 
   // The pattern is also good for foo@v, whose version parseNames() sets.
-  bool isDefined = found.n;
+  bool isDefined = found.size;
   const string versionedName = str(pattern.name) + "@" + str(def.name);
   find({versionedName, pattern.isCpp, /*mayBeGlob=*/false});
-  isDefined |= found.n != 0;
+  isDefined |= found.size != 0;
   if (!isDefined && !ctx.arg.undefinedVersion)
     errorOrWarn(ctx, "version script assignment of '" + str(ctx.arg.versions[version].name) + "' to symbol '" +
                          str(pattern.name) + "' failed: symbol not defined");

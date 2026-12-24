@@ -200,12 +200,12 @@ static void finalizeRelocatable(Ctx &ctx) {
   for (OutSec &out : ctx.outs) {
     out.addr = 0;
     const Vec<RunRef> &runs = ctx.classRuns[out.cls];
-    if (out.type != SHT_GROUP || !runs.n)
+    if (out.type != SHT_GROUP || !runs.size)
       continue;
     const ObjFile &file = *runs[0].file;
     const Sec &group = file.secs[runs[0].first];
     // ld.lld has them overlap others.
-    if (runs.n > 1 || group.type != SHT_GROUP)
+    if (runs.size > 1 || group.type != SHT_GROUP)
       unsupported(ctx, "an output section with a section group and other sections");
     out.size = 4 + 4 * membersInOutput(ctx, file, group).size();
   }
@@ -226,7 +226,7 @@ static void iterateAddresses(Ctx &ctx) {
       orderRelative(ctx);
     const bool isResized = synOut(ctx, SynRelrDyn) && encodeRelr(ctx);
     if (isResized)
-      resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.n);
+      resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.size);
     const auto [section, symbol] = assignAddresses(ctx);
     if (isResized)
       continue;
@@ -406,9 +406,9 @@ static void assignValues(Ctx &ctx) {
   for (u32 cls = 0; cls < classAddr.size(); ++cls)
     if (const OutSec *out = outOf(ctx, cls))
       classAddr[cls] = out->addr;
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) { assignFileValues(ctx, *ctx.liveObjs[pos], classAddr); });
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) { assignFileValues(ctx, *ctx.liveObjs[pos], classAddr); });
 
-  for (u32 i = 0; i < ctx.commonSyms.n; ++i) {
+  for (u32 i = 0; i < ctx.commonSyms.size; ++i) {
     const u32 id = ctx.commonSyms[i];
     const ObjFile &file = *ctx.liveObjs[0];
     if (kindOf(ctx, id) == KDefined)
@@ -522,7 +522,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   if (ctx.hasDynsym) {
     computeDynamic(ctx);
     resizeSynthetic(ctx, SynDynstr, ctx.dynstr.data.size());
-    resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.n);
+    resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
   }
 
   placeLinkerSyms(ctx);

@@ -101,8 +101,8 @@ void yauld::redirectBranches(Ctx &ctx) {
     Sec *sec;
     u32 rel;
   };
-  std::vector<std::vector<Candidate>> candidates(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  std::vector<std::vector<Candidate>> candidates(ctx.liveObjs.size);
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     for (u32 i = firstSec; i < file.numSecs; ++i) {
       Sec &sec = file.secs[i];

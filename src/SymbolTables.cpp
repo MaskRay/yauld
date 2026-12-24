@@ -120,7 +120,7 @@ static void copySymbol(Ctx &ctx, u32 id, Vec<CopySection> &sections) {
     const string message = "cannot create a copy relocation for symbol " + demangleId(ctx, id);
     if (sym.size)
       fatal(ctx, withoutRecovery(ctx, message));
-    diag(ctx, {ctx.copiedSyms.n}, message);
+    diag(ctx, {ctx.copiedSyms.size}, message);
   }
 
   const Synthetic place = isReadOnly(dso, sym.value) ? SynBssRelRo : SynBss;
@@ -130,7 +130,7 @@ static void copySymbol(Ctx &ctx, u32 id, Vec<CopySection> &sections) {
   sec.p2align = __builtin_ctzll(align | 1ull << 32);
   sec.type = SHT_NOBITS;
   sections.push({sec, sym.size, place == SynBss ? ".bss" : ".bss.rel.ro"});
-  defineCopied(ctx, id, sections.n, /*isAlias=*/false);
+  defineCopied(ctx, id, sections.size, /*isAlias=*/false);
 
   // Other symbols with the same address move, too.
   for (u32 i = dso.firstGlobal; i < dso.numSyms; ++i) {
@@ -141,7 +141,7 @@ static void copySymbol(Ctx &ctx, u32 id, Vec<CopySection> &sections) {
     if (!alias)
       alias = findSymbol(ctx, dso.strtab + other.name);
     if (alias && kindOf(ctx, alias) == KShared)
-      defineCopied(ctx, alias, sections.n, /*isAlias=*/true);
+      defineCopied(ctx, alias, sections.size, /*isAlias=*/true);
   }
 }
 
@@ -158,9 +158,9 @@ static void defineSharedSymbols(Ctx &ctx) {
       ctx.symState[id] = (ctx.symState[id] & ~KindMask) | KDefined;
   }
 
-  ctx.copyFile = addInternalObj(ctx, sections.n);
+  ctx.copyFile = addInternalObj(ctx, sections.size);
   ObjFile &file = *ctx.copyFile;
-  for (u32 i = 0; i < sections.n; ++i) {
+  for (u32 i = 0; i < sections.size; ++i) {
     const u32 secIndex = firstSec + i;
     Sec &sec = file.secs[secIndex];
     sec = sections[i].sec;
@@ -208,7 +208,7 @@ static void countLocals(Ctx &ctx, ObjFile &file) {
 static void countChunk(Ctx &ctx, u32 chunkIndex, FoundSymbols &found) {
   SymChunk sizes{};
   const size_t begin = size_t(chunkIndex) * symChunkSize;
-  const size_t end = std::min<size_t>(ctx.symVector.n, begin + symChunkSize);
+  const size_t end = std::min<size_t>(ctx.symVector.size, begin + symChunkSize);
   for (size_t i = begin; i < end; ++i) {
     const u32 id = ctx.symVector[i];
     const u16 flags = ctx.symFlags[id].load(relaxed);
@@ -226,11 +226,11 @@ static void countChunk(Ctx &ctx, u32 chunkIndex, FoundSymbols &found) {
 }
 
 static FoundSymbols countSymbols(Ctx &ctx) {
-  const u32 numChunks = divCeil(ctx.symVector.n, symChunkSize);
+  const u32 numChunks = divCeil(ctx.symVector.size, symChunkSize);
   ctx.symChunks.reserve(numChunks);
-  ctx.symChunks.n = numChunks;
+  ctx.symChunks.size = numChunks;
   FoundSymbols found{std::vector<Vec<u32>>(numChunks), std::vector<Vec<u32>>(numChunks)};
-  parallelFor(ctx, numChunks + ctx.liveObjs.n, [&](size_t i) {
+  parallelFor(ctx, numChunks + ctx.liveObjs.size, [&](size_t i) {
     if (i < numChunks)
       countChunk(ctx, i, found);
     else
@@ -244,7 +244,7 @@ static FoundSymbols countSymbols(Ctx &ctx) {
 Slots &yauld::addSlots(Ctx &ctx, u32 id) {
   u32 &index = ctx.slotsOfSym[id];
   if (!index) {
-    index = ctx.slots.n;
+    index = ctx.slots.size;
     ctx.slots.push({});
   }
   return ctx.slots[index];
@@ -253,7 +253,7 @@ Slots &yauld::addSlots(Ctx &ctx, u32 id) {
 // Adds what a GOT entry is for, and returns its slot. All but two kinds take two entries.
 static u32 addGot(Ctx &ctx, u32 id, LocalSym local, GotUse use) {
   ctx.gotEntries.push({id, local, use, false});
-  const u32 slot = ctx.gotEntries.n;
+  const u32 slot = ctx.gotEntries.size;
   if (use != GotAddress && use != GotTlsIe)
     ctx.gotEntries.push({id, local, use, true});
   return slot;
@@ -273,7 +273,7 @@ static void allocateSlots(Ctx &ctx, u32 id, LocalSym local, bool isIfunc, u16 fl
       slots.got[use] = addGot(ctx, id, local, use);
   if (flags & NeedPlt) {
     ctx.pltSyms.push(id);
-    slots.plt = ctx.pltSyms.n;
+    slots.plt = ctx.pltSyms.size;
   }
 }
 
@@ -296,9 +296,9 @@ static void allocateGotAndPlt(Ctx &ctx, const FoundSymbols &found) {
   }
 
   // The PLT entries of ifuncs follow the others.
-  for (u32 i = 0; i < ctx.ifuncs.n; ++i) {
+  for (u32 i = 0; i < ctx.ifuncs.size; ++i) {
     Ifunc &ifunc = ctx.ifuncs[i];
-    ifunc.plt = ctx.pltSyms.n + i + 1;
+    ifunc.plt = ctx.pltSyms.size + i + 1;
     if (ifunc.isCanonical)
       ++ctx.numResolvers;
     Slots &slots = ifunc.id ? addSlots(ctx, ifunc.id) : findLocalNeed(ctx, ifunc.local)->slots;
@@ -431,10 +431,10 @@ static void orderLocals(Ctx &ctx, const std::vector<u32> &sectionFiles) {
 static void indexSymbols(Ctx &ctx) {
   auto finalIndex = [&](u32 index) { return index < ctx.localOrder.size() ? ctx.localOrder[index] : index; };
   ctx.symIndex = allocBound<u32>(ctx.symBound);
-  parallelFor(ctx, ctx.symChunks.n, [&](size_t chunkIndex) {
+  parallelFor(ctx, ctx.symChunks.size, [&](size_t chunkIndex) {
     SymChunk pos = ctx.symChunks[chunkIndex];
     const size_t begin = chunkIndex * symChunkSize;
-    const size_t end = std::min<size_t>(ctx.symVector.n, begin + symChunkSize);
+    const size_t end = std::min<size_t>(ctx.symVector.size, begin + symChunkSize);
     for (size_t i = begin; i < end; ++i) {
       const u32 id = ctx.symVector[i];
       const SymtabPart part = symtabPart(ctx, id);
@@ -447,7 +447,7 @@ static void indexSymbols(Ctx &ctx) {
   const u32 firstSectionSym = ctx.firstResolver - ctx.sectionSyms.size();
   for (u32 i = 0; i < ctx.sectionSyms.size(); ++i)
     sectionSymOf[ctx.sectionSyms[i]] = finalIndex(firstSectionSym + i);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     file.localIndex = alloc<u32>(file.firstGlobal);
     u32 index = file.localStart;
@@ -513,7 +513,7 @@ static NeededVersions addDynamicSymbols(Ctx &ctx, const FoundSymbols &found, u32
       const u32 versionIndex = dso.versionOf(ctx.symDef[id].sym) & versionMask;
       if (versionIndex == VER_NDX_GLOBAL)
         continue;
-      needed[dso.id].resize(dso.verdefs.n);
+      needed[dso.id].resize(dso.verdefs.size);
       NeededVersion &version = needed[dso.id][versionIndex];
       if (!version.id)
         version.id = ++lastVersion;
@@ -529,7 +529,7 @@ static void createVerdef(Ctx &ctx) {
   if (numVersions < 2 || !ctx.hasDynsym)
     return;
   ctx.verdef.reserve(verdefSize * numVersions);
-  ctx.verdef.n = verdefSize * numVersions;
+  ctx.verdef.size = verdefSize * numVersions;
   for (u32 id = 1; id <= numVersions; ++id) {
     const bool isOutput = id == 1;
     string_view name = ctx.arg.versions[id].name;
@@ -543,7 +543,7 @@ static void createVerdef(Ctx &ctx) {
     verdef.vd_hash = hashSysV(name);
     verdef.vd_aux = sizeof(Elf64_Verdef);
     verdef.vd_next = id < numVersions ? verdefSize : 0;
-    u8 *entry = ctx.verdef.p + verdefSize * (id - 1);
+    u8 *entry = ctx.verdef.data + verdefSize * (id - 1);
     write<Elf64_Verdef>(entry, verdef);
     write<Elf64_Verdaux>(entry + sizeof(Elf64_Verdef), {ctx.dynstr.add(str(name)), 0});
   }
@@ -586,10 +586,10 @@ static void createVerneed(Ctx &ctx, const NeededVersions &needed, u32 &lastVersi
   for (const Verneed &verneed : verneeds)
     size += sizeof(Elf64_Verneed) + sizeof(Elf64_Vernaux) * verneed.versions.size();
   ctx.verneed.reserve(size);
-  ctx.verneed.n = size;
+  ctx.verneed.size = size;
   ctx.numVerneed = verneeds.size();
 
-  u8 *entry = ctx.verneed.p;
+  u8 *entry = ctx.verneed.data;
   u8 *auxEntry = entry + sizeof(Elf64_Verneed) * verneeds.size();
   for (const Verneed &verneed : verneeds) {
     Elf64_Verneed header{};
@@ -640,11 +640,11 @@ static void buildGnuHash(Ctx &ctx) {
 
   // The size of the filter, in words of 64 bits, is the next power of 2 from which each symbol has 12 bits.
   const u32 bloomSize = std::bit_ceil(numHashed * 12 / 64 + 1);
-  const u32 firstHashed = ctx.dynSyms.n + 1 - numHashed;
+  const u32 firstHashed = ctx.dynSyms.size + 1 - numHashed;
   const u32 numWords = headerWords + 2 * bloomSize + numBuckets + numHashed;
   ctx.gnuHash.reserve(numWords);
-  ctx.gnuHash.n = numWords;
-  u32 *header = ctx.gnuHash.p;
+  ctx.gnuHash.size = numWords;
+  u32 *header = ctx.gnuHash.data;
   u8 *bloom = (u8 *)(header + headerWords);
   u32 *buckets = header + headerWords + 2 * bloomSize;
   u32 *hashes = buckets + numBuckets;
@@ -665,12 +665,12 @@ static void buildGnuHash(Ctx &ctx) {
 
 // .hash has the numbers of buckets and symbols, the first symbol of each bucket, and the next one for each symbol.
 static void buildSysvHash(Ctx &ctx) {
-  const u32 numSyms = ctx.dynSyms.n + 1;
+  const u32 numSyms = ctx.dynSyms.size + 1;
   ctx.sysvHash.reserve(2 + 2 * numSyms);
-  ctx.sysvHash.n = 2 + 2 * numSyms;
+  ctx.sysvHash.size = 2 + 2 * numSyms;
   ctx.sysvHash[0] = numSyms;
   ctx.sysvHash[1] = numSyms;
-  u32 *buckets = ctx.sysvHash.p + 2;
+  u32 *buckets = ctx.sysvHash.data + 2;
   u32 *chains = buckets + numSyms;
   for (u32 i = 1; i < numSyms; ++i) {
     u32 &bucket = buckets[hashSysV(symName(ctx, ctx.dynSyms[i - 1].id)) % numSyms];
@@ -700,6 +700,6 @@ void yauld::layoutSymbolTables(Ctx &ctx) {
   if (ctx.hasDynsym && ctx.arg.sysvHash)
     buildSysvHash(ctx);
   // The order is final now.
-  for (u32 i = 0; i < ctx.dynSyms.n; ++i)
+  for (u32 i = 0; i < ctx.dynSyms.size; ++i)
     addSlots(ctx, ctx.dynSyms[i].id).dynsym = i + 1;
 }

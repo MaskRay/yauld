@@ -42,8 +42,8 @@ static bool splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets,
   const u32 entsize = sec.entsize;
   // Without --gc-sections, and in sections that are not allocated, all pieces are live from the start.
   const u32 isLive = !(sec.flags & SAlloc) || !ctx.arg.gcSections;
-  offsets.n = 0;
-  hashes.n = 0;
+  offsets.size = 0;
+  hashes.size = 0;
   auto addPiece = [&](u32 offset, u32 size) __attribute__((always_inline)) {
     offsets.push(offset);
     hashes.push((u32(XXH3_64bits(data + offset, size)) & ~1u) | isLive);
@@ -77,14 +77,14 @@ static bool splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets,
     }
   }
 
-  merge.numPieces = offsets.n;
+  merge.numPieces = offsets.size;
   // One more offset saves pieceAt() callers a special case for the last piece.
-  merge.off = alloc<u32>(offsets.n + 1);
-  memcpy(merge.off, offsets.p, offsets.n * sizeof(u32));
-  merge.off[offsets.n] = sec.size;
-  merge.hash = alloc<atomic<u32>>(offsets.n);
-  memcpy((void *)merge.hash, hashes.p, offsets.n * sizeof(u32));
-  merge.out = alloc<u32>(offsets.n);
+  merge.off = alloc<u32>(offsets.size + 1);
+  memcpy(merge.off, offsets.data, offsets.size * sizeof(u32));
+  merge.off[offsets.size] = sec.size;
+  merge.hash = alloc<atomic<u32>>(offsets.size);
+  memcpy((void *)merge.hash, hashes.data, offsets.size * sizeof(u32));
+  merge.out = alloc<u32>(offsets.size);
   merge.p2align = sec.p2align;
   merge.key = mergeKey(sec);
   return isTerminated;
@@ -183,7 +183,7 @@ void Binder::splitFile(ObjFile &file) {
   for (Group &group : file.groups) {
     if (group.kept)
       continue;
-    for (u32 i = 0; i < group.n; ++i) {
+    for (u32 i = 0; i < group.numMembers; ++i) {
       const u32 member = file.secIdx[read<u32>(file.data + group.off + 4 * i)];
       if (member >= firstSec)
         file.state[member].store(Discarded, relaxed);
@@ -287,7 +287,7 @@ static bool mayRepeat(Ctx &ctx, u32 id, const ElfSym &second) {
 
 void yauld::bindSymbols(Ctx &ctx) {
   Binder binder{ctx, {}, {}, {}, {}, {}};
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) { binder.bindFile(pos); });
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) { binder.bindFile(pos); });
 
   // The messages need the sections of all symbols. They come after those of bindFile().
   binder.duplicates.each([&](Vec<Binder::Duplicate> &list) {
@@ -605,25 +605,25 @@ template <class Scan, bool Pic> void Marker::run() {
   parallelRun(ctx, [&] {
     Vec<Sec *> stack = threadId ? Vec<Sec *>{} : roots;
     auto drain = [&] {
-      while (stack.n) {
+      while (stack.size) {
         scan<Scan, true, Pic>(ctx, stack.pop(), stack);
-        if (stack.n <= minStackToShare || !numWaiting.load(relaxed) || numShared.load(relaxed))
+        if (stack.size <= minStackToShare || !numWaiting.load(relaxed) || numShared.load(relaxed))
           continue;
         // Give away the older half, which tends to lead to more work.
-        const u32 half = stack.n / 2;
+        const u32 half = stack.size / 2;
         shareMutex.lock();
         for (u32 i = 0; i < half; ++i)
           shared.push(stack[i]);
-        numShared.store(shared.n, relaxed);
+        numShared.store(shared.size, relaxed);
         shareMutex.unlock();
-        memmove(stack.p, stack.p + half, (stack.n - half) * sizeof(Sec *));
-        stack.n -= half;
+        memmove(stack.data, stack.data + half, (stack.size - half) * sizeof(Sec *));
+        stack.size -= half;
       }
     };
 
     numActive.fetch_add(1);
     drain();
-    for (u32 i; (i = next.fetch_add(1)) <= ctx.liveObjs.n;) {
+    for (u32 i; (i = next.fetch_add(1)) <= ctx.liveObjs.size;) {
       if (!i) {
         writeDependencyFile(ctx);
         continue;
@@ -640,15 +640,15 @@ template <class Scan, bool Pic> void Marker::run() {
       shareMutex.lock();
       // A thread that is active may still give work away. Once all roots are taken, numActive only rises under the
       // lock.
-      isDone = !shared.n && !numActive.load();
-      for (u32 numToTake = std::max(1u, shared.n / 4); numToTake && shared.n; --numToTake)
+      isDone = !shared.size && !numActive.load();
+      for (u32 numToTake = std::max(1u, shared.size / 4); numToTake && shared.size; --numToTake)
         stack.push(shared.pop());
-      numShared.store(shared.n, relaxed);
-      if (stack.n)
+      numShared.store(shared.size, relaxed);
+      if (stack.size)
         numActive.fetch_add(1);
       shareMutex.unlock();
 
-      if (stack.n) {
+      if (stack.size) {
         numWaiting.fetch_sub(1);
         drain();
         numActive.fetch_sub(1);
@@ -661,7 +661,7 @@ template <class Scan, bool Pic> void Marker::run() {
 // Without --gc-sections, all sections are live that have not been discarded.
 template <class Scan, bool Pic> static void markAll(Ctx &ctx) {
   const bool relocatable = ctx.arg.relocatable;
-  parallelFor(ctx, ctx.liveObjs.n + 1, [&](size_t i) {
+  parallelFor(ctx, ctx.liveObjs.size + 1, [&](size_t i) {
     if (!i) {
       writeDependencyFile(ctx);
       return;
@@ -682,7 +682,7 @@ template <class Scan, bool Pic> static void markAll(Ctx &ctx) {
 // Appends the lists of all threads to `to`.
 template <class T> static void gather(PerThread<Vec<T>> &from, Vec<T> &to) {
   from.each([&](Vec<T> &list) {
-    to.reserve(to.n + list.n);
+    to.reserve(to.size + list.size);
     for (T &element : list)
       to.push(element);
   });
@@ -714,7 +714,7 @@ static bool isInterposable(Ctx &ctx, u32 id) {
 // lld: markUsedSymbols. Relocations in the output keep the local symbols that --discard-* and others would remove, and
 // the undefined ones that only sections without SHF_ALLOC refer to.
 static void keepUsedSymbols(Ctx &ctx) {
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     for (u32 i = firstSec; i < file.numSecs; ++i) {
       const Sec &sec = file.secs[i];
@@ -743,10 +743,10 @@ static void keepUsedSymbols(Ctx &ctx) {
 
 // Decides which symbols are exported and preemptible, and creates the __start_ and __stop_ entries of Ctx::startStop.
 void yauld::markLive(Ctx &ctx) {
-  ctx.hasDynsym = ctx.liveDsos.n || ctx.arg.pic;
+  ctx.hasDynsym = ctx.liveDsos.size || ctx.arg.pic;
   ctx.arg.exportDynamic &= ctx.hasDynsym;
   const bool isUndefinedDynamic =
-      ctx.arg.zDynamicUndefined < 0 ? ctx.liveDsos.n || ctx.arg.shared : ctx.arg.zDynamicUndefined;
+      ctx.arg.zDynamicUndefined < 0 ? ctx.liveDsos.size || ctx.arg.shared : ctx.arg.zDynamicUndefined;
   ctx.dynamicUndefined = ctx.hasDynsym && isUndefinedDynamic;
 
   // Whether the dynamic linker may find a definition of a symbol that no object defines.
@@ -808,7 +808,7 @@ void yauld::markLive(Ctx &ctx) {
       addRoot(findSymbol(ctx, name));
 
     // A reference to __start_foo or __stop_foo keeps the sections foo.
-    for (u32 pos = 0; ctx.hasStartStop && pos < ctx.liveObjs.n; ++pos) {
+    for (u32 pos = 0; ctx.hasStartStop && pos < ctx.liveObjs.size; ++pos) {
       ObjFile &file = *ctx.liveObjs[pos];
       for (u32 secIndex : file.startStop) {
         Sec *sec = &file.secs[secIndex];
@@ -844,7 +844,7 @@ void yauld::printGcSections(Ctx &ctx) {
   FILE *out = openReport(ctx, ctx.arg.printGcSections, "cannot open --print-gc-sections= file ");
   if (!out)
     return;
-  for (u32 i = 0; i < ctx.commonSyms.n; ++i)
+  for (u32 i = 0; i < ctx.commonSyms.size; ++i)
     if (!ctx.commonFile->state[firstSec + i].load(relaxed))
       fprintf(out, "removing unused section %s:(COMMON)\n", fileOf(ctx, ctx.commonSyms[i]).c_str());
   for (ObjFile *file : ctx.liveObjs)
@@ -1194,7 +1194,7 @@ void yauld::scanExact(Ctx &ctx) {
 
   // Sections or symbols have changed since the scan, so look at every live section again.
   if (ctx.rescan) {
-    ctx.tagged.each([](Vec<Sec *> &list) { list.n = 0; });
+    ctx.tagged.each([](Vec<Sec *> &list) { list.size = 0; });
     for (ObjFile *file : ctx.liveObjs)
       for (u32 i = firstSec; i < file->numSecs; ++i) {
         const Sec &sec = file->secs[i];
@@ -1207,15 +1207,15 @@ void yauld::scanExact(Ctx &ctx) {
   if (ctx.arg.tagAll || ctx.rescan) {
     for (u32 id : ctx.symVector)
       ctx.symFlags[id].fetch_and(~NeedMask, relaxed);
-    ctx.relative.each([](Vec<Sec *> &list) { list.n = 0; });
+    ctx.relative.each([](Vec<Sec *> &list) { list.size = 0; });
     ctx.gotRelaxed = false;
   }
 
   Vec<Sec *> tagged;
   gather(ctx.tagged, tagged);
   ExactScanner scanner{ctx, {}, {}, {}};
-  parallelFor(ctx, tagged.n, [&](size_t i) { scanner.scanRange(tagged[i], 0, tagged[i]->numRel); }, 16);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) { scanner.scanEhFrames(*ctx.liveObjs[pos]); }, 16);
+  parallelFor(ctx, tagged.size, [&](size_t i) { scanner.scanRange(tagged[i], 0, tagged[i]->numRel); }, 16);
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) { scanner.scanEhFrames(*ctx.liveObjs[pos]); }, 16);
   gather(ctx.relative, ctx.relativeSections);
   gather(scanner.dynRelocs, ctx.dynRelocs);
 

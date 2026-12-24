@@ -80,8 +80,8 @@ void yauld::readSymbolOrder(Ctx &ctx) {
 
 // Finds the local symbols with one of the names in `nameIndices`. Each element of the result belongs to a file.
 static SymbolLists findLocals(Ctx &ctx, const std::unordered_map<string_view, u32> &nameIndices) {
-  SymbolLists found(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  SymbolLists found(ctx.liveObjs.size);
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     if (!file.isObject())
       return;
@@ -97,10 +97,10 @@ static SymbolLists findLocals(Ctx &ctx, const std::unordered_map<string_view, u3
 // Finds the global symbols with one of the names in `nameIndices`. Each element of the result belongs to a chunk of
 // Ctx::symVector.
 static SymbolLists findGlobals(Ctx &ctx, const std::unordered_map<string_view, u32> &nameIndices) {
-  SymbolLists found(divCeil(ctx.symVector.n, symChunkSize));
+  SymbolLists found(divCeil(ctx.symVector.size, symChunkSize));
   parallelFor(ctx, found.size(), [&](size_t chunk) {
     const u32 begin = chunk * symChunkSize;
-    const u32 end = std::min(ctx.symVector.n, begin + symChunkSize);
+    const u32 end = std::min(ctx.symVector.size, begin + symChunkSize);
     for (u32 i = begin; i < end; ++i) {
       const u32 id = ctx.symVector[i];
       auto it = nameIndices.find(symName(ctx, id));
@@ -113,8 +113,8 @@ static SymbolLists findGlobals(Ctx &ctx, const std::unordered_map<string_view, u
 
 // Finds the references of each file to one of the global symbols in `nameIndices`.
 static SymbolLists findReferences(Ctx &ctx, const std::unordered_map<u32, u32> &nameIndices) {
-  SymbolLists found(ctx.liveObjs.n);
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  SymbolLists found(ctx.liveObjs.size);
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     if (!file.isObject())
       return;
@@ -254,7 +254,7 @@ static void readCallGraphFile(Ctx &ctx, CallGraph &graph) {
   std::vector<NamedSymbol> symbols(nameIndices.size());
   const SymbolLists locals = findLocals(ctx, nameIndices);
   const SymbolLists references = findReferences(ctx, idToNameIndex);
-  for (u32 pos = 0; pos < ctx.liveObjs.n; ++pos) {
+  for (u32 pos = 0; pos < ctx.liveObjs.size; ++pos) {
     for (const NamedSymbol &sym : locals[pos])
       symbols[sym.nameIndex] = sym;
     for (const NamedSymbol &sym : references[pos])
@@ -653,7 +653,7 @@ void Shuffler::addInputSections() {
 
 void Shuffler::addSyntheticSections() {
   const ObjFile &file = *ctx.synFile;
-  hasIfuncGotPlt = ctx.numGotPlt && ctx.ifuncs.n;
+  hasIfuncGotPlt = ctx.numGotPlt && ctx.ifuncs.size;
   for (u32 i = firstSec; i < file.numSecs; ++i) {
     if (!(file.state[i].load(relaxed) & Live))
       continue;

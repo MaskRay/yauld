@@ -517,7 +517,7 @@ void Matcher::addOrphans() {
 // Creates Ctx::outs.
 void Matcher::createOutputs() {
   // .eh_frame of the inputs has not taken part. Merging depends on the final classes and alignments.
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     for (EhSec &eh : file.ehs)
       eh.sec->osec = synSec(ctx, SynEhFrame).osec;
@@ -990,7 +990,7 @@ static void rebuildOutputs(Ctx &ctx) {
     outs.push_back(std::move(ctx.outs[ctx.outOfClass[desc.cls]]));
     Vec<RunRef> &runs = ctx.classRuns[desc.cls];
     forEachOf<InputDesc>(desc.commands, [&](InputDesc &in) {
-      in.first = runs.n;
+      in.first = runs.size;
       in.num = in.sections.size();
       for (RunRef &run : in.sections) {
         const ObjFile &file = *run.file;
@@ -1028,7 +1028,7 @@ void yauld::describeOutputs(Ctx &ctx) {
   std::vector<Command> descs;
   for (OutSec &out : ctx.outs) {
     InputDesc *in = new InputDesc;
-    in->num = ctx.classRuns[out.cls].n;
+    in->num = ctx.classRuns[out.cls].size;
     out.desc = new OutputDesc{};
     out.desc->name = out.name;
     out.desc->cls = out.cls;

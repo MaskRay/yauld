@@ -599,7 +599,7 @@ template <bool CopyRelocs> void SectionDigester<CopyRelocs>::createPieces() {
     if (unlikely(hasLinkOrder) && (sec.flags & (SLinkOrder | SRetain)) == SLinkOrder)
       sec.flags &= ~SRoot;
     if (sec.flags & SPieces) {
-      sec.relOff = file.merges.n;
+      sec.relOff = file.merges.size;
       file.merges.push({&sec, file.data + sec.off, 0, 0, nullptr, nullptr, nullptr, 0, 0});
     } else if (sec.flags & SEh) {
       file.ehs.push({&sec, {}, {}});
@@ -778,12 +778,12 @@ static void digestSymbols(Ctx &ctx, ObjFile &file) {
   digestLocals(ctx, file);
   digestGlobals(ctx, file);
   for (Group &group : file.groups) {
-    if (!group.sig)
+    if (!group.signature)
       continue;
-    if (group.sig >= file.firstGlobal)
-      group.sig = file.symId[group.sig - file.firstGlobal];
+    if (group.signature >= file.firstGlobal)
+      group.signature = file.symId[group.signature - file.firstGlobal];
     else
-      group.sig = intern(ctx, file.strtab + file.syms[group.sig].name);
+      group.signature = intern(ctx, file.strtab + file.syms[group.signature].name);
   }
 }
 
@@ -912,7 +912,7 @@ const char *DsoDigester::readDynamic() {
 }
 
 static void setVersion(Vec<const char *> &versions, u32 index, const char *name) {
-  while (versions.n <= index)
+  while (versions.size <= index)
     versions.push(nullptr);
   versions[index] = name;
 }
@@ -984,7 +984,7 @@ void DsoDigester::readSymbols() {
     const Vec<const char *> &versions = isUndefined ? file.verneeds : file.verdefs;
     if (hasVersion) {
       // addShared() reports an invalid one.
-      if (!version || version >= versions.n || !versions[version])
+      if (!version || version >= versions.size || !versions[version])
         continue;
       addVersioned(batch, name, versions[version], isUndefined ? &file.symId[i] : &file.versionedId[i]);
     }

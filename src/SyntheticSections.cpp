@@ -84,7 +84,7 @@ void yauld::createSyntheticSections(Ctx &ctx) {
 
 // Returns the number of dynamic relocations for .rela.dyn.
 static u64 countDynRelocs(Ctx &ctx) {
-  u64 count = ctx.numRelative + ctx.dynRelocs.n + ctx.ifuncs.n;
+  u64 count = ctx.numRelative + ctx.dynRelocs.size + ctx.ifuncs.size;
   for (const GotEntry &entry : ctx.gotEntries) {
     const u32 type = gotRelType(ctx, entry);
     if (type && type != ctx.arch->relativeRel)
@@ -97,7 +97,7 @@ static u64 countDynRelocs(Ctx &ctx) {
 }
 
 static bool needsGotPltHeader(Ctx &ctx) {
-  if (ctx.pltSyms.n || ctx.needsGotBase)
+  if (ctx.pltSyms.size || ctx.needsGotBase)
     return true;
   return std::any_of(ctx.linkerSyms.begin(), ctx.linkerSyms.end(),
                      [](const LinkerSym &sym) { return sym.kind == LinkerSym::GotPlt; });
@@ -121,10 +121,10 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   const Config &config = ctx.arg;
   const Arch &arch = *ctx.arch;
   const bool hasEhFrame = synSec(ctx, SynEhFrame).type &&
-                          std::any_of(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return f->ehs.n; });
-  const u64 numDynsym = ctx.dynSyms.n + 1;
-  const u64 numIfuncs = ctx.ifuncs.n;
-  const u64 numPlt = ctx.pltSyms.n;
+                          std::any_of(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](ObjFile *f) { return f->ehs.size; });
+  const u64 numDynsym = ctx.dynSyms.size + 1;
+  const u64 numIfuncs = ctx.ifuncs.size;
+  const u64 numPlt = ctx.pltSyms.size;
   ctx.numGotPlt = needsGotPltHeader(ctx) ? gotPltHeaderEntries + numPlt : 0;
   if (config.shared && std::any_of(ctx.gotEntries.begin(), ctx.gotEntries.end(),
                                    [](const GotEntry &entry) { return entry.use == GotTlsIe; }))
@@ -153,11 +153,11 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynBssRelRo, 0, /*needed=*/false);
   add(SynBuildId, config.buildId ? buildIdOffset + config.buildId->size() : 0);
   add(SynDynsym, symSize * numDynsym);
-  add(SynVersym, 2 * numDynsym, ctx.verdef.n || ctx.verneed.n);
-  add(SynVerdef, ctx.verdef.n);
-  add(SynVerneed, ctx.verneed.n, ctx.verneed.n);
-  add(SynGnuHash, 4 * u64(ctx.gnuHash.n));
-  add(SynHash, 4 * u64(ctx.sysvHash.n));
+  add(SynVersym, 2 * numDynsym, ctx.verdef.size || ctx.verneed.size);
+  add(SynVerdef, ctx.verdef.size);
+  add(SynVerneed, ctx.verneed.size, ctx.verneed.size);
+  add(SynGnuHash, 4 * u64(ctx.gnuHash.size));
+  add(SynHash, 4 * u64(ctx.sysvHash.size));
   add(SynDynamic, 0);
   add(SynDynstr, 0);
   add(SynRelaDyn, relaSize * numDynRelocs, numDynRelocs || (config.pic && !config.relrPack && ctx.gotRelaxed));
@@ -165,7 +165,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynEhFrameHdr, 12 + 8 * u64(ctx.numFdes), hasEhFrame);
   add(SynEhFrame, ehFrameSize, hasEhFrame);
   add(SynPackageNote, 16 + alignTo(config.packageMetadata.size() + 1, 4));
-  add(SynGot, 8 * u64(ctx.gotEntries.n), ctx.gotEntries.n || ctx.gotRelaxed);
+  add(SynGot, 8 * u64(ctx.gotEntries.size), ctx.gotEntries.size || ctx.gotRelaxed);
   add(SynGotPlt, 8 * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
   add(SynRelaPlt, relaSize * numPlt, numPlt);
   // The header of .plt or, with .plt.sec, that of the latter
@@ -206,7 +206,7 @@ void yauld::linkSyntheticSections(Ctx &ctx) {
   linkCopiedSections(ctx);
 
   setInfo(SynDynsym, 1);
-  setInfo(SynVerdef, ctx.verdef.n / verdefSize);
+  setInfo(SynVerdef, ctx.verdef.size / verdefSize);
   setInfo(SynVerneed, ctx.numVerneed);
   setInfo(SynSymtab, ctx.numLocalSyms);
   OutSec *relaPlt = synOut(ctx, SynRelaPlt);
@@ -219,7 +219,7 @@ void yauld::linkSyntheticSections(Ctx &ctx) {
 // lld: DynamicSection::computeContents
 void yauld::computeDynamic(Ctx &ctx) {
   const Config &config = ctx.arg;
-  ctx.dynamicEntries.n = 0;
+  ctx.dynamicEntries.size = 0;
   auto add = [&](i64 tag, u64 value) { ctx.dynamicEntries.push({tag, value}); };
   auto addString = [&](i64 tag, string_view s) { add(tag, ctx.dynstr.add(s)); };
   for (const string &name : config.filters)

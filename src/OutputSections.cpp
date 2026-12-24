@@ -177,7 +177,7 @@ namespace {
 // each output section.
 class InputLayout {
 public:
-  InputLayout(Ctx &ctx) : ctx(ctx), numCls(numClasses(ctx)), isOrdered(numCls), fileRuns(ctx.liveObjs.n) {}
+  InputLayout(Ctx &ctx) : ctx(ctx), numCls(numClasses(ctx)), isOrdered(numCls), fileRuns(ctx.liveObjs.size) {}
   void run();
 
 private:
@@ -271,7 +271,7 @@ void InputLayout::summarize(u32 filePos) {
         continue;
       }
       runs.push({sec.osec, 0, i, i, {}, 0});
-      runOf[sec.osec] = runs.n;
+      runOf[sec.osec] = runs.size;
     }
     Run &run = runs[runOf[sec.osec] - 1];
     run.last = i;
@@ -320,7 +320,7 @@ static u64 endOf(const Run &run, u64 pos) {
 void InputLayout::placeRuns() {
   ctx.classRuns.resize(numCls);
   sizes.resize(numCls);
-  for (u32 filePos = 0; filePos < ctx.liveObjs.n; ++filePos)
+  for (u32 filePos = 0; filePos < ctx.liveObjs.size; ++filePos)
     for (Run &run : fileRuns[filePos]) {
       u64 &size = sizes[run.cls];
       run.start = size;
@@ -334,7 +334,7 @@ void InputLayout::setOffsets(u32 filePos) {
   Vec<Run> &runs = fileRuns[filePos];
   Vec<u32> &runOf = *runOfClass;
   runOf.reserve(numCls);
-  for (u32 i = 0; i < runs.n; ++i)
+  for (u32 i = 0; i < runs.size; ++i)
     runOf[runs[i].cls] = i + 1;
   for (u32 i = firstSec; i < file.numSecs; ++i) {
     const Sec &sec = file.secs[i];
@@ -362,9 +362,9 @@ void InputLayout::placeOrderedClasses() {
 
 // Folding may leave no section with SHF_LINK_ORDER of an output section.
 void InputLayout::removeEmptyOutputs() {
-  if (!ctx.folded.n)
+  if (!ctx.folded.size)
     return;
-  if (!std::erase_if(ctx.outs, [&](const OutSec &out) { return !ctx.classRuns[out.cls].n; }))
+  if (!std::erase_if(ctx.outs, [&](const OutSec &out) { return !ctx.classRuns[out.cls].size; }))
     return;
   std::fill(ctx.outOfClass.begin(), ctx.outOfClass.end(), -1);
   for (u32 i = 0; i < ctx.outs.size(); ++i)
@@ -373,10 +373,10 @@ void InputLayout::removeEmptyOutputs() {
 
 void InputLayout::run() {
   findOrderedClasses();
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t filePos) { summarize(filePos); });
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t filePos) { summarize(filePos); });
   createOutputs();
   placeRuns();
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t filePos) { setOffsets(filePos); });
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t filePos) { setOffsets(filePos); });
   placeOrderedClasses();
   removeEmptyOutputs();
 }
@@ -426,7 +426,7 @@ static bool sortByLink(Ctx &ctx, OutSec &out, std::span<RunRef> runs) {
       runs[i] = items[i].second;
   // As in lld, the first section of the output section decides about sh_link.
   const LinkOrderKey &first = items[0].first;
-  if (!first.hasNoLink && runs.data() == ctx.classRuns[out.cls].p)
+  if (!first.hasNoLink && runs.data() == ctx.classRuns[out.cls].data)
     out.link = first.out + 1;
   return true;
 }
@@ -437,7 +437,7 @@ void yauld::resolveLinkOrder(Ctx &ctx) {
     if (!(out.flags & SHF_LINK_ORDER) || !(ctx.arg.sectionHeader || out.flags & SHF_ALLOC))
       continue;
     const Vec<RunRef> &runs = ctx.classRuns[out.cls];
-    const std::span<RunRef> all{runs.p, runs.n};
+    const std::span<RunRef> all{runs.data, runs.size};
     forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
       if (sortByLink(ctx, out, all.subspan(in.first, in.num)) && !ctx.script->hasDescriptions)
         sorted.push_back(&out);
@@ -469,7 +469,7 @@ void yauld::linkCopiedSections(Ctx &ctx) {
     // The first section, if it is from an input file
     const Vec<RunRef> &runs = ctx.classRuns[out.cls];
     const ObjFile *file = nullptr;
-    if (ctx.arg.copyRelocs && runs.n && runs[0].file->shdrs)
+    if (ctx.arg.copyRelocs && runs.size && runs[0].file->shdrs)
       file = runs[0].file;
 
     if (out.type == SHT_GROUP) {

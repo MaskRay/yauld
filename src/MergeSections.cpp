@@ -91,7 +91,7 @@ private:
 
 void TailMerger::collectTails() {
   for (u32 i = 0; i < numShards; ++i)
-    firstTail[i + 1] = firstTail[i] + merged.shards[i].pieces.n;
+    firstTail[i + 1] = firstTail[i] + merged.shards[i].pieces.size;
   numTails = firstTail[numShards];
   tails = alloc<Tail>(numTails);
   parallelFor(ctx, numShards, [&](size_t i) {
@@ -100,8 +100,8 @@ void TailMerger::collectTails() {
       const u32 len = piece.len - 1;
       const u32 keyLen = std::min(len, 8u);
       u64 key = 0;
-      memcpy((u8 *)&key + 8 - keyLen, piece.p + len - keyLen, keyLen);
-      *tail++ = {key, piece.p + len, len, &piece};
+      memcpy((u8 *)&key + 8 - keyLen, piece.data + len - keyLen, keyLen);
+      *tail++ = {key, piece.data + len, len, &piece};
     }
   });
 }
@@ -243,7 +243,7 @@ private:
 } // namespace
 
 void Merger::addMember(Merge &member) {
-  const auto [it, isNew] = mergedOf.try_emplace(member.key, ctx.mergedSecs.n);
+  const auto [it, isNew] = mergedOf.try_emplace(member.key, ctx.mergedSecs.size);
   if (isNew) {
     Merged *merged = new (alloc<Merged>()) Merged{};
     merged->leader = member.sec;
@@ -272,9 +272,9 @@ void Merger::createChunks(Merged &merged) {
   const u32 firstChunk = chunks.size();
   u32 firstMember = 0;
   u32 numPieces = 0;
-  for (u32 i = 0; i < merged.members.n; ++i) {
+  for (u32 i = 0; i < merged.members.size; ++i) {
     numPieces += merged.members[i]->numPieces;
-    if (numPieces < minPieces && i + 1 != merged.members.n)
+    if (numPieces < minPieces && i + 1 != merged.members.size)
       continue;
     chunks.push_back({&merged, firstMember, i + 1, {}});
     firstMember = i + 1;
@@ -286,7 +286,7 @@ void Merger::createChunks(Merged &merged) {
 
 // Sorts the live pieces of a chunk into shards.
 void Merger::collectRefs(Chunk &chunk) {
-  const auto members = std::span(chunk.merged->members.p + chunk.firstMember, chunk.lastMember - chunk.firstMember);
+  const auto members = std::span(chunk.merged->members.data + chunk.firstMember, chunk.lastMember - chunk.firstMember);
   u32 numLive[numShards] = {};
   for (const Merge *member : members)
     for (const atomic<u32> &pieceHash : std::span(member->hash, member->numPieces)) {
@@ -319,7 +319,7 @@ void Merger::mergeShard(const ShardTask &task) {
   const bool keepsIndex = mergesTails(*task.merged);
   u32 numRefs = 0;
   for (u32 i = task.firstChunk; i < task.lastChunk; ++i)
-    numRefs += chunks[i].refs[task.shard].n;
+    numRefs += chunks[i].refs[task.shard].size;
   if (!numRefs)
     return;
 
@@ -328,8 +328,8 @@ void Merger::mergeShard(const ShardTask &task) {
   shard.pieces.reserve(numRefs);
   for (u32 i = task.firstChunk; i < task.lastChunk; ++i) {
     Vec<Ref> &refs = chunks[i].refs[task.shard];
-    for (u32 k = 0; k < refs.n; ++k) {
-      if (k + 8 < refs.n)
+    for (u32 k = 0; k < refs.size; ++k) {
+      if (k + 8 < refs.size)
         prefetch(&slots[refs[k + 8].hash >> 1 & mask]);
       Ref &ref = refs[k];
       for (u32 pos = ref.hash >> 1 & mask;; pos = (pos + 1) & mask) {
@@ -337,13 +337,13 @@ void Merger::mergeShard(const ShardTask &task) {
         if (!slot.piece) {
           shard.size = alignTo(shard.size, align);
           shard.pieces.push({ref.data, ref.len, u32(shard.size)});
-          slot = {ref.hash, shard.pieces.n};
+          slot = {ref.hash, shard.pieces.size};
           shard.size += ref.len;
           if (shard.size > UINT32_MAX)
             unsupported(ctx, "a merged section of 4 GiB or more");
         } else {
           const Shard::Piece &piece = shard.pieces[slot.piece - 1];
-          if (slot.hash != ref.hash || piece.len != ref.len || memcmp(piece.p, ref.data, ref.len))
+          if (slot.hash != ref.hash || piece.len != ref.len || memcmp(piece.data, ref.data, ref.len))
             continue;
         }
         ref.len = keepsIndex ? slot.piece - 1 : shard.pieces[slot.piece - 1].off;
@@ -376,7 +376,7 @@ void Merger::run() {
   }
 
   // The offsets come from the old shards, but the new ones are written.
-  std::vector<Shard *> newShards(ctx.mergedSecs.n);
+  std::vector<Shard *> newShards(ctx.mergedSecs.size);
   for (u32 i = 0; i < newShards.size(); ++i)
     if (mergesTails(*ctx.mergedSecs[i]))
       newShards[i] = TailMerger(ctx, *ctx.mergedSecs[i]).run();

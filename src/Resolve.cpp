@@ -64,9 +64,9 @@ template <class T> static bool waitDigest(Ctx &ctx, T &file) {
     return true;
 
   string other = ctx.arg.bfdName.empty() ? ctx.arg.emulation : ctx.arg.bfdName;
-  if (other.empty() && ctx.liveObjs.n)
+  if (other.empty() && ctx.liveObjs.size)
     other = ctx.liveObjs[0]->name();
-  else if (other.empty() && ctx.liveDsos.n)
+  else if (other.empty() && ctx.liveDsos.size)
     other = ctx.liveDsos[0]->name();
   errorOrWarn(ctx, file.name() + " is incompatible" + (other.empty() ? "" : " with " + other));
   return false;
@@ -171,12 +171,12 @@ static void beginObject(Ctx &ctx, ObjFile &file, u32 cause = 0, u32 from = 0) {
   if (file.hasDependentLibraries)
     findDependentLibraries(ctx, file);
   for (Group &group : file.groups) {
-    if (!group.sig)
+    if (!group.signature)
       continue;
-    group.kept = !(ctx.symState[group.sig] & ComdatKept);
-    ctx.symState[group.sig] |= ComdatKept;
+    group.kept = !(ctx.symState[group.signature] & ComdatKept);
+    ctx.symState[group.signature] |= ComdatKept;
   }
-  file.pos = ctx.liveObjs.n;
+  file.pos = ctx.liveObjs.size;
   ctx.liveObjs.push(&file);
 
   // The order of insertion is that of the symbol table.
@@ -300,7 +300,7 @@ static Extract resolveReferences(Ctx &ctx, ResolveFrame &frame) {
 
 // Works until all files on the stack are done.
 static void resolveStack(Ctx &ctx) {
-  while (ctx.resolveStack.n) {
+  while (ctx.resolveStack.size) {
     ResolveFrame &frame = ctx.resolveStack.back();
     const Extract extract = frame.isLazy ? resolveLazy(ctx, frame) : resolveReferences(ctx, frame);
     if (extract.file) {
@@ -404,7 +404,7 @@ static void addShared(Ctx &ctx, DsoFile &file) {
 // The sections of files for --format=binary follow those of all other files.
 static void moveBinaryFiles(Ctx &ctx) {
   std::stable_partition(ctx.liveObjs.begin(), ctx.liveObjs.end(), [](const ObjFile *file) { return !file->isBinary; });
-  for (u32 i = 0; i < ctx.liveObjs.n; ++i)
+  for (u32 i = 0; i < ctx.liveObjs.size; ++i)
     ctx.liveObjs[i]->pos = i;
 }
 
@@ -429,7 +429,7 @@ static void addVersionString(Ctx &ctx) {
   const string_view version = save(env && *env ? env : "Linker: LLD 24.0.0");
   ObjFile *file = addInternalObj(ctx, 1);
   file->data = (const u8 *)version.data();
-  file->pos = ctx.liveObjs.n;
+  file->pos = ctx.liveObjs.size;
   file->names[firstSec] = ".comment";
   Sec &sec = file->secs[firstSec];
   sec.size = version.size() + 1;
@@ -469,9 +469,9 @@ static void defineCommon(Ctx &ctx, u32 id, const Common &common) {
 
 void yauld::addCommonSections(Ctx &ctx) {
   collectCommonSyms(ctx);
-  ObjFile *file = addInternalObj(ctx, ctx.commonSyms.n);
+  ObjFile *file = addInternalObj(ctx, ctx.commonSyms.size);
   ctx.commonFile = file;
-  for (u32 i = 0; i < ctx.commonSyms.n; ++i) {
+  for (u32 i = 0; i < ctx.commonSyms.size; ++i) {
     const u32 id = ctx.commonSyms[i];
     const Common &common = ctx.commons[id];
     const bool isPowerOf2 = !(common.align & (common.align - 1));
@@ -495,7 +495,7 @@ void yauld::addCommonSections(Ctx &ctx) {
 
   // The file precedes all others.
   ctx.liveObjs.push(nullptr);
-  for (u32 i = ctx.liveObjs.n - 1; i; --i) {
+  for (u32 i = ctx.liveObjs.size - 1; i; --i) {
     ctx.liveObjs[i] = ctx.liveObjs[i - 1];
     ctx.liveObjs[i]->pos = i;
   }
@@ -658,7 +658,7 @@ void yauld::redirectSymbols(Ctx &ctx) {
   if (replacements.empty())
     return;
 
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     for (u32 &id : std::span(file.symId, file.numSyms - file.firstGlobal)) {
       const auto it = replacements.find(id);
@@ -785,7 +785,7 @@ void yauld::checkSharedReferences(Ctx &ctx) {
     return std::any_of(ctx.liveDsos.begin(), ctx.liveDsos.end(),
                        [&](const DsoFile *file) { return file->soname == soname; });
   };
-  parallelFor(ctx, ctx.liveDsos.n, [&](size_t pos) {
+  parallelFor(ctx, ctx.liveDsos.size, [&](size_t pos) {
     const DsoFile &file = *ctx.liveDsos[pos];
     // If the link does not have all of its libraries, one of the others may define the symbol.
     if (!std::all_of(file.dtNeeded.begin(), file.dtNeeded.end(), isLinked))

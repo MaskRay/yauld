@@ -201,7 +201,7 @@ static void findUniqueSections(Ctx &ctx) {
         keepAddress(ctx.symSec[id]);
     });
 
-  parallelFor(ctx, ctx.liveObjs.n, [&](size_t pos) {
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     const ObjFile &file = *ctx.liveObjs[pos];
     keepFunctionsWithLsda(ctx, file);
     if (ignoresAddresses || !file.isObject())
@@ -251,7 +251,7 @@ void Folder::collectCandidates() {
     u32 secIndex;
     u64 hash;
   };
-  std::vector<std::vector<Candidate>> found(ctx.liveObjs.n);
+  std::vector<std::vector<Candidate>> found(ctx.liveObjs.size);
   auto forEachFile = [&](auto fn) {
     parallelFor(ctx, found.size(), [&](size_t pos) { fn(*ctx.liveObjs[pos], found[pos]); });
   };
@@ -308,8 +308,8 @@ void Folder::collectCandidates() {
     firstOfFile.push_back(numCandidates);
     numCandidates += list.size();
   }
-  candidates.p = alloc<Sec *>(numCandidates);
-  candidates.n = numCandidates;
+  candidates.data = alloc<Sec *>(numCandidates);
+  candidates.size = numCandidates;
   hashes.resize(numCandidates);
   parallelFor(ctx, found.size(), [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
@@ -385,11 +385,11 @@ static Place resolve(Ctx &ctx, const ObjFile &file, const Rela &rel) {
 // Adds to the hashes what the relocations refer to. Equal sections have equal hashes.
 void Folder::hashRelocations() {
   constexpr u32 chunkSize = 1024;
-  const u32 numChunks = divCeil(candidates.n, chunkSize);
+  const u32 numChunks = divCeil(candidates.size, chunkSize);
   auto forEachCandidate = [&](auto fn) {
     parallelFor(ctx, numChunks, [&](size_t chunk) {
       const u32 begin = chunk * chunkSize;
-      const u32 end = std::min(candidates.n, begin + chunkSize);
+      const u32 end = std::min(candidates.size, begin + chunkSize);
       for (u32 i = begin; i < end; ++i)
         fn(chunk, i);
     });
@@ -397,7 +397,7 @@ void Folder::hashRelocations() {
 
   // By chunk: the candidates that its sections refer to. edgeEnds has the end of the part of each section.
   std::vector<std::vector<u32>> edges(numChunks);
-  std::vector<u32> edgeEnds(candidates.n);
+  std::vector<u32> edgeEnds(candidates.size);
   forEachCandidate([&](u32 chunk, u32 i) {
     const Sec &sec = *candidates[i];
     const ObjFile &file = *ctx.objs[sec.file];
@@ -422,7 +422,7 @@ void Folder::hashRelocations() {
 
   // Each round follows the references one step further, which spares splitClasses() a round.
   constexpr int numRounds = 7;
-  std::vector<u64> nextHashes(candidates.n);
+  std::vector<u64> nextHashes(candidates.size);
   for (int round = 0; round < numRounds; ++round) {
     forEachCandidate([&](u32 chunk, u32 i) {
       const bool isFirst = i % chunkSize == 0;
@@ -478,12 +478,12 @@ void Folder::sortByHash() {
   for (u32 bucket = 0; bucket < numBuckets; ++bucket)
     bucketBegin[bucket + 1] += bucketBegin[bucket];
 
-  order.resize(candidates.n);
+  order.resize(candidates.size);
   std::vector<u32> nextPos(bucketBegin.begin(), bucketBegin.end() - 1);
-  for (u32 i = 0; i < candidates.n; ++i)
+  for (u32 i = 0; i < candidates.size; ++i)
     order[nextPos[hashes[i] >> bucketShift]++] = i;
 
-  classes.resize(candidates.n);
+  classes.resize(candidates.size);
   PerThread<Vec<Range>> found;
   parallelFor(ctx, numBuckets, [&](size_t bucket) {
     const u32 bucketEnd = bucketBegin[bucket + 1];
@@ -543,7 +543,7 @@ bool Folder::splitClasses(bool comparesContents) {
   // Change the classes only now, so that the result does not depend on the order in which threads compare sections.
   bool hasChanged = false;
   changes.each([&](Vec<Change> &list) {
-    hasChanged |= list.n != 0;
+    hasChanged |= list.size != 0;
     for (const Change &change : list)
       classes[change.candidate] = change.newClass;
   });
@@ -576,8 +576,8 @@ void Folder::fold() {
     firstFolded.push_back(numFolded);
     numFolded += range.end - range.begin - 1;
   }
-  ctx.folded.p = alloc<Ctx::FoldedSec>(numFolded);
-  ctx.folded.n = numFolded;
+  ctx.folded.data = alloc<Ctx::FoldedSec>(numFolded);
+  ctx.folded.size = numFolded;
 
   auto foldRange = [&](size_t i) {
     const Range range = ranges[i];
@@ -616,7 +616,7 @@ void Folder::run() {
   while (hasChanged)
     hasChanged = splitClasses(/*comparesContents=*/false);
 
-  parallelFor(ctx, candidates.n, [&](size_t i) { candidateId(ctx, *candidates[i]) = 0; }, 1024);
+  parallelFor(ctx, candidates.size, [&](size_t i) { candidateId(ctx, *candidates[i]) = 0; }, 1024);
 
   // So far, the order depends on the hashes.
   std::sort(ranges.begin(), ranges.end(), [&](Range a, Range b) { return order[a.begin] < order[b.begin]; });

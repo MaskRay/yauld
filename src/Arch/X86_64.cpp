@@ -657,9 +657,9 @@ void X86_64::writeRetpolines(Ctx &ctx) const {
     write<u32>(entry + 18, index);
     write<u32>(entry + 23, u32(headerVA - (entryVA + 27)));
   };
-  for (u32 i = 0; i < ctx.ifuncs.n; ++i)
+  for (u32 i = 0; i < ctx.ifuncs.size; ++i)
     writeEntry(synAt(ctx, SynIplt) + pltEntrySize * u64(i), ctx.ifuncs[i].plt, i);
-  for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
+  for (u32 i = 0; i < ctx.pltSyms.size; ++i) {
     writeEntry(header + pltSecHeaderSize + pltEntrySize * u64(i), i + 1, i);
     // Lazy binding starts at the pushq.
     if (plt == Retpoline)
@@ -686,9 +686,9 @@ void X86_64::writeJumps(Ctx &ctx) const {
       write<u32>(entry + 12, u32(pltVA - (entryVA + 16)));
     }
   };
-  for (u32 i = 0; i < ctx.ifuncs.n; ++i)
+  for (u32 i = 0; i < ctx.ifuncs.size; ++i)
     writeEntry(synAt(ctx, SynIplt) + size * u64(i), ctx.ifuncs[i].plt, i);
-  if (!ctx.pltSyms.n)
+  if (!ctx.pltSyms.size)
     return;
 
   // pushq GOTPLT+8(%rip); jmp *GOTPLT+16(%rip); nop
@@ -697,7 +697,7 @@ void X86_64::writeJumps(Ctx &ctx) const {
   write<u32>(header + 2, u32(gotPlt + 8 - (pltVA + 6)));
   write<u32>(header + 8, u32(gotPlt + 16 - (pltVA + 12)));
 
-  for (u32 i = 0; i < ctx.pltSyms.n; ++i) {
+  for (u32 i = 0; i < ctx.pltSyms.size; ++i) {
     const u64 offset = size + size * u64(i);
     // Lazy binding starts at the pushq.
     u64 lazyVA = pltVA + offset + 6;
