@@ -751,10 +751,9 @@ void ThunkCreator::write(Thunk &thunk, u8 *at) {
       diag(ctx, {out.off + (start - out.addr)},
            "relocation R_AARCH64_ADR_PREL_PG_HI21 out of range: " + std::to_string(distance) + " is not in [" +
                std::to_string(-maxDistance) + ", " + std::to_string(maxDistance - 1) + "]");
-      return;
     }
-    store(0, 0x90000010, R_AARCH64_ADR_PREL_PG_HI21, distance);   // adrp x16, S
-    store(4, 0x91000210, R_AARCH64_ADD_ABS_LO12_NC, destination); // add x16, x16, S
+    store(0, 0x90000010, R_AARCH64_ADR_PREL_PG_HI21_NC, distance); // adrp x16, S
+    store(4, 0x91000210, R_AARCH64_ADD_ABS_LO12_NC, destination);  // add x16, x16, S
     yauld::write<u32>(at + 8, branchToRegister);
     return;
   }

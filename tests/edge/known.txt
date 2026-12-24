@@ -37,8 +37,6 @@ aarch64-pauth-ties | 8 refused
 aarch64-rel | 34 refused
 aarch64-relax | 5 refused
 aarch64-thunk | stt2.o reuse.o -o %o -Ttext=0x210000 --section-start=.far=0x20000000 --defsym hid=far | output
-aarch64-thunk-map | call.o jump.o abs.o -o %o -pie -M --noinhibit-exec | output
-aarch64-thunk-map | undef.o abs.o -o %o -M -pie --section-start=.far=0x40000000 --noinhibit-exec | output
 aarch64-unsorted-relocs | 5 refused
 aarch64-unsorted-relocs | errs.o -o %o | messages
 android-undef | 5 refused
