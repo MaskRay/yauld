@@ -1,4 +1,9 @@
-// Writes the output file.
+//===- Writer.cpp - Write the output file ---------------------------------===//
+
+// writeOutput() splits the contents of the output file into tasks that run in parallel: parts of output sections,
+// shards of merged sections, .eh_frame, the symbol table and dynamic relocations. One task, writeSmall(), writes the
+// headers and all small sections of the linker. A task writes only bytes that belong to it, and the gaps between them.
+
 #include "Compress.h"
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -11,746 +16,1093 @@
 
 using namespace yauld;
 
-void yauld::writeDependencyFile(Ctx &ctx) {
-  FILE *f = ctx.dependencyFile;
-  if (!f)
-    return;
-  auto escape = [](const string &path) {
-    std::vector<string_view> parts;
-    bool absolute = path[0] == '/';
-    for (size_t i = 0; i < path.size();) {
-      size_t e = std::min(path.find('/', i), path.size());
-      string_view p = string_view(path).substr(i, e - i);
-      if (p == ".." && !parts.empty() && parts.back() != "..")
-        parts.pop_back();
-      else if (!p.empty() && p != "." && !(p == ".." && absolute))
-        parts.push_back(p);
-      i = e + 1;
-    }
-    string s = absolute ? "/" : "";
-    for (size_t i = 0; i < parts.size(); ++i)
-      s.append(i ? "/" : "").append(parts[i]);
-    string r;
-    for (size_t i = 0; i < s.size(); ++i) {
-      if (s[i] == '#' || s[i] == ' ')
-        r += '\\';
-      if (s[i] == ' ')
-        for (size_t j = i; j > 0 && s[--j] == '\\';)
-          r += '\\';
-      if (s[i] == '$')
-        r += '$';
-      r += s[i];
-    }
-    return r;
-  };
-  string s = ctx.arg.output + ":", rules;
-  for (const string &d : ctx.dependencies) {
-    string e = escape(d);
-    s += " \\\n " + e;
-    rules += "\n" + e + ":\n";
+// --dependency-file
+
+// Removes "." and ".." components and repeated slashes. (LLVM: sys::path::remove_dots)
+static string removeDots(const string &path) {
+  const bool isAbsolute = path[0] == '/';
+  std::vector<string_view> components;
+  for (size_t i = 0; i < path.size();) {
+    const size_t end = std::min(path.find('/', i), path.size());
+    const string_view component = string_view(path).substr(i, end - i);
+    i = end + 1;
+    if (component.empty() || component == ".")
+      continue;
+    if (component == ".." && !components.empty() && components.back() != "..")
+      components.pop_back();
+    else if (component != ".." || !isAbsolute)
+      components.push_back(component);
   }
-  s += "\n" + rules;
-  fputs(s.c_str(), f);
-  if (!isWritten(f))
-    diag(ctx, {}, "cannot write " + ctx.arg.dependencyFile + ": " + strerror(errno), false, true);
+
+  string result = isAbsolute ? "/" : "";
+  for (size_t i = 0; i < components.size(); ++i) {
+    if (i)
+      result += "/";
+    result += components[i];
+  }
+  return result;
+}
+
+// Quotes a file name for make. (lld: writeDependencyFile)
+static string quoteForMake(const string &path) {
+  string result;
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (path[i] == '#' || path[i] == ' ')
+      result += '\\';
+    // Backslashes before a space need to be doubled.
+    if (path[i] == ' ')
+      for (size_t j = i; j > 0 && path[j - 1] == '\\'; --j)
+        result += '\\';
+    if (path[i] == '$')
+      result += '$';
+    result += path[i];
+  }
+  return result;
+}
+
+void yauld::writeDependencyFile(Ctx &ctx) {
+  FILE *file = ctx.dependencyFile;
+  if (!file)
+    return;
+  string rule = ctx.arg.output + ":";
+  // An empty rule for each input, so that make does not fail if one is removed.
+  string emptyRules;
+  for (const string &path : ctx.dependencies) {
+    const string quoted = quoteForMake(removeDots(path));
+    rule += " \\\n " + quoted;
+    emptyRules += "\n" + quoted + ":\n";
+  }
+  fputs((rule + "\n" + emptyRules).c_str(), file);
+  if (!isWritten(file))
+    diag(ctx, {}, "cannot write " + ctx.arg.dependencyFile + ": " + strerror(errno), /*isWarning=*/false,
+         /*always=*/true);
 }
 
 // Relocations
 
 LocalNeed *yauld::findLocalNeed(Ctx &ctx, LocalSym local) {
   auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), local,
-                             [](const LocalNeed &a, LocalSym b) { return a.local < b; });
+                             [](const LocalNeed &need, LocalSym local) { return need.local < local; });
   return it != ctx.localNeeds.end() && it->local == local ? &*it : nullptr;
 }
 
-bool yauld::isCanonical(Ctx &ctx, const ObjFile &f, u32 sym) {
-  if (f.syms[sym].type() != STT_GNU_IFUNC)
+bool yauld::isCanonical(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  if (file.syms[symIndex].type() != STT_GNU_IFUNC)
     return false;
-  if (sym >= f.firstGlobal)
-    return ctx.symFlags[f.symId[sym - f.firstGlobal]].load(relaxed) & NeedAddress;
-  LocalNeed *need = findLocalNeed(ctx, {f.pos, sym});
+  if (symIndex >= file.firstGlobal)
+    return ctx.symFlags[file.symId[symIndex - file.firstGlobal]].load(relaxed) & NeedAddress;
+  const LocalNeed *need = findLocalNeed(ctx, {file.pos, symIndex});
   return need && need->flags & NeedAddress;
 }
 
-u64 yauld::sizeOf(Ctx &ctx, const ObjFile &f, u32 sym) {
-  if (sym < f.firstGlobal)
-    return isCanonical(ctx, f, sym) ? 0 : f.syms[sym].size;
-  u32 id = f.symId[sym - f.firstGlobal];
+u64 yauld::sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  if (symIndex < file.firstGlobal)
+    return isCanonical(ctx, file, symIndex) ? 0 : file.syms[symIndex].size;
+  const u32 id = file.symId[symIndex - file.firstGlobal];
   return ctx.symFlags[id].load(relaxed) & NeedAddress ? 0 : elfSym(ctx, id).size;
 }
 
-void yauld::rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,
-                       u64 max) {
-  // lld: getErrorPlace, for which .eh_frame is one section
-  bool eh = s.flags & SEh;
-  string msg =
-      (eh ? "<internal>:(.eh_frame+" + hex(loc - synAt(ctx, SynEhFrame)) + ")" : locationOf(ctx, f, &s, r.offset)) +
-      ": relocation " + ctx.arch->relocName(r.type) +
-      " out of range: " + (min ? std::to_string(v) : std::to_string(u64(v))) + " is not in [" + std::to_string(min) +
-      ", " + std::to_string(max) + "]";
-  const ElfSym &sym = f.syms[r.sym];
-  bool isSection = sym.type() == STT_SECTION, alloc = s.flags & SAlloc;
-  if (alloc)
-    msg += "; references " +
-           (isSection ? "section '" + f.secName(&f.secs[f.secOf(sym)]) : "'" + symbolName(ctx, f, r.sym)) + "'";
-  if (string source = eh ? "" : sourceOf(ctx, f, &s, r.offset, ""); !source.empty())
+// lld: reportRangeError
+void yauld::rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc, i64 value,
+                       i64 min, u64 max) {
+  // As in lld's getErrorPlace(), .eh_frame is one section.
+  const bool isEh = sec.flags & SEh;
+  string msg;
+  if (isEh)
+    msg = "<internal>:(.eh_frame+" + hex(loc - synAt(ctx, SynEhFrame)) + ")";
+  else
+    msg = locationOf(ctx, file, &sec, rel.offset);
+  const bool isSigned = min != 0;
+  msg += ": relocation " + ctx.arch->relocName(rel.type) + " out of range: ";
+  msg += isSigned ? std::to_string(value) : std::to_string(u64(value));
+  msg += " is not in [" + std::to_string(min) + ", " + std::to_string(max) + "]";
+
+  const ElfSym &sym = file.syms[rel.sym];
+  const bool isSection = sym.type() == STT_SECTION;
+  const bool isAlloc = sec.flags & SAlloc;
+  if (isAlloc && isSection)
+    msg += "; references section '" + file.secName(&file.secs[file.secOf(sym)]) + "'";
+  else if (isAlloc)
+    msg += "; references '" + symbolName(ctx, file, rel.sym) + "'";
+  const string source = isEh ? "" : sourceOf(ctx, file, &sec, rel.offset, "");
+  if (!source.empty())
     msg += "\n>>> referenced by " + source;
-  if (alloc && !isSection)
-    msg += "\n>>> defined in " + (r.sym < f.firstGlobal ? f.name() : fileOf(ctx, f.symId[r.sym - f.firstGlobal]));
-  if (f.secName(&s).starts_with(".debug"))
+  if (isAlloc && !isSection) {
+    const bool isLocal = rel.sym < file.firstGlobal;
+    msg += "\n>>> defined in " + (isLocal ? file.name() : fileOf(ctx, file.symId[rel.sym - file.firstGlobal]));
+  }
+  if (file.secName(&sec).starts_with(".debug"))
     msg += "; consider recompiling with -fdebug-types-section to reduce size of debug sections";
   diag(ctx, {u64(loc - ctx.out.buf)}, msg);
 }
 
 // Input sections
 
-// The address of what is not in the output
-static std::optional<u64> tombstoneIn(Ctx &ctx, const ObjFile &f, const Sec &s) {
-  string_view name = className(ctx, s.osec);
-  std::optional<u64> v;
-  if (name.starts_with(".debug"))
-    v = name == ".debug_loc" || name == ".debug_ranges" ? 1 : name == ".debug_names" ? ~0ull : 0;
-  for (auto &[glob, value] : ctx.arg.deadRelocValues) // the last one that matches wins
-    if (glob.match(f.secName(&s)))
-      v = value;
-  return v;
+// Returns the value that a section without SHF_ALLOC gets in place of an address that is not in the output.
+// (lld: getTombstone)
+static std::optional<u64> tombstoneIn(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  const string_view name = className(ctx, sec.osec);
+  std::optional<u64> tombstone;
+  // 0 would end a list in .debug_loc and .debug_ranges.
+  if (name == ".debug_loc" || name == ".debug_ranges")
+    tombstone = 1;
+  else if (name == ".debug_names")
+    tombstone = ~0ull;
+  else if (name.starts_with(".debug"))
+    tombstone = 0;
+  // -z dead-reloc-in-nonalloc=: the last one that matches wins.
+  for (const auto &[glob, value] : ctx.arg.deadRelocValues)
+    if (glob.match(file.secName(&sec)))
+      tombstone = value;
+  return tombstone;
 }
 
-static bool isAbsolute(RelClass c) { return c == CAbs || c == CWord || c == CTlsOff; }
-static bool isDefined(Ctx &ctx, const Target &t) { return !t.undef && (!t.id || kindOf(ctx, t.id) == KDefined); }
+static bool isAbsolute(RelClass relClass) { return relClass == CAbs || relClass == CWord || relClass == CTlsOff; }
 
-// The part of relocateNonAlloc() for -r
-static void writeTombstones(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
-  const std::optional<u64> tombstone = tombstoneIn(ctx, f, s);
-  for (const Rela &r : std::span(f.rels(&s), tombstone ? s.numRel : 0)) {
-    if (unlikely(r.sym >= f.numSyms))
-      failFile(ctx, f, "invalid symbol index");
-    if (isAbsolute(ctx.arch->classOf(r.type)) && !isDefined(ctx, targetOf(ctx, f, r.sym)))
-      ctx.arch->store(ctx, f, s, r, at + r.offset, r.type == ctx.arch->abs32Rel ? u32(*tombstone) : *tombstone);
+static bool isDefined(Ctx &ctx, const Target &target) {
+  return !target.undef && (!target.id || kindOf(ctx, target.id) == KDefined);
+}
+
+// Does with -r what relocateNonAlloc() does for targets that are not in the output.
+static void writeTombstones(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at) {
+  const std::optional<u64> tombstone = tombstoneIn(ctx, file, sec);
+  if (!tombstone)
+    return;
+  for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
+    if (unlikely(rel.sym >= file.numSyms))
+      failFile(ctx, file, "invalid symbol index");
+    if (!isAbsolute(ctx.arch->classOf(rel.type)) || isDefined(ctx, targetOf(ctx, file, rel.sym)))
+      continue;
+    const bool is32Bit = rel.type == ctx.arch->abs32Rel;
+    ctx.arch->store(ctx, file, sec, rel, at + rel.offset, is32Bit ? u32(*tombstone) : *tombstone);
   }
 }
 
-// lld: InputSection::relocateNonAlloc
-static void relocateNonAlloc(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
-  const Arch &arch = *ctx.arch;
-  const std::optional<u64> tombstone = tombstoneIn(ctx, f, s);
-  // The address of a folded function is that of another one, but breakpoints on it should work.
-  const bool seesFolding = ctx.folded.n && tombstone && className(ctx, s.osec) != ".debug_line";
-  auto isFolded = [&](u32 sym) {
-    const Sec *to = sym < f.firstGlobal ? &f.secs[f.secOf(f.syms[sym])] : ctx.symSec[f.symId[sym - f.firstGlobal]];
-    return to && (sym < f.firstGlobal ? f : *ctx.objs[to->file]).stateOf(to) & Folded;
-  };
-  // References to strings mostly go to the piece after the last one.
-  const Merge *last = nullptr;
+namespace {
+// Relocates a section without SHF_ALLOC, most of which have debug information. (lld: InputSection::relocateNonAlloc)
+class NonAllocRelocator {
+public:
+  NonAllocRelocator(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at)
+      : ctx(ctx), arch(*ctx.arch), file(file), sec(sec), at(at), tombstone(tombstoneIn(ctx, file, sec)) {}
+  void run();
+
+private:
+  bool isFolded(u32 symIndex) const;
+  bool relocateToString(const Rela &rel, u8 *loc);
+  void relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead);
+
+  Ctx &ctx;
+  const Arch &arch;
+  const ObjFile &file;
+  const Sec &sec;
+  u8 *at;
+  const std::optional<u64> tombstone;
+
+  // The merged section of the last reference to a string, its address and the index of the piece.
+  const Merge *lastMerge = nullptr;
   u64 lastVA = 0;
-  u32 k = 0;
-  for (const Rela &r : std::span(f.rels(&s), s.numRel)) {
-    u8 *loc = at + r.offset;
-    if (unlikely(r.sym >= f.numSyms))
-      failFile(ctx, f, "invalid symbol index");
-    u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym], v = sva + r.addend;
-    const bool dead = unlikely(seesFolding) && isFolded(r.sym);
-    if (likely(!(sva >> 62) && r.offset + 8 <= s.size && !dead)) {
-      if (r.type == arch.symbolicRel) {
-        write<u64>(loc, v);
-        continue;
-      }
-      if (r.type == arch.abs32Rel && v <= UINT32_MAX) {
-        write<u32>(loc, u32(v));
-        continue;
-      }
-    }
-    if (sva == slowVA && r.type == arch.abs32Rel && r.offset + 4 <= s.size) {
-      const ElfSym &sym = f.syms[r.sym];
-      const Sec &t = f.secs[f.secOf(sym)];
-      if (u64 off = sym.value + r.addend; off < t.size) {
-        const Merge &m = f.merges[t.relOff];
-        if (&m != last) {
-          last = &m;
-          lastVA = ctx.outs[ctx.outOfClass[t.osec]].addr + offsetOf(ctx, *mergedOf(ctx, f, t).leader);
-          k = 0;
-        }
-        auto inPiece = [&] { return m.off[k] <= off && off < m.off[k + 1]; };
-        if (!inPiece() && !(++k < m.numPieces && inPiece()))
-          k = pieceAt(m, off);
-        if (v = lastVA + m.out[k] + (off - m.off[k]); v <= UINT32_MAX) {
-          write<u32>(loc, u32(v));
-          continue;
-        }
-      }
-    }
-    RelClass cls = arch.classOf(r.type);
-    if (cls == CNone)
-      continue;
-    Target t = targetOf(ctx, f, r.sym);
-    bool defined = isDefined(ctx, t) && !dead, isAbs = isAbsolute(cls);
-    DiagKey key{u64(loc - ctx.out.buf)};
-    v = defined ? targetVA(ctx, f, r, sva) - (t.tls && !t.absolute ? ctx.tlsBase : 0) : r.addend;
-    if (isAbs && tombstone && !defined)
-      v = r.type == arch.abs32Rel ? u32(*tombstone) : *tombstone;
-    else if (cls == CSize) {
-      // lld reads a stale field for a symbol that is not in the output.
-      if (t.undef)
-        unsupported(ctx, locationOf(ctx, f, &s, r.offset) + ": the size of a symbol that is not in the output");
-      v = r.addend + sizeOf(ctx, f, r.sym);
-    } else if (cls == CPc || cls == CGotBasePc) {
-      diag(ctx, key,
-           locationOf(ctx, f, &s, r.offset) + ": has non-ABS relocation " + arch.relocName(r.type) +
-               " against symbol '" + symbolName(ctx, f, r.sym) + "'",
-           cls == CPc);
-      if (cls == CGotBasePc)
-        continue;
-      v -= offsetOf(ctx, s) + r.offset;
-    } else if (!isAbs && cls != CGotBaseRel) {
-      diag(ctx, key,
-           locationOf(ctx, f, &s, r.offset) + ": unknown relocation (" + std::to_string(r.type) + ") against symbol " +
-               symbolName(ctx, f, r.sym));
-      continue;
-    }
-    arch.store(ctx, f, s, r, loc, v);
+  u32 lastPiece = 0;
+};
+} // namespace
+
+// Whether --icf has folded the section of the symbol into another one.
+bool NonAllocRelocator::isFolded(u32 symIndex) const {
+  if (symIndex < file.firstGlobal) {
+    const Sec *target = &file.secs[file.secOf(file.syms[symIndex])];
+    return file.stateOf(target) & Folded;
   }
+  const Sec *target = ctx.symSec[file.symId[symIndex - file.firstGlobal]];
+  return target && ctx.objs[target->file]->stateOf(target) & Folded;
 }
 
-// lld: InputSection::copyRelocations
-static void copyRelocs(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at) {
-  const Sec &to = f.secs[s.relOff];
-  const u64 addr = ctx.outs[ctx.outOfClass[to.osec]].addr;
-  Rela *out = (Rela *)at;
-  for (Rela r : std::span(f.rels(&to), to.numRel)) {
-    r.offset = addr + offsetInOutput(ctx, f, to, r.offset);
-    if (unlikely(r.sym >= f.numSyms))
-      failFile(ctx, f, "invalid symbol index");
-    if (const ElfSym &sym = f.syms[r.sym]; r.sym < f.firstGlobal && sym.type() == STT_SECTION) {
-      const u32 i = f.secOf(sym);
-      if (f.state[i].load(relaxed) & Live)
-        r.addend = offsetInOutput(ctx, f, f.secs[i], sym.value + r.addend);
-      else {
-        const string name = f.secName(&to);
-        if ((to.flags & SAlloc || !name.starts_with(".debug")) && name != ".eh_frame" && name != ".gcc_except_table")
-          diag(ctx, {u64((u8 *)out - ctx.out.buf)},
-               "relocation refers to a discarded section: " + str(f.shstrtab + f.shdrs[f.headerOf(sym)].name) +
-                   "\n>>> referenced by " + placeOf(ctx, f, &s, r.offset),
-               true);
-        r.type = 0;
-      }
-    }
-    r.sym = symtabIndex(ctx, f, r.sym);
-    *out++ = r;
+// Relocates a 32-bit reference to a piece of a merged section. Returns false if this is none, or if it is not in range.
+bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
+  const ElfSym &sym = file.syms[rel.sym];
+  const Sec &target = file.secs[file.secOf(sym)];
+  const u64 offset = sym.value + rel.addend;
+  if (offset >= target.size)
+    return false;
+
+  const Merge &merge = file.merges[target.relOff];
+  if (&merge != lastMerge) {
+    lastMerge = &merge;
+    lastVA = ctx.outs[ctx.outOfClass[target.osec]].addr + offsetOf(ctx, *mergedOf(ctx, file, target).leader);
+    lastPiece = 0;
   }
+  // Most references go to the same piece as the last one, or to the next.
+  auto isInPiece = [&] { return merge.off[lastPiece] <= offset && offset < merge.off[lastPiece + 1]; };
+  if (!isInPiece()) {
+    ++lastPiece;
+    if (lastPiece >= merge.numPieces || !isInPiece())
+      lastPiece = pieceAt(merge, offset);
+  }
+  const u64 value = lastVA + merge.out[lastPiece] + (offset - merge.off[lastPiece]);
+  if (value > UINT32_MAX)
+    return false;
+  write<u32>(loc, value);
+  return true;
 }
 
-[[gnu::noinline]] static void writeUnusual(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va) {
-  if (s.flags & SNobits) {
-    memset(at, 0, s.size);
+// Handles all relocations. isDead: the target is in the output, but the section gets the tombstone.
+void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead) {
+  const RelClass relClass = arch.classOf(rel.type);
+  if (relClass == CNone)
+    return;
+  const Target target = targetOf(ctx, file, rel.sym);
+  const bool hasAddress = isDefined(ctx, target) && !isDead;
+  const DiagKey key{u64(loc - ctx.out.buf)};
+  u64 value = rel.addend;
+  if (hasAddress) {
+    value = targetVA(ctx, file, rel, symVA);
+    if (target.tls && !target.absolute)
+      value -= ctx.tlsBase;
+  }
+
+  if (isAbsolute(relClass)) {
+    if (tombstone && !hasAddress)
+      value = rel.type == arch.abs32Rel ? u32(*tombstone) : *tombstone;
+  } else if (relClass == CSize) {
+    // lld reads a stale field for a symbol that is not in the output.
+    if (target.undef)
+      unsupported(ctx, locationOf(ctx, file, &sec, rel.offset) + ": the size of a symbol that is not in the output");
+    value = rel.addend + sizeOf(ctx, file, rel.sym);
+  } else if (relClass == CPc || relClass == CGotBasePc) {
+    diag(ctx, key,
+         locationOf(ctx, file, &sec, rel.offset) + ": has non-ABS relocation " + arch.relocName(rel.type) +
+             " against symbol '" + symbolName(ctx, file, rel.sym) + "'",
+         /*isWarning=*/relClass == CPc);
+    if (relClass == CGotBasePc)
+      return;
+    value -= offsetOf(ctx, sec) + rel.offset;
+  } else if (relClass != CGotBaseRel) {
+    diag(ctx, key,
+         locationOf(ctx, file, &sec, rel.offset) + ": unknown relocation (" + std::to_string(rel.type) +
+             ") against symbol " + symbolName(ctx, file, rel.sym));
     return;
   }
-  if (s.type == SHT_RELA)
-    return copyRelocs(ctx, f, s, at);
-  if (s.type == SHT_GROUP) {
-    memcpy(at, f.data + s.off, 4); // GRP_COMDAT
-    for (u32 out : membersInOutput(ctx, f, s))
-      write<u32>(at += 4, out);
+  arch.store(ctx, file, sec, rel, loc, value);
+}
+
+void NonAllocRelocator::run() {
+  // The address of a folded function is that of another one, but breakpoints on it should work.
+  const bool seesFolding = ctx.folded.n && tombstone && className(ctx, sec.osec) != ".debug_line";
+  for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
+    u8 *loc = at + rel.offset;
+    if (unlikely(rel.sym >= file.numSyms))
+      failFile(ctx, file, "invalid symbol index");
+    const bool isLocal = rel.sym < file.firstGlobal;
+    const u64 symVA = isLocal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
+    const u64 value = symVA + rel.addend;
+    const bool isDead = unlikely(seesFolding) && isFolded(rel.sym);
+
+    // Almost all relocations are absolute, and their symbols need nothing special.
+    const bool hasFlags = symVA >> 62;
+    if (likely(!hasFlags && rel.offset + 8 <= sec.size && !isDead)) {
+      if (rel.type == arch.symbolicRel) {
+        write<u64>(loc, value);
+        continue;
+      }
+      if (rel.type == arch.abs32Rel && value <= UINT32_MAX) {
+        write<u32>(loc, value);
+        continue;
+      }
+    }
+    if (symVA == slowVA && rel.type == arch.abs32Rel && rel.offset + 4 <= sec.size && relocateToString(rel, loc))
+      continue;
+    relocateSlowly(rel, loc, symVA, isDead);
+  }
+}
+
+// Writes a relocation section for -r and --emit-relocs. (lld: InputSection::copyRelocations)
+static void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at) {
+  // The section that the relocations apply to
+  const Sec &sec = file.secs[relSec.relOff];
+  const u64 addr = ctx.outs[ctx.outOfClass[sec.osec]].addr;
+  for (Rela rel : std::span(file.rels(&sec), sec.numRel)) {
+    rel.offset = addr + offsetInOutput(ctx, file, sec, rel.offset);
+    if (unlikely(rel.sym >= file.numSyms))
+      failFile(ctx, file, "invalid symbol index");
+
+    // Section symbols are not copied: the addend is relative to the output section.
+    const ElfSym &sym = file.syms[rel.sym];
+    if (rel.sym < file.firstGlobal && sym.type() == STT_SECTION) {
+      const u32 secIndex = file.secOf(sym);
+      if (file.state[secIndex].load(relaxed) & Live) {
+        rel.addend = offsetInOutput(ctx, file, file.secs[secIndex], sym.value + rel.addend);
+      } else {
+        rel.type = 0;
+        const string name = file.secName(&sec);
+        const bool isDebug = !(sec.flags & SAlloc) && name.starts_with(".debug");
+        if (!isDebug && name != ".eh_frame" && name != ".gcc_except_table") {
+          const string target = str(file.shstrtab + file.shdrs[file.headerOf(sym)].name);
+          diag(ctx, {u64(at - ctx.out.buf)},
+               "relocation refers to a discarded section: " + target + "\n>>> referenced by " +
+                   placeOf(ctx, file, &relSec, rel.offset),
+               /*isWarning=*/true);
+        }
+      }
+    }
+    rel.sym = symtabIndex(ctx, file, rel.sym);
+    write<Rela>(at, rel);
+    at += sizeof(Rela);
+  }
+}
+
+// Writes a section that is not just copied and relocated.
+[[gnu::noinline]] static void writeUnusual(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) {
+  if (sec.flags & SNobits) {
+    memset(at, 0, sec.size);
     return;
   }
-  if (!(s.flags & SCompressed))
-    memcpy(at, f.data + s.off, s.size);
-  else if (const char *e = decompress(f, f.headerOf(&s), at)) {
-    memset(at, 0, s.size); // of the file that is overwritten
-    decompress(f, f.headerOf(&s), at);
-    diag(ctx, {u64(at - ctx.out.buf)}, f.place(&s) + ": decompress failed: " + e);
+  if (sec.type == SHT_RELA) {
+    copyRelocs(ctx, file, sec, at);
+    return;
   }
-  if (ctx.arg.relocatable)
-    return s.flags & SAlloc ? void() : writeTombstones(ctx, f, s, at);
-  if (!(s.flags & SAlloc))
-    return relocateNonAlloc(ctx, f, s, at);
-  if (s.flags & SRedirected)
-    return relocateRedirected(ctx, f, s, at, va);
-  const Rela *r = f.rels(&s);
-  ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
+  if (sec.type == SHT_GROUP) {
+    memcpy(at, file.data + sec.off, 4); // GRP_COMDAT
+    for (u32 member : membersInOutput(ctx, file, sec)) {
+      at += 4;
+      write<u32>(at, member);
+    }
+    return;
+  }
+
+  if (!(sec.flags & SCompressed)) {
+    memcpy(at, file.data + sec.off, sec.size);
+  } else if (const char *problem = decompress(file, file.headerOf(&sec), at)) {
+    // Decompress it again over zeros, so that no old contents of the output file stay.
+    memset(at, 0, sec.size);
+    decompress(file, file.headerOf(&sec), at);
+    diag(ctx, {u64(at - ctx.out.buf)}, file.place(&sec) + ": decompress failed: " + problem);
+  }
+
+  const bool isAlloc = sec.flags & SAlloc;
+  if (ctx.arg.relocatable) {
+    if (!isAlloc)
+      writeTombstones(ctx, file, sec, at);
+  } else if (!isAlloc) {
+    NonAllocRelocator(ctx, file, sec, at).run();
+  } else if (sec.flags & SRedirected) {
+    relocateRedirected(ctx, file, sec, at, va);
+  } else {
+    const Rela *rels = file.rels(&sec);
+    ctx.arch->relocate(ctx, file, sec, rels, rels + sec.numRel, at, va);
+  }
 }
 
-static void writeSection(Ctx &ctx, const ObjFile &f, const Sec &s, u16 mask, u8 *at, u64 va) {
-  if (unlikely((s.flags & mask) != SAlloc))
-    return writeUnusual(ctx, f, s, at, va);
-  memcpy(at, f.data + s.off, s.size);
-  const Rela *r = f.rels(&s);
-  ctx.arch->relocate(ctx, f, s, r, r + s.numRel, at, va);
+// unusualFlags: SAlloc and the flags that need writeUnusual()
+static void writeSection(Ctx &ctx, const ObjFile &file, const Sec &sec, u16 unusualFlags, u8 *at, u64 va) {
+  if (unlikely((sec.flags & unusualFlags) != SAlloc)) {
+    writeUnusual(ctx, file, sec, at, va);
+    return;
+  }
+  memcpy(at, file.data + sec.off, sec.size);
+  const Rela *rels = file.rels(&sec);
+  ctx.arch->relocate(ctx, file, sec, rels, rels + sec.numRel, at, va);
 }
 
-// For =fillexp
-static void fillWith(Ctx &ctx, u64 off, u64 end, const std::array<u8, 4> &filler) {
-  if (off < end)
-    ctx.out.prepare(off, end - off);
-  for (u64 i = off; i < end; ++i)
-    ctx.out.buf[i] = filler[(i - off) % 4];
+// Fills [begin, end) of the output file with the pattern of a =fillexp.
+static void fillWith(Ctx &ctx, u64 begin, u64 end, const std::array<u8, 4> &filler) {
+  if (begin >= end)
+    return;
+  ctx.out.prepare(begin, end - begin);
+  for (u64 i = begin; i < end; ++i)
+    ctx.out.buf[i] = filler[(i - begin) % 4];
 }
 
-// Writes the sections of an output section that start in [begin, end) and the gaps after them.
-static void writeRange(Ctx &ctx, const OutSec &o, u64 begin, u64 end) {
-  u8 *base = ctx.out.buf + o.off;
-  int filler = o.flags & SHF_EXECINSTR ? ctx.arch->trap : 0;
-  Vec<RunRef> &runs = ctx.classRuns[o.cls];
-  // Sections of the run before may be empty and start where it ends.
-  RunRef *run = std::partition_point(runs.begin(), runs.end(), [&](const RunRef &r) { return r.end < begin; });
-  const u16 mask = ctx.arg.relocatable ? 0 : SAlloc | SNobits | SCompressed | SRedirected;
-  bool started = !begin;
-  u64 pos = 0;
+// Writes the input sections that start in [begin, end) of an output section, and the gaps after them. Other tasks write
+// merged sections and those of the linker.
+static void writeRange(Ctx &ctx, const OutSec &out, u64 begin, u64 end) {
+  const int trap = out.flags & SHF_EXECINSTR ? ctx.arch->trap : 0;
   auto fillGap = [&](u64 from, u64 to) {
-    if (o.desc->filler)
-      fillWith(ctx, o.off + from, o.off + to, *o.desc->filler);
+    if (out.desc->filler)
+      fillWith(ctx, out.off + from, out.off + to, *out.desc->filler);
     else
-      ctx.out.fillGap(o.off + from, o.off + to, filler);
+      ctx.out.fillGap(out.off + from, out.off + to, trap);
   };
+
+  // With -r, every section takes the slow way.
+  const u16 unusualFlags = ctx.arg.relocatable ? 0 : SAlloc | SNobits | SCompressed | SRedirected;
+  Vec<RunRef> &runs = ctx.classRuns[out.cls];
+  // Sections of the run before may be empty and start where it ends.
+  const RunRef *run =
+      std::partition_point(runs.begin(), runs.end(), [&](const RunRef &run) { return run.end < begin; });
+  // The gap before the first section belongs to the task before.
+  bool isStarted = begin == 0;
+  // The end of the last section
+  u64 pos = 0;
   for (; run != runs.end(); ++run) {
-    const ObjFile &f = *run->file;
+    const ObjFile &file = *run->file;
     for (u32 i = run->first; i <= run->last; ++i) {
-      const Sec &s = f.secs[i];
-      if (s.osec != o.cls || !hasPlace(ctx, f, i))
+      const Sec &sec = file.secs[i];
+      if (sec.osec != out.cls || !hasPlace(ctx, file, i))
         continue;
-      u64 off = f.secOff[i];
-      if (off < begin)
+      const u64 offset = file.secOff[i];
+      if (offset < begin)
         continue;
-      if (started)
-        fillGap(pos, off);
-      if (off >= end)
+      if (isStarted)
+        fillGap(pos, offset);
+      if (offset >= end)
         return;
-      started = true;
-      if (!(s.flags & SPieces) && &f != ctx.synFile) {
-        ctx.out.prepare(o.off + off, s.size);
-        writeSection(ctx, f, s, mask, base + off, o.addr + off);
+      isStarted = true;
+      if (!(sec.flags & SPieces) && &file != ctx.synFile) {
+        ctx.out.prepare(out.off + offset, sec.size);
+        writeSection(ctx, file, sec, unusualFlags, ctx.out.buf + out.off + offset, out.addr + offset);
       }
-      pos = off + placedSize(ctx, f, s);
+      pos = offset + placedSize(ctx, file, sec);
     }
   }
-  if (started)
-    fillGap(pos, o.size);
+  if (isStarted)
+    fillGap(pos, out.size);
 }
 
-static void writeShard(Ctx &ctx, const Merged &m, const Shard &shard) {
-  u64 off = fileOffset(ctx, m) + shard.off, next = std::min(alignTo(shard.off + shard.size, 1ull << m.p2align), m.size);
-  ctx.out.prepare(off, shard.size);
-  u8 *at = ctx.out.buf + off;
-  u64 end = 0;
-  for (const Shard::Piece &p : shard.pieces) {
-    ctx.out.fillGap(off + end, off + p.off);
-    memcpy(at + p.off, p.p, p.len);
-    end = p.off + p.len;
+// Writes the pieces of a shard of a merged section and the gaps after them.
+static void writeShard(Ctx &ctx, const Merged &merged, const Shard &shard) {
+  const u64 shardOff = fileOffset(ctx, merged) + shard.off;
+  const u64 nextShard = std::min(alignTo(shard.off + shard.size, 1ull << merged.p2align), merged.size);
+  ctx.out.prepare(shardOff, shard.size);
+  u8 *at = ctx.out.buf + shardOff;
+  u64 pos = 0;
+  for (const Shard::Piece &piece : shard.pieces) {
+    ctx.out.fillGap(shardOff + pos, shardOff + piece.off);
+    memcpy(at + piece.off, piece.p, piece.len);
+    pos = piece.off + piece.len;
   }
-  ctx.out.fillGap(off + end, fileOffset(ctx, m) + next);
+  ctx.out.fillGap(shardOff + pos, fileOffset(ctx, merged) + nextShard);
 }
 
 // .eh_frame and .eh_frame_hdr
 
+// Copies a CIE or FDE and relocates it.
+static void copyEhPiece(Ctx &ctx, const ObjFile &file, const Sec &sec, const EhPiece &piece) {
+  u8 *at = synAt(ctx, SynEhFrame) + piece.out;
+  ctx.out.prepare(at - ctx.out.buf, piece.size);
+  memcpy(at, file.data + sec.off + piece.off, piece.size);
+  // The size may include padding.
+  write<u32>(at, piece.size - 4);
+  if (piece.rel == noRel)
+    return;
+
+  const Rela *rels = file.rels(&sec);
+  const Rela *begin = rels + piece.rel;
+  const Rela *end = begin;
+  while (end != rels + sec.numRel && end->offset < piece.off + piece.size)
+    ++end;
+  ctx.arch->relocate(ctx, file, sec, begin, end, at - piece.off, synAddr(ctx, SynEhFrame) + piece.out - piece.off);
+}
+
+// Writes the CIEs and FDEs of a file, and its entries for .eh_frame_hdr to ctx.fdeEntries.
 static void writeEhFrame(Ctx &ctx, u32 pos) {
-  const ObjFile &f = *ctx.liveObjs[pos];
-  u8 *base = synAt(ctx, SynEhFrame);
-  u64 va = synAddr(ctx, SynEhFrame), hdr = synAddr(ctx, SynEhFrameHdr);
+  const ObjFile &file = *ctx.liveObjs[pos];
+  u8 *ehFrame = synAt(ctx, SynEhFrame);
+  const u64 headerVA = synAddr(ctx, SynEhFrameHdr);
   const bool hasHeader = synOut(ctx, SynEhFrameHdr);
   FdeEntry *entry = ctx.fdeEntries + ctx.firstFde[pos];
-  for (const EhSec &eh : f.ehs) {
-    const Sec &s = *eh.sec;
-    const u8 *data = f.data + s.off;
-    const Rela *rels = f.rels(&s), *relEnd = rels + s.numRel;
-    auto copy = [&](const EhPiece &p) {
-      u8 *at = base + p.out;
-      ctx.out.prepare(at - ctx.out.buf, p.size);
-      memcpy(at, data + p.off, p.size);
-      write<u32>(at, p.size - 4);
-      if (p.rel == noRel)
-        return;
-      const Rela *r = rels + p.rel, *e = r;
-      while (e != relEnd && e->offset < p.off + p.size)
-        ++e;
-      ctx.arch->relocate(ctx, f, s, r, e, at - p.off, va + p.out - p.off);
-    };
-    for (const EhPiece &c : eh.cies)
-      if (c.out != dead)
-        copy(c);
-    u32 lastCie = ~0u, width = 0;
-    for (const EhPiece &d : eh.fdes) {
-      if (d.out == dead)
+  for (const EhSec &eh : file.ehs) {
+    const Sec &sec = *eh.sec;
+    const u8 *data = file.data + sec.off;
+    const Rela *rels = file.rels(&sec);
+    for (const EhPiece &cie : eh.cies)
+      if (cie.out != dead)
+        copyEhPiece(ctx, file, sec, cie);
+
+    // The size of the addresses in the FDEs of the last CIE, or 0 if it is not known
+    u32 pointerSize = 0;
+    u32 lastCie = ~0u;
+    for (const EhPiece &fde : eh.fdes) {
+      if (fde.out == dead)
         continue;
-      copy(d);
-      write<u32>(base + d.out + 4, d.out + 4 - eh.cies[d.cie].cie);
+      copyEhPiece(ctx, file, sec, fde);
+      write<u32>(ehFrame + fde.out + 4, fde.out + 4 - eh.cies[fde.cie].cie);
       if (!hasHeader)
         continue;
-      if (d.cie != lastCie) {
-        lastCie = d.cie;
-        width = ehPointerSize(ctx.fdeEncodings.find(eh.cies[d.cie].cie)->second);
+
+      if (fde.cie != lastCie) {
+        lastCie = fde.cie;
+        pointerSize = ehPointerSize(ctx.fdeEncodings.find(eh.cies[fde.cie].cie)->second);
       }
-      const u8 *range = data + d.off + 8 + width;
-      if (width && d.size >= 8 + 2 * width && std::all_of(range, range + width, [](u8 c) { return !c; })) {
+      // writeEhFrameHdr() drops the entries of FDEs that cover nothing.
+      const u8 *rangeSize = data + fde.off + 8 + pointerSize;
+      const bool hasRange = pointerSize && fde.size >= 8 + 2 * pointerSize;
+      if (hasRange && std::all_of(rangeSize, rangeSize + pointerSize, [](u8 byte) { return byte == 0; })) {
         *entry++ = {INT32_MAX, 0};
         continue;
       }
-      const Rela &r = rels[d.rel];
-      u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym];
-      i64 pc = addressOf(sva) + r.addend - hdr, fde = synOut(ctx, SynEhFrame)->addr + d.out - hdr;
-      if (unlikely(pc != i32(pc) || fde != i32(fde)))
+      const Rela &rel = rels[fde.rel];
+      const bool isLocal = rel.sym < file.firstGlobal;
+      const u64 symVA = isLocal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
+      const i64 pc = addressOf(symVA) + rel.addend - headerVA;
+      const i64 fdeOff = synOut(ctx, SynEhFrame)->addr + fde.out - headerVA;
+      if (unlikely(pc != i32(pc) || fdeOff != i32(fdeOff)))
         unsupported(ctx, ".eh_frame_hdr with addresses 2 GiB away");
-      *entry++ = {i32(pc), i32(fde)};
+      *entry++ = {i32(pc), i32(fdeOff)};
     }
   }
 }
 
-static void writeEhFrameHdr(Ctx &ctx) {
-  // The entries consist of a few sorted runs.
-  auto less = [](const FdeEntry &a, const FdeEntry &b) { return a.pc < b.pc; };
-  std::vector<u32> runs{0};
+// Sorts the entries by address. They consist of a few sorted runs, because the files are mostly in the order of the
+// output. Returns the sorted array, which is ctx.fdeEntries or a new one.
+static FdeEntry *sortFdeEntries(Ctx &ctx) {
+  auto isLess = [](const FdeEntry &a, const FdeEntry &b) { return a.pc < b.pc; };
+  std::vector<u32> runs{0}; // where each run starts, and then the end
   for (u32 i = 1; i < ctx.numFdes; ++i)
-    if (less(ctx.fdeEntries[i], ctx.fdeEntries[i - 1]))
+    if (isLess(ctx.fdeEntries[i], ctx.fdeEntries[i - 1]))
       runs.push_back(i);
-  FdeEntry *from = ctx.fdeEntries, *to = alloc<FdeEntry>(ctx.numFdes);
   runs.push_back(ctx.numFdes);
+
+  FdeEntry *from = ctx.fdeEntries;
+  FdeEntry *to = alloc<FdeEntry>(ctx.numFdes);
   while (runs.size() > 2) {
+    // Merge each two runs.
     std::vector<u32> merged;
-    for (size_t k = 0; k + 1 < runs.size(); k += 2) {
-      u32 a = runs[k], b = runs[k + 1], c = k + 2 < runs.size() ? runs[k + 2] : b;
-      std::merge(from + a, from + b, from + b, from + c, to + a, less);
-      merged.push_back(a);
+    for (size_t i = 0; i + 1 < runs.size(); i += 2) {
+      const u32 begin = runs[i];
+      const u32 middle = runs[i + 1];
+      const u32 end = i + 2 < runs.size() ? runs[i + 2] : middle;
+      std::merge(from + begin, from + middle, from + middle, from + end, to + begin, isLess);
+      merged.push_back(begin);
     }
     merged.push_back(ctx.numFdes);
     runs.swap(merged);
     std::swap(from, to);
   }
+  return from;
+}
+
+// lld: EhFrameHeader::writeTo
+static void writeEhFrameHdr(Ctx &ctx) {
+  FdeEntry *begin = sortFdeEntries(ctx);
   FdeEntry *end =
-      std::unique(from, from + ctx.numFdes, [](const FdeEntry &a, const FdeEntry &b) { return a.pc == b.pc; });
-  if (end != from && end[-1].pc == INT32_MAX)
+      std::unique(begin, begin + ctx.numFdes, [](const FdeEntry &a, const FdeEntry &b) { return a.pc == b.pc; });
+  // writeEhFrame() has given this address to all FDEs that cover nothing.
+  if (end != begin && end[-1].pc == INT32_MAX)
     --end;
-  const u64 off = ctx.syn[SynEhFrameHdr].off, size = synSec(ctx, SynEhFrameHdr).size;
-  u8 *p = ctx.out.buf + off;
+
+  const u64 off = ctx.syn[SynEhFrameHdr].off;
+  const u64 size = synSec(ctx, SynEhFrameHdr).size;
+  const u64 entriesSize = (end - begin) * sizeof(FdeEntry);
+  u8 *at = ctx.out.buf + off;
   ctx.out.prepare(off, size);
-  write<u32>(p, 0x3b031b01); // version 1; pcrel sdata4, udata4, datarel sdata4
-  write<u32>(p + 4, u32(synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4));
-  write<u32>(p + 8, u32(end - from));
-  memcpy(p + 12, from, (end - from) * sizeof(FdeEntry));
-  ctx.out.fillGap(off + 12 + (end - from) * sizeof(FdeEntry), off + size);
+  write<u32>(at, 0x3b031b01); // version 1; DW_EH_PE_pcrel | sdata4, udata4, datarel | sdata4
+  write<u32>(at + 4, synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4);
+  write<u32>(at + 8, end - begin);
+  memcpy(at + 12, begin, entriesSize);
+  ctx.out.fillGap(off + 12 + entriesSize, off + size);
 }
 
 // Symbol tables
 
-static u64 tlsBaseFor(Ctx &ctx, const ObjFile &f) {
+// Returns the address that the value of a TLS symbol is relative to.
+static u64 tlsBaseFor(Ctx &ctx, const ObjFile &file) {
   if (!ctx.threadPointer && !ctx.arg.relocatable)
-    diag(ctx, {f.pos}, f.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
+    diag(ctx, {file.pos}, file.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
   return ctx.tlsBase;
 }
 
 // The address of the ifunc is its PLT entry. The dynamic linker must not call that as a resolver.
-static void setCanonical(Ctx &ctx, ElfSym &s) {
-  s.info = (s.info & 0xf0) | STT_FUNC;
-  s.shndx = ctx.syn[SynIplt].out + 1;
-  s.size = 0;
+static void setCanonical(Ctx &ctx, ElfSym &sym) {
+  sym.info = (sym.info & 0xf0) | STT_FUNC;
+  sym.shndx = ctx.syn[SynIplt].out + 1;
+  sym.size = 0;
 }
 
-// Appends a name to .strtab and returns its offset, 0 for an empty one.
-static u32 addName(char *names, auto &at, string_view s) {
-  if (s.empty())
+// Appends a name to .strtab at `pos` and returns its offset, 0 for an empty one.
+static u32 addName(char *strtab, auto &pos, string_view name) {
+  if (name.empty())
     return 0;
-  const u32 off = at;
-  memcpy(names + off, s.data(), s.size());
-  names[off + s.size()] = 0;
-  at += s.size() + 1;
+  const u32 off = pos;
+  memcpy(strtab + off, name.data(), name.size());
+  strtab[off + name.size()] = 0;
+  pos += name.size() + 1;
   return off;
 }
 
-static void writeLocals(Ctx &ctx, const ObjFile &f) {
-  ElfSym *out = (ElfSym *)(synAt(ctx, SynSymtab)) + f.localStart;
-  char *names = (char *)synAt(ctx, SynStrtab);
-  u32 name = f.localName;
-  ctx.out.prepare((u8 *)out - ctx.out.buf, f.numLocals * sizeof(ElfSym));
-  ctx.out.prepare((u8 *)names + name - ctx.out.buf, f.localNameSize);
-  if (!f.fileSym.empty())
-    *out++ = {addName(names, name, f.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
-  for (u32 i = 1; i < f.firstGlobal; ++i) {
-    if (!localInSymtab(f, i))
+// Writes the local symbols of a file to .symtab and their names to .strtab.
+static void writeLocals(Ctx &ctx, const ObjFile &file) {
+  ElfSym *entry = (ElfSym *)synAt(ctx, SynSymtab) + file.localStart;
+  char *strtab = (char *)synAt(ctx, SynStrtab);
+  u32 namePos = file.localName;
+  ctx.out.prepare((u8 *)entry - ctx.out.buf, file.numLocals * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, file.localNameSize);
+  if (!file.fileSym.empty())
+    *entry++ = {addName(strtab, namePos, file.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
+
+  for (u32 i = 1; i < file.firstGlobal; ++i) {
+    if (!localInSymtab(file, i))
       continue;
-    ElfSym s = f.syms[i];
-    s.name = addName(names, name, {f.strtab + s.name, f.localLen[i]});
-    if (u32 sec = f.secOf(f.syms[i])) {
-      s.shndx = sec < firstSec ? u16(SHN_ABS) : ctx.shndxOfClass[f.secs[sec].osec];
-      s.value = addressOf(f.localVA[i]) - (s.type() == STT_TLS ? tlsBaseFor(ctx, f) : 0);
-      if (isCanonical(ctx, f, i))
-        setCanonical(ctx, s);
-    } else
-      s.shndx = SHN_ABS;
-    *out++ = s;
+    ElfSym sym = file.syms[i];
+    sym.name = addName(strtab, namePos, {file.strtab + sym.name, file.localLen[i]});
+    const u32 secIndex = file.secOf(file.syms[i]);
+    if (secIndex == noSec) {
+      sym.shndx = SHN_ABS;
+    } else {
+      sym.shndx = secIndex < firstSec ? u16(SHN_ABS) : ctx.shndxOfClass[file.secs[secIndex].osec];
+      sym.value = addressOf(file.localVA[i]);
+      if (sym.type() == STT_TLS)
+        sym.value -= tlsBaseFor(ctx, file);
+      if (isCanonical(ctx, file, i))
+        setCanonical(ctx, sym);
+    }
+    *entry++ = sym;
   }
 }
 
-static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool local) {
-  u32 st = ctx.symState[id], bind = local                              ? STB_LOCAL
-                                    : st & Weak                        ? STB_WEAK
-                                    : st & Unique && ctx.arg.gnuUnique ? STB_GNU_UNIQUE
-                                                                       : STB_GLOBAL;
-  bool defined = (st & KindMask) == KDefined;
-  ElfSym s{name, u8(bind << 4), u8(visOf(ctx, id)), 0, 0, 0};
-  if (!ctx.symDef[id].file) {
-    if (defined) {
-      const LinkerSym &l = ctx.linkerSyms[ctx.symDef[id].sym];
-      s.shndx = shndxOfBase(ctx, l.cls);
-      s.value = l.kind == LinkerSym::TlsBase ? 0
-                : typeOf(ctx, id) == STT_TLS ? addressOf(ctx.symVA[id]) - ctx.tlsBase
-                                             : addressOf(ctx.symVA[id]);
-    }
-    s.info |= typeOf(ctx, id);
-    return s;
-  }
+static u32 bindingOf(Ctx &ctx, u32 id, bool isLocal) {
+  const u32 state = ctx.symState[id];
+  if (isLocal)
+    return STB_LOCAL;
+  if (state & Weak)
+    return STB_WEAK;
+  return state & Unique && ctx.arg.gnuUnique ? STB_GNU_UNIQUE : STB_GLOBAL;
+}
+
+// Returns the entry of a symbol that the linker defines or that only options and scripts refer to.
+static ElfSym linkerSymbolEntry(Ctx &ctx, u32 id, ElfSym entry) {
+  const u32 type = typeOf(ctx, id);
+  entry.info |= type;
+  if (kindOf(ctx, id) != KDefined)
+    return entry;
+  const LinkerSym &sym = ctx.linkerSyms[ctx.symDef[id].sym];
+  entry.shndx = shndxOfBase(ctx, sym.cls);
+  if (sym.kind == LinkerSym::TlsBase)
+    return entry;
+  entry.value = addressOf(ctx.symVA[id]);
+  if (type == STT_TLS)
+    entry.value -= ctx.tlsBase;
+  return entry;
+}
+
+// Returns the entry of a global symbol in .symtab or .dynsym.
+static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool isLocal) {
+  ElfSym entry{name, u8(bindingOf(ctx, id, isLocal) << 4), u8(visOf(ctx, id)), 0, 0, 0};
+  const u32 defFile = ctx.symDef[id].file;
+  if (!defFile)
+    return linkerSymbolEntry(ctx, id, entry);
+
   const ElfSym &def = elfSym(ctx, id);
+  const bool isInDso = defFile & dsoBit;
   // The dynamic linker resolves an ifunc of a shared library; here it is a function.
-  s.info |= ctx.symDef[id].file & dsoBit && def.type() == STT_GNU_IFUNC ? STT_FUNC : def.type();
-  if (!(ctx.symDef[id].file & dsoBit))
-    s.other |= def.other & ~3;
-  if (defined && isOfDso(ctx, id)) {
+  entry.info |= isInDso && def.type() == STT_GNU_IFUNC ? STT_FUNC : def.type();
+  if (!isInDso)
+    entry.other |= def.other & ~3;
+  if (kindOf(ctx, id) != KDefined)
+    return entry;
+
+  if (isOfDso(ctx, id)) {
     // The dynamic linker takes an undefined function with a value for the address of the function.
-    s.value = addressOf(ctx.symVA[id]);
-    if (!slotsOf(ctx, id).plt) { // a copy
-      s.shndx = ctx.shndxOfClass[ctx.symSec[id]->osec];
-      s.size = def.size;
+    entry.value = addressOf(ctx.symVA[id]);
+    const bool isCopied = !slotsOf(ctx, id).plt;
+    if (isCopied) {
+      entry.shndx = ctx.shndxOfClass[ctx.symSec[id]->osec];
+      entry.size = def.size;
     }
-  } else if (defined) {
-    const Sec *sec = ctx.symSec[id];
-    if (ctx.arg.relocatable && sec && ctx.objs[sec->file] == ctx.commonFile) {
-      s.shndx = SHN_COMMON;
-      s.value = 1ull << sec->p2align;
-      s.size = def.size;
-      return s;
-    }
-    s.shndx = sec ? ctx.shndxOfClass[sec->osec] : u16(SHN_ABS);
-    s.value = addressOf(ctx.symVA[id]) - (def.type() == STT_TLS && sec ? tlsBaseFor(ctx, *ctx.objs[sec->file]) : 0);
-    s.size = def.size;
-    if (def.type() == STT_GNU_IFUNC && ctx.symFlags[id].load(relaxed) & NeedAddress)
-      setCanonical(ctx, s);
+    return entry;
   }
-  return s;
+
+  const Sec *sec = ctx.symSec[id];
+  entry.size = def.size;
+  if (ctx.arg.relocatable && sec && ctx.objs[sec->file] == ctx.commonFile) {
+    entry.shndx = SHN_COMMON;
+    entry.value = 1ull << sec->p2align;
+    return entry;
+  }
+  entry.shndx = sec ? ctx.shndxOfClass[sec->osec] : u16(SHN_ABS);
+  entry.value = addressOf(ctx.symVA[id]);
+  if (def.type() == STT_TLS && sec)
+    entry.value -= tlsBaseFor(ctx, *ctx.objs[sec->file]);
+  if (def.type() == STT_GNU_IFUNC && ctx.symFlags[id].load(relaxed) & NeedAddress)
+    setCanonical(ctx, entry);
+  return entry;
 }
 
-static void writeGlobals(Ctx &ctx, u32 c) {
-  ElfSym *tab = (ElfSym *)(synAt(ctx, SynSymtab));
-  char *names = (char *)synAt(ctx, SynStrtab);
-  SymChunk s = ctx.symChunks[c], e = c + 1 < ctx.symChunks.n
-                                         ? ctx.symChunks[c + 1]
-                                         : SymChunk{ctx.numLocalSyms, ctx.numSymtab, synSec(ctx, SynStrtab).size};
-  ctx.out.prepare((u8 *)(tab + s.localized) - ctx.out.buf, (e.localized - s.localized) * sizeof(ElfSym));
-  ctx.out.prepare((u8 *)(tab + s.global) - ctx.out.buf, (e.global - s.global) * sizeof(ElfSym));
-  ctx.out.prepare((u8 *)names + s.name - ctx.out.buf, e.name - s.name);
-  for (size_t i = size_t(c) * symChunkSize, last = std::min<size_t>(ctx.symVector.n, i + symChunkSize); i < last; ++i) {
-    u32 id = ctx.symVector[i];
-    SymtabPart part = symtabPart(ctx, id);
+// Writes the global symbols of a chunk to .symtab and their names to .strtab. Those that a version script or their
+// visibility makes local are among the local ones.
+static void writeGlobals(Ctx &ctx, u32 chunkIndex) {
+  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
+  char *strtab = (char *)synAt(ctx, SynStrtab);
+  SymChunk pos = ctx.symChunks[chunkIndex];
+  SymChunk end{ctx.numLocalSyms, ctx.numSymtab, synSec(ctx, SynStrtab).size};
+  if (chunkIndex + 1 < ctx.symChunks.n)
+    end = ctx.symChunks[chunkIndex + 1];
+  ctx.out.prepare((u8 *)(symtab + pos.localized) - ctx.out.buf, (end.localized - pos.localized) * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)(symtab + pos.global) - ctx.out.buf, (end.global - pos.global) * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)strtab + pos.name - ctx.out.buf, end.name - pos.name);
+
+  const size_t first = size_t(chunkIndex) * symChunkSize;
+  const size_t last = std::min<size_t>(ctx.symVector.n, first + symChunkSize);
+  for (size_t i = first; i < last; ++i) {
+    const u32 id = ctx.symVector[i];
+    const SymtabPart part = symtabPart(ctx, id);
     if (part == NotInSymtab)
       continue;
-    const u32 name = addName(names, s.name, nameInSymtab(ctx, id));
-    tab[part == Global ? s.global++ : s.localized++] = symbolEntry(ctx, id, name, part == Localized);
+    const u32 name = addName(strtab, pos.name, nameInSymtab(ctx, id));
+    auto &index = part == Global ? pos.global : pos.localized;
+    symtab[index++] = symbolEntry(ctx, id, name, /*isLocal=*/part == Localized);
   }
 }
 
-// Headers and small sections
+// Headers
 
-static void writeHeaders(Ctx &ctx) {
+static void writeElfHeader(Ctx &ctx) {
   // OutputFile::close() writes the magic number.
   const u8 ident[16] = {0, 0, 0, 0, ELFCLASS64, ELFDATA2LSB, EV_CURRENT};
-  Ehdr h{};
-  memcpy(h.ident, ident, 16);
-  h.ident[EI_OSABI] = ctx.osabi;
-  h.type = ctx.arg.relocatable ? ET_REL : ctx.arg.pic ? ET_DYN : ET_EXEC;
-  h.machine = ctx.arch->machine;
-  h.version = EV_CURRENT;
-  h.entry = ctx.entryVA;
-  h.phoff = ctx.arg.relocatable ? 0 : sizeof(Ehdr);
-  h.ehsize = sizeof(Ehdr);
-  h.phentsize = ctx.arg.relocatable ? 0 : sizeof(Phdr);
-  h.phnum = ctx.phdrs.size();
-  h.shentsize = sizeof(Shdr);
+  Ehdr header{};
+  memcpy(header.ident, ident, sizeof ident);
+  header.ident[EI_OSABI] = ctx.osabi;
+  header.type = ctx.arg.pic ? ET_DYN : ET_EXEC;
+  header.machine = ctx.arch->machine;
+  header.version = EV_CURRENT;
+  header.entry = ctx.entryVA;
+  header.ehsize = sizeof(Ehdr);
+  header.phnum = ctx.phdrs.size();
+  header.shentsize = sizeof(Shdr);
+  if (ctx.arg.relocatable) {
+    header.type = ET_REL;
+  } else {
+    header.phoff = sizeof(Ehdr);
+    header.phentsize = sizeof(Phdr);
+  }
   if (ctx.arg.sectionHeader) {
-    h.shoff = ctx.shdrOff;
-    h.shnum = ctx.outs.size() + 1;
-    h.shstrndx = ctx.syn[SynShstrtab].out + 1;
+    header.shoff = ctx.shdrOff;
+    header.shnum = ctx.outs.size() + 1;
+    header.shstrndx = ctx.syn[SynShstrtab].out + 1;
   }
-  write<Ehdr>(ctx.out.buf, h);
-  Phdr *p = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
-  Phdr *lastLoad = nullptr;
-  int headerLoad = -1;
-  for (const OutPhdr &q : ctx.phdrs)
-    if (q.type == PT_LOAD && (q.first == -1 || q.first == -2))
-      headerLoad = &q - ctx.phdrs.data();
-  for (const OutPhdr &q : ctx.phdrs) {
-    Phdr d{q.type, q.flags, 0, 0, 0, 0, 0, q.align};
-    if (q.first != -3) {
-      d.offset = q.first >= 0 ? ctx.outs[q.first].off : q.first == -1 ? 0 : sizeof(Ehdr);
-      d.vaddr = q.first >= 0 ? ctx.outs[q.first].addr : ctx.imageBase + d.offset;
-      if (q.last < 0) {
-        d.filesz = d.memsz = (q.last == -1 ? sizeof(Ehdr) : ctx.headerSize) - d.offset;
-      } else {
-        const OutSec &l = ctx.outs[q.last];
-        d.filesz = l.off - d.offset + (l.type == SHT_NOBITS ? 0 : l.size);
-        d.memsz = l.addr + l.size - d.vaddr;
-      }
+  write<Ehdr>(ctx.out.buf, header);
+}
+
+// Computes the offsets, addresses and sizes of a segment. headerLoad: the index of the PT_LOAD with the headers, or -1
+static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
+  Phdr phdr{out.type, out.flags, 0, 0, 0, 0, 0, out.align};
+  const bool isEmpty = out.first == -3;
+  if (!isEmpty) {
+    // -1 is the ELF header, and -2 the program headers.
+    if (out.first >= 0) {
+      phdr.offset = ctx.outs[out.first].off;
+      phdr.vaddr = ctx.outs[out.first].addr;
+    } else {
+      phdr.offset = out.first == -1 ? 0 : sizeof(Ehdr);
+      phdr.vaddr = ctx.imageBase + phdr.offset;
     }
-    if (q.type == PT_GNU_STACK)
-      d.memsz = ctx.arg.stackSize;
-    const int load = q.type == PT_LOAD ? &q - ctx.phdrs.data() : q.first >= 0 ? ctx.outs[q.first].load : headerLoad;
-    d.paddr = q.lma.value_or(d.vaddr + (load < 0 || q.first == -3 ? 0 : ctx.phdrs[load].lmaOffset));
-    if (q.type == PT_LOAD)
-      lastLoad = p;
-    *p++ = d;
+    if (out.last >= 0) {
+      const OutSec &last = ctx.outs[out.last];
+      phdr.filesz = last.off - phdr.offset + (last.type == SHT_NOBITS ? 0 : last.size);
+      phdr.memsz = last.addr + last.size - phdr.vaddr;
+    } else {
+      phdr.filesz = (out.last == -1 ? sizeof(Ehdr) : ctx.headerSize) - phdr.offset;
+      phdr.memsz = phdr.filesz;
+    }
   }
-  // So that strip and others keep the trap instructions
+  if (out.type == PT_GNU_STACK)
+    phdr.memsz = ctx.arg.stackSize;
+
+  // The load address follows from that of the PT_LOAD that the segment is in.
+  int load = headerLoad;
+  if (out.type == PT_LOAD)
+    load = &out - ctx.phdrs.data();
+  else if (out.first >= 0)
+    load = ctx.outs[out.first].load;
+  const u64 lmaOffset = load < 0 || isEmpty ? 0 : ctx.phdrs[load].lmaOffset;
+  phdr.paddr = out.lma.value_or(phdr.vaddr + lmaOffset);
+  return phdr;
+}
+
+static void writeHeaders(Ctx &ctx) {
+  writeElfHeader(ctx);
+
+  int headerLoad = -1;
+  for (const OutPhdr &out : ctx.phdrs)
+    if (out.type == PT_LOAD && (out.first == -1 || out.first == -2))
+      headerLoad = &out - ctx.phdrs.data();
+  Phdr *phdr = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
+  Phdr *lastLoad = nullptr;
+  for (const OutPhdr &out : ctx.phdrs) {
+    *phdr = programHeader(ctx, out, headerLoad);
+    if (out.type == PT_LOAD)
+      lastLoad = phdr;
+    ++phdr;
+  }
+  // Include the trap instructions after the last segment, so that strip and other tools keep them.
   if (ctx.arg.separate != Config::NoSeparate && lastLoad && lastLoad->flags & PF_X) {
     lastLoad->filesz = alignTo(lastLoad->filesz, ctx.maxPageSize);
     lastLoad->memsz = std::max(lastLoad->memsz, lastLoad->filesz);
   }
-  ctx.out.fillGap((u8 *)p - ctx.out.buf, ctx.headerSize);
+  ctx.out.fillGap((u8 *)phdr - ctx.out.buf, ctx.headerSize);
+
   if (!ctx.arg.sectionHeader)
     return;
-  Shdr *s = (Shdr *)(ctx.out.buf + ctx.shdrOff) + 1;
-  for (const OutSec &o : ctx.outs)
-    *s++ = {o.shName, o.type, o.flags, o.addr, o.off, o.size, o.link, o.info, o.align, o.entsize};
+  // The first section header is null.
+  Shdr *shdr = (Shdr *)(ctx.out.buf + ctx.shdrOff) + 1;
+  for (const OutSec &out : ctx.outs)
+    *shdr++ = {out.shName, out.type, out.flags, out.addr,  out.off,
+               out.size,   out.link, out.info,  out.align, out.entsize};
 }
 
-// The addend of its dynamic relocation or, if it has none, its contents.
-static u64 gotValue(Ctx &ctx, const GotEntry &g) {
-  if (g.use == GotTlsLd || (g.use == GotTlsGd && !g.second) || ctx.symFlags[g.id].load(relaxed) & Preempt)
+// Dynamic relocations and the GOT
+
+// Returns the addend of the dynamic relocation of a GOT entry or, if it has none, its contents.
+static u64 gotValue(Ctx &ctx, const GotEntry &entry) {
+  const bool isModuleId = entry.use == GotTlsLd || (entry.use == GotTlsGd && !entry.second);
+  if (isModuleId || ctx.symFlags[entry.id].load(relaxed) & Preempt)
     return 0;
   u64 va;
-  bool undef;
-  if (g.id) {
-    va = addressOf(ctx.symVA[g.id]);
-    undef = kindOf(ctx, g.id) != KDefined;
+  bool isUndefined;
+  if (entry.id) {
+    va = addressOf(ctx.symVA[entry.id]);
+    isUndefined = kindOf(ctx, entry.id) != KDefined;
   } else {
-    const ObjFile &f = *ctx.liveObjs[g.local.file];
-    va = targetVA(ctx, f, {0, 0, g.local.sym, 0}, f.localVA[g.local.sym]);
-    undef = targetOf(ctx, f, g.local.sym).undef;
+    const ObjFile &file = *ctx.liveObjs[entry.local.file];
+    const u32 symIndex = entry.local.sym;
+    va = targetVA(ctx, file, {0, 0, symIndex, 0}, file.localVA[symIndex]);
+    isUndefined = targetOf(ctx, file, symIndex).undef;
   }
-  if (g.use == GotAddress || undef)
-    return va;
-  return va - ctx.tlsBase;
+  return entry.use == GotAddress || isUndefined ? va : va - ctx.tlsBase;
 }
 
-// The R_*_RELATIVE relocations in .rela.dyn for the words of one section.
-static void writeRelative(Ctx &ctx, const RelativeWords &w) {
-  Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + w.firstRela;
-  ctx.out.prepare((u8 *)out - ctx.out.buf, w.rela.n * sizeof(Rela));
-  u32 type = ctx.arch->relativeRel;
-  if (w.sec == &synSec(ctx, SynGot)) {
-    for (u32 i : w.rela)
+// Writes the R_*_RELATIVE relocations in .rela.dyn for the words of one section.
+static void writeRelative(Ctx &ctx, const RelativeWords &words) {
+  Rela *out = (Rela *)synAt(ctx, SynRelaDyn) + words.firstRela;
+  ctx.out.prepare((u8 *)out - ctx.out.buf, words.rela.n * sizeof(Rela));
+  const u32 type = ctx.arch->relativeRel;
+  if (words.sec == &synSec(ctx, SynGot)) {
+    for (u32 i : words.rela)
       *out++ = {gotEntryVA(ctx, i + 1), type, 0, i64(gotValue(ctx, ctx.gotEntries[i]))};
     return;
   }
-  const ObjFile &f = *ctx.objs[w.sec->file];
-  u64 start = ctx.outs[ctx.outOfClass[w.sec->osec]].addr + offsetOf(ctx, *w.sec);
-  for (u32 i : w.rela) {
-    const Rela &r = f.rels(w.sec)[i];
-    u64 sva = r.sym >= f.firstGlobal ? ctx.symVA[f.symId[r.sym - f.firstGlobal]] : f.localVA[r.sym];
-    *out++ = {start + r.offset, type, 0, i64(targetVA(ctx, f, r, sva))};
+
+  const ObjFile &file = *ctx.objs[words.sec->file];
+  const u64 secVA = ctx.outs[ctx.outOfClass[words.sec->osec]].addr + offsetOf(ctx, *words.sec);
+  for (u32 i : words.rela) {
+    const Rela &rel = file.rels(words.sec)[i];
+    const bool isLocal = rel.sym < file.firstGlobal;
+    const u64 symVA = isLocal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
+    *out++ = {secVA + rel.offset, type, 0, i64(targetVA(ctx, file, rel, symVA))};
   }
 }
 
-// What the ifuncs have in .rela.dyn, .got.plt, .symtab and .strtab
+// Writes what the ifuncs have in .rela.dyn, .got.plt, .symtab and .strtab. `rela`: their first relocation
 static void writeIfuncs(Ctx &ctx, Rela *rela) {
   ctx.out.prepare((u8 *)rela - ctx.out.buf, ctx.ifuncs.n * sizeof(Rela));
-  ElfSym *sym = ctx.arg.stripAll ? nullptr : (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
-  char *names = (char *)synAt(ctx, SynStrtab);
-  u32 name = ctx.resolverNames;
-  for (const Ifunc &i : ctx.ifuncs) {
-    u64 slot = gotPltEntryVA(ctx, i.plt);
-    *rela++ = {slot, ctx.arch->irelativeRel, 0, i64(i.resolver)};
+  ElfSym *entry = ctx.arg.stripAll ? nullptr : (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
+  char *strtab = (char *)synAt(ctx, SynStrtab);
+  u32 namePos = ctx.resolverNames;
+  for (const Ifunc &ifunc : ctx.ifuncs) {
+    const u64 slot = gotPltEntryVA(ctx, ifunc.plt);
+    *rela++ = {slot, ctx.arch->irelativeRel, 0, i64(ifunc.resolver)};
     if (ctx.arg.applyDynamicRelocs)
-      write<u64>(synAt(ctx, SynGotPlt) + (slot - synAddr(ctx, SynGotPlt)), i.resolver);
-    if (!i.isCanonical || ctx.arg.stripAll)
+      write<u64>(synAt(ctx, SynGotPlt) + (slot - synAddr(ctx, SynGotPlt)), ifunc.resolver);
+    if (!ifunc.isCanonical || ctx.arg.stripAll)
       continue;
-    const ObjFile &f = fileOfIfunc(ctx, i);
-    const ElfSym &def = i.id ? elfSym(ctx, i.id) : f.syms[i.local.sym];
-    string_view s = nameOfIfunc(ctx, i);
-    ctx.out.prepare((u8 *)sym - ctx.out.buf, sizeof(ElfSym));
-    ctx.out.prepare((u8 *)names + name - ctx.out.buf, s.size() + 1);
-    *sym++ = {name, STT_GNU_IFUNC, 0, u16(ctx.shndxOfClass[f.secs[f.secOf(def)].osec]), i.resolver, def.size};
-    memcpy(names + name, s.data(), s.size());
-    names[name + s.size()] = 0;
-    name += s.size() + 1;
+
+    // The symbol has the address of the PLT entry. A second one of the same name has that of the resolver.
+    const ObjFile &file = fileOfIfunc(ctx, ifunc);
+    const ElfSym &def = ifunc.id ? elfSym(ctx, ifunc.id) : file.syms[ifunc.local.sym];
+    const u16 shndx = ctx.shndxOfClass[file.secs[file.secOf(def)].osec];
+    const string_view name = nameOfIfunc(ctx, ifunc);
+    ctx.out.prepare((u8 *)entry - ctx.out.buf, sizeof(ElfSym));
+    ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, name.size() + 1);
+    *entry++ = {namePos, STT_GNU_IFUNC, 0, shndx, ifunc.resolver, def.size};
+    memcpy(strtab + namePos, name.data(), name.size());
+    strtab[namePos + name.size()] = 0;
+    namePos += name.size() + 1;
   }
 }
 
-// lld: Writer::writeTrapInstr. The ranges between the sections of an executable segment and after it, up to the next
-// page.
+// Writes .got and the relocations of .rela.dyn that are not R_*_RELATIVE.
+static void writeGotAndDynRelocs(Ctx &ctx) {
+  Vec<Rela> rela;
+  for (const DynReloc &rel : ctx.dynRelocs) {
+    const u64 secVA = ctx.outs[ctx.outOfClass[rel.sec->osec]].addr + offsetOf(ctx, *rel.sec);
+    rela.push({secVA + rel.off, rel.type, slotsOf(ctx, rel.sym).dynsym, rel.addend});
+  }
+  for (const CopiedSym &copied : ctx.copiedSyms)
+    if (!copied.alias)
+      rela.push({addressOf(ctx.symVA[copied.id]), ctx.arch->copyRel, slotsOf(ctx, copied.id).dynsym, 0});
+
+  u8 *got = synAt(ctx, SynGot);
+  for (u32 i = 0; i < ctx.gotEntries.n; ++i) {
+    const GotEntry &entry = ctx.gotEntries[i];
+    const u32 type = gotRelType(ctx, entry);
+    const u64 value = gotValue(ctx, entry);
+    const bool isRelative = type == ctx.arch->relativeRel;
+    const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
+    if (type && !isRelative)
+      rela.push({gotEntryVA(ctx, i + 1), type, isPreemptible ? slotsOf(ctx, entry.id).dynsym : 0, i64(value)});
+
+    bool hasContents;
+    if (entry.use == GotTlsDesc) // The second entry of a TLS descriptor stores the addend.
+      hasContents = entry.second && ctx.arg.applyDynamicRelocs;
+    else
+      hasContents = !type || ctx.arg.applyDynamicRelocs || (isRelative && ctx.arg.relrPack);
+    if (hasContents)
+      write<u64>(got + 8 * i, value);
+  }
+
+  std::sort(rela.begin(), rela.end(),
+            [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
+  if (rela.n) {
+    u8 *at = synAt(ctx, SynRelaDyn) + sizeof(Rela) * ctx.numRelative;
+    ctx.out.prepare(at - ctx.out.buf, sizeof(Rela) * rela.n);
+    memcpy(at, rela.p, sizeof(Rela) * rela.n);
+  }
+  writeIfuncs(ctx, (Rela *)synAt(ctx, SynRelaDyn) + ctx.numRelative + rela.n);
+}
+
+// Gaps and small sections
+
+// Returns the ranges of the file that get trap instructions: those between the sections of an executable segment, and
+// after it up to the next page. (lld: Writer::writeTrapInstr)
 static std::vector<std::pair<u64, u64>> trapRanges(Ctx &ctx) {
-  std::vector<std::pair<u64, u64>> r;
+  std::vector<std::pair<u64, u64>> ranges;
   if (ctx.arg.separate == Config::NoSeparate)
-    return r;
-  // Whole instructions of 4 bytes
-  auto add = [&](u64 begin, u64 end) { r.push_back({begin & ~3ull, end - (end & 3)}); };
+    return ranges;
+  // lld writes whole instructions of 4 bytes.
+  auto add = [&](u64 begin, u64 end) { ranges.push_back({begin & ~3ull, end - (end & 3)}); };
+
   const OutSec *prev = nullptr;
-  for (const OutSec &o : ctx.outs) {
-    if (o.load < 0 || !(ctx.phdrs[o.load].flags & PF_X))
+  for (const OutSec &out : ctx.outs) {
+    if (out.load < 0 || !(ctx.phdrs[out.load].flags & PF_X))
       continue;
-    if (prev && prev->load == o.load)
-      add(prev->off + prev->size, o.off);
-    prev = &o;
+    if (prev && prev->load == out.load)
+      add(prev->off + prev->size, out.off);
+    prev = &out;
   }
-  for (const OutPhdr &p : ctx.phdrs)
-    if (p.type == PT_LOAD && p.flags & PF_X && p.last >= 0) {
-      const OutSec &l = ctx.outs[p.last];
-      u64 end = l.off + (l.type == SHT_NOBITS ? 0 : l.size);
-      add(end, alignTo(end, ctx.maxPageSize));
-    }
-  return r;
+  for (const OutPhdr &phdr : ctx.phdrs) {
+    if (phdr.type != PT_LOAD || !(phdr.flags & PF_X) || phdr.last < 0)
+      continue;
+    const OutSec &last = ctx.outs[phdr.last];
+    const u64 end = last.off + (last.type == SHT_NOBITS ? 0 : last.size);
+    add(end, alignTo(end, ctx.maxPageSize));
+  }
+  return ranges;
 }
 
-static void writeSmall(Ctx &ctx) {
-  auto traps = trapRanges(ctx);
-  auto fillGap = [&](u64 off, u64 end) {
-    ctx.out.fillGap(off, end);
-    for (auto [b, e] : traps)
-      ctx.out.fillGap(std::max(b, off), std::min(e, end), ctx.arch->trap);
+// Fills the space between output sections, and clears the sections of the linker that writeSmall() writes.
+static void fillGaps(Ctx &ctx) {
+  const std::vector<std::pair<u64, u64>> traps = trapRanges(ctx);
+  auto fillGap = [&](u64 begin, u64 end) {
+    ctx.out.fillGap(begin, end);
+    for (const auto &[trapBegin, trapEnd] : traps)
+      ctx.out.fillGap(std::max(trapBegin, begin), std::min(trapEnd, end), ctx.arch->trap);
   };
-  ctx.out.prepare(0, ctx.headerSize);
-  ctx.out.prepare(ctx.shdrOff, ctx.fileSize - ctx.shdrOff);
-  u64 end = ctx.headerSize;
+
   std::vector<const OutSec *> outs;
-  for (const OutSec &o : ctx.outs)
-    if (o.type != SHT_NOBITS)
-      outs.push_back(&o);
+  for (const OutSec &out : ctx.outs)
+    if (out.type != SHT_NOBITS)
+      outs.push_back(&out);
   // With SECTIONS, there may be others between sections without SHF_ALLOC.
-  std::stable_sort(outs.begin(), outs.end(), [](auto *a, auto *b) { return a->off < b->off; });
-  for (const OutSec *o : outs) {
-    fillGap(end, o->off);
-    end = std::max(end, o->off + o->size);
+  std::stable_sort(outs.begin(), outs.end(), [](const OutSec *a, const OutSec *b) { return a->off < b->off; });
+  u64 pos = ctx.headerSize;
+  for (const OutSec *out : outs) {
+    fillGap(pos, out->off);
+    pos = std::max(pos, out->off + out->size);
   }
-  fillGap(end, ctx.arg.sectionHeader ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
+  fillGap(pos, ctx.arg.sectionHeader ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
+
   for (int i = 0; i < numSynthetics; ++i) {
     if (ctx.syn[i].out < 0 || ctx.outs[ctx.syn[i].out].type == SHT_NOBITS)
       continue;
-    const u64 off = ctx.syn[i].off, size = synSec(ctx, Synthetic(i)).size;
-    if (i == SynSymtab)
+    const u64 off = ctx.syn[i].off;
+    const u64 size = synSec(ctx, Synthetic(i)).size;
+    switch (i) {
+    case SynSymtab:
+      // The null symbol
       ctx.out.fillGap(off, off + sizeof(ElfSym));
-    else if (i == SynStrtab)
+      break;
+    case SynStrtab:
+      // The empty name
       ctx.out.fillGap(off, off + 1);
-    else if (i == SynEhFrame)
+      break;
+    case SynEhFrame:
+      // The terminator
       ctx.out.fillGap(off + size - 4, off + size);
-    else if (i != SynEhFrameHdr && i != SynRelaDyn && i != SynDebugNames && i != SynGdbIndex) {
+      break;
+    case SynEhFrameHdr:
+    case SynRelaDyn:
+    case SynDebugNames:
+    case SynGdbIndex:
+      // Other tasks prepare and write all of it.
+      break;
+    default:
       ctx.out.prepare(off, size);
       ctx.out.fillGap(off, off + size);
     }
   }
-  writeHeaders(ctx);
-  auto at = [&](Synthetic s) { return synAt(ctx, s); };
-  auto copy = [&](Synthetic s, const void *p, size_t n) {
-    if (n && synOut(ctx, s))
-      memcpy(at(s), p, n);
-  };
-  copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);
-  auto writeNote = [&](Synthetic s, u32 type, u32 name, string_view desc) {
-    const u32 header[] = {4, u32(desc.size()), type, name};
-    static_assert(sizeof header == buildIdOffset);
-    if (u8 *p = at(s)) {
-      memcpy(p, header, sizeof header);
-      memcpy(p + sizeof header, desc.data(), desc.size());
-    }
-  };
-  constexpr u32 gnu = 0x554e47, fdo = 0x4f4446, FDO_PACKAGING_METADATA = 0xcafe1a7e;
+}
+
+static void writeNote(Ctx &ctx, Synthetic synthetic, u32 type, u32 name, string_view desc) {
+  u8 *at = synAt(ctx, synthetic);
+  if (!at)
+    return;
+  const u32 header[] = {4, u32(desc.size()), type, name};
+  static_assert(sizeof header == buildIdOffset);
+  memcpy(at, header, sizeof header);
+  memcpy(at + sizeof header, desc.data(), desc.size());
+}
+
+static void writeNotes(Ctx &ctx) {
+  // Names, as little-endian words
+  constexpr u32 gnu = 0x554e47;
+  constexpr u32 fdo = 0x4f4446;
+  constexpr u32 FDO_PACKAGING_METADATA = 0xcafe1a7e;
   const string &package = ctx.arg.packageMetadata;
   const u32 property[] = {ctx.arch->featureAnd, 4, ctx.features, 0};
-  writeNote(SynBuildId, NT_GNU_BUILD_ID, gnu, ctx.arg.buildId.value_or(""));
-  writeNote(SynPackageNote, FDO_PACKAGING_METADATA, fdo, {package.c_str(), package.size() + 1});
-  writeNote(SynGnuProperty, NT_GNU_PROPERTY_TYPE_0, gnu, {(const char *)property, sizeof property});
+  writeNote(ctx, SynBuildId, NT_GNU_BUILD_ID, gnu, ctx.arg.buildId.value_or(""));
+  writeNote(ctx, SynPackageNote, FDO_PACKAGING_METADATA, fdo, {package.c_str(), package.size() + 1});
+  writeNote(ctx, SynGnuProperty, NT_GNU_PROPERTY_TYPE_0, gnu, {(const char *)property, sizeof property});
+}
+
+// Writes the section symbols for --emit-relocs and -r, and the STT_FILE symbol before localized symbols.
+static void writeSpecialSymbols(Ctx &ctx) {
+  const u64 symtabOff = ctx.syn[SynSymtab].off;
+  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
+  u32 index = ctx.firstResolver - ctx.sectionSyms.size();
+  ctx.out.prepare(symtabOff + index * sizeof(ElfSym), ctx.sectionSyms.size() * sizeof(ElfSym));
+  for (u32 cls : ctx.sectionSyms)
+    symtab[index++] = {0, STT_SECTION, 0, u16(ctx.shndxOfClass[cls]), ctx.outs[ctx.outOfClass[cls]].addr, 0};
+
+  if (ctx.hasFileSym) {
+    const u32 fileIndex = ctx.symChunks[0].localized - 1;
+    ctx.out.prepare(symtabOff + fileIndex * sizeof(ElfSym), sizeof(ElfSym));
+    symtab[fileIndex] = {0, STT_FILE, 0, SHN_ABS, 0, 0};
+  }
+}
+
+// Writes .dynsym and .gnu.version.
+static void writeDynamicSymbols(Ctx &ctx) {
+  ElfSym *dynsym = (ElfSym *)synAt(ctx, SynDynsym);
+  u8 *versym = synAt(ctx, SynVersym);
+  for (u32 i = 0; i < ctx.dynSyms.n; ++i) {
+    const u32 id = ctx.dynSyms[i].id;
+    dynsym[i + 1] = symbolEntry(ctx, id, ctx.dynSyms[i].name, /*isLocal=*/false);
+    if (!versym)
+      continue;
+
+    u32 version = std::max<u32>(ctx.symVersion[id], VER_NDX_GLOBAL);
+    if (isOfDso(ctx, id)) {
+      constexpr u32 hiddenBit = 0x8000;
+      const DsoFile &dso = dsoOf(ctx, id);
+      const u32 dsoVersion = dso.versionOf(ctx.symDef[id].sym) & ~hiddenBit;
+      version = dsoVersion == VER_NDX_GLOBAL ? dsoVersion : dso.vernaux[dsoVersion];
+    } else if (kindOf(ctx, id) != KDefined) {
+      version = VER_NDX_LOCAL;
+    }
+    write<u16>(versym + 2 * (i + 1), version);
+  }
+}
+
+// Writes the headers and all that is too small for tasks of its own.
+static void writeSmall(Ctx &ctx) {
+  ctx.out.prepare(0, ctx.headerSize);
+  ctx.out.prepare(ctx.shdrOff, ctx.fileSize - ctx.shdrOff);
+  fillGaps(ctx);
+  writeHeaders(ctx);
+
+  auto copy = [&](Synthetic synthetic, const void *data, size_t size) {
+    if (size && synOut(ctx, synthetic))
+      memcpy(synAt(ctx, synthetic), data, size);
+  };
+  copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);
+  writeNotes(ctx);
   copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
   copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
   copy(SynVerdef, ctx.verdef.p, ctx.verdef.n);
@@ -759,117 +1111,100 @@ static void writeSmall(Ctx &ctx) {
   copy(SynHash, ctx.sysvHash.p, 4 * ctx.sysvHash.n);
   copy(SynRelrDyn, ctx.relr.p, 8 * ctx.relr.n);
   copy(SynDynamic, ctx.dynamicEntries.p, 16 * ctx.dynamicEntries.n);
-  u32 sectionSym = ctx.firstResolver - ctx.sectionSyms.size();
-  ctx.out.prepare(ctx.syn[SynSymtab].off + sectionSym * sizeof(ElfSym), ctx.sectionSyms.size() * sizeof(ElfSym));
-  for (u32 cls : ctx.sectionSyms)
-    ((ElfSym *)at(SynSymtab))[sectionSym++] = {
-        0, STT_SECTION, 0, u16(ctx.shndxOfClass[cls]), ctx.outs[ctx.outOfClass[cls]].addr, 0};
-  if (ctx.hasFileSym) {
-    u32 i = ctx.symChunks[0].localized - 1;
-    ctx.out.prepare(ctx.syn[SynSymtab].off + i * sizeof(ElfSym), sizeof(ElfSym));
-    ((ElfSym *)at(SynSymtab))[i] = {0, STT_FILE, 0, SHN_ABS, 0, 0};
-  }
-
-  u8 *versym = at(SynVersym);
-  for (u32 i = 0; i < ctx.dynSyms.n; ++i) {
-    u32 id = ctx.dynSyms[i].id, ver = std::max<u32>(ctx.symVersion[id], VER_NDX_GLOBAL);
-    ((ElfSym *)at(SynDynsym))[i + 1] = symbolEntry(ctx, id, ctx.dynSyms[i].name, false);
-    if (isOfDso(ctx, id)) {
-      const DsoFile &d = dsoOf(ctx, id);
-      u32 v = d.versionOf(ctx.symDef[id].sym) & 0x7fff;
-      ver = v == VER_NDX_GLOBAL ? v : d.vernaux[v];
-    } else if (kindOf(ctx, id) != KDefined)
-      ver = 0;
-    if (versym)
-      write<u16>(versym + 2 * (i + 1), ver);
-  }
-
-  Vec<Rela> rela;
-  for (const DynReloc &r : ctx.dynRelocs)
-    rela.push({ctx.outs[ctx.outOfClass[r.sec->osec]].addr + offsetOf(ctx, *r.sec) + r.off, r.type,
-               slotsOf(ctx, r.sym).dynsym, r.addend});
-  for (const CopiedSym &c : ctx.copiedSyms)
-    if (!c.alias)
-      rela.push({addressOf(ctx.symVA[c.id]), ctx.arch->copyRel, slotsOf(ctx, c.id).dynsym, 0});
-  u8 *got = at(SynGot);
-  for (u32 i = 0; i < ctx.gotEntries.n; ++i) {
-    const GotEntry &g = ctx.gotEntries[i];
-    u32 type = gotRelType(ctx, g);
-    u64 v = gotValue(ctx, g);
-    bool relative = type == ctx.arch->relativeRel, preempt = ctx.symFlags[g.id].load(relaxed) & Preempt;
-    if (type && !relative)
-      rela.push({gotEntryVA(ctx, i + 1), type, preempt ? slotsOf(ctx, g.id).dynsym : 0, i64(v)});
-    // The second entry of a TLS descriptor stores the addend.
-    if (g.use == GotTlsDesc ? g.second && ctx.arg.applyDynamicRelocs
-                            : !type || ctx.arg.applyDynamicRelocs || (relative && ctx.arg.relrPack))
-      write<u64>(got + 8 * i, v);
-  }
-  std::sort(rela.begin(), rela.end(),
-            [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
-  if (rela.n) {
-    u8 *p = at(SynRelaDyn) + sizeof(Rela) * ctx.numRelative;
-    ctx.out.prepare(p - ctx.out.buf, sizeof(Rela) * rela.n);
-    memcpy(p, rela.p, sizeof(Rela) * rela.n);
-  }
-  writeIfuncs(ctx, (Rela *)at(SynRelaDyn) + ctx.numRelative + rela.n);
+  writeSpecialSymbols(ctx);
+  writeDynamicSymbols(ctx);
+  writeGotAndDynRelocs(ctx);
 
   ctx.arch->writePlt(ctx);
+  Rela *relaPlt = (Rela *)synAt(ctx, SynRelaPlt);
   for (u32 i = 0; i < ctx.pltSyms.n; ++i)
-    ((Rela *)at(SynRelaPlt))[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0};
+    relaPlt[i] = {gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, 0};
 }
 
 // Tasks
 
 namespace {
 struct Task {
-  u64 off; // in the file
-  enum Kind { Range, ShardOf, Compressed, Eh, Locals, Globals, Relative, GdbIndex, DebugNames } kind;
-  u32 a;
+  enum Kind {
+    // Input sections of ctx.outs[index] in [begin, end)
+    Range,
+    // Shard `begin` of ctx.mergedSecs[index]
+    ShardOf,
+    // Part `begin` of the compressed ctx.outs[index]
+    Compressed,
+    // .eh_frame of the files [begin, end) of ctx.liveObjs
+    Eh,
+    // The local symbols of the files [begin, end) of ctx.liveObjs
+    Locals,
+    // ctx.symChunks[index]
+    Globals,
+    // [begin, end) of ctx.relativeWords
+    Relative,
+    // Task `index` of the section
+    GdbIndex,
+    DebugNames
+  };
+  // About where in the file it writes: the tasks run in this order.
+  u64 off;
+  Kind kind;
+  u32 index;
   u64 begin, end;
 };
 } // namespace
 
-// Whether o is one section of the linker, which writeSmall() and others write, and nothing else.
-static bool isSynthetic(Ctx &ctx, const OutSec &o) {
-  const Vec<RunRef> &runs = ctx.classRuns[o.cls];
-  return runs.n == 1 && runs[0].file == ctx.synFile &&
-         placedSize(ctx, *ctx.synFile, ctx.synFile->secs[runs[0].first]) == o.size;
+// Whether the output section consists of one section of the linker, for which there are other tasks.
+static bool isSynthetic(Ctx &ctx, const OutSec &out) {
+  const Vec<RunRef> &runs = ctx.classRuns[out.cls];
+  if (runs.n != 1 || runs[0].file != ctx.synFile)
+    return false;
+  return placedSize(ctx, *ctx.synFile, ctx.synFile->secs[runs[0].first]) == out.size;
 }
 
-// The contents of one or all sections with input sections or with an index of the linker
-static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
+// Adds the tasks for output sections with input sections or with an index of the linker. only: null for all sections,
+// or the one to write
+static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
+  auto isSkipped = [&](const OutSec &out) { return out.type == SHT_NOBITS || (only && only != &out); };
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
-    const OutSec &o = ctx.outs[i];
-    if (o.type == SHT_NOBITS || (only && only != &o) || isSynthetic(ctx, o))
+    const OutSec &out = ctx.outs[i];
+    if (isSkipped(out) || isSynthetic(ctx, out))
       continue;
-    u64 off = o.off;
-    for (u32 k = 0; k < o.compressed.size(); off += o.compressed[k++].size())
-      v.push({off, Task::Compressed, i, k, 0});
-    if (!o.compressed.empty())
+    if (!out.compressed.empty()) {
+      u64 off = out.off;
+      for (u32 part = 0; part < out.compressed.size(); ++part) {
+        tasks.push({off, Task::Compressed, i, part, 0});
+        off += out.compressed[part].size();
+      }
       continue;
-    for (u64 b = 0; b < o.size || !b;) {
-      u64 e = alignTo(o.off + b + 1, blockSize) - o.off;
-      v.push({o.off + b, Task::Range, i, b, e >= o.size ? ~0ull : e});
-      b = e;
     }
+    // Ranges end at the blocks of the file, which only one thread prepares. An empty section may have a filler.
+    u64 begin = 0;
+    do {
+      const u64 end = alignTo(out.off + begin + 1, blockSize) - out.off;
+      const bool isLast = end >= out.size;
+      tasks.push({out.off + begin, Task::Range, i, begin, isLast ? ~0ull : end});
+      begin = end;
+    } while (begin < out.size);
   }
+
   for (u32 i = 0; i < ctx.mergedSecs.n; ++i) {
-    const Merged &m = *ctx.mergedSecs[i];
-    const OutSec &o = ctx.outs[ctx.outOfClass[m.leader->osec]];
-    if (o.type == SHT_NOBITS /* -z nosectionheader */ || !o.compressed.empty() || (only && only != &o))
+    const Merged &merged = *ctx.mergedSecs[i];
+    // With -z nosectionheader, it is SHT_NOBITS if it is not allocated.
+    const OutSec &out = ctx.outs[ctx.outOfClass[merged.leader->osec]];
+    if (isSkipped(out) || !out.compressed.empty())
       continue;
-    for (u32 s = 0; s < 32; ++s)
-      if (m.shards[s].size)
-        v.push({fileOffset(ctx, m) + m.shards[s].off, Task::ShardOf, i, s, 0});
+    for (u32 shard = 0; shard < std::size(merged.shards); ++shard)
+      if (merged.shards[shard].size)
+        tasks.push({fileOffset(ctx, merged) + merged.shards[shard].off, Task::ShardOf, i, shard, 0});
   }
 
   // SECTIONS may have placed an index among other sections.
   auto addIndexTasks = [&](Synthetic index, Task::Kind kind, u32 numTasks) {
-    const OutSec &o = *synOut(ctx, index);
-    if (o.type == SHT_NOBITS || !o.compressed.empty() || (only && only != &o))
+    const OutSec &out = *synOut(ctx, index);
+    if (isSkipped(out) || !out.compressed.empty())
       return;
+    const u64 off = out.off + offsetOf(ctx, synSec(ctx, index));
     for (u32 task = 0; task < numTasks; ++task)
-      v.push({o.off + offsetOf(ctx, synSec(ctx, index)), kind, task, 0, 0});
+      tasks.push({off, kind, task, 0, 0});
   };
   if (synOut(ctx, SynDebugNames))
     addIndexTasks(SynDebugNames, Task::DebugNames, numDebugNamesTasks());
@@ -877,189 +1212,231 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &v, const OutSec *only) {
     addIndexTasks(SynGdbIndex, Task::GdbIndex, numGdbIndexTasks(ctx));
 }
 
+// Adds a task for each group of files whose sizes add up to the limit. sizeOf: what a file writes to the section at off
+static void addFileTasks(Ctx &ctx, Vec<Task> &tasks, Task::Kind kind, u64 off, u64 limit, auto sizeOf) {
+  u64 size = 0;
+  u32 first = 0;
+  for (u32 pos = 0; pos < ctx.liveObjs.n; ++pos) {
+    size += sizeOf(*ctx.liveObjs[pos]);
+    if (size < limit && pos + 1 < ctx.liveObjs.n)
+      continue;
+    tasks.push({off, kind, 0, first, pos + 1});
+    first = pos + 1;
+    off += size;
+    size = 0;
+  }
+}
+
 static Vec<Task> makeTasks(Ctx &ctx) {
   constexpr u64 small = 64 << 10;
-  Vec<Task> v;
-  addSectionTasks(ctx, v, nullptr);
-  auto perFile = [&](Task::Kind kind, u64 limit, auto size) {
-    u64 sum = 0, off = 0;
-    for (u32 i = 0, first = 0; i < ctx.liveObjs.n; ++i) {
-      sum += size(*ctx.liveObjs[i]);
-      if (sum >= limit || i + 1 == ctx.liveObjs.n) {
-        v.push({off, kind, 0, first, i + 1});
-        first = i + 1;
-        off += sum;
-        sum = 0;
-      }
-    }
-  };
-  if (ctx.syn[SynEhFrame].out >= 0) {
-    u32 k = v.n;
-    perFile(Task::Eh, 4 * small, [](ObjFile &f) {
-      u64 n = 0;
-      for (EhSec &e : f.ehs)
-        n += e.sec->size;
-      return n;
+  Vec<Task> tasks;
+  addSectionTasks(ctx, tasks, /*only=*/nullptr);
+
+  if (ctx.syn[SynEhFrame].out >= 0)
+    addFileTasks(ctx, tasks, Task::Eh, ctx.syn[SynEhFrame].off, 4 * small, [](const ObjFile &file) {
+      u64 size = 0;
+      for (const EhSec &eh : file.ehs)
+        size += eh.sec->size;
+      return size;
     });
-    for (; k < v.n; ++k)
-      v[k].off += ctx.syn[SynEhFrame].off;
-  }
   if (ctx.syn[SynSymtab].out >= 0) {
-    const u64 off = ctx.syn[SynSymtab].off;
-    u32 k = v.n;
-    perFile(Task::Locals, small / sizeof(ElfSym), [](ObjFile &f) { return f.numLocals; });
-    for (; k < v.n; ++k)
-      v[k].off = off + v[k].off * sizeof(ElfSym);
-    for (u32 c = 0; c < ctx.symChunks.n; ++c)
-      v.push({off + ctx.symChunks[c].global * sizeof(ElfSym), Task::Globals, c, 0, 0});
+    const u64 symtabOff = ctx.syn[SynSymtab].off;
+    addFileTasks(ctx, tasks, Task::Locals, symtabOff, small,
+                 [](const ObjFile &file) { return file.numLocals * sizeof(ElfSym); });
+    for (u32 i = 0; i < ctx.symChunks.n; ++i)
+      tasks.push({symtabOff + ctx.symChunks[i].global * sizeof(ElfSym), Task::Globals, i, 0, 0});
   }
-  for (u32 i = 0; i < ctx.relativeWords.n && ctx.numRelative;) {
-    u32 n = 0, first = i;
-    while (i < ctx.relativeWords.n && n < small / sizeof(Rela))
-      n += ctx.relativeWords[i++].rela.n;
-    if (n)
-      v.push({ctx.syn[SynRelaDyn].off, Task::Relative, 0, first, i});
+
+  // Without --pack-dyn-relocs=relr, all relative relocations are in .rela.dyn.
+  u32 first = 0;
+  while (first < ctx.relativeWords.n && ctx.numRelative) {
+    u32 end = first;
+    u32 numRelocs = 0;
+    while (end < ctx.relativeWords.n && numRelocs < small / sizeof(Rela))
+      numRelocs += ctx.relativeWords[end++].rela.n;
+    if (numRelocs)
+      tasks.push({ctx.syn[SynRelaDyn].off, Task::Relative, 0, first, end});
+    first = end;
   }
-  std::sort(v.begin(), v.end(), [](const Task &a, const Task &b) { return a.off < b.off; });
-  return v;
+  std::sort(tasks.begin(), tasks.end(), [](const Task &a, const Task &b) { return a.off < b.off; });
+  return tasks;
 }
 
-// BYTE and others, over the gaps that they are in
-static void writeData(Ctx &ctx, const OutSec &o) {
-  for (size_t i = 0; o.type != SHT_NOBITS && o.compressed.empty() && i < o.desc->commands.size(); ++i)
-    if (auto *d = getAs<DataCommand>(o.desc->commands[i])) {
-      ctx.script->dotBase = absoluteBase; // As in lld, `.` has no value here.
-      const u64 v = valueOf(ctx, d->expr());
-      memcpy(ctx.out.buf + o.off + d->offset, &v, d->size);
-    }
+// Writes the BYTE and similar commands of an output section over the gaps that they are in.
+static void writeData(Ctx &ctx, const OutSec &out) {
+  if (out.type == SHT_NOBITS || !out.compressed.empty())
+    return;
+  // An expression may add commands.
+  for (size_t i = 0; i < out.desc->commands.size(); ++i) {
+    const auto *data = getAs<DataCommand>(out.desc->commands[i]);
+    if (!data)
+      continue;
+    ctx.script->dotBase = absoluteBase; // As in lld, `.` has no value here.
+    const u64 value = valueOf(ctx, data->expr());
+    memcpy(ctx.out.buf + out.off + data->offset, &value, data->size);
+  }
 }
 
-static void writeContents(Ctx &ctx, const Task &t) {
-  if (t.kind == Task::GdbIndex)
-    writeGdbIndex(ctx, ctx.out.buf + t.off, t.a);
-  else if (t.kind == Task::DebugNames)
-    writeDebugNames(ctx, ctx.out.buf + t.off, t.a);
-  else if (t.kind == Task::Range)
-    writeRange(ctx, ctx.outs[t.a], t.begin, t.end);
-  else
-    writeShard(ctx, *ctx.mergedSecs[t.a], ctx.mergedSecs[t.a]->shards[t.begin]);
+// Runs a task of addSectionTasks(), except for those of compressed sections.
+static void writeContents(Ctx &ctx, const Task &task) {
+  switch (task.kind) {
+  case Task::Range:
+    writeRange(ctx, ctx.outs[task.index], task.begin, task.end);
+    break;
+  case Task::ShardOf: {
+    const Merged &merged = *ctx.mergedSecs[task.index];
+    writeShard(ctx, merged, merged.shards[task.begin]);
+    break;
+  }
+  case Task::GdbIndex:
+    writeGdbIndex(ctx, ctx.out.buf + task.off, task.index);
+    break;
+  case Task::DebugNames:
+    writeDebugNames(ctx, ctx.out.buf + task.off, task.index);
+    break;
+  default:
+    __builtin_unreachable();
+  }
+}
+
+// --compress-debug-sections and --compress-sections (lld: OutputSection::maybeCompress)
+
+static Compression compressionOf(Ctx &ctx, const OutSec &out) {
+  Compression compression{};
+  if (!(out.flags & SHF_ALLOC) && out.name.starts_with(".debug_"))
+    compression = ctx.arg.debugCompression;
+  // The last one that matches wins.
+  for (const auto &[glob, value] : ctx.arg.compressSections)
+    if (glob.match(out.name))
+      compression = value;
+  return compression;
 }
 
 void yauld::compressSections(Ctx &ctx) {
-  for (OutSec &o : ctx.outs) {
-    Compression c{};
-    if (!(o.flags & SHF_ALLOC) && o.name.starts_with(".debug_"))
-      c = ctx.arg.debugCompression;
-    for (auto &[glob, compression] : ctx.arg.compressSections)
-      if (glob.match(o.name))
-        c = compression;
-    if (!c.type)
+  for (OutSec &out : ctx.outs) {
+    const Compression compression = compressionOf(ctx, out);
+    if (!compression.type)
       continue;
-    if (o.flags & SHF_ALLOC) {
-      error(ctx, "--compress-sections: section '" + str(o.name) + "' with the SHF_ALLOC flag cannot be compressed");
+    if (out.flags & SHF_ALLOC) {
+      error(ctx, "--compress-sections: section '" + str(out.name) + "' with the SHF_ALLOC flag cannot be compressed");
       continue;
     }
     if (ctx.e.count)
       continue;
     // addSectionTasks() has no tasks for the other sections of the linker.
     for (int i = 0; i < numSynthetics; ++i)
-      if (synOut(ctx, Synthetic(i)) == &o && i != SynDebugNames && i != SynGdbIndex)
-        unsupported(ctx, "--compress-sections for " + str(o.name));
+      if (synOut(ctx, Synthetic(i)) == &out && i != SynDebugNames && i != SynGdbIndex)
+        unsupported(ctx, "--compress-sections for " + str(out.name));
+
     // Write it to a buffer that takes the place of the output file.
-    o.align = 1;
-    o.off = 0;
-    ctx.out.buf = (u8 *)mmap(nullptr, o.size + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    out.align = 1;
+    out.off = 0;
+    ctx.out.buf = (u8 *)mmap(nullptr, out.size + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ctx.out.buf == MAP_FAILED)
-      fatal(ctx, "cannot allocate memory to compress " + str(o.name));
+      fatal(ctx, "cannot allocate memory to compress " + str(out.name));
     Vec<Task> tasks;
-    addSectionTasks(ctx, tasks, &o);
+    addSectionTasks(ctx, tasks, &out);
     parallelFor(ctx, tasks.n, [&](size_t i) { writeContents(ctx, tasks[i]); });
-    writeData(ctx, o);
-    o.compressed = compress(ctx, {(char *)ctx.out.buf, o.size}, c);
-    munmap(ctx.out.buf, o.size + 1);
-    if (o.compressed.empty())
+    writeData(ctx, out);
+    out.compressed = compress(ctx, {(char *)ctx.out.buf, out.size}, compression);
+    munmap(ctx.out.buf, out.size + 1);
+    // It stays as it is if compression does not make it smaller.
+    if (out.compressed.empty())
       continue;
-    o.size = 0;
-    for (string_view part : o.compressed)
-      o.size += part.size();
-    o.flags |= SHF_COMPRESSED;
+    out.size = 0;
+    for (string_view part : out.compressed)
+      out.size += part.size();
+    out.flags |= SHF_COMPRESSED;
   }
   reportDiags(ctx);
   phase(ctx, "compress");
 }
 
+// If SECTIONS moves the location counter back, a size may be below zero.
+static void checkFileSize(Ctx &ctx) {
+  auto isTooLarge = [&](const OutSec &out) { return out.type != SHT_NOBITS && out.size > ctx.fileSize; };
+  if (ctx.fileSize <= INT64_MAX && std::none_of(ctx.outs.begin(), ctx.outs.end(), isTooLarge))
+    return;
+  string msg = "output file too large: " + std::to_string(ctx.fileSize) + " bytes\nsection sizes:\n";
+  for (const OutSec &out : ctx.outs)
+    msg += str(out.name) + " " + std::to_string(out.size) + "\n";
+  fatal(ctx, msg);
+}
+
+// Moves local symbols to where the order of lld has them.
+static void reorderLocals(Ctx &ctx) {
+  if (ctx.localOrder.empty())
+    return;
+  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
+  const std::vector<ElfSym> old(symtab, symtab + ctx.localOrder.size());
+  for (u32 i = 0; i < old.size(); ++i)
+    symtab[ctx.localOrder[i]] = old[i];
+}
+
 void yauld::writeOutput(Ctx &ctx) {
-  // If SECTIONS moves the location counter back, a size may be below zero.
-  auto isTooLarge = [&](const OutSec &o) { return o.type != SHT_NOBITS && o.size > ctx.fileSize; };
-  if (ctx.fileSize > INT64_MAX || std::any_of(ctx.outs.begin(), ctx.outs.end(), isTooLarge)) {
-    string s = "output file too large: " + std::to_string(ctx.fileSize) + " bytes\nsection sizes:\n";
-    for (const OutSec &o : ctx.outs)
-      s += str(o.name) + " " + std::to_string(o.size) + "\n";
-    fatal(ctx, s);
-  }
+  checkFileSize(ctx);
   ctx.out.open(ctx, ctx.fileSize);
-  Vec<Task> tasks = makeTasks(ctx);
+  const Vec<Task> tasks = makeTasks(ctx);
   ctx.fdeEntries = alloc<FdeEntry>(ctx.numFdes);
-  atomic<u32> ehLeft{1};
-  for (Task &t : tasks)
-    ehLeft.fetch_add(t.kind == Task::Eh, relaxed);
-  auto ehDone = [&] {
-    if (ehLeft.fetch_sub(1) == 1 && synOut(ctx, SynEhFrameHdr))
+
+  // The last one of writeSmall() and the tasks for .eh_frame writes .eh_frame_hdr.
+  atomic<u32> numEhLeft{1};
+  for (const Task &task : tasks)
+    if (task.kind == Task::Eh)
+      numEhLeft.fetch_add(1, relaxed);
+  auto finishEhTask = [&] {
+    if (numEhLeft.fetch_sub(1) == 1 && synOut(ctx, SynEhFrameHdr))
       writeEhFrameHdr(ctx);
   };
+
   parallelFor(ctx, tasks.n + 1, [&](size_t i) {
-    if (!i) {
+    if (i == 0) {
       writeSmall(ctx);
-      ehDone();
+      finishEhTask();
       return;
     }
-    const Task &t = tasks[i - 1];
-    switch (t.kind) {
+    const Task &task = tasks[i - 1];
+    switch (task.kind) {
     case Task::Range:
     case Task::ShardOf:
     case Task::GdbIndex:
     case Task::DebugNames:
-      writeContents(ctx, t);
+      writeContents(ctx, task);
       break;
     case Task::Compressed: {
-      string_view s = ctx.outs[t.a].compressed[t.begin];
-      ctx.out.prepare(t.off, s.size());
-      memcpy(ctx.out.buf + t.off, s.data(), s.size());
+      const string_view part = ctx.outs[task.index].compressed[task.begin];
+      ctx.out.prepare(task.off, part.size());
+      memcpy(ctx.out.buf + task.off, part.data(), part.size());
       break;
     }
     case Task::Eh:
-      for (u32 k = t.begin; k < t.end; ++k)
-        writeEhFrame(ctx, k);
-      ehDone();
+      for (u32 pos = task.begin; pos < task.end; ++pos)
+        writeEhFrame(ctx, pos);
+      finishEhTask();
       break;
     case Task::Locals:
-      for (u32 k = t.begin; k < t.end; ++k)
-        writeLocals(ctx, *ctx.liveObjs[k]);
+      for (u32 pos = task.begin; pos < task.end; ++pos)
+        writeLocals(ctx, *ctx.liveObjs[pos]);
       break;
     case Task::Globals:
-      writeGlobals(ctx, t.a);
+      writeGlobals(ctx, task.index);
       break;
     case Task::Relative:
-      for (u32 k = t.begin; k < t.end; ++k)
+      for (u32 k = task.begin; k < task.end; ++k)
         writeRelative(ctx, ctx.relativeWords[k]);
       break;
     }
   });
-  for (const OutSec &o : ctx.outs)
-    writeData(ctx, o);
+
+  for (const OutSec &out : ctx.outs)
+    writeData(ctx, out);
   checkErrors(ctx);
-  if (!ctx.localOrder.empty()) {
-    ElfSym *tab = (ElfSym *)synAt(ctx, SynSymtab);
-    const std::vector<ElfSym> old(tab, tab + ctx.localOrder.size());
-    for (u32 i = 0; i < old.size(); ++i)
-      tab[ctx.localOrder[i]] = old[i];
-  }
+  reorderLocals(ctx);
   phase(ctx, "write");
   if (ctx.arg.buildIdHash) {
     writeBuildId(ctx);
     phase(ctx, "build ID");
   }
-
   ctx.out.close(ctx);
   phase(ctx, "close");
 }

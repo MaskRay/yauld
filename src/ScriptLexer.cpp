@@ -1,3 +1,5 @@
+//===- ScriptLexer.cpp - Tokens of linker and version scripts -------------===//
+
 #include "ScriptLexer.h"
 #include <algorithm>
 
@@ -6,72 +8,110 @@ using namespace yauld;
 void ScriptLexer::setError(const string &msg) {
   if (ctx.e.count)
     return;
-  string s = location() + ": " + msg;
+  string text = location() + ": " + msg;
   if (!cur.prevTok.empty()) {
-    size_t at = cur.prevTok.data() - cur.all.data(), begin = at ? cur.all.rfind('\n', at - 1) + 1 : 0;
-    s += "\n>>> " + str(cur.all.substr(begin, cur.all.find_first_of("\r\n", begin) - begin)) + "\n>>> " +
-         string(at - begin, ' ') + "^";
+    // Show the line, with a mark below the token.
+    const size_t tokOff = cur.prevTok.data() - cur.all.data();
+    const size_t begin = tokOff ? cur.all.rfind('\n', tokOff - 1) + 1 : 0;
+    const size_t end = cur.all.find_first_of("\r\n", begin);
+    text += "\n>>> " + str(cur.all.substr(begin, end - begin));
+    text += "\n>>> " + string(tokOff - begin, ' ') + "^";
   }
-  error(ctx, s);
+  error(ctx, text);
 }
 
+// Skips whitespace and comments.
 void ScriptLexer::skipSpace() {
   string_view &s = cur.rest;
-  for (size_t n;; s.remove_prefix(n)) {
+  for (;;) {
+    size_t size;
     if (s.starts_with("/*")) {
-      n = s.find("*/", 2);
-      if (n == string_view::npos)
+      const size_t end = s.find("*/", 2);
+      if (end == string_view::npos)
         setError("unclosed comment in a linker script");
-      n = std::min(n, s.size() - 2) + 2;
-    } else if (s.starts_with("#"))
-      n = std::min(s.find('\n'), s.size() - 1) + 1;
-    else if (n = std::min(s.find_first_not_of(" \t\n\v\f\r"), s.size()); !n)
-      return;
-    cur.line += std::count(s.data(), s.data() + n, '\n');
+      size = std::min(end, s.size() - 2) + 2;
+    } else if (s.starts_with("#")) {
+      size = std::min(s.find('\n'), s.size() - 1) + 1;
+    } else {
+      size = std::min(s.find_first_not_of(" \t\n\v\f\r"), s.size());
+      if (size == 0)
+        return;
+    }
+    cur.line += std::count(s.data(), s.data() + size, '\n');
+    s.remove_prefix(size);
   }
 }
 
 static bool isOneOf(char c, const char *chars) { return c && strchr(chars, c); }
 
+// Returns the size of the token without quotes that cur.rest starts with.
+size_t ScriptLexer::tokenSize() const {
+  const string_view s = cur.rest;
+  // Assignment operators
+  if (state != Version) {
+    if (s.starts_with("<<=") || s.starts_with(">>="))
+      return 3;
+    if (s.size() > 1 && s[1] == '=' && isOneOf(s[0], "+-*/!&^|"))
+      return 2;
+  }
+
+  // Characters of a name, a number or a pattern
+  const char *punctuation = "_.$";
+  if (state == Script)
+    punctuation = "_.$/\\~=+[]*?-!^:";
+  else if (state == Version)
+    punctuation = "_.$/\\~=+[]*?-!^";
+  size_t size = 0;
+  while (size < s.size()) {
+    // In a version script a colon ends a token, unlike the :: of a C++ name.
+    if (state == Version && s.substr(size).starts_with("::"))
+      size += 2;
+    else if (isalnum((unsigned char)s[size]) || isOneOf(s[size], punctuation))
+      ++size;
+    else
+      break;
+  }
+  if (size)
+    return size;
+
+  // Operators
+  if (state == Expression && s.size() > 1) {
+    const bool isDoubled = s[0] == s[1] && isOneOf(s[0], "<>&|=");
+    const bool isComparison = s[1] == '=' && isOneOf(s[0], "<>");
+    if (isDoubled || isComparison)
+      return 2;
+  }
+  return 1;
+}
+
 string_view ScriptLexer::peek() {
   string_view &s = cur.rest;
-  if (!tok.empty() && tokState == state)
-    return tok;
-  if (!tok.empty())
+  if (!tok.empty()) {
+    if (tokState == state)
+      return tok;
+    // Read it again in the new state.
     s = {tok.data(), s.size() + size_t(s.data() - tok.data())};
-  tok = {};
+    tok = {};
+  }
   tokState = state;
   skipSpace();
   eof = s.empty();
   if (eof)
     return tok;
-  size_t n = 0;
+
+  size_t size;
   if (s[0] == '"') {
-    n = s.find('"', 1) + 1;
-    if (!n) {
+    const size_t end = s.find('"', 1);
+    if (end == string_view::npos) {
       error(ctx, str(cur.path) + ":" + std::to_string(cur.line) + ": unclosed quote");
       return {};
     }
-  } else if (state != Version && (s.starts_with("<<=") || s.starts_with(">>=")))
-    n = 3;
-  else if (state != Version && s.size() > 1 && s[1] == '=' && isOneOf(s[0], "+-*/!&^|"))
-    n = 2;
-  else {
-    // In a version script a colon ends a token, unlike the :: of a C++ name.
-    for (; n < s.size(); ++n)
-      if (state == Version && s.substr(n).starts_with("::"))
-        ++n;
-      else if (!isalnum((unsigned char)s[n]) && !isOneOf(s[n], state == Expression ? "_.$"
-                                                               : state == Script   ? "_.$/\\~=+[]*?-!^:"
-                                                                                   : "_.$/\\~=+[]*?-!^"))
-        break;
-    if (state == Expression && !n && s.size() > 1 &&
-        ((s[0] == s[1] && isOneOf(s[0], "<>&|=")) || (s[1] == '=' && isOneOf(s[0], "<>"))))
-      n = 2;
-    n = std::max<size_t>(n, 1);
+    size = end + 1;
+  } else {
+    size = tokenSize();
   }
-  tok = s.substr(0, n);
-  s.remove_prefix(n);
+  tok = s.substr(0, size);
+  s.remove_prefix(size);
   return tok;
 }
 
@@ -93,8 +133,13 @@ bool ScriptLexer::consume(string_view want) {
 void ScriptLexer::expect(string_view want) {
   if (ctx.e.count)
     return;
-  if (string_view got = next(); got != want)
-    setError(atEnd() ? "unexpected EOF" : str(want) + " expected, but got " + str(got));
+  const string_view got = next();
+  if (got == want)
+    return;
+  if (atEnd())
+    setError("unexpected EOF");
+  else
+    setError(str(want) + " expected, but got " + str(got));
 }
 
 bool ScriptLexer::until(string_view end, string_view &tok) {
@@ -102,6 +147,7 @@ bool ScriptLexer::until(string_view end, string_view &tok) {
   if (tok == end)
     return false;
   if (atEnd()) {
+    // Without the last token, the message shows no line.
     cur.prevTok = {};
     setError("unexpected EOF");
   }
