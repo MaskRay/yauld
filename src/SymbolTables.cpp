@@ -3,6 +3,7 @@
 // Decides which symbols .symtab and .dynsym have, and gives symbols GOT and PLT entries and copy relocations. .symtab
 // has the local symbols of the files, those of output sections and resolvers, localized symbols, and global symbols.
 
+#include "InputFiles.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>
@@ -11,6 +12,18 @@
 #include <unordered_map>
 
 using namespace yauld;
+
+void yauld::readRetainedSymbols(Ctx &ctx) {
+  if (ctx.arg.retainSymbolsFile.empty())
+    return;
+  const std::vector<string_view> names = readLines(ctx, ctx.arg.retainSymbolsFile);
+  ctx.retainedSymbols.emplace(names.begin(), names.end());
+}
+
+bool yauld::isListedOrUsed(Ctx &ctx, u32 id) {
+  const bool isUsed = ctx.arg.copyRelocs && ctx.symFlags[id].load(relaxed) & Marked;
+  return isUsed || ctx.retainedSymbols->contains(nameInSymtab(ctx, id));
+}
 
 // lld: demoteSymbolsAndComputeIsPreemptible. Symbols in dropped sections, unused definitions of archives and symbols of
 // shared libraries that are not needed become undefined.
@@ -214,13 +227,15 @@ static void countChunk(Ctx &ctx, u32 chunkIndex, FoundSymbols &found) {
     const u16 flags = ctx.symFlags[id].load(relaxed);
     if (flags & NeedMask)
       found.needy[chunkIndex].push(id);
-    const SymtabPart part = symtabPart(ctx, id);
+    const SymtabPart part = unfilteredPart(ctx, id);
     if (part == NotInSymtab)
+      continue;
+    if (ctx.hasDynsym && part == Global && (ctx.symState[id] & Exported || flags & Preempt))
+      found.dynamic[chunkIndex].push(id);
+    if (!isRetained(ctx, id))
       continue;
     ++(part == Global ? sizes.global : sizes.localized);
     sizes.name += sizeInStrtab(nameInSymtab(ctx, id));
-    if (ctx.hasDynsym && part == Global && (ctx.symState[id] & Exported || flags & Preempt))
-      found.dynamic[chunkIndex].push(id);
   }
   ctx.symChunks[chunkIndex] = sizes;
 }

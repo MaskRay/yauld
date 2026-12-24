@@ -757,7 +757,8 @@ static bool isInterposable(Ctx &ctx, u32 id) {
 }
 
 // lld: markUsedSymbols. Relocations in the output keep the local symbols that --discard-* and others would remove, and
-// the undefined ones that only sections without SHF_ALLOC refer to.
+// the undefined ones that only sections without SHF_ALLOC refer to. --retain-symbols-file would remove any global
+// symbol.
 static void keepUsedSymbols(Ctx &ctx) {
   parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
@@ -766,10 +767,11 @@ static void keepUsedSymbols(Ctx &ctx) {
       if (!(file.state[i].load(relaxed) & Live) || sec.flags & SPieces)
         continue;
 
-      const bool keepsUndefined = !(sec.flags & (SAlloc | SLinkOrder)) && ctx.arg.discard != Config::DiscardNone;
+      const bool isUnscanned = !(sec.flags & (SAlloc | SLinkOrder)) && ctx.arg.discard != Config::DiscardNone;
+      const bool marksGlobals = isUnscanned || ctx.retainedSymbols;
       for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
         if (rel.sym >= file.firstGlobal) {
-          if (keepsUndefined && rel.sym < file.numSyms)
+          if (marksGlobals && rel.sym < file.numSyms)
             ctx.symFlags[file.symId[rel.sym - file.firstGlobal]].fetch_or(Marked, relaxed);
           continue;
         }

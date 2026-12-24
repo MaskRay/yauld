@@ -319,7 +319,7 @@ static void writeCref(Ctx &ctx, FILE *file) {
     for (u32 i = obj->firstGlobal; i < obj->numSyms; ++i) {
       const u32 id = obj->symId[i - obj->firstGlobal];
       const u32 kind = kindOf(ctx, id);
-      const bool isListed = kind == KShared || (kind == KDefined && symtabPart(ctx, id) != Localized);
+      const bool isListed = kind == KShared || (kind == KDefined && unfilteredPart(ctx, id) != Localized);
       if (!isListed)
         continue;
 

@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
   // Read the options and the inputs.
   std::vector<Arg> args = parseCommandLine(ctx, argc, argv);
   readSymbolOrder(ctx);
+  readRetainedSymbols(ctx);
   readVersionScripts(ctx);
   readFiles(ctx, args);
   checkOptions(ctx);

@@ -719,6 +719,7 @@ struct Ctx {
   u32 nextBackref = 0;
   std::vector<Arg> dependentLibraries; // of extracted files, not in items yet
   std::vector<string> dependencies;
+  std::optional<std::unordered_set<string_view>> retainedSymbols; // the names in --retain-symbols-file
   FILE *dependencyFile = nullptr;
   TarWriter *tar = nullptr;           // for --reproduce
   std::vector<ObjFile *> thinMembers; // for `tar`, which does not have them yet
@@ -1041,6 +1042,7 @@ void phase(Ctx &ctx, const char *name);
 
 // --symbol-ordering-file
 void readSymbolOrder(Ctx &ctx);
+void readRetainedSymbols(Ctx &ctx);
 // For --call-graph-profile-sort
 void readCallGraph(Ctx &ctx);
 // Orders sections within each input section description.

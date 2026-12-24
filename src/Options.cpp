@@ -1114,6 +1114,8 @@ static void readContentsOptions(Ctx &ctx, const OptArgList &args) {
   config.stripAll = !config.sectionHeader || (strip && strip->id == OPT_strip_all);
   config.stripDebug = config.stripAll || strip;
 
+  if (const OptArg *arg = args.last({OPT_retain_symbols_file}))
+    config.retainSymbolsFile = arg->value;
   if (const OptArg *arg = args.last({OPT_package_metadata}))
     parsePackageMetadata(ctx, *arg);
   if (const OptArg *arg = args.last({OPT_compress_debug_sections}))

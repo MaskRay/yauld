@@ -730,6 +730,7 @@ static u32 plainEndOf(const ObjFile &file) { return std::min<u32>(file.numShdrs,
 static void digestLocals(Ctx &ctx, ObjFile &file) {
   const u32 numLocals = file.firstGlobal;
   const u32 plainEnd = plainEndOf(file);
+  const bool isFiltered = ctx.retainedSymbols && ctx.arg.discard != Config::DiscardNone;
   const bool discardsAll = ctx.arg.discard == Config::DiscardAll || ctx.arg.stripAll;
   bool hasAt;
   file.localLen = alloc<u16>(numLocals);
@@ -755,8 +756,6 @@ static void digestLocals(Ctx &ctx, ObjFile &file) {
     file.localLen[i] = noName;
     if (sym.type() == STT_SECTION || isUndefined || discardsAll)
       continue;
-    file.hasFile |= sym.type() == STT_FILE;
-
     // lld: shouldKeepInSymtab
     const char *name = file.strtab + sym.name;
     const bool isTemporary = name[0] == '.' && name[1] == 'L';
@@ -767,6 +766,9 @@ static void digestLocals(Ctx &ctx, ObjFile &file) {
     const u32 len = scanName(name, hasAt);
     if (len >= noName)
       setUnsupported(file, "a symbol name longer than 65534 bytes");
+    if (unlikely(isFiltered) && !ctx.retainedSymbols->contains({name, len}))
+      continue;
+    file.hasFile |= sym.type() == STT_FILE;
     file.localLen[i] = len;
   }
 }

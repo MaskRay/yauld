@@ -53,6 +53,7 @@ struct Config {
   string chroot;
   string sysroot;
   string dependencyFile;
+  string retainSymbolsFile;
   std::unordered_map<string, string> remappedInputs;         // --remap-inputs
   std::vector<std::pair<GlobPattern, string>> remappedGlobs; // the same for patterns; the first match counts
   std::vector<string> searchPaths;

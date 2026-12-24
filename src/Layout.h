@@ -212,8 +212,13 @@ u64 sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex);
 
 enum SymtabPart { NotInSymtab, Localized, Global };
 bool localInSymtab(const ObjFile &file, u32 symIndex);
-// Returns where a global symbol is in .symtab.
-[[gnu::always_inline]] inline SymtabPart symtabPart(Ctx &ctx, u32 id) {
+// With -r, names have their versions.
+inline string_view nameInSymtab(Ctx &ctx, u32 id) { return ctx.arg.relocatable ? fullName(ctx, id) : symName(ctx, id); }
+// lld: retainKeepsInSymtab. Whether --retain-symbols-file leaves a global symbol in .symtab
+bool isListedOrUsed(Ctx &ctx, u32 id);
+inline bool isRetained(Ctx &ctx, u32 id) { return likely(!ctx.retainedSymbols) || isListedOrUsed(ctx, id); }
+// Returns where a global symbol is in .symtab, unless --retain-symbols-file removes it.
+[[gnu::always_inline]] inline SymtabPart unfilteredPart(Ctx &ctx, u32 id) {
   const u32 state = ctx.symState[id];
   if (!(state & UsedInObj))
     return NotInSymtab;
@@ -231,13 +236,16 @@ bool localInSymtab(const ObjFile &file, u32 symIndex);
   }
   return isLocalized(state) && !ctx.arg.relocatable ? Localized : Global;
 }
+// Returns where a global symbol is in .symtab.
+[[gnu::always_inline]] inline SymtabPart symtabPart(Ctx &ctx, u32 id) {
+  const SymtabPart part = unfilteredPart(ctx, id);
+  return part != NotInSymtab && isRetained(ctx, id) ? part : NotInSymtab;
+}
 // Returns the index of a symbol in .symtab. This needs copyRelocs.
 inline u32 symtabIndex(Ctx &ctx, const ObjFile &file, u32 symIndex) {
   return symIndex < file.firstGlobal ? file.localIndex[symIndex]
                                      : ctx.symIndex[file.symId[symIndex - file.firstGlobal]];
 }
-// With -r, names have their versions.
-inline string_view nameInSymtab(Ctx &ctx, u32 id) { return ctx.arg.relocatable ? fullName(ctx, id) : symName(ctx, id); }
 // Returns the section header indices of the members of a section group that are in the output.
 std::vector<u32> membersInOutput(Ctx &ctx, const ObjFile &file, const Sec &group);
 

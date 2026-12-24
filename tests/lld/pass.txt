@@ -858,6 +858,8 @@ ELF/reproduce-windows.s
 ELF/reproduce.s
 ELF/resolution-shared.s
 ELF/resolution.s
+ELF/retain-symbols-file.s
+ELF/retain-und.s
 ELF/rodynamic.s
 ELF/section-align-0.test
 ELF/section-layout.s
@@ -960,6 +962,7 @@ ELF/version-script-symver.s
 ELF/version-script-symver2.s
 ELF/version-script-undef-version.s
 ELF/version-script-undef.s
+ELF/version-script-warn.s
 ELF/version-script-weak.s
 ELF/version-script-wildcard-precedence.s
 ELF/version-script.s

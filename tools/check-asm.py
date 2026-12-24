@@ -640,6 +640,59 @@ OPTIONS = {  # the files, and the command lines that link them
                  '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
                  ".globl shared\nshared: ret\n"],
                 [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
+    "retain-symbols": (["""
+.file "a.s"
+.globl _start, listed, unlisted, used, nonalloc, exported
+.weak undef, undefweak
+.hidden hidden
+.globl hidden, hiddenlisted
+.hidden hiddenlisted
+.type ifunc,@gnu_indirect_function
+.type ifunclisted,@gnu_indirect_function
+.globl ifunc, ifunclisted
+.symver versioned, versioned@@V1
+_start: call used@plt
+call undef@plt
+call shared@plt
+lea ifunc(%rip), %rax
+lea ifunclisted(%rip), %rax
+.reloc ., R_X86_64_NONE, local
+hidden: ret
+hiddenlisted: ret
+listed: ret
+unlisted: ret
+used: ret
+nonalloc: ret
+exported: ret
+versioned: ret
+local: ret
+locallisted: ret
+ifunc: ret
+ifunclisted: ret
+abs = 5
+abslisted = 6
+.L1: ret
+.section .text.unused,"ax",@progbits
+.globl unusedlisted
+unusedlisted: ret
+.section .nonalloc,""
+.quad nonalloc, undefweak, listed2
+.section .rodata.str,"aMS",@progbits,1
+.globl piece, piecelisted
+piece: .asciz "a"
+piecelisted: .asciz "b"
+""", START.replace("_start", "listed2") + "l: ret\n", ".globl shared\n.type shared,@function\nshared: ret\n"],
+        [f"1.o 2.o {o}" for o in (
+            "lib2.so --retain-symbols-file=retain", "lib2.so -shared --retain-symbols-file retain --version-script=v",
+            "lib2.so --emit-relocs --retain-symbols-file=retain -Map=- --cref", "-r --retain-symbols-file=retain",
+            "-r --retain-symbols-file=retain -X", "-r --retain-symbols-file=retain --discard-none",
+            "lib2.so --emit-relocs --gc-sections --retain-symbols-file=retain -x --version-script=v -shared",
+            "lib2.so --emit-relocs --gc-sections --retain-symbols-file=retain --discard-none", "lib2.so --gc-sections --retain-symbols-file=retain -E",
+            "lib2.so --emit-relocs -pie --retain-symbols-file=/dev/null", "lib2.so -s --retain-symbols-file=retain",
+            "lib2.so --retain-symbols-file=file", "lib2.so --retain-symbols-file=none")],
+        {"retain": "# a comment\n\nlisted\n  listed2 \nhiddenlisted\nifunclisted\nversioned\nlocallisted\nabslisted\nunusedlisted\n"
+                   "piecelisted\n_DYNAMIC\n",
+         "file": "a.s\nhidden\nlocallisted\n", "v": "V1 { global: *; local: exported; };"}),
     # Relocations of sections without SHF_ALLOC to a discarded section, an undefined symbol and one of lib2.so
     "dead-values": ([START + ".weak u\n.section .text.gc,\"ax\"\ngc: ret\n" + "".join(
                         f".section {name}\n.quad gc+1, u+2, a+3, _start\n.long gc+4\n.byte gc+5\n" for name in
