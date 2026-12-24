@@ -41,11 +41,6 @@ aarch64-thunk-map | call.o jump.o abs.o -o %o -pie -M --noinhibit-exec | output
 aarch64-thunk-map | undef.o abs.o -o %o -M -pie --section-start=.far=0x40000000 --noinhibit-exec | output
 aarch64-tls | mb.o -o %o | exit status, messages, output
 aarch64-tls | mb.o -o %o -shared | output
-aarch64-undefweak | a.o -o %o | output
-aarch64-undefweak | a.o -o %o -static --no-relax | output
-aarch64-undefweak | a.o -o %o -static --strip-all | output
-aarch64-undefweak | a.o so.so -o %o | output
-aarch64-undefweak | a.o so.so -o %o -z nodynamic-undefined-weak | output
 aarch64-unsorted-relocs | 5 refused
 aarch64-unsorted-relocs | errs.o -o %o | messages
 android-undef | 5 refused

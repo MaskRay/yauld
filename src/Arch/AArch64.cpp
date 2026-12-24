@@ -642,7 +642,8 @@ void Relocator::relaxTlsIe(const Place &place, i64 tpOffset) const {
     // An undefined symbol without a PLT entry: a branch goes to the next instruction, the rest to the place itself.
     if (target.undef && !(arch.usesPlt(rel.type) && slotsOf(ctx, file, rel.sym).plt)) {
       const bool isBranch = arch.classOf(rel.type) == CPlt;
-      const bool isWeak = target.id && ctx.symState[target.id] & Weak;
+      // A localized one resolves to 0: lld no longer regards it as weak.
+      const bool isWeak = target.id && ctx.symState[target.id] & Weak && !isLocalized(ctx.symState[target.id]);
       if (!isPage || isWeak)
         value = pc + rel.addend + (isBranch ? 4 : 0);
     }
