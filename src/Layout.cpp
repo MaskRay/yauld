@@ -253,6 +253,13 @@ static void mergeSections(Ctx &ctx) {
   }
   parallelFor(ctx, chunks.size(), [&](size_t i) {
     Chunk &c = chunks[i];
+    u32 numLive[32] = {};
+    for (u32 k = c.first; k < c.last; ++k)
+      for (const atomic<u32> &hash : std::span(c.parent->members[k]->hash, c.parent->members[k]->numPieces))
+        if (u32 h = hash.load(relaxed); h & 1)
+          ++numLive[h >> 27];
+    for (u32 s = 0; s < 32; ++s)
+      c.refs[s].reserve(numLive[s]);
     for (u32 k = c.first; k < c.last; ++k) {
       const Merge &m = *c.parent->members[k];
       const u8 *data = m.data;
