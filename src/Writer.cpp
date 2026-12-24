@@ -293,7 +293,7 @@ bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
   return true;
 }
 
-// Handles all relocations. isDead: the target is in the output, but the section gets the tombstone.
+// Handles all relocations. isDead: the target is in the output, but absolute references to it get the tombstone.
 void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead) {
   const RelClass relClass = classInNonAlloc(arch, rel.type);
   if (relClass == CNone)
@@ -303,7 +303,7 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
     return;
   }
   const Target target = targetOf(ctx, file, rel.sym);
-  const bool hasAddress = isDefined(ctx, target) && !isDead;
+  const bool hasAddress = isDefined(ctx, target) && !(isDead && isAbsolute(relClass));
   const DiagKey key{u64(loc - ctx.out.buf)};
   u64 value = rel.addend;
   if (hasAddress) {

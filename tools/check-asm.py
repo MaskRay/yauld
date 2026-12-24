@@ -530,6 +530,8 @@ OPTIONS = {  # the files, and the command lines that link them
         f'.section .text.{i},"ax"\n' + refs.format(sym) for i, sym in enumerate(("t1", "t2", "local", "local2", "local+8", "sotls", "tund"))), A64_SO], [
             f"{pic} 1.o lib2.so {o}" for pic in A64_PIC for o in ("", "--no-relax", "--emit-relocs", "--gc-sections", KEEP_GOING)])
        for kind, refs in A64_TLS_REFS.items()},
+    "debug-folded-pcrel": ([".globl _start\n_start: ret\n" + "".join(f'.section .text.f{i},"ax"\nf{i}: mov $1, %eax\nret\n.size f{i}, 6\n' for i in (1, 2)) + "".join(
+        f'.section {name},""\n.long f2, f2 - ., f2@size\n.quad .text.f2 - ., f2 - .\n' for name in (".debug_x", ".debug_line", ".other")), ""], ["--threads=1 1.o", "--threads=1 --icf=all 1.o"]),
     "entry-tls": (['.globl _start, e\n_start: ret\n.quad e@tpoff\n.section .tdata,"awT",@progbits\n.quad 1\ne: .quad 2\n', ""], ["-e e 1.o", "-pie -e e 1.o"]),
     # Pairs that can be relaxed, only in part or not at all: other registers, a gap, an addend, a lone load
     "aarch64-relax": ([A64_DEFS + "".join(f'.section .text.r{i},"ax"\n' + code for i, code in enumerate((
