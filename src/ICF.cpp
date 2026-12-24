@@ -2,6 +2,7 @@
 #include "Arch.h"
 #include "DWARF.h"
 #include "Layout.h"
+#include "LinkerScript.h"
 #include <algorithm>
 #define XXH_INLINE_ALL
 #include <xxhash.h>
@@ -127,15 +128,23 @@ static void findUnique(Ctx &ctx) {
   reportDiags(ctx);
 }
 
-static bool isEligible(const ObjFile &f, u32 i, string_view name) {
-  const Sec &s = f.secs[i];
-  if ((f.state[i].load(relaxed) & (Live | KeepUnique)) != Live ||
-      (s.flags & (SAlloc | SPieces | SEh | SLinkOrder)) != SAlloc || (s.flags & SNobits && s.size))
-    return false;
-  if (s.flags & SWrite && name != ".data.rel.ro" && !name.starts_with(".data.rel.ro."))
-    return false;
+namespace {
+struct Rule { // for the sections with a name, or those of a class
+  bool mayFold, isRelRo;
+};
+} // namespace
+
+static Rule ruleFor(string_view name) {
   // __start_ and __stop_ symbols may enumerate sections with the name of a C identifier.
-  return name != ".init" && name != ".fini" && !isCIdentifier(name);
+  return {name != ".init" && name != ".fini" && !isCIdentifier(name),
+          name == ".data.rel.ro" || name.starts_with(".data.rel.ro.")};
+}
+
+static bool isEligible(const ObjFile &f, u32 i, Rule rule) {
+  const Sec &s = f.secs[i];
+  return rule.mayFold && (!(s.flags & SWrite) || rule.isRelRo) &&
+         (s.flags & (SAlloc | SPieces | SEh | SLinkOrder)) == SAlloc && !(s.flags & SNobits && s.size) &&
+         (f.state[i].load(relaxed) & (Live | KeepUnique)) == Live;
 }
 
 static u64 mix(u64 h, u64 v) { return std::rotl((h ^ v) * 0x9e3779b97f4a7c15, 29); }
@@ -162,9 +171,14 @@ void Folder::collect() {
     });
     forEachFile([&](ObjFile &, auto &v) { std::erase_if(v, [&](auto &c) { return !filter.isShared(c.hash); }); });
   };
-  forEachFile([](ObjFile &f, auto &v) {
+  std::vector<Rule> rules; // by class, unless a linker script decides about the classes
+  for (u32 c = 0; !ctx.script->hasDescriptions && c < numClasses(ctx); ++c)
+    rules.push_back(ruleFor(className(ctx, c)));
+  forEachFile([&](ObjFile &f, auto &v) {
     for (u32 h = 1; f.shdrs && h < f.numShdrs; ++h)
-      if (u32 i = f.secIdx[h]; i >= firstSec && isEligible(f, i, f.shstrtab + f.shdrs[h].name))
+      if (u32 i = f.secIdx[h];
+          i >= firstSec &&
+          isEligible(f, i, rules.empty() ? ruleFor(f.shstrtab + f.shdrs[h].name) : rules[f.secs[i].osec]))
         v.push_back({i, mix(mix(0, f.secs[i].size), u64(f.secs[i].osec) << 32 | f.secs[i].numRel)});
   });
   dropUnique();
