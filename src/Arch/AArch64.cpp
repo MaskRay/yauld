@@ -442,7 +442,8 @@ private:
   bool isRedirected(const Rela &rel) const;
   void findKeptGotSymbols();
   bool relaxGot(const Rela &adrp, const Rela *ldr);
-  bool relaxPage(const Rela &adrp, const Rela *add);
+  bool relaxPage(const Rela &adrp, const Rela *add, u64 symVA);
+  u64 stringVA(const Rela &rel);
   void relaxTlsDesc(const Place &place, const RelocValue &resolved, u64 pc) const;
   void relaxTlsIe(const Place &place, i64 tpOffset) const;
   void relocateSlow(const Rela &rel, u8 *loc, u64 pc, u64 symVA);
@@ -458,6 +459,11 @@ private:
   // The symbols, as indices in the symbol table, whose loads from the GOT are not relaxed in this section. Sorted
   std::vector<u32> keptGotSymbols;
   bool hasKeptGotSymbols = false;
+
+  // The last lookup of stringVA()
+  u32 stringSym = 0;
+  i64 stringAddend = 0;
+  u64 stringValue = slowVA;
 };
 } // namespace
 
@@ -554,7 +560,7 @@ bool Relocator::relaxGot(const Rela &adrp, const Rela *ldr) {
   write<u32>(addLoc, 0x91000000 | reg << 5 | reg);
   const Rela page{adrp.offset, R_AARCH64_ADR_PREL_PG_HI21, adrp.sym, 0};
   const Rela low{ldr->offset, R_AARCH64_ADD_ABS_LO12_NC, ldr->sym, 0};
-  if (relaxPage(page, &low))
+  if (relaxPage(page, &low, symVAOf(adrp)))
     return true;
   const u64 symbol = targetVA(ctx, file, adrp, symVAOf(adrp));
   setImm21(adrpLoc, (pageOf(symbol) - pageOf(va + adrp.offset)) >> 12);
@@ -564,7 +570,7 @@ bool Relocator::relaxGot(const Rela &adrp, const Rela *ldr) {
 
 // adrp xN, foo; add xN, xN, :lo12:foo -> nop; adr xN, foo, if foo is less than 1 MiB away. Returns whether both
 // relocations are done. (lld: tryRelaxAdrpAdd)
-bool Relocator::relaxPage(const Rela &adrp, const Rela *add) {
+bool Relocator::relaxPage(const Rela &adrp, const Rela *add, u64 symVA) {
   if (!ctx.arg.relax || add == end || add->type != R_AARCH64_ADD_ABS_LO12_NC || !isPair(adrp, *add))
     return false;
   u8 *adrpLoc = at + adrp.offset;
@@ -573,7 +579,7 @@ bool Relocator::relaxPage(const Rela &adrp, const Rela *add) {
   const u32 reg = read<u32>(adrpLoc) & 0x1f;
   if ((addInsn & 0xffc00000) != 0x91000000 || (addInsn & 0x1f) != reg || (addInsn >> 5 & 0x1f) != reg)
     return false;
-  const i64 distance = targetVA(ctx, file, adrp, symVAOf(adrp)) - (va + add->offset);
+  const i64 distance = targetVA(ctx, file, adrp, symVA) - (va + add->offset);
   if (!fitsSigned(distance, 21))
     return false;
   write<u32>(adrpLoc, nop);
@@ -695,6 +701,18 @@ void Relocator::relaxTlsIe(const Place &place, i64 tpOffset) const {
   }
 }
 
+// Returns a value in place of slowVA, that of the section symbol of a merge section, with which S + A is right for this
+// addend. An adrp and the instructions that use its result follow one another, so that one lookup does for them.
+u64 Relocator::stringVA(const Rela &rel) {
+  if (rel.sym != stringSym || rel.addend != stringAddend) {
+    stringSym = rel.sym;
+    stringAddend = rel.addend;
+    const i64 value = targetVA(ctx, file, rel, slowVA) - rel.addend;
+    stringValue = value > 0 ? value : slowVA;
+  }
+  return stringValue;
+}
+
 void Relocator::run(const Rela *rel, const Rela *runEnd) {
   end = runEnd;
   const bool pic = ctx.arg.pic;
@@ -703,7 +721,9 @@ void Relocator::run(const Rela *rel, const Rela *runEnd) {
   for (; rel < end; ++rel) {
     u8 *loc = at + rel->offset;
     const u64 pc = va + rel->offset;
-    const u64 symVA = symVAOf(*rel);
+    u64 symVA = symVAOf(*rel);
+    if (symVA == slowVA && rel->sym < file.firstGlobal && file.syms[rel->sym].type() == STT_SECTION)
+      symVA = stringVA(*rel);
     const u64 symbol = addressOf(symVA);
     // Symbols that are undefined have the address 0.
     const bool isSimple = likely(!(symVA & slowVA) && symbol && rel->offset + 4 <= sec.size);
@@ -719,9 +739,13 @@ void Relocator::run(const Rela *rel, const Rela *runEnd) {
     } else {
       if (rel->type == R_AARCH64_ADR_PREL_PG_HI21 || rel->type == R_AARCH64_ADR_GOT_PAGE) {
         const Rela *next = nextOf(rel);
-        const bool isDone = rel->type == R_AARCH64_ADR_GOT_PAGE ? relaxGot(*rel, next) : relaxPage(*rel, next);
+        const bool isDone = rel->type == R_AARCH64_ADR_GOT_PAGE ? relaxGot(*rel, next) : relaxPage(*rel, next, symVA);
         if (isDone) {
           rel = next;
+          continue;
+        }
+        if (rel->type == R_AARCH64_ADR_PREL_PG_HI21 && isSimple && !(symVA & pcOnlyVA)) {
+          Place{ctx, file, sec, *rel, loc}.store(rel->type, pageOf(symbol + rel->addend) - pageOf(pc));
           continue;
         }
       }
