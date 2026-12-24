@@ -114,9 +114,6 @@ riscv-dyn | 25 refused
 riscv-misc | 31 refused
 riscv-relax | 29 refused
 riscv-tls | 20 refused
-script-converge | a.o -T b.lds -o %o | exit status, messages, output
-script-converge | a.o -T b.lds -o %o --noinhibit-exec | exit status, messages, output
-script-converge | full.o -T end.lds -o %o | output
 script-symbol-version | 9 refused
 script-type-crel | 7 refused
 section-options | 21 refused

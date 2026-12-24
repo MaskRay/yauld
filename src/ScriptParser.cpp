@@ -563,13 +563,13 @@ static void moveAbsoluteRight(Ctx &ctx, ExprValue &a, ExprValue &b) {
 
 static ExprValue add(Ctx &ctx, ExprValue a, ExprValue b) {
   moveAbsoluteRight(ctx, a, b);
-  return {a.base, offsetIn(ctx, a) + valueOf(ctx, b), a.loc, a.forceAbsolute};
+  return a.withOffset(offsetIn(ctx, a) + valueOf(ctx, b), a.forceAbsolute);
 }
 
 static ExprValue subtract(Ctx &ctx, const ExprValue &a, const ExprValue &b) {
   if (!a.isAbsolute() && !b.isAbsolute())
     return valueOf(ctx, a) - valueOf(ctx, b);
-  return {a.base, offsetIn(ctx, a) - valueOf(ctx, b), a.loc};
+  return a.withOffset(offsetIn(ctx, a) - valueOf(ctx, b), /*isForcedAbsolute=*/false);
 }
 
 static ExprValue combineBits(Ctx &ctx, char op, ExprValue a, ExprValue b) {
@@ -584,7 +584,7 @@ static ExprValue combineBits(Ctx &ctx, char op, ExprValue a, ExprValue b) {
   else
     value = left | right;
   const u64 secAddr = left - offsetIn(ctx, a);
-  return {a.base, value - secAddr, a.loc, a.forceAbsolute};
+  return a.withOffset(value - secAddr, a.forceAbsolute);
 }
 
 static u64 divide(Ctx &ctx, const Expr &left, const Expr &right, string_view loc) {

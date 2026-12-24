@@ -647,6 +647,7 @@ struct LinkerSym {
   int syn = -1;            // a Synthetic
   bool end = false;        // at the end of the section
   u64 offset = 0;          // otherwise, from its start
+  bool isInInput = false;  // Assigned: see ExprValue
 };
 
 // The words of one section that the dynamic loader adds the load base to.

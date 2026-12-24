@@ -24,7 +24,12 @@ static u64 baseAddress(Ctx &ctx, int base) {
 }
 
 u64 yauld::valueOf(Ctx &ctx, const ExprValue &value) {
-  return alignTo(baseAddress(ctx, value.base) + value.offset, value.align);
+  u64 offset = value.offset;
+  // In lld, the offset -1 from the start of an output section is its end. (lld: SectionBase::getOffset)
+  if (offset == ~0ull && value.base >= 0 && !value.isInInput)
+    if (const OutSec *out = outOf(ctx, value.base))
+      offset = out->size;
+  return alignTo(baseAddress(ctx, value.base) + offset, value.align);
 }
 
 u64 yauld::offsetIn(Ctx &ctx, const ExprValue &value) { return valueOf(ctx, value) - baseAddress(ctx, value.base); }
@@ -57,8 +62,10 @@ ExprValue yauld::symbolValue(Ctx &ctx, string_view name, string_view loc) {
     const LinkerSym &sym = ctx.linkerSyms[def.sym];
     value.base = sym.cls;
     value.offset = offsetOf(ctx, sym);
+    value.isInInput = sym.isInInput || sym.syn >= 0;
     return value;
   }
+  value.isInInput = true;
   if (isOfDso(ctx, id)) {
     const u32 pltSlot = slotsOf(ctx, id).plt;
     if (pltSlot) {
@@ -197,6 +204,7 @@ static void assignSymbol(Ctx &ctx, const Assignment &assignment) {
   } else {
     sym.cls = value.base;
     sym.offset = offsetIn(ctx, value);
+    sym.isInInput = value.isInInput;
   }
   ctx.symState[assignment.id] = withType(ctx.symState[assignment.id], value.type);
 }

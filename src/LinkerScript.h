@@ -17,12 +17,19 @@ struct ExprValue {
   u64 offset = 0;             // from base
   string_view loc = {};       // "file:line" of the token that it comes from
   bool forceAbsolute = false; // ABSOLUTE(...)
+  bool isInInput = false;     // It is relative to an input section in the output section `base`.
   u8 type = STT_NOTYPE;       // of a symbol. The result of an operation has none
   u64 align = 1;              // that valueOf() applies
 
   ExprValue(u64 v) : offset(v) {}
   ExprValue(int base, u64 offset, string_view loc, bool forceAbsolute = false)
       : base(base), offset(offset), loc(loc), forceAbsolute(forceAbsolute) {}
+  // Returns the result of an operation that has the base of this operand.
+  ExprValue withOffset(u64 newOffset, bool isForcedAbsolute) const {
+    ExprValue result(base, newOffset, loc, isForcedAbsolute);
+    result.isInInput = isInInput;
+    return result;
+  }
   bool isAbsolute() const { return forceAbsolute || base == absoluteBase; }
 };
 using Expr = std::function<ExprValue()>;
