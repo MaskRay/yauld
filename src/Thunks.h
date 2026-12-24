@@ -94,6 +94,7 @@ private:
   struct Branch {
     u32 sec;
     u32 rel;
+    u64 offset; // in the section
     u32 type;
     bool goesToThunk = false;
     Thunk *thunk = nullptr; // the last one, whose destination is that of the branch
@@ -183,8 +184,8 @@ private:
   void findBranches(Part &part);
   std::vector<Extent> extentsFor(const Range &range) const;
   static Reached sectionsInReach(std::span<const Extent> extents, size_t numOwn, u64 reach, u64 src);
-  void findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool canShare);
-  void redirectBranches(Range &range);
+  void findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool isScan, bool canShare);
+  void redirectBranches(Range &range, bool isScan);
   void setRedirects();
   bool addLandingPads();
 

@@ -529,7 +529,7 @@ void ThunkCreator::findRanges() {
 }
 
 // A scan also finds the branches that are this close to their limit, so that passes that move code less need none.
-constexpr u64 margin = 4 << 20;
+constexpr u64 margin = 1 << 20;
 
 // Whether code has moved so far since the last scan that other branches than those it found may need a thunk.
 bool ThunkCreator::needsScan() {
@@ -603,7 +603,7 @@ void ThunkCreator::findBranches(Part &part) {
       const Destination destination =
           isRedirected ? destinationOf(redirects[0]) : Destination{&file, rels[i].sym, rels[i].addend};
       if (isAssigned(ctx, destination) || needsThunk(ctx, reach - margin, va + rels[i].offset, destination))
-        part.branches.push_back({secIndex, i, type});
+        part.branches.push_back({secIndex, i, rels[i].offset, type});
     }
   });
 }
@@ -666,7 +666,7 @@ ThunkCreator::Reached ThunkCreator::sectionsInReach(std::span<const Extent> exte
 
 // Finds out which branches need a thunk. Branches with the same destination that reach the same sections of thunks get
 // the same thunk as the first of them, unless there are new sections by then. canShare: assume that there are none
-void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool canShare) {
+void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool isScan, bool canShare) {
   struct Entry {
     const void *symbol;
     i64 addend;
@@ -680,10 +680,11 @@ void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size
   batch.users.clear();
   batch.mayAddSection = false;
   for (Part &part : batch.parts) {
+    if (isScan)
+      findBranches(part);
     const ObjFile &file = *part.run.file;
     for (Branch &branch : part.branches) {
-      const u64 src =
-          part.range->out->addr + file.secOff[branch.sec] + file.rels(&file.secs[branch.sec])[branch.rel].offset;
+      const u64 src = part.range->out->addr + file.secOff[branch.sec] + branch.offset;
       const u64 reach = ctx.arch->branchRange(branch.type);
       // lld: normalizeExistingThunk
       if (branch.goesToThunk && isInRange(reach, src, addressOfThunk(*branch.thunk)))
@@ -715,17 +716,17 @@ void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size
 }
 
 // Makes the branches go to a thunk that have to, or away from one that is out of range by now.
-void ThunkCreator::redirectBranches(Range &range) {
+void ThunkCreator::redirectBranches(Range &range, bool isScan) {
   std::vector<Batch> &batches = range.batches;
   const std::vector<Extent> extents = extentsFor(range);
-  auto findAllNeeds = [&](bool canShare) {
+  auto findAllNeeds = [&](bool scans, bool canShare) {
     parallelFor(ctx, batches.size(),
-                [&](size_t i) { findNeeds(batches[i], extents, range.sections.size(), canShare); });
+                [&](size_t i) { findNeeds(batches[i], extents, range.sections.size(), scans, canShare); });
   };
   const bool canShare = extents.size() <= maxExtents;
-  findAllNeeds(canShare);
+  findAllNeeds(isScan, canShare);
   if (canShare && std::any_of(batches.begin(), batches.end(), [](const Batch &batch) { return batch.mayAddSection; }))
-    findAllNeeds(/*canShare=*/false);
+    findAllNeeds(/*scans=*/false, /*canShare=*/false);
 
   // One after another, because a branch can use the thunks of the ones before.
   for (Batch &batch : batches)
@@ -768,11 +769,9 @@ bool ThunkCreator::run() {
     }
   }
   bool isChanged = addLandingPads();
-  if (needsScan())
-    parallelFor(ctx, parts.size(), [&](size_t i) { findBranches(parts[i]); });
-
+  const bool isScan = needsScan();
   for (Range &range : ranges) {
-    redirectBranches(range);
+    redirectBranches(range, isScan);
     for (ThunkSection *section : range.sections) {
       if (pass == 0)
         sortByDestination(*section);
@@ -883,8 +882,8 @@ void ThunkCreator::setRedirects() {
         if (!branch.goesToThunk)
           continue;
         Sec &sec = file.secs[branch.sec];
-        const Rela &rel = file.rels(&sec)[branch.rel];
-        redirects.push_back({branch.sec, branch.rel, ctx.thunkFile->id, {rel.offset, rel.type, branch.thunk->sym, 0}});
+        const Rela rel{branch.offset, branch.type, branch.thunk->sym, 0};
+        redirects.push_back({branch.sec, branch.rel, ctx.thunkFile->id, rel});
         sec.flags |= SRedirected;
       }
     for (const Patch *patch : patchesOf[pos]) {
