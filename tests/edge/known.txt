@@ -162,9 +162,6 @@ sort-ties-big | -shared big.o -T ov.lds -o %o | output
 sort-ties-big | -pie big.o -T ov.lds -o %o -z pack-relative-relocs | output
 sort-ties-big | -shared big.o -T ov.lds -o %o --pack-dyn-relocs=android | output
 split-stack | 42 refused
-strip-debug-merge | a.o -o %o --strip-debug | output
-strip-debug-merge | a.o -o %o --strip-all | output
-strip-debug-merge | a.o -o %o --strip-debug -O2 | output
 thin-archive | a.o cut.o miss.a -o %o | messages
 thin-archive | a.o miss.a nofile.o -o %o | messages
 thin-archive | a.o cut.a miss.a -o %o | messages

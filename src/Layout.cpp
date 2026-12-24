@@ -331,9 +331,7 @@ static void finalizeAddresses(Ctx &ctx) {
   return symVAOf(sym.value) | pcOnlyVA;
 }
 
-// Returns the offset of a symbol in a section that --strip-debug drops. In lld, a merge section still has pieces then,
-// and that is the offset in one.
-static u64 strippedOffset(const ObjFile &file, const Sec &sec, u64 off) {
+u64 yauld::strippedOffset(const ObjFile &file, const Sec &sec, u64 off) {
   const Shdr &shdr = file.shdrs[file.headerOf(&sec)];
   if (!off || !(shdr.flags & SHF_MERGE) || !shdr.entsize || shdr.flags & SHF_COMPRESSED || off > shdr.size)
     return off;
@@ -345,6 +343,12 @@ static u64 strippedOffset(const ObjFile &file, const Sec &sec, u64 off) {
   while (start && !isTerminator(start - shdr.entsize))
     start -= shdr.entsize;
   return off - start;
+}
+
+// Returns the value of a symbol in a section that --strip-debug drops. That of a section symbol depends on the addend.
+[[gnu::noinline]] static u64 strippedValue(const ObjFile &file, const Sec &sec, const ElfSym &sym) {
+  const bool isMerge = file.shdrs[file.headerOf(&sec)].flags & SHF_MERGE;
+  return isMerge && sym.type() == STT_SECTION ? slowVA : strippedOffset(file, sec, sym.value);
 }
 
 // Sets the values of the symbols that a file defines. classAddr: the addresses of the output sections by class
@@ -365,7 +369,7 @@ static void assignFileValues(Ctx &ctx, ObjFile &file, const std::vector<u64> &cl
       return pcOnlyVA;
     const Sec &sec = file.secs[secIndex];
     if (unlikely(stripDebug) && sec.osec == OStripped)
-      return strippedOffset(file, sec, sym.value);
+      return strippedValue(file, sec, sym);
     if (likely(!(sec.flags & (SPieces | SEh | STls))))
       return secAddr[secIndex] + sym.value;
     if (sec.flags & SPieces) {

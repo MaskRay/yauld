@@ -177,6 +177,9 @@ inline u64 fileOffset(Ctx &ctx, const Merged &merged) {
 
 // Values for relocations
 
+// Returns the offset of a symbol in a section that --strip-debug drops. In lld, a merge section still has pieces then,
+// and that is the offset in one.
+u64 strippedOffset(const ObjFile &file, const Sec &sec, u64 off);
 // Reports a relocation for an offset past the end of a merge section.
 void reportOutside(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u64 off);
 // Returns S + A. symVA: the value of the symbol in Ctx::symVA or ObjFile::localVA
@@ -191,6 +194,8 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &file, const Rela &rel, u64 symVA) {
   // The section symbol of a merge section
   const Sec &sec = file.secs[file.secOf(sym)];
   const u64 off = sym.value + rel.addend;
+  if (sec.osec == OStripped)
+    return strippedOffset(file, sec, off);
   if (off < sec.size)
     return ctx.outs[ctx.outOfClass[sec.osec]].addr + mergedOffset(ctx, file, sec, off);
   if (off > sec.size)
