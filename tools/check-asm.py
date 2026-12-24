@@ -613,6 +613,9 @@ OPTIONS = {  # the files, and the command lines that link them
         "-z gcs=x -z start-stop-visibility=y -z gcs-report-dynamic -z cet-report=z --noinhibit-exec 1.o lib2.so"]),
     "bsd-archive": ([START + "call f2\ncall f3\ncall f4\n", *map(functions, ("f2", "f3", "f4"))], [
         "1.o bsd.a --trace -Map=-", "1.o --whole-archive bsd.a -Map=-", "1.o malformed.a"]),
+    # Sections of the linker that are not needed, but referred to
+    "unneeded-section": ([START], [f"{o} t 1.o" for o in ("", "-pie -Map=-", "-shared -z norelro")], {
+        "t": "a = ADDR(.bss); b = ADDR(.got); c = SIZEOF(.got.plt); d = ALIGNOF(.got); e = ADDR(.rela.dyn); f = ALIGNOF(.plt); g = LOADADDR(.bss.rel.ro);"}),
     # GOT loads of symbols that the linker defines after the scan
     "linker-got": (["".join(f"mov {s}@gotpcrel(%rip), %rax\n" for s in ("_DYNAMIC", "__init_array_start", "__start_sec", "_end")) + '.section sec,"a"\n.quad 0\n',
                     ".weak _DYNAMIC\nmov _DYNAMIC@gotpcrel(%rip), %rax\n"], ["-shared 1.o", "-shared 2.o", "-pie 1.o 2.o", "-shared 1.o 2.o -Bsymbolic --emit-relocs"]),

@@ -704,16 +704,21 @@ static bool isSymbolName(string_view s) {
   return !s.empty() && !isdigit((unsigned char)s[0]) && std::all_of(s.begin(), s.end(), isNameChar);
 }
 
-// Records an error if there is no output section with the class. (lld: checkIfExists)
-static void checkSection(Ctx &ctx, u32 cls, string_view loc) {
-  if (!ctx.script->hasAddresses || outOf(ctx, cls) || ctx.script->describedClasses.contains(cls))
-    return;
-  // As in lld, the sections of the linker exist even if they are not needed.
+// Returns a section of the linker in an output section. As in lld, they exist even if they are not needed.
+static const Sec *findUnneeded(Ctx &ctx, u32 cls) {
   for (int i = 0; i < numSynthetics; ++i) {
     const Sec &sec = synSec(ctx, Synthetic(i));
     if (sec.osec == cls && sec.type)
-      return;
+      return &sec;
   }
+  return nullptr;
+}
+
+// Records an error if there is no output section with the class. (lld: checkIfExists)
+static void checkSection(Ctx &ctx, u32 cls, string_view loc) {
+  if (!ctx.script->hasAddresses || outOf(ctx, cls) || ctx.script->describedClasses.contains(cls) ||
+      findUnneeded(ctx, cls))
+    return;
   ctx.script->recordedErrors.push_back(str(loc) + ": undefined section " + str(className(ctx, cls)));
 }
 
@@ -782,8 +787,10 @@ Expr ScriptParser::readPrimary() {
     const u32 cls = internClass(ctx, readParenName());
     return [=, &ctx] {
       checkSection(ctx, cls, loc);
-      const OutSec *out = outOf(ctx, cls);
-      return u64(out ? out->align : 1);
+      if (const OutSec *out = outOf(ctx, cls))
+        return u64(out->align);
+      const Sec *unneeded = findUnneeded(ctx, cls);
+      return u64(1) << (unneeded ? unneeded->p2align : 0);
     };
   }
   if (tok == "ASSERT")

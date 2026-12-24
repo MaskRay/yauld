@@ -150,7 +150,8 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
   OutputDesc desc{};
   desc.hasInputs = outIndex >= 0;
   if (outIndex < 0) {
-    if (!needed)
+    // As in lld, what an expression refers to exists even if it is empty.
+    if (!needed && !ctx.script->usedClasses.contains(sec.osec))
       return;
     outIndex = ctx.outs.size();
     OutSec &out = ctx.outs.emplace_back();
