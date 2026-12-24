@@ -126,6 +126,8 @@ struct Merge {
   u64 key;           // sections with equal keys are merged
   u8 p2align;
   u32 entsize;
+  u32 *buckets = nullptr; // for debug strings: the piece at each multiple of 1 << bucketShift
+  u8 bucketShift = 0;
 };
 
 constexpr u32 noRel = ~0u;

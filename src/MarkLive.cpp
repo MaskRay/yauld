@@ -18,6 +18,17 @@ using namespace yauld;
 
 // Pieces of merge sections
 
+// Creates Merge::buckets, which are about as large as the pieces.
+static void createBuckets(Merge &merge) {
+  const u32 size = merge.sec->size;
+  merge.bucketShift = std::bit_width(size / merge.numPieces) - 1;
+  merge.buckets = alloc<u32>(((size - 1) >> merge.bucketShift) + 1);
+  u32 bucket = 0;
+  for (u32 piece = 0; piece < merge.numPieces; ++piece)
+    for (; u64(bucket) << merge.bucketShift < merge.off[piece + 1]; ++bucket)
+      merge.buckets[bucket] = piece;
+}
+
 // Splits a section into pieces. The vectors are buffers that all sections of a thread share. Returns false if the last
 // string is not terminated.
 static bool splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets, Vec<u32> &hashes) {
@@ -90,6 +101,10 @@ static bool splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets,
   merge.out = alloc<u32>(offsets.size);
   merge.p2align = sec.p2align;
   merge.key = mergeKey(sec);
+  // Debug sections refer to their strings in no order, and often.
+  constexpr u32 minPieces = 64;
+  if (!(sec.flags & SAlloc) && sec.flags & SStrings && merge.numPieces >= minPieces)
+    createBuckets(merge);
   return isTerminated;
 }
 
@@ -98,7 +113,17 @@ u32 yauld::pieceAt(const Merge &merge, u64 offset) {
   if (!(merge.sec->flags & SStrings))
     return std::min<u64>(offset / merge.entsize, merge.numPieces - 1);
 
-  // A binary search without branches that the CPU could mispredict
+  if (merge.buckets && offset < merge.sec->size) {
+    // Two steps, which are enough for most pieces, need no branch that the CPU could mispredict.
+    const u32 *end = merge.off + merge.buckets[offset >> merge.bucketShift] + 1;
+    end += *end <= offset;
+    end += *end <= offset;
+    while (*end <= offset)
+      ++end;
+    return end - merge.off - 1;
+  }
+
+  // A binary search without such branches
   u32 *first = merge.off;
   for (u32 n = merge.numPieces; n > 1; n -= n / 2)
     first = first[n / 2] <= offset ? first + n / 2 : first;
