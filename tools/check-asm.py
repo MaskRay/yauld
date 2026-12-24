@@ -611,6 +611,8 @@ OPTIONS = {  # the files, and the command lines that link them
           for f in ("1.o lib2.so", "-shared 2.o 3.o 4.o lib.so", "2.o 4.o lib.so --as-needed lib2.so --defsym _start=0")),
         "-z cet-report=warning 1.o lib2.so", "-m aarch64linux -z gcs=always -b binary group", "-z gcs-report=warning -z gcs-report=x -z bti-report=y 1.o lib2.so",
         "-z gcs=x -z start-stop-visibility=y -z gcs-report-dynamic -z cet-report=z --noinhibit-exec 1.o lib2.so"]),
+    "bsd-archive": ([START + "call f2\ncall f3\ncall f4\n", *map(functions, ("f2", "f3", "f4"))], [
+        "1.o bsd.a --trace -Map=-", "1.o --whole-archive bsd.a -Map=-", "1.o malformed.a"]),
     # GOT loads of symbols that the linker defines after the scan
     "linker-got": (["".join(f"mov {s}@gotpcrel(%rip), %rax\n" for s in ("_DYNAMIC", "__init_array_start", "__start_sec", "_end")) + '.section sec,"a"\n.quad 0\n',
                     ".weak _DYNAMIC\nmov _DYNAMIC@gotpcrel(%rip), %rax\n"], ["-shared 1.o", "-shared 2.o", "-pie 1.o 2.o", "-shared 1.o 2.o -Bsymbolic --emit-relocs"]),
@@ -2900,6 +2902,18 @@ def patch(path, edits):
         f.write(b)
 
 
+def bsd_archive(members):
+    """Returns an archive with the format of BSD, for (name, contents)."""
+    r = b"!<arch>\n"
+    for name, contents in [("__.SYMDEF", b"\0" * 8), *members]:
+        if len(name) > 16 or " " in name or name == "__.SYMDEF":
+            size = len(name) + 3
+            contents = name.encode().ljust(size, b"\0") + contents
+            name = f"#1/{size}"
+        r += f"{name:16}{0:<12}{0:<6}{0:<6}{644:<8}{len(contents):<10}`\n".encode() + contents + b"\n" * (len(contents) % 2)
+    return r
+
+
 def check(a, name, files, lines, scripts={}):
     """Links the files as each line says with both linkers. Returns whether all results are the same, and a report.
 
@@ -2925,6 +2939,12 @@ def check(a, name, files, lines, scripts={}):
                                 *(["--version-script=lib2.ver"] if so == "lib2.so" and "lib2.ver" in scripts else [])],
                                cwd=d, check=True)
         subprocess.run(["ar", "rc", "root/lib/liba.a", f"{len(files)}.o"], cwd=d, check=True)
+        if name == "bsd-archive":
+            objs = [open(f"{d}/{i}.o", "rb").read() for i in (2, 3, 4)]
+            with open(f"{d}/bsd.a", "wb") as f:
+                f.write(bsd_archive(zip(("a.o", "with space.o", "longer than 16 bytes.o"), objs)))
+            with open(f"{d}/malformed.a", "wb") as f:
+                f.write(bsd_archive([("a b", objs[0])]).replace(b"#1/6   ", b"#1/9999"))
         for line in lines:
             results = []
             for ld in a.reference, os.path.abspath(a.linker):

@@ -215,6 +215,7 @@ private:
     fatal(ctx, archive.path + ": failed to parse archive: truncated or malformed archive (" + why + ")");
   }
   string_view memberName(string_view field);
+  string_view takeLongName(string_view field, string_view &contents, u64 headerPos);
   void addMember(string_view name, string_view contents);
 
   Ctx &ctx;
@@ -238,8 +239,23 @@ string_view ArchiveReader::memberName(string_view field) {
   // A slash marks the end of a name.
   const size_t slash = name.find_last_of('/');
   if (slash != string_view::npos && name.find_first_not_of(' ', slash + 1) == string_view::npos)
-    name = name.substr(0, slash);
-  return name;
+    return name.substr(0, slash);
+  // Without one, spaces fill the field.
+  return name.substr(0, name.find_last_not_of(' ') + 1);
+}
+
+// Removes the name from the start of the contents, where the BSD format has it if the field is #1/ and its length.
+string_view ArchiveReader::takeLongName(string_view field, string_view &contents, u64 headerPos) {
+  const u64 size = strtoull(string(field.substr(3)).c_str(), nullptr, 10);
+  if (size > contents.size())
+    fatal(ctx, archive.path +
+                   ": could not get the buffer for a child of the archive: truncated or malformed archive (" +
+                   "long name length: " + std::to_string(size) +
+                   " extends past the end of the member or archive for archive member header at offset " +
+                   std::to_string(headerPos) + ")");
+  const string_view name = contents.substr(0, size);
+  contents.remove_prefix(size);
+  return name.substr(0, name.find_last_not_of('\0') + 1);
 }
 
 void ArchiveReader::addMember(string_view name, string_view contents) {
@@ -263,6 +279,7 @@ void ArchiveReader::run() {
     if (pos + headerSize > archive.size)
       failMalformed("remaining size of archive too small for next archive member header at offset " +
                     std::to_string(pos));
+    const u64 headerPos = pos;
     const char *header = base + pos;
     const string_view nameField(header, 16);
     const u64 size = strtoull(string(header + 48, 10).c_str(), nullptr, 10);
@@ -284,7 +301,10 @@ void ArchiveReader::run() {
     if (hasLongNames || isSymbolTable)
       continue;
 
-    const string_view name = memberName(nameField);
+    const bool startsWithName = nameField.starts_with("#1/") && !thin;
+    const string_view name = startsWithName ? takeLongName(nameField, contents, headerPos) : memberName(nameField);
+    if (startsWithName && headerPos == magicSize && name.starts_with("__.SYMDEF")) // the symbol table
+      continue;
     if (thin) {
       ObjFile *member = newObj(nullptr, size, path, name);
       member->thin = true;
