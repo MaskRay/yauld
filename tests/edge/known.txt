@@ -1,0 +1,285 @@
+aarch64-dyn | 8 refused
+aarch64-dyn | eh.o so.so -o %o -shared | messages
+aarch64-dyn | eh.o so.so -o %o -shared -z notext | messages
+aarch64-dyn | eh.o so.so -o %o -shared --eh-frame-hdr | messages
+aarch64-eh | a.o b.o so.so -o %o -shared --eh-frame-hdr | messages
+aarch64-eh | a.o b.o so.so -o %o -shared | messages
+aarch64-eh | a.o b.o so.so -o %o -shared -z pack-relative-relocs | messages
+aarch64-eh | a.o abs.o so.so -o %o -pie -z notext | messages
+aarch64-eh | a.o abs.o so.so -o %o -shared -z notext --apply-dynamic-relocs | messages
+aarch64-eh | a.o abs.o so.so -o %o -shared -z notext --pack-dyn-relocs=android | messages
+aarch64-err | 3 refused
+aarch64-err | unk.o -o %o | messages
+aarch64-err | unk.o -o %o -shared | messages
+aarch64-err | unk2.o -o %o | messages
+aarch64-erratum | 5 refused
+aarch64-erratum | e.o e2.o near.o -o %o --fix-cortex-a53-843419 -Ttext=0x210000 --gc-sections -e _start | messages
+aarch64-funcinit | 7 refused
+aarch64-memtag | 4 refused
+aarch64-memtag | a.o b.o so.so -o %o -z memtag-mode=sync | exit status, messages, output
+aarch64-memtag | a.o b.o -o %o -shared -z memtag-mode=sync --emit-relocs | exit status, messages, output
+aarch64-memtag | a.o b.o -o %o -r -z memtag-mode=sync | exit status, messages, output
+aarch64-memtag | got.o -o %o -shared -z memtag-mode=sync | messages
+aarch64-memtag | got.o -o %o -shared -z memtag-mode=sync -z pack-relative-relocs | messages
+aarch64-memtag | got.o -o %o -shared -z memtag-mode=sync --apply-dynamic-relocs | messages
+aarch64-memtag | got.o -o %o -z memtag-mode=sync --dynamic-linker=/ld | messages
+aarch64-memtag | bad.o -o %o -shared -z memtag-mode=sync | messages
+aarch64-memtag | bad.o -o %o -shared -z memtag-mode=sync --error-limit=0 | messages
+aarch64-memtag | bad.o -o %o -shared -z memtag-mode=sync --noinhibit-exec | messages
+aarch64-memtag | bad.o -o %o -shared -z memtag-mode=sync -Map=%o.map | messages
+aarch64-memtag | bad.o -o %o -shared -z memtag-mode=sync --noinhibit-exec -Map=%o.map -z pack-relative-relocs | messages
+aarch64-memtag | bad.o -o %o -shared -z memtag-mode=sync --noinhibit-exec -T data-first.lds | messages
+aarch64-memtag | a.o b.o -o %o -pie -z memtag-mode=sync --unresolved-symbols=ignore-all | exit status, messages, output
+aarch64-memtag | noload.o -o %o -shared -z memtag-mode=sync --android-memtag-note -T noload.lds -M | messages, output
+aarch64-memtag | noload.o -o %o -shared -z memtag-mode=sync --android-memtag-note -T noload2.lds -M | output
+aarch64-pauth | 69 refused
+aarch64-pauth-ties | 8 refused
+aarch64-plt | a.o so.so -o %o | output
+aarch64-plt | a.o so.so -o %o -pie | output
+aarch64-plt | a.o so.so -o %o -z force-bti | output
+aarch64-plt | a.o so.so -o %o -z force-bti -pie | output
+aarch64-plt | a.o so.so -o %o -z pac-plt | output
+aarch64-plt | a.o so.so -o %o -z pac-plt -z force-bti -pie | output
+aarch64-plt | a.o so.so -o %o --execute-only -z force-bti | output
+aarch64-plt | a.o so.so -o %o -z execute-only-report=warning | output
+aarch64-plt | a.o so.so -o %o -z bti-report=warning -z pauth-report=warning -z gcs-report=warning | output
+aarch64-plt | a.o so.so -o %o -z gcs=always | output
+aarch64-plt | a.o so.so -o %o --pack-dyn-relocs=android -pie | output
+aarch64-plt | a.o so.so -o %o --pack-dyn-relocs=android+relr -pie -z force-bti | output
+aarch64-plt | a.o so.so -o %o -z pack-relative-relocs -pie | output
+aarch64-plt | a.o so.so -o %o -z nocombreloc -pie | output
+aarch64-plt | a.o so.so -o %o -z notext | output
+aarch64-plt | a.o -o %o --unresolved-symbols=ignore-all | output
+aarch64-plt | a.o -o %o --unresolved-symbols=ignore-all -pie -z force-bti | output
+aarch64-plt | xo.o a.o so.so -o %o | output
+aarch64-plt | xo.o a.o so.so -o %o --execute-only | output
+aarch64-plt | xo.o a.o so.so -o %o -z execute-only-report=warning | output
+aarch64-rel | 34 refused
+aarch64-relax | 5 refused
+aarch64-shared | a.o so.so -o %o -shared | output
+aarch64-shared | a.o so.so -o %o -shared -z force-bti -z pac-plt | output
+aarch64-shared | a.o so.so -o %o -shared -z pack-relative-relocs | output
+aarch64-shared | a.o so.so -o %o -shared --pack-dyn-relocs=android+relr | output
+aarch64-shared | a.o so.so -o %o -shared --pack-dyn-relocs=android | output
+aarch64-shared | a.o so.so -o %o -shared --apply-dynamic-relocs | output
+aarch64-shared | a.o so.so -o %o -shared -Bsymbolic -z now | output
+aarch64-shared | a.o so.so -o %o -shared -z nocombreloc --hash-style=both | output
+aarch64-shared | a.o so.so -o %o -pie | output
+aarch64-shared | a.o so.so -o %o -pie -z pack-relative-relocs -z force-bti | output
+aarch64-shared | a.o so.so -o %o | output
+aarch64-shared | a.o so.so -o %o --execute-only -shared | output
+aarch64-shared | a.o so.so -o %o -shared --gc-sections | output
+aarch64-shared | a.o so.so -o %o -pie --icf=all | output
+aarch64-thunk | stt2.o reuse.o -o %o -Ttext=0x210000 --section-start=.far=0x20000000 --defsym hid=far | output
+aarch64-thunk-map | call.o jump.o abs.o -o %o -pie -M --noinhibit-exec | output
+aarch64-thunk-map | undef.o abs.o -o %o -M -pie --section-start=.far=0x40000000 --noinhibit-exec | output
+aarch64-tls | mb.o -o %o | exit status, messages, output
+aarch64-tls | mb.o -o %o -shared | output
+aarch64-undefweak | a.o -o %o | output
+aarch64-undefweak | a.o -o %o -static --no-relax | output
+aarch64-undefweak | a.o -o %o -static --strip-all | output
+aarch64-undefweak | a.o so.so -o %o | output
+aarch64-undefweak | a.o so.so -o %o -z nodynamic-undefined-weak | output
+aarch64-unsorted-relocs | 5 refused
+aarch64-unsorted-relocs | errs.o -o %o | messages
+android-undef | 5 refused
+archive-twice | 1 refused
+archive-twice | main.o symtabcut.a -o %o -z undefs | messages
+archive-twice | main.o junk.a junk.a a.a -o %o -t | messages
+archive-twice | main.o cut.a cut.a a.a -o %o -t | messages
+archive-twice | main.o junkmid.a junkmid.a -o %o -t --print-archive-stats=- | messages
+archive-twice | main.o junk.a junkcut.a junkcut.a a.a -o %o -t | messages
+archive-twice | main.o junk.a corrupt.a junk.a -o %o | messages
+archive-twice | dep.o main.o junk.a -o %o -t --print-archive-stats=- --why-extract=- | messages
+archive-twice | junkmid.a dep.o main.o junkmid.a -o %o -t --print-archive-stats=- | messages
+arm-attrs | 42 refused
+arm-cmse | 7 refused
+arm-dyn | 26 refused
+arm-errata | 5 refused
+arm-exidx | 18 refused
+arm-ifunc | 6 refused
+arm-misc | 26 refused
+arm-thunk | 10 refused
+arm-tls | 13 refused
+bb-jumps | 30 refused
+cfi-jump-table | 26 refused
+class-unreferenced | 6 refused
+compress | 1 refused
+compress | a.o rnd.o -o %o --compress-debug-sections=zlib --compress-sections '.debug_i*=none' --compress-sections 'cident*=zstd:19' --compress-sections nb=zlib:9 --compress-sections '.debug_rnd=zlib:6' | output
+compress | a.o rnd.o -o %o --compress-sections '.debug_rnd=zstd:1' --compress-sections '.debug_info=zlib:4294967295' | output
+compress | a.o -o %o --compress-sections '*=zstd' --noinhibit-exec | output
+compress | a.o -o %o --compress-sections '*=zstd' -shared --noinhibit-exec -M | messages, output
+compress | a.o rnd.o -o %o --compress-sections '.debug_*=zlib:10' | messages
+compress | a.o rnd.o -o %o --compress-sections '.debug_*=zlib:10' --noinhibit-exec | exit status, messages, output
+compress | a.o rnd.o -o %o --compress-sections '.debug_*=zlib:10' --error-limit=2 | messages
+compress | a.o -o %o --compress-sections 'cident=zlib' --compress-sections '.debug_info=zstd' | output
+compress | a.o -o %o --compress-sections 'cident2=zlib' --compress-sections '.symtab=zstd' | output
+compress | a.o -o %o --compress-sections 'cident*=zlib' --compress-sections '.debug_info=zstd' -T order.lds | output
+compress | a.o -o %o --compress-sections 'cident*=zlib' --compress-sections '.debug_info=zstd' -T order2.lds | output
+compress | a.o -o %o --compress-debug-sections=zstd -T script.lds --compress-sections 'cident=zlib' -M | output
+compress | a.o -o %o --compress-sections '*=zlib' -T script.lds --noinhibit-exec | output
+compress | a.o err.o -o %o --compress-debug-sections=zlib --defsym far=0x1234567890 | messages
+compress | a.o err.o -o %o --compress-debug-sections=zlib --defsym far=0x1234567890 --noinhibit-exec | messages
+compress | a.o err.o -o %o --compress-debug-sections=zstd --defsym far=0x1234567890 --noinhibit-exec --compress-sections '.debug_oor*=none' | messages
+compress | a.o err.o -o %o --emit-relocs --compress-debug-sections=zlib --defsym far=0x1234567890 --noinhibit-exec | messages
+crel-x86 | 4 refused
+crel-x86 | ac.o bc.o -o %o -T xref.lds | messages
+crel-x86 | bad1.o -o %o | messages
+crel-x86 | bad2.o -o %o | messages
+crel-x86 | bad3.o -o %o | messages
+debug-index-locals | gia.o -o %o --gdb-index | exit status, messages, output
+debug-index-locals | dnalloc.o dnb.o -o %o --debug-names | exit status, messages, output
+discard-constraint | 1 refused
+discard-constraint | a.o -T ro-after.lds -o %o | output
+discard-constraint | a.o -T rw-after.lds -o %o | output
+discard-constraint | a.o -T rw-before.lds -o %o | exit status, messages, output
+discard-constraint | a.o -T two.lds -o %o | exit status, messages, output
+discard-constraint | a.o -T chain.lds -o %o | output
+discard-constraint | a.o -T ro-after.lds -o %o -r | output
+discard-diag | b.o -T b.lds -o %o | exit status, messages, output
+discard-diag | b.o -T b.lds -o %o -r | exit status, messages, output
+discard-diag | b.o -T b.lds -o %o --emit-relocs | exit status, messages, output
+discard-diag | b.o -T b.lds -o %o --noinhibit-exec | exit status, messages, output
+discard-diag | b.o -T b2.lds -o %o | exit status, messages, output
+discard-dynsym | -shared -T sym.lds a.o c.so -o %o | output
+discard-dynsym | -shared -T both.lds a.o c.so -o %o | output
+discard-dynsym | -pie --export-dynamic -T sym.lds a.o c.so -o %o | output
+discard-dynsym | -shared -T noload.lds a.o c.so -o %o | output
+discard-dynsym | -shared -T noloadstr.lds a.o c.so -o %o | output
+discard-dynsym | -shared --oformat binary -T sym.lds a.o c.so -o %o | output
+eh-frame-hdr-sort | 1 refused
+errorloc-dwarf | 3 refused
+errorloc-dwarf | a.o -o %o | messages
+errorloc-dwarf | a.o -o %o -pie | messages
+gc-scan | a.o b.so -o %o --gc-sections | output
+gc-scan | a.o b.so -o %o --gc-sections -pie | output
+gc-scan | a.o b.so -o %o --gc-sections -u dead -u abs --as-needed | output
+gc-scan | a.o b.so -o %o --gc-sections -u dead -pie -z pack-relative-relocs | output
+gc-scan | a.o b.so -o %o --gc-sections --icf=all --export-dynamic | output
+gc-scan | a.o b.so -o %o --gc-sections -shared | output
+gc-scan | a.o b.so -o %o --gc-sections --no-relax -z now | output
+gc-scan | crel.o b.so -o %o --gc-sections -u dead -pie | output
+gc-scan | a.o b.so -o %o --gc-sections --defsym=f=_start | output
+group-invalid | stname.o -o %o | messages
+group-invalid | entsize.o -o %o | exit status, messages, output
+group-invalid | size.o -o %o | exit status, messages, output
+group-invalid | offset.o -o %o | messages
+group-invalid | name.o -o %o | exit status, messages, output
+group-invalid | name.o -o %o -r | messages
+group-invalid | deplibs1.o -o %o | messages
+group-invalid | deplibs2.o -o %o | messages
+i386 | 99 refused
+icf-rel | 7 refused
+incompatible-emulation | 5 refused
+just-symbols | 2 refused
+just-symbols | m.o --just-symbols=j2.exe --just-symbols=j1.exe -o %o | messages
+just-symbols | m.o --just-symbols=j1.exe --just-symbols=j1.exe -o %o | messages
+just-symbols | m.o n.o --just-symbols=j1.exe -z muldefs -o x.out --dependency-file=%o | output
+just-symbols | m.o --just-symbols=j1.exe n.o -z muldefs -o %o --verbose | messages
+just-symbols | --just-symbols=j1.exe lib.a --just-symbols=j2.exe u.o lib.a -o %o -t --warn-backrefs -e d1 --print-archive-stats=- | messages
+just-symbols | nofile.o --just-symbols=missing.exe m.o -o %o | messages
+just-symbols | nofile.o m.o --just-symbols=junk.txt -o %o | messages
+just-symbols | cut.o m.o --just-symbols=cut.exe -o %o | messages
+just-symbols | m.o --just-symbols=cut.exe cut.o nofile.o -o %o | messages
+just-symbols | nofile.o --just-symbols=cut.exe cut.o m.o -o %o | messages
+just-symbols | n.o --just-symbols=shstr.exe -o %o | exit status, messages, output
+just-symbols | --just-symbols=shstr.exe n.o -o %o | exit status, messages, output
+just-symbols | kn.o --just-symbols=kr.o -o %o | output
+just-symbols | kn.o --just-symbols=k.o -o %o -M | messages, output
+just-symbols | kn.o k.o --just-symbols=k.o -o %o -z muldefs -M | messages, output
+lto-mode-no-bitcode | 15 refused
+map-tls | -T a.lds a.o -o %o -M | messages
+map-tls | -T a.lds a.o -o %o -M --noinhibit-exec | messages
+map-tls | -T a.lds a.o -o %o -Map=- --noinhibit-exec --gc-sections | messages
+map-tls | -T a.lds a.o -o %o -Map=- --noinhibit-exec --emit-relocs | messages
+map-tls | -T a.lds a.o b.o -o %o -Map=- --noinhibit-exec | messages
+merge-debug-str | a.o bad.o b.o badeh.o -o %o | messages
+merge-section-symbol | 12 refused
+ordering | 4 refused
+ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt | messages
+ordering | syn.o so.o -o %o --symbol-ordering-file lds.txt -shared -Bsymbolic -z notext --version-script so.ver | messages
+ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt -T syn.lds --unresolved-symbols=ignore-all | messages
+ordering | a.o b.o g1.o -o %o --shuffle-sections '*=5' --gdb-index --gc-sections --call-graph-profile-sort=none | output
+ordering | a.o b.o g1.o -o %o --shuffle-sections '*=6' --gdb-index --call-graph-profile-sort=none | output
+ordering | a.o b.o g1.o -o %o --shuffle-sections '*=5' --gdb-index --gc-sections -T discard.lds --call-graph-profile-sort=none | output
+ordering | a.o b.o g1.o -o %o --shuffle-sections '*=5' --gdb-index --gc-sections --emit-relocs --call-graph-profile-sort=none | output
+ordering-aarch64 | big.o -o %o --symbol-ordering-file ord.txt -M | messages, output
+ordering-aarch64 | exact.o -o %o --symbol-ordering-file ord.txt -M | messages, output
+ordering-aarch64 | big.o -o %o --symbol-ordering-file ord.txt -M -T s.lds | messages, output
+ppc32-dyn | 21 refused
+ppc32-misc | 15 refused
+ppc32-tls | 13 refused
+ppc64-dyn | 29 refused
+ppc64-misc | 29 refused
+ppc64-saveres | 10 refused
+ppc64-thunk | 8 refused
+ppc64-tls | 18 refused
+rel-x86 | 51 refused
+reloc-symbol-change | -pie -T tls.lds type.o -o %o | output
+reloc-symbol-change | -pie -T data.lds type.o -o %o | output
+reloc-symbol-change | -shared -T sec.lds sec.o -o %o | output
+reproduce | a.o 'sub dir/b\c.o' -o a.out --dependency-file=%o | output
+reproduce | a.o b.o -o a.out --reproduce %o --just-symbols=c.o --defsym=x=1 -e _start --undefined=b -u c | output
+reproduce | a.o --just-symbols=c.o b.o -o a.out --reproduce %o | output
+reproduce | --help --reproduce %o | output
+riscv-dyn | 25 refused
+riscv-misc | 31 refused
+riscv-relax | 29 refused
+riscv-tls | 20 refused
+script-converge | a.o -T b.lds -o %o | exit status, messages, output
+script-converge | a.o -T b.lds -o %o --noinhibit-exec | exit status, messages, output
+script-converge | full.o -T end.lds -o %o | output
+script-symbol-version | a.o -shared --version-script v.ver -T def.lds -o %o | output
+script-symbol-version | a.o -shared --version-script v.ver -T both.lds -o %o | output
+script-symbol-version | ref.o -shared --version-script v.ver -T both.lds -o %o | output
+script-symbol-version | symver.o -shared --version-script v.ver -T both2.lds -o %o | output
+script-symbol-version | a.o -shared --version-script v.ver both3.lds -o %o | output
+script-symbol-version | a.o -shared --version-script v.ver d1.lds d2.lds -o %o | exit status, messages, output
+script-symbol-version | ref.o -shared --version-script v.ver d2.lds d1.lds -o %o | output
+script-symbol-version | symver.o -shared --version-script v.ver d1.lds d2.lds -o %o | output
+script-symbol-version | a.o -shared --version-script v.ver d1.lds d3.lds -o %o | output
+script-type-crel | 7 refused
+section-options | 21 refused
+section-type-names | a.o b.o -o %o | messages
+section-type-names | a.o b.o -o %o --noinhibit-exec | messages
+section-type-names | a.o c.o -o %o | messages
+section-type-names | a.o d.o -o %o | messages
+section-type-names | aa.o am.o -o %o | messages
+shared-version-errors | a.o good.so badaux.so badidx.so -o %o -t | messages
+shared-version-errors | a.o badaux.so good.so b.o -o %o -t | messages
+size-demoted | 16 refused
+sort-ties | -pie a.o two.o -T ov.lds -o %o | output
+sort-ties | -pie two.o a.o -T ov.lds -o %o | output
+sort-ties | -shared a.o two.o -T ov.lds -o %o | output
+sort-ties | -shared a.o two.o -T ov.lds -o %o -z nocombreloc | output
+sort-ties | -shared a.o two.o -T ov.lds -o %o -z pack-relative-relocs | output
+sort-ties | -shared a.o two.o -T ov.lds -o %o --pack-dyn-relocs=android | output
+sort-ties | -pie two.o a.o -T ov.lds -o %o --pack-dyn-relocs=android+relr | output
+sort-ties | -shared a2.o two.o -T ov.lds -o %o | output
+sort-ties | s.o f*.o -T same.lds -o %o --noinhibit-exec | output
+sort-ties-big | -pie big.o -T ov.lds -o %o | output
+sort-ties-big | -shared big.o -T ov.lds -o %o | output
+sort-ties-big | -pie big.o -T ov.lds -o %o -z pack-relative-relocs | output
+sort-ties-big | -shared big.o -T ov.lds -o %o --pack-dyn-relocs=android | output
+split-stack | 42 refused
+strip-debug-merge | a.o -o %o --strip-debug | output
+strip-debug-merge | a.o -o %o --strip-all | output
+strip-debug-merge | a.o -o %o --strip-debug -O2 | output
+thin-archive | a.o mix.a -o %o | exit status, messages, output
+thin-archive | a.o mix.a b.o mix.a -o %o --trace | exit status, messages, output
+thin-archive | a.o --whole-archive mix.a -o %o | messages
+thin-archive | a.o em.a b.o em.a -o %o | messages
+thin-archive | a.o --whole-archive em.a -o %o | exit status, messages, output
+thin-archive | a.o so.a b.o so.a n.o -o %o | exit status, messages, output
+thin-archive | a.o mix.a b.o mix.a ok.a -o %o --print-archive-stats=- | exit status, messages, output
+thin-archive | a.o mix.a b.o mix.a -o %o --warn-backrefs --why-extract=- | exit status, messages, output
+thin-archive | a.o cut.o miss.a -o %o | messages
+thin-archive | a.o miss.a nofile.o -o %o | messages
+thin-archive | a.o cut.a miss.a -o %o | messages
+thin-archive | a.o --whole-archive mix.a miss.a -o %o | messages
+thin-archive | dep.o -o %o --print-archive-stats=- --trace | exit status, messages, output
+undefweak-strip | 3 refused
+unsorted-relocs | 2 refused
+unsorted-relocs | errs.o -o %o | messages
+wrap-real | a.o -o %o --wrap=foo | messages
+wrap-real | a.o -o %o --wrap=foo --unresolved-symbols=ignore-all --symbol-ordering-file=order.txt | messages
