@@ -913,7 +913,8 @@ struct ExactScanner {
 
 void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
   ObjFile &file = *ctx.objs[sec->file];
-  const bool pic = ctx.arg.pic, shared = ctx.arg.shared;
+  const bool pic = ctx.arg.pic;
+  const bool shared = ctx.arg.shared;
   bool hasRelative = false;
   const Rela *rels = file.rels(sec);
   for (u32 i = first; i < last; ++i) {

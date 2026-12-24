@@ -365,7 +365,8 @@ static constexpr string_view unsupportedZ =
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
 static constexpr struct {
   const char *name;
-  u32 flags, flags1;
+  u32 flags;
+  u32 flags1;
 } dynamicFlags[] = {
     {"global", 0, DF_1_GLOBAL},         {"initfirst", 0, DF_1_INITFIRST}, {"interpose", 0, DF_1_INTERPOSE},
     {"nodefaultlib", 0, DF_1_NODEFLIB}, {"nodelete", 0, DF_1_NODELETE},   {"nodlopen", 0, DF_1_NOOPEN},

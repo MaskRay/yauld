@@ -1,166 +1,250 @@
+//===- Layout.h - Places in the output -----------------------*- C++ -*-===//
+
 #pragma once
 #include "MarkLive.h"
 
 namespace yauld {
-inline Sec &synSec(Ctx &ctx, Synthetic s) { return ctx.synFile->secs[firstSec + s]; }
-inline OutSec *outOf(Ctx &ctx, u32 cls) { // or null
-  return cls >= ctx.outOfClass.size() || ctx.outOfClass[cls] < 0 ? nullptr : &ctx.outs[ctx.outOfClass[cls]];
+// Output sections
+
+// Returns the output section of a class, or null.
+inline OutSec *outOf(Ctx &ctx, u32 cls) {
+  if (cls >= ctx.outOfClass.size() || ctx.outOfClass[cls] < 0)
+    return nullptr;
+  return &ctx.outs[ctx.outOfClass[cls]];
 }
-inline u64 loadAddress(Ctx &ctx, const OutSec &o) { return o.addr + (o.load < 0 ? 0 : ctx.phdrs[o.load].lmaOffset); }
-inline OutSec *synOut(Ctx &ctx, Synthetic s) { return ctx.syn[s].out < 0 ? nullptr : &ctx.outs[ctx.syn[s].out]; }
-inline u64 synAddr(Ctx &ctx, Synthetic s) { return ctx.syn[s].va; }
-constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
-inline u8 *synAt(Ctx &ctx, Synthetic s) {
-  return ctx.syn[s].out < 0 ? ctx.syn[s].discarded : ctx.out.buf + ctx.syn[s].off;
+inline u64 loadAddress(Ctx &ctx, const OutSec &out) {
+  return out.addr + (out.load < 0 ? 0 : ctx.phdrs[out.load].lmaOffset);
 }
-// As in lld, what -z nosectionheader leaves out has no section index.
+// Returns the section index for an index in Ctx::outs. As in lld, what -z nosectionheader leaves out has none.
 inline u32 shndxOf(Ctx &ctx, int out) {
-  return !ctx.arg.sectionHeader && out >= 0 && !(ctx.outs[out].flags & SHF_ALLOC) ? u32(SHN_XINDEX) : out + 1;
+  const bool isLeftOut = !ctx.arg.sectionHeader && out >= 0 && !(ctx.outs[out].flags & SHF_ALLOC);
+  return isLeftOut ? u32(SHN_XINDEX) : out + 1;
 }
+// base: a class or a Base
 inline u32 shndxOfBase(Ctx &ctx, int base) {
   if (base == absoluteBase)
     return SHN_ABS;
   if (base == elfHeader || base == betweenSections)
     return 1;
-  const u32 i = base < 0 ? 0 : ctx.shndxOfClass[base];
-  return i ? i : SHN_XINDEX; // as in lld if there is no section
+  const u32 shndx = base < 0 ? 0 : ctx.shndxOfClass[base];
+  // As in lld if there is no section
+  return shndx ? shndx : SHN_XINDEX;
 }
-// Slots after those of pltSyms are for ifuncs.
+
+// Sections of the linker
+
+inline Sec &synSec(Ctx &ctx, Synthetic syn) { return ctx.synFile->secs[firstSec + syn]; }
+inline OutSec *synOut(Ctx &ctx, Synthetic syn) {
+  const int out = ctx.syn[syn].out;
+  return out < 0 ? nullptr : &ctx.outs[out];
+}
+inline u64 synAddr(Ctx &ctx, Synthetic syn) { return ctx.syn[syn].va; }
+// Returns where to write the section.
+inline u8 *synAt(Ctx &ctx, Synthetic syn) {
+  const SynPlace &place = ctx.syn[syn];
+  return place.out < 0 ? place.discarded : ctx.out.buf + place.off;
+}
+constexpr u32 buildIdOffset = 16; // of the ID in .note.gnu.build-id
+
+// GOT and PLT. A slot is an index + 1. PLT slots after those of pltSyms are for ifuncs.
+
 inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
+  const Arch &arch = *ctx.arch;
   if (unlikely(slot > ctx.pltSyms.n))
-    return synAddr(ctx, SynIplt) + ctx.arch->pltEntrySize * u64(slot - 1 - ctx.pltSyms.n);
-  u64 off = ctx.arch->pltEntrySize * u64(slot - 1);
-  return ctx.arch->pltSec ? synAddr(ctx, SynPltSec) + ctx.arch->pltSecHeaderSize + off
-                          : synAddr(ctx, SynPlt) + ctx.arch->pltHeaderSize + off;
+    return synAddr(ctx, SynIplt) + arch.pltEntrySize * u64(slot - 1 - ctx.pltSyms.n);
+  const u64 off = arch.pltEntrySize * u64(slot - 1);
+  if (arch.pltSec)
+    return synAddr(ctx, SynPltSec) + arch.pltSecHeaderSize + off;
+  return synAddr(ctx, SynPlt) + arch.pltHeaderSize + off;
 }
+// slot: that of the PLT entry
 inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) {
-  return synAddr(ctx, SynGotPlt) + 8 * (ctx.numGotPlt - ctx.pltSyms.n + u64(slot - 1));
+  const u32 headerEntries = ctx.numGotPlt - ctx.pltSyms.n;
+  return synAddr(ctx, SynGotPlt) + sizeof(u64) * (headerEntries + u64(slot - 1));
 }
-constexpr u32 inGotPlt = 1u << 31; // a flag of a GOT slot: it is a PLT slot
+// A flag of a GOT slot: it is a PLT slot, whose .got.plt entry serves as the GOT entry.
+constexpr u32 inGotPlt = 1u << 31;
 inline u64 gotEntryVA(Ctx &ctx, u32 slot) {
-  return slot & inGotPlt ? gotPltEntryVA(ctx, slot & ~inGotPlt) : synAddr(ctx, SynGot) + 8 * u64(slot - 1);
-}
-enum SymtabPart { NotInSymtab, Localized, Global };
-u64 mergedOffset(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // in the output section
-bool localInSymtab(const ObjFile &f, u32 i);
-u64 offsetInOutput(Ctx &ctx, const ObjFile &f, const Sec &s, u64 off); // the same for sections of all kinds
-// The size of a pointer with a DW_EH_PE_* encoding, 0 if it is unknown.
-inline u32 ehPointerSize(u8 enc) {
-  u8 e = enc & 15;
-  return e == 0 || e == 8 || e == 4 || e == 12 ? 8 : e == 3 || e == 11 ? 4 : e == 2 || e == 10 ? 2 : 0;
+  if (slot & inGotPlt)
+    return gotPltEntryVA(ctx, slot & ~inGotPlt);
+  return synAddr(ctx, SynGot) + sizeof(u64) * u64(slot - 1);
 }
 
-// Whether the section has a place of its own in its output section, and what it is.
-inline const Merged &mergedOf(Ctx &ctx, const ObjFile &f, const Sec &s) {
-  return *ctx.mergedSecs[f.merges[s.relOff].parent];
-}
-inline bool hasPlace(Ctx &ctx, const ObjFile &f, u32 i) {
-  const Sec &s = f.secs[i];
-  if ((f.state[i].load(relaxed) & (Live | Folded)) != Live || s.flags & SEh)
-    return false;
-  return !(s.flags & SPieces) || mergedOf(ctx, f, s).leader == &s;
-}
-inline u64 placedSize(Ctx &ctx, const ObjFile &f, const Sec &s) {
-  if (unlikely(s.size == UINT32_MAX))
-    return ctx.largeSizes.find(&s)->second;
-  return s.flags & SPieces ? mergedOf(ctx, f, s).size : s.size;
-}
-inline Sec *keptOf(Ctx &ctx, Sec *s) {
-  return unlikely((ctx.objs[s->file]->stateOf(s) & (Live | Folded)) == (Live | Folded)) ? ctx.folded[s->relOff].kept
-                                                                                        : s;
-}
-inline u64 offsetOf(Ctx &ctx, const Sec &sec) {
-  const Sec *s = keptOf(ctx, (Sec *)&sec);
-  return ctx.objs[s->file]->secOff[ctx.objs[s->file]->indexOf(s)];
-}
-u64 offsetOf(Ctx &ctx, const LinkerSym &s);
-inline u64 fileOffset(Ctx &ctx, const Merged &m) {
-  return ctx.outs[ctx.outOfClass[m.leader->osec]].off + offsetOf(ctx, *m.leader);
-}
-
-inline const ObjFile &fileOfIfunc(Ctx &ctx, const Ifunc &i) {
-  return i.id ? *ctx.objs[ctx.symDef[i.id].file] : *ctx.liveObjs[i.local.file];
-}
-inline string_view nameOfIfunc(Ctx &ctx, const Ifunc &i) {
-  return i.id ? symName(ctx, i.id) : rawName(ctx, fileOfIfunc(ctx, i), i.local.sym);
-}
-
+// Returns null if there is none.
+LocalNeed *findLocalNeed(Ctx &ctx, LocalSym local);
 inline const Slots &slotsOf(Ctx &ctx, u32 id) { return ctx.slots[ctx.slotsOfSym[id]]; }
-LocalNeed *findLocalNeed(Ctx &ctx, LocalSym local); // or null
-inline const Slots &slotsOf(Ctx &ctx, const ObjFile &f, u32 sym) {
-  if (sym >= f.firstGlobal)
-    return slotsOf(ctx, f.symId[sym - f.firstGlobal]);
-  LocalNeed *need = findLocalNeed(ctx, {f.pos, sym});
+inline const Slots &slotsOf(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  if (symIndex >= file.firstGlobal)
+    return slotsOf(ctx, file.symId[symIndex - file.firstGlobal]);
+  const LocalNeed *need = findLocalNeed(ctx, {file.pos, symIndex});
   return need ? need->slots : ctx.slots[0];
 }
-u64 sizeOf(Ctx &ctx, const ObjFile &f, u32 sym); // 0 if the address is a PLT entry
-u32 gotRelType(Ctx &ctx, const GotEntry &g);     // of its dynamic relocation, or 0
+// Returns the type of the dynamic relocation of a GOT entry, or 0.
+u32 gotRelType(Ctx &ctx, const GotEntry &entry);
 
-// S + A for the value sva of its symbol in symVA or localVA.
-inline u64 targetVA(Ctx &ctx, const ObjFile &f, const Rela &r, u64 sva) {
-  if (sva & slowVA) {
-    if (r.sym >= f.firstGlobal || f.syms[r.sym].type() == STT_GNU_IFUNC) {
-      u32 slot = ctx.arch->usesPlt(r.type) ? slotsOf(ctx, f, r.sym).plt : 0;
-      return (slot ? pltEntryVA(ctx, slot) : addressOf(sva)) + r.addend;
-    }
-    const Sec &s = f.secs[f.secOf(f.syms[r.sym])];
-    u64 off = f.syms[r.sym].value + r.addend;
-    if (off < s.size)
-      return ctx.outs[ctx.outOfClass[s.osec]].addr + mergedOffset(ctx, f, s, off);
-    if (off > s.size)
-      diag(ctx, {f.pos, u64((const u8 *)&r - f.data)},
-           f.place(&s) + ": offset " + hex(off) + " is outside the section");
-    return r.addend; // as lld
-  }
-  return addressOf(sva) + r.addend;
+inline const ObjFile &fileOfIfunc(Ctx &ctx, const Ifunc &ifunc) {
+  return ifunc.id ? *ctx.objs[ctx.symDef[ifunc.id].file] : *ctx.liveObjs[ifunc.local.file];
 }
-inline u64 gotVA(Ctx &ctx, const ObjFile &f, u32 sym, GotUse use) {
-  u32 slot = slotsOf(ctx, f, sym).got[use];
+inline string_view nameOfIfunc(Ctx &ctx, const Ifunc &ifunc) {
+  return ifunc.id ? symName(ctx, ifunc.id) : rawName(ctx, fileOfIfunc(ctx, ifunc), ifunc.local.sym);
+}
+// Whether the address of an ifunc is its PLT entry
+bool isCanonical(Ctx &ctx, const ObjFile &file, u32 symIndex);
+
+// .eh_frame
+
+// Returns the size of a pointer with a DW_EH_PE_* encoding, or 0 if it is unknown.
+inline u32 ehPointerSize(u8 encoding) {
+  switch (encoding & 15) {
+  case 0x0: // DW_EH_PE_absptr
+  case 0x4: // DW_EH_PE_udata8
+  case 0x8: // DW_EH_PE_signed
+  case 0xc: // DW_EH_PE_sdata8
+    return 8;
+  case 0x3: // DW_EH_PE_udata4
+  case 0xb: // DW_EH_PE_sdata4
+    return 4;
+  case 0x2: // DW_EH_PE_udata2
+  case 0xa: // DW_EH_PE_sdata2
+    return 2;
+  default:
+    return 0;
+  }
+}
+
+// Places of input sections
+
+// sec: a section with SPieces
+inline const Merged &mergedOf(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  return *ctx.mergedSecs[file.merges[sec.relOff].parent];
+}
+// Whether a section has a place of its own in its output section
+inline bool hasPlace(Ctx &ctx, const ObjFile &file, u32 secIndex) {
+  const Sec &sec = file.secs[secIndex];
+  const u8 state = file.state[secIndex].load(relaxed);
+  if ((state & (Live | Folded)) != Live || sec.flags & SEh)
+    return false;
+  return !(sec.flags & SPieces) || mergedOf(ctx, file, sec).leader == &sec;
+}
+// The size and alignment of the place
+inline u64 placedSize(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  if (unlikely(sec.size == UINT32_MAX))
+    return ctx.largeSizes.find(&sec)->second;
+  return sec.flags & SPieces ? mergedOf(ctx, file, sec).size : sec.size;
+}
+inline u8 placedAlign(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  return sec.flags & SPieces ? mergedOf(ctx, file, sec).p2align : sec.p2align;
+}
+// Returns the section whose place this one has: itself, unless it is folded.
+inline Sec *keptOf(Ctx &ctx, Sec *sec) {
+  const u8 state = ctx.objs[sec->file]->stateOf(sec);
+  const bool isFolded = (state & (Live | Folded)) == (Live | Folded);
+  return unlikely(isFolded) ? ctx.folded[sec->relOff].kept : sec;
+}
+
+// Offsets in the output section
+
+inline u64 offsetOf(Ctx &ctx, const Sec &sec) {
+  const Sec *kept = keptOf(ctx, (Sec *)&sec);
+  const ObjFile &file = *ctx.objs[kept->file];
+  return file.secOff[file.indexOf(kept)];
+}
+u64 offsetOf(Ctx &ctx, const LinkerSym &sym);
+// off: that in a section with SPieces
+u64 mergedOffset(Ctx &ctx, const ObjFile &file, const Sec &sec, u64 off);
+// off: that in a section of any kind
+u64 offsetInOutput(Ctx &ctx, const ObjFile &file, const Sec &sec, u64 off);
+// Returns the offset of a merged section in the file.
+inline u64 fileOffset(Ctx &ctx, const Merged &merged) {
+  return ctx.outs[ctx.outOfClass[merged.leader->osec]].off + offsetOf(ctx, *merged.leader);
+}
+
+// Values for relocations
+
+// Returns S + A. symVA: the value of the symbol in Ctx::symVA or ObjFile::localVA
+inline u64 targetVA(Ctx &ctx, const ObjFile &file, const Rela &rel, u64 symVA) {
+  if (!(symVA & slowVA))
+    return addressOf(symVA) + rel.addend;
+  const ElfSym &sym = file.syms[rel.sym];
+  if (rel.sym >= file.firstGlobal || sym.type() == STT_GNU_IFUNC) {
+    const u32 slot = ctx.arch->usesPlt(rel.type) ? slotsOf(ctx, file, rel.sym).plt : 0;
+    return (slot ? pltEntryVA(ctx, slot) : addressOf(symVA)) + rel.addend;
+  }
+  // The section symbol of a merge section
+  const Sec &sec = file.secs[file.secOf(sym)];
+  const u64 off = sym.value + rel.addend;
+  if (off < sec.size)
+    return ctx.outs[ctx.outOfClass[sec.osec]].addr + mergedOffset(ctx, file, sec, off);
+  if (off > sec.size) {
+    const u64 relOff = (const u8 *)&rel - file.data;
+    diag(ctx, {file.pos, relOff}, file.place(&sec) + ": offset " + hex(off) + " is outside the section");
+  }
+  // As in lld
+  return rel.addend;
+}
+inline u64 gotVA(Ctx &ctx, const ObjFile &file, u32 symIndex, GotUse use) {
+  const u32 slot = slotsOf(ctx, file, symIndex).got[use];
   if (unlikely(!slot))
-    fatal(ctx, f.name() + ": the scan has missed a GOT entry for " + symbolName(ctx, f, sym));
+    fatal(ctx, file.name() + ": the scan has missed a GOT entry for " + symbolName(ctx, file, symIndex));
   return gotEntryVA(ctx, slot);
 }
-// loc: the place of the relocation in the output
-[[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &f, const Sec &s, const Rela &r, const u8 *loc, i64 v, i64 min,
-                              u64 max);
-inline u32 symtabIndex(Ctx &ctx, const ObjFile &f, u32 sym) { // with copyRelocs
-  return sym < f.firstGlobal ? f.localIndex[sym] : ctx.symIndex[f.symId[sym - f.firstGlobal]];
-}
-inline string_view nameInSymtab(Ctx &ctx, u32 id) { // with -r, foo@v remains
-  return ctx.arg.relocatable ? fullName(ctx, id) : symName(ctx, id);
-}
-std::vector<u32> membersInOutput(Ctx &ctx, const ObjFile &f, const Sec &group); // section header indices
+// Returns the size of a symbol, or 0 if its address is a PLT entry.
+u64 sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex);
+// Reports a value that is not in [min, max]. loc: the place of the relocation in the output
+[[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc, i64 value,
+                              i64 min, u64 max);
+
+// .symtab
+
+enum SymtabPart { NotInSymtab, Localized, Global };
+bool localInSymtab(const ObjFile &file, u32 symIndex);
+// Returns where a global symbol is in .symtab.
 [[gnu::always_inline]] inline SymtabPart symtabPart(Ctx &ctx, u32 id) {
-  u32 st = ctx.symState[id];
-  if (!(st & UsedInObj))
+  const u32 state = ctx.symState[id];
+  if (!(state & UsedInObj))
     return NotInSymtab;
-  if ((st & KindMask) == KDefined) {
-    if (Sec *s = ctx.symSec[id]; s && s->flags & SPieces) {
-      const ObjFile &f = *ctx.objs[s->file];
-      const Merge &m = f.merges[s->relOff];
-      if (!(m.hash[pieceAt(m, elfSym(ctx, id).value)].load(relaxed) & 1))
+  if ((state & KindMask) == KDefined) {
+    const Sec *sec = ctx.symSec[id];
+    if (sec && sec->flags & SPieces) {
+      const Merge &merge = ctx.objs[sec->file]->merges[sec->relOff];
+      const u32 piece = pieceAt(merge, elfSym(ctx, id).value);
+      const bool isLive = merge.hash[piece].load(relaxed) & 1;
+      if (!isLive)
         return NotInSymtab;
     }
-  } else if (ctx.arg.gcSections && !(ctx.symFlags[id].load(relaxed) & Marked))
+  } else if (ctx.arg.gcSections && !(ctx.symFlags[id].load(relaxed) & Marked)) {
     return NotInSymtab;
-  return isLocalized(st) && !ctx.arg.relocatable ? Localized : Global;
+  }
+  return isLocalized(state) && !ctx.arg.relocatable ? Localized : Global;
 }
+// Returns the index of a symbol in .symtab. This needs copyRelocs.
+inline u32 symtabIndex(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  return symIndex < file.firstGlobal ? file.localIndex[symIndex]
+                                     : ctx.symIndex[file.symId[symIndex - file.firstGlobal]];
+}
+// With -r, names have their versions.
+inline string_view nameInSymtab(Ctx &ctx, u32 id) { return ctx.arg.relocatable ? fullName(ctx, id) : symName(ctx, id); }
+// Returns the section header indices of the members of a section group that are in the output.
+std::vector<u32> membersInOutput(Ctx &ctx, const ObjFile &file, const Sec &group);
 
-// For ScriptSections.cpp
+// What ScriptSections.cpp shares with the layout without a script
+
+// Returns the priority in a name like .init_array.123. (lld: getPriority)
 int priority(string_view name);
-i64 ctorsPriority(const ObjFile &f, string_view name);
-u32 rankOf(Ctx &ctx, OutSec &o);
-bool precedes(const OutSec &a, const OutSec &b); // by rank
-u32 phdrFlags(const OutSec &o);                  // PF_*
-void extend(Ctx &ctx, OutPhdr &p, int out);      // by an output section
+// Returns a key for the order of .ctors and .dtors. (lld: compCtors)
+i64 ctorsPriority(const ObjFile &file, string_view name);
+u32 rankOf(Ctx &ctx, OutSec &out);
+// Whether a section comes before another one because of its rank
+bool precedes(const OutSec &a, const OutSec &b);
+// Returns the PF_* for an output section.
+u32 phdrFlags(const OutSec &out);
+// Adds the output section to the end of a segment.
+void extend(Ctx &ctx, OutPhdr &phdr, int out);
 u64 loadStart(Ctx &ctx, const OutPhdr &load, u64 dot);
-void placeSynthetics(Ctx &ctx);               // sets their addresses
-std::vector<Merge *> mergesInOrder(Ctx &ctx); // with descriptions
-
-bool isCanonical(Ctx &ctx, const ObjFile &f, u32 sym); // the address of an ifunc is its PLT entry
-inline u8 placedAlign(Ctx &ctx, const ObjFile &f, const Sec &s) {
-  return s.flags & SPieces ? mergedOf(ctx, f, s).p2align : s.p2align;
-}
+// Sets the addresses of the sections of the linker.
+void placeSynthetics(Ctx &ctx);
+// Returns the merge sections in the order of input section descriptions.
+std::vector<Merge *> mergesInOrder(Ctx &ctx);
 
 // MergeSections.cpp
 void mergeSections(Ctx &ctx);

@@ -1,4 +1,4 @@
-//===- MarkLive.h - what relocations refer to, messages about them --------===//
+//===- MarkLive.h - What relocations refer to ----------------*- C++ -*-===//
 
 #pragma once
 #include "Arch.h"
@@ -7,8 +7,10 @@
 namespace yauld {
 // What a relocation refers to.
 struct Target {
-  u32 id; // global symbol, or 0
-  bool preempt, undef, tls;
+  u32 id;       // global symbol, or 0
+  bool preempt; // is preemptible
+  bool undef;
+  bool tls;
   bool absolute; // has no section; includes undefined symbols
   bool ifunc;    // is reached through .got.plt
   bool inImage() const { return !preempt && !absolute && !tls; }

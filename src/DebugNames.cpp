@@ -80,7 +80,8 @@ struct Name {
 struct InputIndex {
   Header header;
   // Offsets of the tables in the input section
-  u64 unitsBase = 0, stringOffsetsBase = 0;
+  u64 unitsBase = 0;
+  u64 stringOffsetsBase = 0;
   // The position in InputFile::unitOffsets
   u32 firstUnit = 0;
   u32 numUnits = 0;

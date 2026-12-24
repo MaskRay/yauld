@@ -1,9 +1,9 @@
-// The data model shared by all phases.
+//===- Link.h - The data model shared by all phases ---------*- C++ -*-===//
+
 #pragma once
 #include "Base.h"
-#include "Glob.h"
+#include "Config.h"
 #include "OutputFile.h"
-#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -28,15 +28,22 @@ enum : u16 {
   SCompressed = 1 << 14,    // size and p2align are those without compression
 };
 
+// An input section, or one of the linker
 struct Sec {
-  u32 off, size; // in the file
+  // Contents in the file
+  u32 off;
+  u32 size; // UINT32_MAX: see Ctx::largeSizes
   // Relocations. For SPieces relOff is the index in ObjFile::merges, for SHT_RELA the one in ObjFile::secs that they
-  // apply to
-  u32 relOff, numRel;
-  u32 file;
+  // apply to, and for Folded the one in Ctx::folded.
+  u32 relOff;
+  u32 numRel;
+  u32 file;  // index in Ctx::objs
   u32 group; // next section of the section group, a cycle; 0: none
-  u16 osec, entsize, flags;
-  u8 p2align, type; // type: SHT_*, see secType()
+  u16 osec;  // OutClass, or another class
+  u16 entsize;
+  u16 flags;
+  u8 p2align;
+  u8 type; // SHT_*, see secType()
 };
 static_assert(sizeof(Sec) == 32);
 
@@ -52,58 +59,89 @@ constexpr u32 shtLlvmCallGraphProfile = 0x6fff4c09;
 constexpr u32 shtLlvmLto = 0x6fff4c0c;
 constexpr u32 shtLlvmCfiJumpTable = 0x6fff4c0e;
 constexpr u32 shtLlvmDyndbg = 0x6fff4c10;
+
 // Sec::type is the type, or 0xc0 | n for SHT_LLVM_*, 0xe0 | n for processor-specific types and 0xf0 | n for SHT_GNU_*.
-inline u32 secType(u8 t) {
-  if (likely(t < 0xc0))
-    return t;
-  return t >= 0xf0 ? 0x6fffff00 | t : t >= 0xe0 ? SHT_LOPROC | (t & 15) : 0x6fff4c00 | (t & 31);
+inline u32 secType(u8 code) {
+  if (likely(code < 0xc0))
+    return code;
+  if (code >= 0xf0)
+    return 0x6fffff00 | code;
+  if (code >= 0xe0)
+    return SHT_LOPROC | (code & 15);
+  return 0x6fff4c00 | (code & 31);
 }
 inline u8 secTypeCode(u32 type) {
-  return likely(type < SHT_LOOS) ? type : type | (type >= SHT_LOPROC ? 0xe0 : type >> 8 == 0x6fff4c ? 0xc0 : 0);
+  if (likely(type < SHT_LOOS))
+    return type;
+  if (type >= SHT_LOPROC)
+    return type | 0xe0;
+  return type >> 8 == 0x6fff4c ? type | 0xc0 : type;
 }
-// ObjFile::state bits.
-// Orphan: still without an output section, while matchSections() runs
-// KeepUnique: not to be folded
-// Folded: equal to an earlier section, whose place it has if it is Live; relOff is the index in Ctx::folded
-enum : u8 { Live = 1, Discarded = 2, Orphan = 4, KeepUnique = 8, Folded = 16 };
+
+// ObjFile::state bits
+enum : u8 {
+  Live = 1,
+  Discarded = 2,
+  Orphan = 4,     // still without an output section, while matchSections() runs
+  KeepUnique = 8, // not to be folded
+  Folded = 16,    // equal to an earlier section, whose place it has if it is Live
+};
 
 // Indices into ObjFile::secs that name no section: symbols in them are absolute or undefined.
-constexpr u32 noSec = 0, discardedSec = 1, firstSec = 2;
+constexpr u32 noSec = 0;
+constexpr u32 discardedSec = 1;
+constexpr u32 firstSec = 2;
 
+// A section group. Its members are section header indices.
 struct Group {
   u32 sig; // symbol id; 0 if it is not a COMDAT group
   bool kept;
-  u32 off, n; // section header indices in the file
+  u32 off; // of the members in the file
+  u32 n;
 };
 
-// A section whose contents are merged with others.
+// A section whose contents are merged with others
 struct Merge {
   Sec *sec;
   const u8 *data;
-  u32 numPieces, parent; // parent: index into mergedSecs
-  u32 *off;              // input offsets of the pieces
-  atomic<u32> *hash;     // hash of a piece; the lowest bit tells whether it is live
-  u32 *out;              // offsets in the merged section, 0 for dropped pieces
-  u64 key;               // sections with equal keys are merged
+  u32 numPieces;
+  u32 parent;        // index in Ctx::mergedSecs
+  u32 *off;          // input offsets of the pieces
+  atomic<u32> *hash; // hash of a piece; the lowest bit tells whether it is live
+  u32 *out;          // offsets in the merged section, 0 for dropped pieces
+  u64 key;           // sections with equal keys are merged
   u8 p2align;
 };
 
+constexpr u32 noRel = ~0u;
+constexpr u32 dead = ~0u;
+
+// A CIE or an FDE
 struct EhPiece {
-  u32 off, size;
+  u32 off;
+  u32 size;
   u32 rel; // index of the first relocation, or noRel
   u32 cie; // for an FDE the index of its CIE, for a CIE the output offset of the first equal one
   u32 out; // offset in the output section, or dead
 };
-constexpr u32 noRel = ~0u, dead = ~0u;
 
+// An .eh_frame section
 struct EhSec {
   Sec *sec;
-  Vec<EhPiece> cies, fdes;
+  Vec<EhPiece> cies;
+  Vec<EhPiece> fdes;
   u32 end = 0; // of the pieces; a terminator may follow
 };
 
 // ObjFile::symInfo
-enum : u8 { IVis = 3, IWeak = 4, IUnique = 8, IDefined = 16, ITls = 32, ICommon = 64 };
+enum : u8 {
+  IVis = 3, // STV_*
+  IWeak = 4,
+  IUnique = 8,
+  IDefined = 16,
+  ITls = 32,
+  ICommon = 64,
+};
 
 namespace dwarf {
 class DWARFCache;
@@ -112,17 +150,20 @@ class DWARFCache;
 // A SHF_LINK_ORDER section and the section its sh_link refers to, or a section with relocations for the output and
 // the section that they apply to. Indices in ObjFile::secs
 struct Dependent {
-  u32 on, sec;
+  u32 on;
+  u32 sec;
 };
 
 enum DigestState : u8 { DigestNone, DigestClaimed, DigestDone, DigestIncompatible /* with the target */ };
 
+// A relocatable object file, or a file of the linker
 struct ObjFile {
   const u8 *data;
   u64 size;
-  string_view path, member; // member: name in the archive `path`
-  u32 id;
-  u32 order; // files in one group have the same number
+  string_view path;
+  string_view member; // name in the archive `path`, or empty
+  u32 id;             // index in Ctx::objs
+  u32 order;          // files in one group have the same number
   bool extracted;
   bool justSymbols;  // from --just-symbols: no sections, so all symbols are absolute
   bool isBinary;     // made of a file for --format=binary
@@ -131,26 +172,32 @@ struct ObjFile {
   bool definesTls;   // a global STT_TLS symbol
   bool definesIfunc; // a global STT_GNU_IFUNC symbol
   atomic<u8> digestState;
-  const char *problem;    // what makes the file unsupported
-  u32 features;           // Arch::featureAnd
-  u32 pos;                // in liveObjs
-  u32 addrsig, callGraph; // section header indices of .llvm_addrsig and .llvm.call-graph-profile, or 0
+  const char *problem; // what makes the file unsupported
+  u32 features;        // Arch::featureAnd
+  u32 pos;             // index in Ctx::liveObjs
+  // Section header indices of .llvm_addrsig and .llvm.call-graph-profile, or 0
+  u32 addrsig;
+  u32 callGraph;
 
+  // Sections
   const Shdr *shdrs;  // null for the files of the linker, which have
   string_view *names; // the names of secs instead
   const char *shstrtab;
-  u32 numShdrs, numSecs;
-  const u32 *shndxTable;  // of the SHT_SYMTAB_SHNDX section: section header indices of the symbols with SHN_XINDEX
-  u32 *headers = nullptr; // with copyRelocs, by index in secs: that of the section header
-  u32 *secIdx;            // section header index -> index into secs
-  Sec *secs;              // in section header order, from firstSec on
-  atomic<u8> *state;
-  u64 *secOff; // offset in the output section
+  u32 numShdrs;
+  u32 numSecs;           // including those before firstSec
+  const u32 *shndxTable; // of the SHT_SYMTAB_SHNDX section: section header indices of the symbols with SHN_XINDEX
+  u32 *headers;          // with copyRelocs, by index in secs: that of the section header
+  u32 *secIdx;           // section header index -> index in secs
+  Sec *secs;             // in section header order, from firstSec on
+  atomic<u8> *state;     // by index in secs
+  u64 *secOff;           // by index in secs: offset in the output section
 
+  // Symbols. "Per global" means by index in syms minus firstGlobal.
   const ElfSym *syms;
   const char *strtab;
   u64 strtabSize;
-  u32 numSyms, firstGlobal;
+  u32 numSyms;
+  u32 firstGlobal;
   u32 *symId;          // per global: symbol id
   u8 *symInfo;         // per global
   u16 *localLen;       // per local: name length, or noName if it never goes to .symtab
@@ -163,59 +210,82 @@ struct ObjFile {
   Vec<EhSec> ehs;
   Vec<Dependent> dependents; // sorted
   Vec<u32> startStop;        // sections that __start_ and __stop_ symbols keep
-  u32 ehSize, numFdes;       // of the live FDEs
-  bool hasFile;              // has an STT_FILE symbol
-  bool hasDependentLibraries, needsExecStack;
+  // Of the live FDEs
+  u32 ehSize;
+  u32 numFdes;
+  bool hasFile; // has an STT_FILE symbol
+  bool hasDependentLibraries;
+  bool needsExecStack;
 
-  u32 numLocals, localStart, localName; // .symtab: number of locals, their first index, their first offset in .strtab
+  // The local symbols in the output .symtab: their number, the index of the first one, and the offset and size of
+  // their names in .strtab
+  u32 numLocals;
+  u32 localStart;
+  u32 localName;
   u64 localNameSize;
 
   string name() const {
-    return member.empty() ? str(path)
-                          : str(path) + "(" + str(thin ? member : member.substr(member.rfind('/') + 1)) + ")";
+    if (member.empty())
+      return str(path);
+    return str(path) + "(" + str(thin ? member : member.substr(member.rfind('/') + 1)) + ")";
   }
-  const Rela *rels(const Sec *s) const { return (const Rela *)(data + s->relOff); }
-  u32 indexOf(const Sec *s) const { return u32(s - secs); }
-  u8 stateOf(const Sec *s) const { return state[indexOf(s)].load(relaxed); }
-  // The section header index of an element of syms, or 0.
-  u32 headerOf(const ElfSym &s) const {
-    return likely(s.shndx < SHN_LORESERVE) ? s.shndx : s.shndx == SHN_XINDEX ? shndxTable[&s - syms] : 0;
+  const Rela *rels(const Sec *sec) const { return (const Rela *)(data + sec->relOff); }
+  u32 indexOf(const Sec *sec) const { return u32(sec - secs); }
+  u8 stateOf(const Sec *sec) const { return state[indexOf(sec)].load(relaxed); }
+  // Returns the section header index of an element of syms, or 0.
+  u32 headerOf(const ElfSym &sym) const {
+    if (likely(sym.shndx < SHN_LORESERVE))
+      return sym.shndx;
+    return sym.shndx == SHN_XINDEX ? shndxTable[&sym - syms] : 0;
   }
-  u32 secOf(const ElfSym &s) const { return secIdx[headerOf(s)]; }
-  u32 headerOf(const Sec *s) const; // section header index
-  string secName(const Sec *s) const;
-  string place(const Sec *s) const { return name() + ":(" + secName(s) + ")"; }
-  bool isObject() const { return shdrs && !isBinary; } // in lld's objectFiles
+  u32 secOf(const ElfSym &sym) const { return secIdx[headerOf(sym)]; }
+  // Returns the section header index of a section.
+  u32 headerOf(const Sec *sec) const;
+  string secName(const Sec *sec) const;
+  string place(const Sec *sec) const { return name() + ":(" + secName(sec) + ")"; }
+  // Whether it is in lld's objectFiles
+  bool isObject() const { return shdrs && !isBinary; }
 };
 constexpr u16 noName = 0xffff;
 // Of an element of .gnu.version. The other bit means that the version is hidden.
 constexpr u16 versionMask = 0x7fff;
 
+// A shared library
 struct DsoFile {
   const u8 *data;
   u64 size;
-  string_view path, soname;
+  string_view path;
+  string_view soname;
   atomic<u8> digestState;
   atomic<bool> needed;
   bool asNeeded;
-  u32 id;
+  u32 id;    // index in Ctx::dsos
   u32 order; // as in ObjFile
   const ElfSym *syms;
   const char *strtab;
-  u32 numSyms, firstGlobal;
+  u32 numSyms;
+  u32 firstGlobal;
   u32 *symId;       // per global; 0 if only versioned references can see it
   u32 *versionedId; // per global: the id of name@version, or 0
   const u16 *versym;
-  Vec<const char *> verdefs, verneeds, dtNeeded; // version names by index
-  // Output
-  u32 *vernaux; // version index -> identifier in the output, 0 if not used
+  // Version names by index
+  Vec<const char *> verdefs;
+  Vec<const char *> verneeds;
+  Vec<const char *> dtNeeded;
+  // Version index -> identifier in the output, 0 if not used
+  u32 *vernaux;
 
   string name() const { return str(path); }
-  u16 versionOf(u32 sym) const { return versym ? read<u16>((const u8 *)versym + 2 * sym) : VER_NDX_GLOBAL; }
+  // Returns the element of .gnu.version, which may be unaligned.
+  u16 versionOf(u32 symIndex) const {
+    return versym ? read<u16>((const u8 *)versym + sizeof(u16) * symIndex) : VER_NDX_GLOBAL;
+  }
 };
 
 // Symbols are ids into parallel arrays. Id 0 means none.
 enum Kind : u32 { KNone, KLazy, KUndef, KShared, KDefined };
+
+// Ctx::symState. The lowest bits are the Kind.
 enum : u32 {
   KindMask = 7,
   Weak = 1 << 3,   // STB_WEAK
@@ -238,18 +308,25 @@ enum : u32 {
   InDynamicList = 1 << 21,
   Versioned = 1 << 22, // inserted with a name that contains '@'
 };
+
+// The largest of the common symbols of one name
 struct Common {
-  u64 align, size;
-  u32 type;
+  u64 align;
+  u64 size;
+  u32 type; // STT_*
 };
+
+// An element of the hash table of names
 struct SymKey {
   u64 name; // pointer; hash bits 48-63 on top
   u32 len;
   atomic<u32> next;
 };
+
+// Where a symbol is defined or, if it is not, referred to
 struct SymDef {
-  u32 file; // index into objs, or dsoBit | index into dsos; 0: of the linker
-  u32 sym;  // of the file; an index into linkerSyms if the linker defines the symbol
+  u32 file; // index in Ctx::objs, or dsoBit | index in Ctx::dsos; 0: of the linker
+  u32 sym;  // of the file; an index in Ctx::linkerSyms if the linker defines the symbol
 };
 constexpr u32 dsoBit = 1u << 31;
 
@@ -274,7 +351,8 @@ enum : u16 {
 constexpr u64 slowVA = 1ull << 63;
 constexpr u64 pcOnlyVA = 1ull << 62; // good for PC-relative use only
 constexpr u64 vaMask = pcOnlyVA - 1;
-inline u64 addressOf(u64 sva) { return i64(sva << 2) >> 2; } // an absolute symbol may be negative
+// An absolute symbol may be negative.
+inline u64 addressOf(u64 symVA) { return i64(symVA << 2) >> 2; }
 
 // Output section classes: input sections of one class make one output section.
 enum OutClass : u16 {
@@ -300,27 +378,36 @@ enum OutClass : u16 {
   numKnownClasses
 };
 
-// Against a preemptible symbol: Arch::symbolicRel, or its size
+// A dynamic relocation against a preemptible symbol
 struct DynReloc {
-  u32 sym, type;
+  u32 sym;
+  u32 type; // Arch::symbolicRel, or its size
   const Sec *sec;
   u64 off; // in the section
   i64 addend;
 };
+
 struct LocalSym {
-  u32 file, sym; // file: position in liveObjs
+  u32 file; // index in Ctx::liveObjs
+  u32 sym;
   auto operator<=>(const LocalSym &) const = default;
 };
+
+// The places of a symbol in sections of the linker, each as index + 1. 0: it has none
 struct Slots {
-  u32 got[GotTlsLd], plt, dynsym; // index + 1
+  u32 got[GotTlsLd];
+  u32 plt;
+  u32 dynsym;
 };
-// A local symbol that needs GOT entries or, for an ifunc, a PLT entry.
+
+// A local symbol that needs GOT entries or, for an ifunc, a PLT entry
 struct LocalNeed {
   LocalSym local;
   u16 flags; // Need*
   Slots slots;
 };
 
+// The sections of the linker
 enum Synthetic {
   SynInterp,
   SynBss, // SynBss and SynBssRelRo tell where copy relocations go, and are never needed
@@ -355,28 +442,39 @@ enum Synthetic {
   SynStrtab,
   numSynthetics
 };
+
 // Where a section of the linker is in the output. Its size is that of synSec().
 struct SynPlace {
-  int out = -1; // index into outs; -1: is not needed
-  u64 va = 0, off = 0;
+  int out = -1; // index in Ctx::outs; -1: is not needed
+  u64 va = 0;
+  u64 off = 0;             // in the file
   u8 *discarded = nullptr; // what to write to if SECTIONS discards it
 };
 
-struct Compression {
-  u32 type, level; // ELFCOMPRESS_*, or 0; level 0 is the default
-};
 // For --branch-to-branch: the relocation that replaces the one with this index
 struct Redirect {
-  u32 index, file; // file: the object whose symbols rela refers to
+  u32 index;
+  u32 file; // the object whose symbols rela refers to
   Rela rela;
 };
+
 struct OutputDesc;
+
 struct OutSec {
   string_view name;
   int cls = -1; // of its input sections
-  u32 type = 0, align = 1, rank = 0, link = 0, info = 0, shName = 0;
-  u64 flags = 0, entsize = 0, addr = 0, off = 0, size = 0;
-  int load = -1;                       // index into phdrs
+  u32 type = 0;
+  u32 align = 1;
+  u32 rank = 0;
+  u32 link = 0;
+  u32 info = 0;
+  u32 shName = 0; // offset in .shstrtab
+  u64 flags = 0;
+  u64 entsize = 0;
+  u64 addr = 0;
+  u64 off = 0;
+  u64 size = 0;
+  int load = -1;                       // the index of its PT_LOAD in Ctx::phdrs
   bool relro = false;                  // see isRelro()
   OutputDesc *desc = nullptr;          // from orderOutputs() or describeOutputs() on
   const u64 *startVA = nullptr;        // from --section-start
@@ -411,24 +509,33 @@ struct Run {
   } segs[8];
   u64 start;
 };
+
+// A Run that has its place
 struct RunRef {
   ObjFile *file;
   u64 end;
-  u32 first, last;  // indices of its first and last section in ObjFile::secs
+  // Indices of its first and last section in ObjFile::secs
+  u32 first;
+  u32 last;
   u32 linkedTo = 0; // of a single section with SHF_LINK_ORDER: index in ObjFile::secs
 };
 
+// The part of a merged section for some hashes
 struct Shard {
   struct Piece {
     const u8 *p;
-    u32 len, off;
+    u32 len;
+    u32 off;
   };
   Vec<Piece> pieces;
-  u64 off, size;
+  u64 off;
+  u64 size;
 };
+
+// The sections that are merged into one
 struct Merged {
   u8 p2align;
-  Sec *leader;
+  Sec *leader; // the section that has the place of all
   u64 size;
   Vec<Merge *> members;
   Shard shards[32];
@@ -440,6 +547,7 @@ struct GotEntry {
   GotUse use;
   bool second; // of the two entries
 };
+
 // An ifunc that is not preemptible. It has a PLT entry in .iplt, whose .got.plt entry the resolver fills.
 struct Ifunc {
   u32 id;
@@ -448,23 +556,36 @@ struct Ifunc {
   u32 plt;          // slot, after those of pltSyms
   u64 resolver = 0; // address
 };
-// A symbol of a shared library that the output defines, in .bss or .bss.rel.ro.
+
+// A symbol of a shared library that the output defines, in .bss or .bss.rel.ro
 struct CopiedSym {
   u32 id;
   u32 sec;    // index in Ctx::copyFile
   bool alias; // of the previous one, which has the relocation
 };
+
 struct DynSym {
-  u32 id, name;
+  u32 id;
+  u32 name; // offset in .dynstr
 };
 
-// Range of .symtab and .strtab that a chunk of symVector owns.
+// The places in .symtab and .strtab of the global symbols in a chunk of symVector
 struct SymChunk {
-  u32 localized, global; // first indices in .symtab
-  u64 name;
+  // The first indices in .symtab
+  u32 localized;
+  u32 global;
+  u64 name; // the first offset in .strtab
 };
+
 // What the value of a symbol or an expression is relative to, if it is not a class of output section
-enum Base : int { absoluteBase = -1, betweenSections = -2 /* `.` */, elfHeader = -3, programHeaders = -4 };
+enum Base : int {
+  absoluteBase = -1,
+  betweenSections = -2, // the location counter
+  elfHeader = -3,
+  programHeaders = -4,
+};
+
+// A symbol that the linker defines
 struct LinkerSym {
   u32 id;
   enum Kind {
@@ -482,7 +603,7 @@ struct LinkerSym {
     RelaDynEnd,
     Assigned // by a linker script or --defsym
   } kind;
-  int cls;                 // see Base, below
+  int cls;                 // or a Base
   string_view script = {}; // Assigned: where
   bool isAbsolute = false; // Assigned: before there are addresses. This decides about relocations.
   int syn = -1;            // a Synthetic
@@ -499,107 +620,30 @@ struct RelativeWords {
 };
 // Those of one output section, as consecutive elements of Ctx::relativeWords.
 struct RelativePart {
-  int cls, out;
-  u32 first, last;
+  int cls;
+  int out; // index in Ctx::outs
+  u32 first;
+  u32 last;
   u64 addr;
 };
+
+// An entry of the table in .eh_frame_hdr. Both are relative to the start of the section.
 struct FdeEntry {
-  i32 pc, fde;
+  i32 pc;
+  i32 fde;
 };
 
-// Positional options that apply to an input file.
-struct InputState {
-  bool asNeeded = false, wholeArchive = false, isStatic = false, isBinary = false;
-};
 struct Arg;
 struct LinkerScript;
 
-enum class SortBy : u8 { Default, None, Alignment, Name, Priority, Reverse }; // of SECTIONS, --sort-section
-enum class Unresolved : u8 { Error, Warn, Ignore };
-// Matches the names of symbols, in a version script or a dynamic list.
-struct SymbolPattern {
-  string_view name;
-  bool isCpp, isGlob; // isCpp: matches demangled names
-  SymbolPattern(string_view s, bool isCpp, bool mayBeGlob);
-};
-struct VersionDef {
-  string_view name;
-  std::vector<SymbolPattern> globals, locals;
-};
-struct Config {
-  string emulation, bfdName; // from -m and OUTPUT_FORMAT
-  string output, chroot, interp, rpath, dependencyFile, sysroot, entry, init = "_init", fini = "_fini", soname;
-  std::vector<string> searchPaths, undefined, undefinedGlobs, keepUnique, tracedSymbols, wrap, filters, auxiliaries,
-      excludeLibs, versionScripts, dynamicLists;
-  std::vector<VersionDef> versions = {{"local", {}, {}}, {"global", {}, {}}}; // by version index
-  std::vector<SymbolPattern> dynamicList;
-  InputState lastState; // at the end of the command line, for dependent libraries
-  bool lastInLib = false, dependentLibraries = true;
-  string errorHandlingScript;
-  bool pie = false, shared = false, pic = false /* either */, exportDynamic = false, warnMissingEntry = true,
-       undefinedVersion = false, newDtags = true, gnuUnique = true, applyDynamicRelocs = false, zNow = false,
-       relax = true, zText = true, zCombreloc = true, zCopyreloc = true;
-  // The definitions of a shared library that its own references bind to.
-  enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
-  bool nostdlib = false;     // SEARCH_DIR has no effect
-  bool symbolicList = false; // --dynamic-list: as All for symbols that are not in the list
-  // The layout
-  std::vector<std::pair<string, u64>> sectionStarts; // --section-start
-  SortBy sortSection = SortBy::Default;
-  enum : u8 { PlaceOrphans, WarnOrphans, RejectOrphans } orphanHandling = PlaceOrphans;
-  std::optional<string> imageBase; // null: the default of the target, also of the page sizes
-  std::optional<u64> maxPageSize, commonPageSize;
-  u64 stackSize = 0;
-  u8 startStopVisibility = STV_PROTECTED;
-  bool nmagic = false, omagic = false, roSegment = true, checkSections = true, zRelro = true, zLrodataAfterBss = true,
-       zStartStopGC = true, zKeepTextPrefix = false, zKeepDataPrefix = false;
-  enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;
-  enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
-  enum : u8 { DiscardDefault, DiscardNone, DiscardLocals, DiscardAll } discard = DiscardDefault;
-  enum : u8 { NoHash, XXH3, BLAKE3 } buildIdHash = NoHash;
-  Compression debugCompression{};
-  std::vector<std::pair<GlobPattern, Compression>> compressSections;
-  string mapFile;
-  bool cref = false;
-  std::vector<std::pair<GlobPattern, u64>> deadRelocValues; // -z dead-reloc-in-nonalloc
-  string packageMetadata;
-  std::optional<string> buildId; // to be overwritten if there is a hash
-  bool stripDebug = false, stripAll = false /* implies stripDebug */, sectionHeader = true;
-  int zDynamicUndefined = -1; // -1: for dynamic linking only
-  u32 dtFlags = 0, dtFlags1 = 0;
-  int optimize = 1; // -O
-  enum Report { NoReport, Warning, Error } zCetReport = NoReport;
-  // Whether a PLT entry or a copy may stand in for a protected function or variable of a shared library.
-  bool ignoreFunctionAddress = false, ignoreDataAddress = false;
-  enum { NoFolding, FoldSafe, FoldAll } icf = NoFolding;
-  bool printIcfSections = false;
-  enum { NoCallGraphSort, Hfsort, Cdsort } callGraphSort = Cdsort;
-  string callGraphFile, symbolOrderingFile, symbolOrderOutput;
-  std::vector<std::pair<GlobPattern, u32>> shuffleSections; // with the seeds
-  bool warnSymbolOrdering = true;
-  bool bigEndian = false, littleEndian = false; // which of three names in OUTPUT_FORMAT to use
-  bool zRodynamic = false, zForceIbt = false, zShstk = false, zRetpolineplt = false;
-  bool branchToBranch = false;
-  bool gdbIndex = false, debugNames = false;
-  bool relocatable = false, copyRelocs = false; // -r; either -r or --emit-relocs
-  bool resolveGroups = true;                    // section groups are not in the output
-  bool gnuHash = true, sysvHash = true, ehFrameHdr = false, gcSections = false, trace = false, relrPack = false,
-       relrGlibc = false, tagAll = false, time = false, demangle = true, allowMultipleDefinition = false,
-       warnCommon = false, warnBackrefs = false;
-  std::vector<GlobPattern> warnBackrefsExclude;
-  bool printMemoryUsage = false, unique = false;
-  string printArchiveStats, printGcSections, whyExtract;
-  u32 numGroups = 0; // --start-group and GROUP
-  Unresolved unresolved, unresolvedInShlib;
-  int threads = 0;
-};
-
+// The contents of a section with strings, each of which it has once
 struct StringTable {
   string data = string(1, '\0');
   std::unordered_map<string, u32> offsets;
+  // Returns the offset of the string.
   u32 add(string_view s) {
-    auto [it, inserted] = offsets.try_emplace(string(s), data.size());
-    if (inserted)
+    const auto [it, isNew] = offsets.try_emplace(string(s), data.size());
+    if (isNew)
       data.append(s) += '\0';
     return it->second;
   }
@@ -635,9 +679,10 @@ struct Backref {
   u32 index; // in the order of the extractions
 };
 
-// The calls from one section to another one, from a call graph profile.
+// The calls from one section to another one, from a call graph profile
 struct Call {
-  const Sec *from, *to;
+  const Sec *from;
+  const Sec *to;
   u64 count;
 };
 
@@ -667,7 +712,9 @@ struct Ctx {
   FILE *dependencyFile = nullptr;
   std::unordered_set<string> seenDependencies;
   u64 inputBytes = 0;
-  u32 lastOrder = 0, lastGroup = 0; // of the files so far
+  // Of the files so far
+  u32 lastOrder = 0;
+  u32 lastGroup = 0;
   u8 osabi = ELFOSABI_NONE;
 
   // Written by several threads
@@ -678,13 +725,15 @@ struct Ctx {
   std::unordered_map<string_view, u32> classOf;
   PerThread<std::unordered_map<string_view, u32>> classCache; // of classOf
   struct IdRange {
-    u32 next, end;
+    u32 next;
+    u32 end;
   };
   PerThread<IdRange> freeSymIds;
 
   // Symbols: the hash table of names, and arrays by id. One cache line that no thread writes after readFiles().
   alignas(64) atomic<u32> *symBuckets = nullptr;
-  u32 symBucketMask = 0, symBound = 0;
+  u32 symBucketMask = 0;
+  u32 symBound = 0; // the size of the arrays
   SymKey *symKeys = nullptr;
   u32 *symState = nullptr;
   SymDef *symDef = nullptr;
@@ -705,7 +754,9 @@ struct Ctx {
   std::unordered_map<u32, Common> commons; // by symbol id
   Vec<u32> commonSyms;                     // with a section in the first of liveObjs, in this order
   struct Wrapped {
-    u32 sym, real, wrap;
+    u32 sym;
+    u32 real; // __real_sym
+    u32 wrap; // __wrap_sym
   };
   Vec<Wrapped> wrapped;                    // --wrap
   std::unordered_map<u32, u32> redirected; // by symbol id, for --wrap. findSymbol() follows it
@@ -717,16 +768,20 @@ struct Ctx {
   Vec<Sec *> relativeSections;                   // sections with relocations that become relative, unordered
   Vec<DynReloc> dynRelocs;                       // unordered
   std::vector<LocalNeed> localNeeds;             // by symbol
-  atomic<bool> needsTlsLd{false}, definesShared{false}, needsGotBase{false};
-  atomic<bool> gotRelaxed{false};                        // some CGotRelaxed relocation does not use its GOT slot
-  atomic<bool> hasStartStop{false}, hasLinkOrder{false}; // some file has ObjFile::startStop, dependents
-  atomic<bool> rescan{false};                            // sections or symbols have changed since the scan
+  atomic<bool> needsTlsLd{false};
+  atomic<bool> definesShared{false}; // the scan needs a copy relocation or a canonical PLT entry
+  atomic<bool> needsGotBase{false};
+  atomic<bool> gotRelaxed{false};   // some CGotRelaxed relocation does not use its GOT slot
+  atomic<bool> hasStartStop{false}; // some file has ObjFile::startStop
+  atomic<bool> hasLinkOrder{false}; // some section has SHF_LINK_ORDER
+  atomic<bool> rescan{false};       // sections or symbols have changed since the scan
   bool hasDynsym = false;
   bool dynamicUndefined = false; // lld: zDynamicUndefined, undefined symbols are preemptible
 
   // Layout
   struct FoldedSec {
-    Sec *sec, *kept;
+    Sec *sec;
+    Sec *kept;
   };
   std::vector<string_view> symbolOrder;    // --symbol-ordering-file
   struct GdbIndex *gdbIndex = nullptr;     // --gdb-index
@@ -737,7 +792,7 @@ struct Ctx {
   std::vector<OutPhdr> phdrs;
   // By class, in address order. Has one section per entry if that is not the order of the input.
   std::vector<Vec<RunRef>> classRuns;
-  std::vector<int> outOfClass;   // class -> index into outs
+  std::vector<int> outOfClass;   // class -> index in outs
   std::vector<u32> shndxOfClass; // class -> section index of symbols
   ObjFile *commonFile = nullptr; // of the sections of commonSyms
   ObjFile *synFile = nullptr;    // has the synthetic sections
@@ -746,8 +801,15 @@ struct Ctx {
   std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
-  u64 tlsBase = 0, threadPointer = 0, headerSize = 0, shdrOff = 0, fileSize = 0, imageBase = 0, entryVA = 0;
-  u64 maxPageSize = 0, commonPageSize = 0;
+  u64 tlsBase = 0;
+  u64 threadPointer = 0;
+  u64 headerSize = 0; // of the ELF header and the program headers
+  u64 shdrOff = 0;
+  u64 fileSize = 0;
+  u64 imageBase = 0;
+  u64 entryVA = 0;
+  u64 maxPageSize = 0;
+  u64 commonPageSize = 0;
 
   // Contents of synthetic sections
   u32 *slotsOfSym = nullptr; // by symbol id: index into slots
@@ -756,14 +818,21 @@ struct Ctx {
   Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;
   Vec<Ifunc> ifuncs;
-  u32 numResolvers = 0, firstResolver = 0, resolverNames = 0; // .symtab: of canonical ifuncs; offset in .strtab
+  // The symbols in .symtab for the resolvers of canonical ifuncs, and the offset of their names in .strtab
+  u32 numResolvers = 0;
+  u32 firstResolver = 0;
+  u32 resolverNames = 0;
   u32 numGotPlt = 0; // entries of .got.plt for the dynamic linker: the header and pltSyms
   Vec<DynSym> dynSyms;
-  StringTable dynstr, shstrtab;
+  StringTable dynstr;
+  StringTable shstrtab;
   Vec<std::pair<i64, u64>> dynamicEntries;
-  Vec<u8> verdef, verneed;
-  Vec<u32> gnuHash, sysvHash;
-  u32 numVerneed = 0, features = 0;
+  Vec<u8> verdef;
+  Vec<u8> verneed;
+  Vec<u32> gnuHash;
+  Vec<u32> sysvHash;
+  u32 numVerneed = 0;
+  u32 features = 0; // for .note.gnu.property
   // .relr.dyn, and R_*_RELATIVE relocations in .rela.dyn
   std::unordered_map<const Sec *, std::vector<Redirect>> redirects; // sorted
   Vec<RelativeWords> relativeWords;                                 // by class and start
@@ -781,72 +850,95 @@ struct Ctx {
   std::vector<u32> sectionSyms; // with copyRelocs: the classes of the output sections that have a symbol
   std::vector<u32> localOrder;  // the final indices of the local symbols, if they differ
   u32 *symIndex = nullptr;      // with copyRelocs, by symbol id: index, or 0
-  u32 numLocalSyms = 0, numSymtab = 0;
+  u32 numLocalSyms = 0;
+  u32 numSymtab = 0;
   u64 strtabSize = 0;
   bool hasFileSym = false;
 
   OutputFile out;
 };
 
-inline bool mayHaveDynRel(Ctx &ctx, const Sec &s) { return s.flags & SWrite || !(ctx.arg.zText || s.flags & SEh); }
-// Whether .relr.dyn, instead of .rela.dyn, has the relative relocation at the offset in a section.
-inline bool usesRelr(Ctx &ctx, const Sec &s, u64 off) { return ctx.arg.relrPack && s.p2align && !(off & 1); }
-
-// Without the version
-inline string_view symName(Ctx &ctx, u32 id) {
-  string_view s{(const char *)(ctx.symKeys[id].name << 16 >> 16), ctx.symKeys[id].len};
-  return unlikely(ctx.symState[id] & Versioned) ? s.substr(0, s.find('@')) : s;
+inline bool mayHaveDynRel(Ctx &ctx, const Sec &sec) {
+  return sec.flags & SWrite || !(ctx.arg.zText || sec.flags & SEh);
 }
-string_view fullName(Ctx &ctx, u32 id); // with the version
-string demangleId(Ctx &ctx, u32 id);    // of a symbol, with the version
+// Whether .relr.dyn, instead of .rela.dyn, has the relative relocation at the offset in a section
+inline bool usesRelr(Ctx &ctx, const Sec &sec, u64 off) { return ctx.arg.relrPack && sec.p2align && !(off & 1); }
+
+// Returns the name without the version.
+inline string_view symName(Ctx &ctx, u32 id) {
+  const SymKey &key = ctx.symKeys[id];
+  const string_view name((const char *)(key.name << 16 >> 16), key.len);
+  return unlikely(ctx.symState[id] & Versioned) ? name.substr(0, name.find('@')) : name;
+}
+// These have the version.
+string_view fullName(Ctx &ctx, u32 id);
+string demangleId(Ctx &ctx, u32 id);
+
+// Parts of an element of symState
 inline Kind kindOf(Ctx &ctx, u32 id) { return Kind(ctx.symState[id] & KindMask); }
 inline u32 visOf(Ctx &ctx, u32 id) { return (ctx.symState[id] & VisMask) >> VisShift; }
 // lld: computeBinding() == STB_LOCAL
-inline bool isLocalized(u32 st) {
-  return st & VersionLocal || (st & VisMask) == STV_HIDDEN << VisShift || (st & VisMask) == STV_INTERNAL << VisShift;
+inline bool isLocalized(u32 state) {
+  const u32 vis = state & VisMask;
+  return state & VersionLocal || vis == STV_HIDDEN << VisShift || vis == STV_INTERNAL << VisShift;
 }
-inline u32 mergeVisibility(u32 st, u32 vis) {
-  u32 old = (st & VisMask) >> VisShift;
-  return vis && (!old || vis < old) ? (st & ~VisMask) | vis << VisShift : st;
+// Returns the state with the stricter visibility.
+inline u32 mergeVisibility(u32 state, u32 vis) {
+  if (!vis)
+    return state;
+  const u32 old = (state & VisMask) >> VisShift;
+  return !old || vis < old ? (state & ~VisMask) | vis << VisShift : state;
 }
 
-template <class F> void parallelRun(Ctx &ctx, F &&f) {
-  ctx.pool.run([](void *a) { (*(std::remove_reference_t<F> *)a)(); }, &f);
+// Runs fn() on all threads.
+template <class F> void parallelRun(Ctx &ctx, F &&fn) {
+  ctx.pool.run([](void *arg) { (*(std::remove_reference_t<F> *)arg)(); }, &fn);
 }
-template <class F> void parallelFor(Ctx &ctx, size_t n, F &&f, size_t grain = 1) {
+// Calls fn(i) for each i < n. Threads take `grain` of them at a time.
+template <class F> void parallelFor(Ctx &ctx, size_t n, F &&fn, size_t grain = 1) {
   if (ctx.pool.numThreads == 1 || n <= grain) {
     for (size_t i = 0; i < n; ++i)
-      f(i);
+      fn(i);
     return;
   }
   atomic<size_t> next{0};
   parallelRun(ctx, [&] {
-    for (size_t i; (i = next.fetch_add(grain, relaxed)) < n;)
-      for (size_t e = i + grain < n ? i + grain : n; i < e; ++i)
-        f(i);
+    for (size_t i; (i = next.fetch_add(grain, relaxed)) < n;) {
+      const size_t end = std::min(i + grain, n);
+      for (; i < end; ++i)
+        fn(i);
+    }
   });
 }
 constexpr u32 symChunkSize = 4096;
-template <class F> void parallelForSymbols(Ctx &ctx, F &&f) {
-  parallelFor(ctx, ctx.symVector.n, [&](size_t i) { f(ctx.symVector[i]); }, symChunkSize);
+template <class F> void parallelForSymbols(Ctx &ctx, F &&fn) {
+  parallelFor(ctx, ctx.symVector.n, [&](size_t i) { fn(ctx.symVector[i]); }, symChunkSize);
 }
-// problem: starts with ":(" if it names a section
-template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &f, const char *problem) {
-  fatal(ctx, f.name() + (problem[0] == ':' ? "" : ": ") + problem);
-}
-string fileName(Ctx &ctx, u32 file); // of SymDef
-inline u32 orderOf(Ctx &ctx, u32 file) {
-  return !file ? 0 : file & dsoBit ? ctx.dsos[file & ~dsoBit]->order : ctx.objs[file]->order;
-}
-string fileOf(Ctx &ctx, u32 id); // that defines the symbol, or the first one that refers to it
-void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name); // for --error-handling-script
-string demangle(string_view name);
-string demangle(Ctx &ctx, string_view name); // as it is with --no-demangle
 
-// For --trace-symbol. st: the state of the symbol; file: as in SymDef.
+// Ends the link because of a file. problem: starts with ":(" if it names a section
+template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &file, const char *problem) {
+  fatal(ctx, file.name() + (problem[0] == ':' ? "" : ": ") + problem);
+}
+
+// file: as in SymDef
+string fileName(Ctx &ctx, u32 file);
+inline u32 orderOf(Ctx &ctx, u32 file) {
+  if (!file)
+    return 0;
+  return file & dsoBit ? ctx.dsos[file & ~dsoBit]->order : ctx.objs[file]->order;
+}
+// Returns the name of the file that defines the symbol, or of the first one that refers to it.
+string fileOf(Ctx &ctx, u32 id);
+// Reports an error, and runs --error-handling-script.
+void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name);
+string demangle(string_view name);
+// Returns the name as it is with --no-demangle.
+string demangle(Ctx &ctx, string_view name);
+
+// For --trace-symbol. state: that of the symbol; file: as in SymDef
 [[gnu::cold]] void printTraced(Ctx &ctx, u32 id, u32 file, const char *what);
-inline void traceSymbol(Ctx &ctx, u32 id, u32 st, u32 file, const char *what) {
-  if (unlikely(st & Traced))
+inline void traceSymbol(Ctx &ctx, u32 id, u32 state, u32 file, const char *what) {
+  if (unlikely(state & Traced))
     printTraced(ctx, id, file, what);
 }
 
@@ -854,89 +946,133 @@ inline void traceSymbol(Ctx &ctx, u32 id, u32 st, u32 file, const char *what) {
 inline bool isOfDso(Ctx &ctx, u32 id) { return kindOf(ctx, id) >= KShared && ctx.symDef[id].file & dsoBit; }
 inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; }
 
-// The file, symbol table entry and type of a symbol that an object or a shared library defines or references.
+// The symbol table entry and type of a symbol that an object or a shared library defines or references
 const ElfSym &elfSym(Ctx &ctx, u32 id);
-inline u32 withType(u32 st, u32 type) { return (st & ~TypeMask) | type << TypeShift; }
+inline u32 withType(u32 state, u32 type) { return (state & ~TypeMask) | type << TypeShift; }
 inline u32 typeOf(Ctx &ctx, u32 id) {
-  return ctx.symDef[id].file ? elfSym(ctx, id).type() : (ctx.symState[id] & TypeMask) >> TypeShift;
+  if (ctx.symDef[id].file)
+    return elfSym(ctx, id).type();
+  return (ctx.symState[id] & TypeMask) >> TypeShift;
 }
+
+// Names.cpp
 
 // Threads take this many symbol ids at a time.
 constexpr u32 symIdBatch = 256;
 
 void addKnownClasses(Ctx &ctx);
 u32 numClasses(Ctx &ctx);
-string_view className(Ctx &ctx, u32 c);
+string_view className(Ctx &ctx, u32 cls);
 u32 internClass(Ctx &ctx, string_view name);
-u32 newClass(Ctx &ctx, string_view name); // another one of the name
-u64 outFlags(Ctx &ctx, const ObjFile &f, const Sec &s);
-inline u64 mergeKey(const Sec &s) {
-  return u64(s.osec) << 48 | u64(s.entsize) << 32 |
-         (s.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain)) << 8 | (s.flags & SStrings ? s.p2align : 0);
+// Returns another class with the name.
+u32 newClass(Ctx &ctx, string_view name);
+// Returns the id of a name.
+u32 intern(Ctx &ctx, string_view name);
+// Returns 0 if there is none.
+u32 findSymbol(Ctx &ctx, string_view name);
+
+// Properties of sections
+
+// Sections with equal keys are merged.
+inline u64 mergeKey(const Sec &sec) {
+  const u64 flags = sec.flags & (SAlloc | SWrite | SExec | STls | SStrings | SRetain);
+  const u32 p2align = sec.flags & SStrings ? sec.p2align : 0;
+  return u64(sec.osec) << 48 | u64(sec.entsize) << 32 | flags << 8 | p2align;
 }
-inline u64 outFlags(u16 flags) { // SHF_*
-  return (flags & SAlloc ? SHF_ALLOC : 0) | (flags & SWrite ? SHF_WRITE : 0) | (flags & SExec ? SHF_EXECINSTR : 0) |
-         (flags & STls ? SHF_TLS : 0) | (flags & SMerge ? SHF_MERGE : 0) | (flags & SStrings ? SHF_STRINGS : 0) |
-         (flags & SRetain ? SHF_GNU_RETAIN : 0) | (flags & SLarge ? shfLarge : 0) |
-         (flags & SLinkOrder ? SHF_LINK_ORDER : 0);
+// Returns the SHF_* for flags of a section.
+inline u64 outFlags(u16 flags) {
+  u64 shFlags = 0;
+  shFlags |= flags & SAlloc ? SHF_ALLOC : 0;
+  shFlags |= flags & SWrite ? SHF_WRITE : 0;
+  shFlags |= flags & SExec ? SHF_EXECINSTR : 0;
+  shFlags |= flags & STls ? SHF_TLS : 0;
+  shFlags |= flags & SMerge ? SHF_MERGE : 0;
+  shFlags |= flags & SStrings ? SHF_STRINGS : 0;
+  shFlags |= flags & SRetain ? SHF_GNU_RETAIN : 0;
+  shFlags |= flags & SLarge ? shfLarge : 0;
+  shFlags |= flags & SLinkOrder ? SHF_LINK_ORDER : 0;
+  return shFlags;
 }
-inline void setSize(Ctx &ctx, Sec &s, u64 size) { // of a section in a file of the linker
-  s.size = std::min<u64>(size, UINT32_MAX);
-  if (unlikely(s.size == UINT32_MAX))
-    ctx.largeSizes[&s] = size;
+u64 outFlags(Ctx &ctx, const ObjFile &file, const Sec &sec);
+// Sets the size of a section of the linker.
+inline void setSize(Ctx &ctx, Sec &sec, u64 size) {
+  sec.size = std::min<u64>(size, UINT32_MAX);
+  if (unlikely(sec.size == UINT32_MAX))
+    ctx.largeSizes[&sec] = size;
 }
+
+// Resolve.cpp
+
+// Interns the name and appends it to symVector.
+u32 insertSymbol(Ctx &ctx, string_view name);
+void resolveSymbols(Ctx &ctx);
+// Applies --wrap and versions in names to the symbols of all files.
+void redirectSymbols(Ctx &ctx);
 // Adds a reference, as from -u, and extracts what defines the symbol.
 u32 addUndefined(Ctx &ctx, string_view name, u8 info = 0);
 // Adds a file of the linker.
 ObjFile *addInternalObj(Ctx &ctx, u32 numSections);
-
-// Phases
-u32 intern(Ctx &ctx, string_view name);
-u32 insertSymbol(Ctx &ctx, string_view name); // interns and appends to symVector
-u32 findSymbol(Ctx &ctx, string_view name);   // 0 if there is none
-void resolveSymbols(Ctx &ctx);
-void addSymbolsOfLinker(Ctx &ctx);
-void redirectSymbols(Ctx &ctx);
 // lld: replaceCommonSymbols. Gives the common symbols sections of a file that precedes all others.
 void addCommonSections(Ctx &ctx);
+void checkSharedReferences(Ctx &ctx);
+
+// Other phases
+
+void addSymbolsOfLinker(Ctx &ctx);
 void assignVersions(Ctx &ctx);
-void writeDependencyFile(Ctx &ctx); // on any thread
 void bindSymbols(Ctx &ctx);
 void markLive(Ctx &ctx);
 void printGcSections(Ctx &ctx);
-void foldSections(Ctx &ctx);    // --icf
-void readSymbolOrder(Ctx &ctx); // --symbol-ordering-file
-void readCallGraph(Ctx &ctx);   // for --call-graph-profile-sort
-void sortSections(Ctx &ctx);    // within each input section description
+// --icf
+void foldSections(Ctx &ctx);
+void layoutOutput(Ctx &ctx);
+void writeOutput(Ctx &ctx);
+void writeBuildId(Ctx &ctx);
+// With YAULD_TIME, reports the time since the last call.
+void phase(Ctx &ctx, const char *name);
+
+// SectionOrder.cpp
+
+// --symbol-ordering-file
+void readSymbolOrder(Ctx &ctx);
+// For --call-graph-profile-sort
+void readCallGraph(Ctx &ctx);
+// Orders sections within each input section description.
+void sortSections(Ctx &ctx);
 
 // --gdb-index. A size of 0 means that there is no such section in the output. Tasks write it in parallel.
+
 void createGdbIndex(Ctx &ctx);
 u64 sizeOfGdbIndex(Ctx &ctx);
 u32 numGdbIndexTasks(Ctx &ctx);
 void writeGdbIndex(Ctx &ctx, u8 *buf, u32 task);
 
 // --debug-names
+
 void mergeDebugNames(Ctx &ctx);
 u64 sizeOfDebugNames(Ctx &ctx);
-void relocateDebugNames(Ctx &ctx); // needs the addresses
+// This needs the addresses.
+void relocateDebugNames(Ctx &ctx);
 u32 numDebugNamesTasks();
 void writeDebugNames(Ctx &ctx, u8 *buf, u32 task);
 
-void checkSharedReferences(Ctx &ctx);
-void layoutOutput(Ctx &ctx);
-void writeOutput(Ctx &ctx);
+// Features and --branch-to-branch
 
 void combineFeatures(Ctx &ctx);
 void redirectBranches(Ctx &ctx);
-void relocateRedirected(Ctx &ctx, const ObjFile &f, const Sec &s, u8 *at, u64 va);
-void writeBuildId(Ctx &ctx);
-void writeMapAndCref(Ctx &ctx);
-// Reports go to standard output if the path is "-". One with the path of another is appended to it. openReport()
-// returns null after an error.
-FILE *openReport(Ctx &ctx, const string &path, const char *cannotOpen = "cannot open ");
-void closeReport(Ctx &ctx, FILE *f, const string &path);
-bool isWritten(FILE *f);          // closes it
-void reportExtractions(Ctx &ctx); // for --warn-backrefs, --print-archive-stats and --why-extract
+void relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va);
 
-void phase(Ctx &ctx, const char *name); // with YAULD_TIME: reports the time since the last call
+// Reports
+
+void writeMapAndCref(Ctx &ctx);
+// --dependency-file, on any thread
+void writeDependencyFile(Ctx &ctx);
+// Opens a file, or standard output if the path is "-". A report with the path of another one is appended to it.
+// Returns null after an error.
+FILE *openReport(Ctx &ctx, const string &path, const char *cannotOpen = "cannot open ");
+void closeReport(Ctx &ctx, FILE *file, const string &path);
+// Closes the file, and returns whether all writes have succeeded.
+bool isWritten(FILE *file);
+// For --warn-backrefs, --print-archive-stats and --why-extract
+void reportExtractions(Ctx &ctx);
 } // namespace yauld

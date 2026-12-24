@@ -72,7 +72,8 @@ struct NameRule {
 
 // A class with more than one section: the positions [begin, end) of Folder::order.
 struct Range {
-  u32 begin, end;
+  u32 begin;
+  u32 end;
 };
 
 class Folder {
@@ -155,7 +156,8 @@ template <class F> static void forEachAddressSignificant(Ctx &ctx, const ObjFile
     return;
   }
 
-  const u8 *cur = file.data + addrsig->offset, *end = cur + addrsig->size;
+  const u8 *cur = file.data + addrsig->offset;
+  const u8 *end = cur + addrsig->size;
   while (cur != end) {
     unsigned size;
     const char *problem = nullptr;
@@ -508,7 +510,8 @@ void Folder::sortByHash() {
 // these may no longer be equal.
 bool Folder::splitClasses(bool comparesContents) {
   struct Change {
-    u32 candidate, newClass;
+    u32 candidate;
+    u32 newClass;
   };
   PerThread<Vec<Range>> newRanges;
   PerThread<Vec<Change>> changes;

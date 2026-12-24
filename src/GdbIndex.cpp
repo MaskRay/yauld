@@ -41,7 +41,8 @@ struct Symbol {
   u32 nameSize;
   u32 numUnits;
   // Offsets in the parts of the constant pool that belong to the shard
-  u32 unitsOff, nameOff;
+  u32 unitsOff;
+  u32 nameOff;
 };
 
 // A file with .debug_info
@@ -57,22 +58,27 @@ struct IndexedFile {
   Diags diags = {};
   std::vector<string> warnings = {};
   // The number of units and ranges in the files before this one
-  u32 firstUnit = 0, firstRange = 0;
+  u32 firstUnit = 0;
+  u32 firstRange = 0;
 };
 
 struct IndexShard {
   std::vector<Symbol> symbols;
   // The constant pool has the lists of units of all shards, and then their names.
-  u64 unitsOff = 0, unitsSize = 0;
-  u64 nameOff = 0, nameSize = 0;
+  u64 unitsOff = 0;
+  u64 unitsSize = 0;
+  u64 nameOff = 0;
+  u64 nameSize = 0;
 };
 } // namespace
 
 struct yauld::GdbIndex {
   std::vector<IndexedFile> files;
   IndexShard shards[numShards];
-  u32 numUnits = 0, numRanges = 0;
-  u64 numSymbols = 0, poolSize = 0;
+  u32 numUnits = 0;
+  u32 numRanges = 0;
+  u64 numSymbols = 0;
+  u64 poolSize = 0;
 
   // At most 75% of the hash table is in use.
   u64 numBuckets() const { return std::max<u64>(std::bit_floor(numSymbols * 4 / 3) * 2, 1024); }

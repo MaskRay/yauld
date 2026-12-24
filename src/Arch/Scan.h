@@ -1,4 +1,4 @@
-//===- Scan.h - relocation types for the marking loop ---------------------===//
+//===- Scan.h - Relocation types for the marking loop --------*- C++ -*-===//
 
 // What the marking loop needs of a target, so that it is compiled for each: a call per relocation would cost 2%.
 #pragma once
@@ -42,7 +42,8 @@ struct X86_64Scan {
     const u32 numBytesBefore = rel.type == R_X86_64_GOTPCRELX ? 2 : 3;
     if (rel.addend != -4 || rel.offset < numBytesBefore)
       return false;
-    const u8 op = loc[-2], modRm = loc[-1];
+    const u8 op = loc[-2];
+    const u8 modRm = loc[-1];
     const bool isMov = op == 0x8b;
     const bool isCallOrJump = op == 0xff && (modRm == 0x15 || modRm == 0x25);
     if (isMov || isCallOrJump)

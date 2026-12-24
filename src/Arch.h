@@ -1,4 +1,4 @@
-//===- Arch.h - the interface of a target ----------------------------------===//
+//===- Arch.h - The interface of a target -------------------*- C++ -*-===//
 
 #pragma once
 #include "Link.h"
@@ -35,7 +35,9 @@ struct Arch {
   u16 machine;
   std::vector<string_view> emulations; // values of -m
   string_view outputFormat;
-  u32 maxPageSize, commonPageSize; // the defaults, as imageBase
+  // Defaults
+  u32 maxPageSize;
+  u32 commonPageSize;
   u64 imageBase;
   u8 trap; // fills gaps in code
 
@@ -44,8 +46,16 @@ struct Arch {
   u32 numClasses;
 
   // Relocation types for the dynamic loader
-  u32 symbolicRel, relativeRel, gotRel, pltRel, copyRel, irelativeRel;
-  u32 tlsGotRel, tlsModuleRel, tlsOffsetRel, tlsDescRel;
+  u32 symbolicRel;
+  u32 relativeRel;
+  u32 gotRel;
+  u32 pltRel;
+  u32 copyRel;
+  u32 irelativeRel;
+  u32 tlsGotRel;
+  u32 tlsModuleRel;
+  u32 tlsOffsetRel;
+  u32 tlsDescRel;
   // Stores an unsigned 32-bit address.
   u32 abs32Rel;
 
@@ -56,7 +66,8 @@ struct Arch {
 
   // Whether symbols have the address of an entry in .plt.sec, while .plt only binds lazily.
   bool pltSec;
-  u32 pltHeaderSize, pltEntrySize;
+  u32 pltHeaderSize;
+  u32 pltEntrySize;
   // If this is not 0, entries jump to the header, also those in .iplt.
   u32 pltSecHeaderSize;
 

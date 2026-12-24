@@ -286,7 +286,8 @@ struct SlowRelocation {
 
 // Replaces a load from the GOT, for which X86_64Scan::relaxesGot() is true. value: S + A. (lld: relaxGot)
 void SlowRelocation::relaxGot(u64 value) const {
-  const u8 op = loc[-2], modRm = loc[-1];
+  const u8 op = loc[-2];
+  const u8 modRm = loc[-1];
   if (op == 0x8b) {
     // mov foo@GOTPCREL(%rip), %reg -> lea foo(%rip), %reg
     loc[-2] = 0x8d;

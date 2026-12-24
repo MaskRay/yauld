@@ -1147,7 +1147,8 @@ struct Task {
   u64 off;
   Kind kind;
   u32 index;
-  u64 begin, end;
+  u64 begin;
+  u64 end;
 };
 } // namespace
 

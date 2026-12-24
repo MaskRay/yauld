@@ -1,0 +1,200 @@
+//===- Config.h - Options ------------------------------------*- C++ -*-===//
+
+#pragma once
+#include "Base.h"
+#include "Glob.h"
+#include <elf.h>
+#include <optional>
+
+namespace yauld {
+// Positional options that apply to an input file
+struct InputState {
+  bool asNeeded = false;
+  bool wholeArchive = false;
+  bool isStatic = false; // -Bstatic
+  bool isBinary = false; // --format=binary
+};
+
+// Of input section descriptions and --sort-section
+enum class SortBy : u8 { Default, None, Alignment, Name, Priority, Reverse };
+
+enum class Unresolved : u8 { Error, Warn, Ignore };
+
+struct Compression {
+  u32 type;  // ELFCOMPRESS_*, or 0
+  u32 level; // 0: the default
+};
+
+// Matches the names of symbols, in a version script or a dynamic list.
+struct SymbolPattern {
+  string_view name;
+  bool isCpp; // matches demangled names
+  bool isGlob;
+  SymbolPattern(string_view name, bool isCpp, bool mayBeGlob);
+};
+
+struct VersionDef {
+  string_view name;
+  std::vector<SymbolPattern> globals;
+  std::vector<SymbolPattern> locals;
+};
+
+// The options, by their names where possible. parseCommandLine() and linker scripts fill this in.
+struct Config {
+  // The target
+  string emulation; // -m
+  string bfdName;   // OUTPUT_FORMAT
+  // Which of three names in OUTPUT_FORMAT to use
+  bool bigEndian = false;
+  bool littleEndian = false;
+
+  // Files
+  string output;
+  string chroot;
+  string sysroot;
+  string dependencyFile;
+  std::vector<string> searchPaths;
+  bool nostdlib = false; // SEARCH_DIR has no effect
+  bool dependentLibraries = true;
+  // At the end of the command line, for dependent libraries
+  InputState lastState;
+  bool lastInLib = false;
+  u32 numGroups = 0; // --start-group and GROUP
+
+  // The kind of output
+  bool pie = false;
+  bool shared = false;
+  bool pic = false; // either
+  bool relocatable = false;
+  bool copyRelocs = false;   // either -r or --emit-relocs
+  bool resolveGroups = true; // section groups are not in the output
+
+  // Symbols
+  string entry;
+  bool warnMissingEntry = true;
+  std::vector<string> undefined;
+  std::vector<string> undefinedGlobs;
+  std::vector<string> tracedSymbols;
+  std::vector<string> wrap;
+  std::vector<string> excludeLibs;
+  std::vector<string> versionScripts;
+  std::vector<string> dynamicLists;
+  std::vector<VersionDef> versions = {{"local", {}, {}}, {"global", {}, {}}}; // by version index
+  std::vector<SymbolPattern> dynamicList;
+  bool undefinedVersion = false;
+  bool exportDynamic = false;
+  // The definitions of a shared library that its own references bind to
+  enum : u8 { None, NonWeakFunctions, Functions, NonWeak, All } symbolic = None;
+  bool symbolicList = false; // --dynamic-list: as All for symbols that are not in the list
+  bool gnuUnique = true;
+  bool allowMultipleDefinition = false;
+  Unresolved unresolved;
+  Unresolved unresolvedInShlib;
+  int zDynamicUndefined = -1; // -1: for dynamic linking only
+  // Whether a PLT entry or a copy may stand in for a protected function or variable of a shared library
+  bool ignoreFunctionAddress = false;
+  bool ignoreDataAddress = false;
+
+  // Dynamic linking
+  string interp;
+  string soname;
+  string rpath;
+  bool newDtags = true;
+  std::vector<string> filters;
+  std::vector<string> auxiliaries;
+  string init = "_init";
+  string fini = "_fini";
+  u32 dtFlags = 0;
+  u32 dtFlags1 = 0;
+  bool gnuHash = true;
+  bool sysvHash = true;
+  bool zNow = false;
+  bool zText = true;
+  bool zCombreloc = true;
+  bool zCopyreloc = true;
+  bool zRodynamic = false;
+  bool relrPack = false;
+  bool relrGlibc = false;
+  bool applyDynamicRelocs = false;
+
+  // Sections
+  bool gcSections = false;
+  bool zStartStopGC = true;
+  std::vector<string> keepUnique;
+  enum { NoFolding, FoldSafe, FoldAll } icf = NoFolding;
+  int optimize = 1; // -O
+  bool tagAll = false;
+  bool unique = false;
+  bool zKeepTextPrefix = false;
+  bool zKeepDataPrefix = false;
+  enum : u8 { PlaceOrphans, WarnOrphans, RejectOrphans } orphanHandling = PlaceOrphans;
+  std::vector<std::pair<GlobPattern, u64>> deadRelocValues; // -z dead-reloc-in-nonalloc
+
+  // The order of sections
+  SortBy sortSection = SortBy::Default;
+  string symbolOrderingFile;
+  bool warnSymbolOrdering = true;
+  string callGraphFile;
+  enum { NoCallGraphSort, Hfsort, Cdsort } callGraphSort = Cdsort;
+  string symbolOrderOutput;
+  std::vector<std::pair<GlobPattern, u32>> shuffleSections; // with the seeds
+
+  // The layout
+  std::vector<std::pair<string, u64>> sectionStarts; // --section-start
+  std::optional<string> imageBase;                   // null: the default of the target, also of the page sizes
+  std::optional<u64> maxPageSize;
+  std::optional<u64> commonPageSize;
+  bool nmagic = false;
+  bool omagic = false;
+  bool roSegment = true;
+  bool zRelro = true;
+  bool zLrodataAfterBss = true;
+  enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;
+  enum : u8 { NoExecStack, ExecStack, NoGnuStack } gnuStack = NoExecStack;
+  u64 stackSize = 0;
+  bool checkSections = true;
+
+  // Code
+  bool relax = true;
+  bool branchToBranch = false;
+  bool zForceIbt = false;
+  bool zShstk = false;
+  bool zRetpolineplt = false;
+  enum Report { NoReport, Warning, Error } zCetReport = NoReport;
+
+  // Sections of the linker
+  bool ehFrameHdr = false;
+  bool gdbIndex = false;
+  bool debugNames = false;
+  string packageMetadata;
+  std::optional<string> buildId; // to be overwritten if there is a hash
+  enum : u8 { NoHash, XXH3, BLAKE3 } buildIdHash = NoHash;
+
+  // .symtab and what else is in the output
+  u8 startStopVisibility = STV_PROTECTED;
+  enum : u8 { DiscardDefault, DiscardNone, DiscardLocals, DiscardAll } discard = DiscardDefault;
+  bool stripDebug = false;
+  bool stripAll = false; // implies stripDebug
+  bool sectionHeader = true;
+  Compression debugCompression{};
+  std::vector<std::pair<GlobPattern, Compression>> compressSections;
+
+  // Messages and reports
+  string errorHandlingScript;
+  bool demangle = true;
+  bool warnCommon = false;
+  bool warnBackrefs = false;
+  std::vector<GlobPattern> warnBackrefsExclude;
+  bool trace = false;
+  bool cref = false;
+  string mapFile;
+  string whyExtract;
+  string printArchiveStats;
+  string printGcSections;
+  bool printIcfSections = false;
+  bool printMemoryUsage = false;
+
+  int threads = 0;
+  bool time = false; // YAULD_TIME
+};
+} // namespace yauld

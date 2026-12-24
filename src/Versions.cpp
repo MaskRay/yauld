@@ -167,7 +167,9 @@ void Versioner::scanVersions() {
 
   // Of the globs, the last definition takes precedence, and "*" comes after all others.
   std::vector<Matcher> matchers, asterisks;
-  bool isInGlobal = false, isInLocal = false, hasWarned = false;
+  bool isInGlobal = false;
+  bool isInLocal = false;
+  bool hasWarned = false;
   for (u16 version = defs.size(); version-- > 0;)
     for (bool isLocal : {false, true})
       for (const SymbolPattern &pattern : patternsOf(version, isLocal)) {

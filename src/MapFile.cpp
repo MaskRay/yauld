@@ -14,7 +14,8 @@ namespace {
 // A symbol with a line below its input section.
 struct MapSymbol {
   const ObjFile *file;
-  u32 secIndex, symIndex;
+  u32 secIndex;
+  u32 symIndex;
   u64 va;
 };
 // By position in Ctx::liveObjs
