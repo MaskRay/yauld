@@ -611,6 +611,9 @@ OPTIONS = {  # the files, and the command lines that link them
           for f in ("1.o lib2.so", "-shared 2.o 3.o 4.o lib.so", "2.o 4.o lib.so --as-needed lib2.so --defsym _start=0")),
         "-z cet-report=warning 1.o lib2.so", "-m aarch64linux -z gcs=always -b binary group", "-z gcs-report=warning -z gcs-report=x -z bti-report=y 1.o lib2.so",
         "-z gcs=x -z start-stop-visibility=y -z gcs-report-dynamic -z cet-report=z --noinhibit-exec 1.o lib2.so"]),
+    # GOT loads of symbols that the linker defines after the scan
+    "linker-got": (["".join(f"mov {s}@gotpcrel(%rip), %rax\n" for s in ("_DYNAMIC", "__init_array_start", "__start_sec", "_end")) + '.section sec,"a"\n.quad 0\n',
+                    ".weak _DYNAMIC\nmov _DYNAMIC@gotpcrel(%rip), %rax\n"], ["-shared 1.o", "-shared 2.o", "-pie 1.o 2.o", "-shared 1.o 2.o -Bsymbolic --emit-relocs"]),
     "aarch64-execute-only": ([A64 + '.globl _start\n_start: bl g\n.section .rodata.a,"a"\n.quad 1\n', '.globl g\ng: ret\n.section .text.xo,"axy"\nret\n.section .rodata.s,"aMS",@progbits,1\n.asciz "s"\n.comm common,8\n'], [
         f"{o} {t}" for o in ("--execute-only", "--execute-only --no-execute-only", "-z execute-only-report=warning", "--execute-only -z execute-only-report=error", "--execute-only --no-rosegment",
                              "--execute-only -N", "--execute-only -r", "--execute-only --xosegment --noinhibit-exec")

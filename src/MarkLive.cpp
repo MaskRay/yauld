@@ -816,7 +816,8 @@ void yauld::markLive(Ctx &ctx) {
     if (!(state & Weak) && ctx.arg.unresolved != Unresolved::Ignore)
       return false;
     // addSymbolsOfSections() may define one of these.
-    return !symName(ctx, id).starts_with("__");
+    const string_view name = symName(ctx, id);
+    return !name.starts_with("__") && name != "_DYNAMIC";
   };
 
   PerThread<Vec<u32>> exported;
