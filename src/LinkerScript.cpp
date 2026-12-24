@@ -141,6 +141,13 @@ static LinkerSym &linkerSymOf(Ctx &ctx, const Assignment &assignment) {
 
 // Makes the assignment the definition of the symbol, in place of one in an input file.
 static void define(Ctx &ctx, Assignment &assignment, u32 id) {
+  const string_view name = assignment.name;
+  const std::vector<VersionDef> &versions = ctx.arg.versions;
+  if (const size_t at = name.find("@@"); at != string_view::npos)
+    if (std::any_of(versions.begin(), versions.end(),
+                    [&](const VersionDef &version) { return version.name == name.substr(at + 2); }))
+      unsupported(ctx, "a linker script that assigns to " + str(name));
+
   assignment.id = id;
   const bool isDefined = kindOf(ctx, id) == KDefined;
   if (!isDefined)
