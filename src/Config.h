@@ -118,7 +118,9 @@ struct Config {
   bool zCombreloc = true;
   bool zCopyreloc = true;
   bool zRodynamic = false;
-  int memtagMode = 0; // NT_MEMTAG_LEVEL_*
+  bool zNoBtCfi = false;  // An OpenBSD program violates the checks of branch targets,
+  bool zWxneeded = false; // or needs memory that is writable and executable.
+  int memtagMode = 0;     // NT_MEMTAG_LEVEL_*
   bool memtagHeap = false;
   bool memtagStack = false;
   bool androidMemtagNote = false;

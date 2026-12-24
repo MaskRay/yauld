@@ -708,8 +708,6 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
     inferTarget(ctx);
   if (!ctx.arch)
     fatal(ctx, "target emulation unknown: -m or at least one .o file required");
-  if (ctx.osabi == ELFOSABI_OPENBSD)
-    unsupported(ctx, "ELFOSABI_OPENBSD");
   if (ctx.hasBinary)
     for (u32 id = 1; id < ctx.objs.size(); ++id)
       if (ctx.objs[id]->isBinary)

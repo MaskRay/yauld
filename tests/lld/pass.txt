@@ -240,6 +240,7 @@ ELF/dynsym-no-rosegment.s
 ELF/dynsym-pie.s
 ELF/edata-etext.s
 ELF/edata-no-bss.s
+ELF/eh-frame-begin-end.s
 ELF/eh-frame-cfi-b-key.s
 ELF/eh-frame-dyn-rel.s
 ELF/eh-frame-fde-encoding.s
@@ -804,6 +805,7 @@ ELF/note.s
 ELF/obj-preempt-dso.s
 ELF/oformat-binary-ttext.s
 ELF/oformat-binary.s
+ELF/openbsd-phdr.s
 ELF/output-section.s
 ELF/pack-dyn-relocs-glibc.s
 ELF/pack-dyn-relocs-ifunc.s
@@ -879,6 +881,7 @@ ELF/relro-init-fini-script.s
 ELF/relro-non-contiguous-script-data.s
 ELF/relro-non-contiguous.s
 ELF/relro-omagic.s
+ELF/relro-openbsd.s
 ELF/relro-script.s
 ELF/relro-tls.s
 ELF/relro.s

@@ -66,6 +66,8 @@ bool yauld::isRelro(Ctx &ctx, const OutSec &out) {
     return true;
   if (std::find(std::begin(names), std::end(names), out.name) != std::end(names))
     return true;
+  if (ctx.osabi == ELFOSABI_OPENBSD && out.name == ".openbsd.randomdata")
+    return true;
   return ctx.arg.zKeepDataPrefix && (out.name == ".data.rel.ro.hot" || out.name == ".data.rel.ro.unlikely");
 }
 
@@ -159,6 +161,10 @@ private:
   void addSingle(u32 type, int out) {
     if (out >= 0)
       extend(ctx, add(type, phdrFlags(ctx.outs[out])), out);
+  }
+  void addNamed(u32 type, string_view name) {
+    const auto it = std::find_if(ctx.outs.begin(), ctx.outs.end(), [&](auto &out) { return out.name == name; });
+    addSingle(type, it == ctx.outs.end() ? -1 : it - ctx.outs.begin());
   }
   u32 loadFlags(const OutSec &out) const {
     if (config.omagic)
@@ -299,10 +305,19 @@ void PhdrCreator::run() {
   addSingle(PT_DYNAMIC, ctx.syn[SynDynamic].out);
   ctx.phdrs.insert(ctx.phdrs.end(), relros.begin(), relros.end());
   addSingle(PT_GNU_EH_FRAME, ctx.syn[SynEhFrameHdr].out);
+  if (ctx.osabi == ELFOSABI_OPENBSD) {
+    addNamed(PT_OPENBSD_MUTABLE, ".openbsd.mutable");
+    addNamed(PT_OPENBSD_RANDOMIZE, ".openbsd.randomdata");
+    addNamed(PT_OPENBSD_SYSCALLS, ".openbsd.syscalls");
+  }
   if (config.gnuStack != Config::NoGnuStack) {
     const u32 exec = config.gnuStack == Config::ExecStack ? PF_X : 0;
     add(PT_GNU_STACK, PF_R | PF_W | exec).align = 0;
   }
+  if (config.zNoBtCfi)
+    add(PT_OPENBSD_NOBTCFI, PF_X).align = 0;
+  if (config.zWxneeded)
+    add(PT_OPENBSD_WXNEEDED, PF_X).align = 0;
   addSingle(PT_GNU_PROPERTY, ctx.syn[SynGnuProperty].out);
   addNotes();
 }

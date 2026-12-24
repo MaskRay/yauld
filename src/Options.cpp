@@ -362,7 +362,7 @@ static constexpr OptId unsupportedOr[][2] = {
     {OPT_relax_gp, OPT_no_relax_gp},
 };
 static constexpr string_view unsupportedZ =
-    " hazardplt nobtcfi wxneeded "
+    " hazardplt "
     "zicfilp zicfiss zicfilp-unlabeled-report zicfilp-func-sig-report zicfiss-report ";
 // Keywords of -z that set DT_FLAGS and DT_FLAGS_1.
 static constexpr struct {
@@ -1034,6 +1034,8 @@ static void readLayoutOptions(Ctx &ctx, const OptArgList &args) {
   config.zKeepTextPrefix = args.zFlag("keep-text-section-prefix", "nokeep-text-section-prefix", false);
   config.zKeepDataPrefix = args.zFlag("keep-data-section-prefix", "nokeep-data-section-prefix", false);
   config.zRodynamic = args.hasZ("rodynamic");
+  config.zNoBtCfi = args.hasZ("nobtcfi");
+  config.zWxneeded = args.hasZ("wxneeded");
 
   if (const OptArg *arg = args.last({OPT_discard_all, OPT_discard_locals, OPT_discard_none})) {
     if (arg->id == OPT_discard_all)

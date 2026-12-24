@@ -1191,11 +1191,11 @@ u32 ScriptParser::readPhdrType() {
       {"PT_GNU_EH_FRAME", PT_GNU_EH_FRAME},
       {"PT_GNU_STACK", PT_GNU_STACK},
       {"PT_GNU_RELRO", PT_GNU_RELRO},
-      {"PT_OPENBSD_MUTABLE", 0x65a3dbe5},
-      {"PT_OPENBSD_RANDOMIZE", 0x65a3dbe6},
-      {"PT_OPENBSD_WXNEEDED", 0x65a3dbe7},
-      {"PT_OPENBSD_SYSCALLS", 0x65a3dbe9},
-      {"PT_OPENBSD_BOOTDATA", 0x65a41be6},
+      {"PT_OPENBSD_MUTABLE", PT_OPENBSD_MUTABLE},
+      {"PT_OPENBSD_RANDOMIZE", PT_OPENBSD_RANDOMIZE},
+      {"PT_OPENBSD_WXNEEDED", PT_OPENBSD_WXNEEDED},
+      {"PT_OPENBSD_SYSCALLS", PT_OPENBSD_SYSCALLS},
+      {"PT_OPENBSD_BOOTDATA", PT_OPENBSD_BOOTDATA},
   };
   const string_view tok = next();
   if (const std::optional<u64> number = parseInt(tok))
