@@ -543,7 +543,7 @@ struct Run {
     u64 size;
     u32 p2align;
   } segs[8];
-  u64 start;
+  u64 start; // the offset in the output section for which ObjFile::secOff is right
 };
 
 // A Run that has its place
@@ -553,7 +553,8 @@ struct RunRef {
   // Indices of its first and last section in ObjFile::secs
   u32 first;
   u32 last;
-  u32 linkedTo = 0; // of a single section with SHF_LINK_ORDER: index in ObjFile::secs
+  u32 linkedTo = 0;       // of a single section with SHF_LINK_ORDER: index in ObjFile::secs
+  Run *summary = nullptr; // null if it is not that of all these sections
 };
 
 // The part of a merged section for some hashes

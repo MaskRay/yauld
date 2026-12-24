@@ -420,6 +420,7 @@ void ThunkCreator::insertInto(const Range &range, std::span<ThunkSection *const>
         if (previous && rest.first != i) {
           RunRef part = rest;
           part.last = previous;
+          part.summary = rest.summary = nullptr;
           runs.push(part);
           rest.first = i;
         }

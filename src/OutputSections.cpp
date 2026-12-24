@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <span>
+#include <utility>
 
 using namespace yauld;
 
@@ -117,11 +118,18 @@ static u64 placeOrdered(Ctx &ctx, u32 cls) {
   return pos;
 }
 
+static u64 endOf(const Run &run, u64 pos) {
+  for (u32 i = 0; i < run.numSegs; ++i)
+    pos = alignTo(pos, 1ull << run.segs[i].p2align) + run.segs[i].size;
+  return pos;
+}
+
 // The sections of thunks can have a larger alignment than the output section, which then counts from its address.
 u64 yauld::placeWithThunks(Ctx &ctx, const OutSec &out) {
-  u64 dot = out.addr;
-  for (RunRef &run : ctx.classRuns[out.cls]) {
+  // Places the sections of a run from an offset on, and returns its end.
+  auto place = [&](const RunRef &run, u64 start) {
     ObjFile &file = *run.file;
+    u64 dot = out.addr + start;
     for (u32 i = run.first; i <= run.last; ++i) {
       const Sec &sec = file.secs[i];
       if (sec.osec != out.cls || !hasPlace(ctx, file, i))
@@ -130,9 +138,24 @@ u64 yauld::placeWithThunks(Ctx &ctx, const OutSec &out) {
       file.secOff[i] = dot - out.addr;
       dot += placedSize(ctx, file, sec);
     }
-    run.end = dot - out.addr;
+    return dot - out.addr;
+  };
+
+  // The summaries count from an aligned address, which out.addr is.
+  std::vector<const RunRef *> moved;
+  u64 pos = 0;
+  for (RunRef &run : ctx.classRuns[out.cls]) {
+    if (!run.summary) {
+      pos = place(run, pos);
+    } else {
+      if (std::exchange(run.summary->start, pos) != pos)
+        moved.push_back(&run);
+      pos = endOf(*run.summary, pos);
+    }
+    run.end = pos;
   }
-  return dot - out.addr;
+  parallelFor(ctx, moved.size(), [&](size_t i) { place(*moved[i], moved[i]->summary->start); }, 16);
+  return pos;
 }
 
 void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
@@ -343,12 +366,6 @@ void InputLayout::createOutputs() {
   }
 }
 
-static u64 endOf(const Run &run, u64 pos) {
-  for (u32 i = 0; i < run.numSegs; ++i)
-    pos = alignTo(pos, 1ull << run.segs[i].p2align) + run.segs[i].size;
-  return pos;
-}
-
 void InputLayout::placeRuns() {
   ctx.classRuns.resize(numCls);
   sizes.resize(numCls);
@@ -357,7 +374,7 @@ void InputLayout::placeRuns() {
       u64 &size = sizes[run.cls];
       run.start = size;
       size = endOf(run, run.start);
-      ctx.classRuns[run.cls].push({ctx.liveObjs[filePos], size, run.first, run.last});
+      ctx.classRuns[run.cls].push({ctx.liveObjs[filePos], size, run.first, run.last, /*linkedTo=*/0, &run});
     }
 }
 
@@ -365,10 +382,13 @@ void InputLayout::placeRuns() {
 void InputLayout::setOffsets(u32 filePos) {
   ObjFile &file = *ctx.liveObjs[filePos];
   Vec<Run> &runs = fileRuns[filePos];
+  u64 *positions = alloc<u64>(runs.size);
   Vec<u32> &runOf = *runOfClass;
   runOf.reserve(numCls);
-  for (u32 i = 0; i < runs.size; ++i)
+  for (u32 i = 0; i < runs.size; ++i) {
     runOf[runs[i].cls] = i + 1;
+    positions[i] = runs[i].start;
+  }
   for (u32 i = firstSec; i < file.numSecs; ++i) {
     const Sec &sec = file.secs[i];
     if (!hasPlace(ctx, file, i))
@@ -377,7 +397,7 @@ void InputLayout::setOffsets(u32 filePos) {
     // A class without a run is ordered.
     if (!run)
       continue;
-    u64 &pos = runs[run - 1].start;
+    u64 &pos = positions[run - 1];
     pos = alignTo(pos, 1ull << placedAlign(ctx, file, sec));
     file.secOff[i] = pos;
     pos += placedSize(ctx, file, sec);

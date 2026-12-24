@@ -611,6 +611,11 @@ OPTIONS = {  # the files, and the command lines that link them
         '.section .text.near2,"ax"\nnear2: local2: mov x0, 1\nret\n.data\nfar: .long 0\n'],
         [f"--icf=all {o} -T t 1.o" for o in ("", "-pie")],
         {"t": "SECTIONS { .text 0x10000 : { *(.text) } .rodata : { *(.rodata) } .near 0x800fff8 : { *(.text.first) *(.text.near*) } .data 0x20000000 : { *(.data) } }"}),
+    # Landing pads move the code of later files, also if .text starts at an address that is not aligned.
+    "aarch64-thunk-move": ([A64 + ".globl _start\n_start: bl far\n", A64 + ".globl f1, f2\n" + "".join(
+        f'.section .text.x{i},"ax"\n.p2align {i + 2}\nf{i}: nop\nret\n' for i in range(4)),
+        A64 + 'bl f1\n.p2align 4\nlast: ret\n.section code,"awx"\n.globl far, last\nfar: bl f1\nbl f2\nbl last\n'],
+        [f"-z force-bti -Ttext={text} --section-start=code=0x20000000 {o} 1.o 2.o 3.o" for text in ("0x300000", "0x300004") for o in ("", "-pie")]),
     # Small outputs in which one branch goes far beyond the sections
     "aarch64-far-branch": ([A64 + f".globl _start, g\n_start: {text}\n.section .text.g,\"ax\"\ng: nop\nl: ret\n" for text in (
         "bl g+0x10000000", "b l-0x9000000", "bl far\n.globl far\n.set far, g+0x9000000", "bl far\nbl far\n.globl far\n.set far, g-0x9000000",
