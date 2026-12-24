@@ -466,8 +466,11 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
   bool hasRelative = false;
   for (; rel != end; ++rel) {
     const RelClass cls = rel->type < Scan::classes.size() ? Scan::classes[rel->type] : CUnknown;
-    if (cls == CNone)
+    if (cls == CNone) {
+      if (rel->sym >= file.numSyms)
+        fatal(ctx, file.name() + ": invalid symbol index");
       continue;
+    }
     auto relaxesGot = [&] {
       return ctx.arg.relax && rel->offset < sec->size && Scan::relaxesGot(Pic, data + rel->offset, *rel);
     };
@@ -928,10 +931,10 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
   for (u32 i = first; i < last; ++i) {
     const Rela &rel = rels[i];
     RelClass cls = ctx.arch->classOf(rel.type);
-    if (cls == CNone)
-      continue;
     if (rel.sym >= file.numSyms)
       fatal(ctx, file.name() + ": invalid symbol index");
+    if (cls == CNone)
+      continue;
 
     const DiagKey key = scanKey(file, sec, i);
     // With --noinhibit-exec, errors are warnings, and the relocation has no effect.
@@ -1166,6 +1169,8 @@ const Sec *yauld::functionOf(Ctx &ctx, const ObjFile &file, const Sec &ehFrame, 
   if (symIndex < file.firstGlobal) {
     function = &file.secs[file.secOf(file.syms[symIndex])];
   } else {
+    if (unlikely(symIndex >= file.numSyms))
+      failFile(ctx, file, "invalid symbol index");
     function = ctx.symSec[file.symId[symIndex - file.firstGlobal]];
     if (!function)
       return nullptr;
