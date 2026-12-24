@@ -937,7 +937,7 @@ Target yauld::targetOf(Ctx &ctx, u32 id) {
     return def.file ? !ctx.symSec[id] : ctx.linkerSyms[def.sym].isAbsolute;
   };
   target.absolute = target.undef || isAbsolute();
-  target.ifunc = type == STT_GNU_IFUNC && !target.preempt && !target.absolute;
+  target.ifunc = type == STT_GNU_IFUNC && !target.preempt && !target.undef;
   return target;
 }
 

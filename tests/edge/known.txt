@@ -85,9 +85,7 @@ i386 | 99 refused
 icf-rel | 7 refused
 incompatible-emulation | 5 refused
 just-symbols | 2 refused
-just-symbols | kn.o --just-symbols=kr.o -o %o | output
-just-symbols | kn.o --just-symbols=k.o -o %o -M | messages, output
-just-symbols | kn.o k.o --just-symbols=k.o -o %o -z muldefs -M | messages, output
+just-symbols | kn.o k.o --just-symbols=k.o -o %o -z muldefs -M | output
 lto-mode-no-bitcode | 15 refused
 map-tls | -T a.lds a.o -o %o -M | messages
 map-tls | -T a.lds a.o -o %o -M --noinhibit-exec | messages
