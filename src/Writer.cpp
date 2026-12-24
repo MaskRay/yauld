@@ -1107,19 +1107,16 @@ static Rela irelativeOf(Ctx &ctx, const Ifunc &ifunc) {
   return {gotPltEntryVA(ctx, ifunc.plt), ctx.arch->irelativeRel, 0, i64(ifunc.resolver)};
 }
 
-// Writes what the ifuncs have in .got.plt, .symtab and .strtab.
-static void writeIfuncs(Ctx &ctx) {
-  const bool hasSymtab = synOut(ctx, SynSymtab);
-  ElfSym *entry = hasSymtab ? (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver : nullptr;
+// Writes the second symbols of ifuncs whose symbols have the addresses of PLT entries: those of the resolvers.
+static void writeResolverSymbols(Ctx &ctx) {
+  if (!synOut(ctx, SynSymtab))
+    return;
+  ElfSym *entry = (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = ctx.resolverNames;
   for (const Ifunc &ifunc : ctx.ifuncs) {
-    if (ctx.arg.applyDynamicRelocs)
-      write<u64>(synAt(ctx, SynGotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynGotPlt)), ifunc.resolver);
-    if (!ifunc.isCanonical || !hasSymtab)
+    if (!ifunc.isCanonical)
       continue;
-
-    // The symbol has the address of the PLT entry. A second one of the same name has that of the resolver.
     const ObjFile &file = fileOfIfunc(ctx, ifunc);
     const ElfSym &def = ifunc.id ? elfSym(ctx, ifunc.id) : file.syms[ifunc.local.sym];
     const u32 shndx = ctx.shndxOfClass[file.secs[file.secOf(def)].osec];
@@ -1256,7 +1253,10 @@ static void fillGaps(Ctx &ctx) {
   fillGap(pos, hasShdrs ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
 
   for (int i = 0; i < numSynthetics; ++i) {
-    if (ctx.syn[i].out < 0 || ctx.outs[ctx.syn[i].out].type == SHT_NOBITS)
+    if (ctx.syn[i].out < 0)
+      continue;
+    const OutSec &out = ctx.outs[ctx.syn[i].out];
+    if (out.type == SHT_NOBITS || !out.encoded.empty())
       continue;
     const u64 off = ctx.syn[i].off;
     const u64 size = synSec(ctx, Synthetic(i)).size;
@@ -1369,7 +1369,8 @@ static void writeSmall(Ctx &ctx) {
   copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);
   writeNotes(ctx);
   copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
-  copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
+  if (const OutSec *shstrtab = synOut(ctx, SynShstrtab); shstrtab && shstrtab->encoded.empty())
+    copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
   copy(SynVerdef, ctx.verdef.data, ctx.verdef.size);
   copy(SynVerneed, ctx.verneed.data, ctx.verneed.size);
   copy(SynGnuHash, ctx.gnuHash.data, 4 * ctx.gnuHash.size);
@@ -1380,7 +1381,10 @@ static void writeSmall(Ctx &ctx) {
   writeDynamicSymbols(ctx);
   writeGot(ctx);
   writeDynRelocs(ctx);
-  writeIfuncs(ctx);
+  writeResolverSymbols(ctx);
+  if (ctx.arg.applyDynamicRelocs)
+    for (const Ifunc &ifunc : ctx.ifuncs)
+      write<u64>(synAt(ctx, SynGotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynGotPlt)), ifunc.resolver);
 
   ctx.arch->writePlt(ctx);
   writeRelaPlt(ctx);
@@ -1432,7 +1436,7 @@ static void addSectionTasks(Ctx &ctx, Vec<Task> &tasks, const OutSec *only) {
   auto isSkipped = [&](const OutSec &out) { return out.type == SHT_NOBITS || (only && only != &out); };
   for (u32 i = 0; i < ctx.outs.size(); ++i) {
     const OutSec &out = ctx.outs[i];
-    if (isSkipped(out) || isSynthetic(ctx, out))
+    if (isSkipped(out) || (out.encoded.empty() && isSynthetic(ctx, out)))
       continue;
     if (!out.encoded.empty()) {
       u64 off = out.off;
@@ -1494,32 +1498,38 @@ static void addFileTasks(Ctx &ctx, Vec<Task> &tasks, Task::Kind kind, u64 off, u
 }
 
 // Divides what is to be written into tasks, in the order of the file.
+constexpr u64 smallTask = 64 << 10;
+
+// Adds the tasks for .symtab and .strtab.
+static void addSymtabTasks(Ctx &ctx, Vec<Task> &tasks) {
+  if (!synOut(ctx, SynSymtab))
+    return;
+  const u64 symtabOff = ctx.syn[SynSymtab].off;
+  addFileTasks(ctx, tasks, Task::Locals, symtabOff, smallTask,
+               [](const ObjFile &file) { return file.numLocals * sizeof(ElfSym); });
+  for (u32 i = 0; i < ctx.symChunks.size; ++i)
+    tasks.push({symtabOff + ctx.symChunks[i].global * sizeof(ElfSym), Task::Globals, i, 0, 0});
+}
+
 static Vec<Task> makeTasks(Ctx &ctx) {
-  constexpr u64 small = 64 << 10;
   Vec<Task> tasks;
   addSectionTasks(ctx, tasks, /*only=*/nullptr);
 
   if (ctx.syn[SynEhFrame].out >= 0)
-    addFileTasks(ctx, tasks, Task::Eh, ctx.syn[SynEhFrame].off, 4 * small, [](const ObjFile &file) {
+    addFileTasks(ctx, tasks, Task::Eh, ctx.syn[SynEhFrame].off, 4 * smallTask, [](const ObjFile &file) {
       u64 size = 0;
       for (const EhSec &eh : file.ehs)
         size += eh.sec->size;
       return size;
     });
-  if (ctx.syn[SynSymtab].out >= 0) {
-    const u64 symtabOff = ctx.syn[SynSymtab].off;
-    addFileTasks(ctx, tasks, Task::Locals, symtabOff, small,
-                 [](const ObjFile &file) { return file.numLocals * sizeof(ElfSym); });
-    for (u32 i = 0; i < ctx.symChunks.size; ++i)
-      tasks.push({symtabOff + ctx.symChunks[i].global * sizeof(ElfSym), Task::Globals, i, 0, 0});
-  }
+  addSymtabTasks(ctx, tasks);
 
   // Without --pack-dyn-relocs=relr, all relative relocations are in .rela.dyn.
   u32 first = 0;
   while (first < ctx.relativeWords.size && ctx.numRelative && !ctx.arg.androidPack) {
     u32 end = first;
     u32 numRelocs = 0;
-    while (end < ctx.relativeWords.size && numRelocs < small / sizeof(Rela))
+    while (end < ctx.relativeWords.size && numRelocs < smallTask / sizeof(Rela))
       numRelocs += ctx.relativeWords[end++].rela.size;
     if (numRelocs)
       tasks.push({ctx.syn[SynRelaDyn].off, Task::Relative, 0, first, end});
@@ -1544,7 +1554,7 @@ static void writeData(Ctx &ctx, const OutSec &out) {
   }
 }
 
-// Runs a task of addSectionTasks(), except for those of compressed sections.
+// Runs a task of addSectionTasks(), except for those of OutSec::encoded, or of addSymtabTasks().
 static void writeContents(Ctx &ctx, const Task &task) {
   switch (task.kind) {
   case Task::Range:
@@ -1560,6 +1570,13 @@ static void writeContents(Ctx &ctx, const Task &task) {
     break;
   case Task::DebugNames:
     writeDebugNames(ctx, ctx.out.buf + task.off, task.index);
+    break;
+  case Task::Locals:
+    for (u32 pos = task.begin; pos < task.end; ++pos)
+      writeLocals(ctx, *ctx.liveObjs[pos]);
+    break;
+  case Task::Globals:
+    writeGlobals(ctx, task.index);
     break;
   default:
     __builtin_unreachable();
@@ -1579,6 +1596,65 @@ static Compression compressionOf(Ctx &ctx, const OutSec &out) {
   return compression;
 }
 
+// Moves local symbols to where the order of lld has them.
+static void reorderLocals(Ctx &ctx) {
+  if (ctx.localOrder.empty() || !synOut(ctx, SynSymtab))
+    return;
+  auto reorder = [&](auto *entries) {
+    const std::vector old(entries, entries + ctx.localOrder.size());
+    for (u32 i = 0; i < old.size(); ++i)
+      entries[ctx.localOrder[i]] = old[i];
+  };
+  reorder((ElfSym *)synAt(ctx, SynSymtab));
+  if (!ctx.symtabShndx.empty())
+    reorder(ctx.symtabShndx.data());
+}
+
+// Lets what follows write to a zeroed buffer instead of the output file.
+static void useBuffer(Ctx &ctx, u64 size) {
+  ctx.out.buf = (u8 *)mmap(nullptr, size + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (ctx.out.buf == MAP_FAILED)
+    fatal(ctx, "cannot allocate memory to compress sections");
+}
+
+// Writes .symtab and .strtab to OutSec::encoded. Each task writes to both.
+static void encodeSymtab(Ctx &ctx) {
+  OutSec &symtab = *synOut(ctx, SynSymtab);
+  OutSec &strtab = *synOut(ctx, SynStrtab);
+  if (synOut(ctx, SynSymtabShndx) || !isSynthetic(ctx, symtab) || !isSynthetic(ctx, strtab)) {
+    unsupported(ctx, "--compress-sections for " + str(symtab.name));
+    return;
+  }
+  useBuffer(ctx, symtab.size + strtab.size);
+  ctx.syn[SynSymtab].off = 0;
+  ctx.syn[SynStrtab].off = symtab.size;
+  Vec<Task> tasks;
+  addSymtabTasks(ctx, tasks);
+  parallelFor(ctx, tasks.size, [&](size_t i) { writeContents(ctx, tasks[i]); });
+  writeSpecialSymbols(ctx);
+  writeResolverSymbols(ctx);
+  reorderLocals(ctx);
+  symtab.encoded = {{(char *)ctx.out.buf, symtab.size}};
+  strtab.encoded = {{(char *)ctx.out.buf + symtab.size, strtab.size}};
+  // writeOutput() has nothing more to write to them.
+  ctx.syn[SynSymtab].out = -1;
+  ctx.syn[SynStrtab].out = -1;
+}
+
+// Writes a section without SHF_ALLOC to a buffer at Ctx::out.
+static void writeToBuffer(Ctx &ctx, OutSec &out) {
+  // addSectionTasks() has no tasks for the other sections of the linker.
+  for (int i = 0; i < numSynthetics; ++i)
+    if (synOut(ctx, Synthetic(i)) == &out && i != SynDebugNames && i != SynGdbIndex)
+      unsupported(ctx, "--compress-sections for " + str(out.name));
+  useBuffer(ctx, out.size);
+  out.off = 0;
+  Vec<Task> tasks;
+  addSectionTasks(ctx, tasks, &out);
+  parallelFor(ctx, tasks.size, [&](size_t i) { writeContents(ctx, tasks[i]); });
+  writeData(ctx, out);
+}
+
 void yauld::compressSections(Ctx &ctx) {
   for (OutSec &out : ctx.outs) {
     const Compression compression = compressionOf(ctx, out);
@@ -1591,28 +1667,27 @@ void yauld::compressSections(Ctx &ctx) {
     }
     if (ctx.e.count)
       continue;
-    if (!out.encoded.empty())
+    // lld writes the uncompressed contents over the compressed ones, and past their end.
+    if (out.type == SHT_CREL)
       unsupported(ctx, "--compress-sections for " + str(out.name));
-    // addSectionTasks() has no tasks for the other sections of the linker.
-    for (int i = 0; i < numSynthetics; ++i)
-      if (synOut(ctx, Synthetic(i)) == &out && i != SynDebugNames && i != SynGdbIndex)
-        unsupported(ctx, "--compress-sections for " + str(out.name));
+    if (&out == synOut(ctx, SynSymtab) || &out == synOut(ctx, SynStrtab))
+      encodeSymtab(ctx);
+    else if (&out == synOut(ctx, SynShstrtab) && isSynthetic(ctx, out))
+      out.encoded = {ctx.shstrtab.data};
 
-    // Write it to a buffer that takes the place of the output file.
     out.align = 1;
-    out.off = 0;
-    ctx.out.buf = (u8 *)mmap(nullptr, out.size + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (ctx.out.buf == MAP_FAILED)
-      fatal(ctx, "cannot allocate memory to compress " + str(out.name));
-    Vec<Task> tasks;
-    addSectionTasks(ctx, tasks, &out);
-    parallelFor(ctx, tasks.size, [&](size_t i) { writeContents(ctx, tasks[i]); });
-    writeData(ctx, out);
-    out.encoded = compress(ctx, {(char *)ctx.out.buf, out.size}, compression);
-    munmap(ctx.out.buf, out.size + 1);
+    std::vector<string_view> compressed;
+    if (out.encoded.empty()) {
+      writeToBuffer(ctx, out);
+      compressed = compress(ctx, {(char *)ctx.out.buf, out.size}, compression);
+      munmap(ctx.out.buf, out.size + 1);
+    } else {
+      compressed = compress(ctx, out.encoded[0], compression);
+    }
     // It stays as it is if compression does not make it smaller.
-    if (out.encoded.empty())
+    if (compressed.empty())
       continue;
+    out.encoded = std::move(compressed);
     out.size = 0;
     for (string_view part : out.encoded)
       out.size += part.size();
@@ -1631,20 +1706,6 @@ static void checkFileSize(Ctx &ctx) {
   for (const OutSec &out : ctx.outs)
     msg += str(out.name) + " " + std::to_string(out.size) + "\n";
   fatal(ctx, msg);
-}
-
-// Moves local symbols to where the order of lld has them.
-static void reorderLocals(Ctx &ctx) {
-  if (ctx.localOrder.empty() || !synOut(ctx, SynSymtab))
-    return;
-  auto reorder = [&](auto *entries) {
-    const std::vector old(entries, entries + ctx.localOrder.size());
-    for (u32 i = 0; i < old.size(); ++i)
-      entries[ctx.localOrder[i]] = old[i];
-  };
-  reorder((ElfSym *)synAt(ctx, SynSymtab));
-  if (!ctx.symtabShndx.empty())
-    reorder(ctx.symtabShndx.data());
 }
 
 void yauld::writeOutput(Ctx &ctx) {
@@ -1679,6 +1740,8 @@ void yauld::writeOutput(Ctx &ctx) {
     case Task::ShardOf:
     case Task::GdbIndex:
     case Task::DebugNames:
+    case Task::Locals:
+    case Task::Globals:
       writeContents(ctx, task);
       break;
     case Task::Encoded: {
@@ -1691,13 +1754,6 @@ void yauld::writeOutput(Ctx &ctx) {
       for (u32 pos = task.begin; pos < task.end; ++pos)
         writeEhFrame(ctx, pos);
       finishEhTask();
-      break;
-    case Task::Locals:
-      for (u32 pos = task.begin; pos < task.end; ++pos)
-        writeLocals(ctx, *ctx.liveObjs[pos]);
-      break;
-    case Task::Globals:
-      writeGlobals(ctx, task.index);
       break;
     case Task::Relative:
       for (u32 k = task.begin; k < task.end; ++k)
