@@ -18,7 +18,6 @@ VARIANTS = {
 KNOWN = {
     "gnu-ifunc-plt.s": "--shuffle-sections=*=0",  # a random order
     "linkerscript/discard-plt.s": "",  # calls the PLT that it discards
-    "linkerscript/overlapping-sections.s": "--noinhibit-exec",  # two sections written to the same bytes at once
     "time-trace.s": "--time-trace=-",  # prints times
 }
 BAD = ("DIFFERENT", "DIFFERENT REPLACED", "WRONGLY ACCEPTED", "WRONGLY REJECTED", "CRASHED")

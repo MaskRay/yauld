@@ -652,7 +652,6 @@ ELF/linkerscript/output-section-include.test
 ELF/linkerscript/outputarch.test
 ELF/linkerscript/outsections-addr.s
 ELF/linkerscript/overlap-nobits.s
-ELF/linkerscript/overlapping-sections.s
 ELF/linkerscript/overlay-keep.test
 ELF/linkerscript/overlay-phdr.test
 ELF/linkerscript/overlay-symbols.test

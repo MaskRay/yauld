@@ -348,7 +348,7 @@ void removeEmptyLoads(Ctx &ctx);
 void assignFileOffsets(Ctx &ctx);
 // Leaves the sections without SHF_ALLOC out of the file, for --oformat=binary.
 void dropUnallocated(Ctx &ctx);
-// Reports output sections that overlap.
+// Reports output sections that overlap, and refuses to write those that do in the file.
 void checkSections(Ctx &ctx);
 // Stops if addresses are too large for this linker.
 void checkSupported(Ctx &ctx);

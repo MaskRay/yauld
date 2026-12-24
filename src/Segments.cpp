@@ -505,10 +505,12 @@ struct SectionStart {
 };
 } // namespace
 
-// Reports neighbors that overlap. what: which kind of address `sections` has (lld: checkOverlap)
-static void checkOverlap(Ctx &ctx, const char *what, std::vector<SectionStart> &sections, bool isVirtual) {
+// Reports neighbors that overlap, and returns whether there are any. what: which kind of address `sections` has (lld:
+// checkOverlap)
+static bool checkOverlap(Ctx &ctx, const char *what, std::vector<SectionStart> &sections, bool isVirtual) {
   std::sort(sections.begin(), sections.end(),
             [](const SectionStart &a, const SectionStart &b) { return a.start < b.start; });
+  bool isFound = false;
   for (size_t i = 1; i < sections.size(); ++i) {
     const auto [start, a] = sections[i - 1];
     const auto [nextStart, b] = sections[i];
@@ -517,18 +519,22 @@ static void checkOverlap(Ctx &ctx, const char *what, std::vector<SectionStart> &
     // The sections of an OVERLAY have the same address.
     if (isVirtual && a->desc->inOverlay && b->desc->inOverlay)
       continue;
+    isFound = true;
+    if (!ctx.arg.checkSections)
+      break;
     const string aName = str(a->name);
     const string bName = str(b->name);
     errorOrWarn(ctx, "section " + aName + " " + what + " range overlaps with " + bName + "\n>>> " + aName +
                          " range is " + rangeToString(start, a->size) + "\n>>> " + bName + " range is " +
                          rangeToString(nextStart, b->size));
   }
+  return isFound;
 }
 
 // lld: Writer::checkSections
 void yauld::checkSections(Ctx &ctx) {
   for (const OutSec &out : ctx.outs)
-    if (isAlloc(out) && out.addr + out.size < out.addr)
+    if (ctx.arg.checkSections && isAlloc(out) && out.addr + out.size < out.addr)
       errorOrWarn(ctx, "section " + str(out.name) + " at " + hex(out.addr) + " of size " + hex(out.size) +
                            " exceeds available address space");
 
@@ -547,11 +553,14 @@ void yauld::checkSections(Ctx &ctx) {
     if (!isNobits)
       loadAddresses.push_back({loadAddress(ctx, out), &out});
   }
-  checkOverlap(ctx, "file", files, /*isVirtual=*/false);
-  if (ctx.arg.relocatable)
-    return;
-  checkOverlap(ctx, "virtual address", addresses, /*isVirtual=*/true);
-  checkOverlap(ctx, "load address", loadAddresses, /*isVirtual=*/false);
+  const bool overlapsInFile = checkOverlap(ctx, "file", files, /*isVirtual=*/false);
+  if (ctx.arg.checkSections && !ctx.arg.relocatable) {
+    checkOverlap(ctx, "virtual address", addresses, /*isVirtual=*/true);
+    checkOverlap(ctx, "load address", loadAddresses, /*isVirtual=*/false);
+  }
+  // The contents would depend on the order in which ld.lld writes the sections.
+  if (overlapsInFile && !ctx.e.count)
+    unsupported(ctx, "writing output sections that overlap in the file");
 }
 
 void yauld::checkSupported(Ctx &ctx) {

@@ -1950,7 +1950,7 @@ _start: call nosuch
 .section foo,"aw"
 .quad 2, alsonot
 """], [f"--threads=1 {o} 1.o" for o in ("--section-start=.data=0x500000 --section-start=foo=0x500004", "--section-start=.data=0x1000",
-        "--section-start=foo=0x500004 -Tdata=0x500000 --noinhibit-exec", "--defsym x=y", "-shared --section-start=foo=0x10", "--gc-sections --icf=none -e nosuch")]),
+        "--defsym x=y", "-shared --section-start=foo=0x10", "--gc-sections --icf=none -e nosuch")]),
     "just-symbols": ([START + ".globl own\nown: call f\nmov v@gotpcrel(%rip), %rax\nlea v(%rip), %rax\n.data\n.quad v, f\n",
         ".globl f, v\nf: call undef\nlocal: ret\n.data\n.quad 1\n.type v,@object\n.size v,8\nv: .quad local\n.comm c,8,8\n"], [
         f"{o} 1.o --just-symbols{s}2.o" for o in ("-no-pie", "-pie -z notext", "-shared -z notext --cref", "--gc-sections -Map=-") for s in ("=", " ")] + [

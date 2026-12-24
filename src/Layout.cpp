@@ -652,8 +652,7 @@ void yauld::layoutOutput(Ctx &ctx) {
   writeMapAndCref(ctx);
   if (ctx.arg.printMemoryUsage)
     printMemoryUsage(ctx);
-  if (ctx.arg.checkSections)
-    checkSections(ctx);
+  checkSections(ctx);
   checkErrors(ctx);
   checkSupported(ctx);
   if (hasHeaders)

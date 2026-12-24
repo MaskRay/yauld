@@ -10,9 +10,8 @@ import argparse, collections, concurrent.futures, os, re, subprocess, sys, tempf
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 KNOWN = f"{HERE}/../tests/edge/known.txt"
-# Tests of options that only auld has or that are out of scope, and of sections that overlap in the file: there the last
-# thread wins.
-SKIPPED = ("exec-after-link", "branch-to-branch", "overlap")
+# Tests of options that only auld has or that are out of scope
+SKIPPED = ("exec-after-link", "branch-to-branch")
 PARTS = ("exit status", "messages", "output")
 
 

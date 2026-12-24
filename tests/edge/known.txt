@@ -98,6 +98,7 @@ ordering | 4 refused
 ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt | messages
 ordering | syn.o so.o -o %o --symbol-ordering-file lds.txt -shared -Bsymbolic -z notext --version-script so.ver | messages
 ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt -T syn.lds --unresolved-symbols=ignore-all | messages
+overlap | 10 refused
 ppc32-dyn | 21 refused
 ppc32-misc | 15 refused
 ppc32-tls | 13 refused
@@ -121,6 +122,7 @@ section-type-names | aa.o am.o -o %o | messages
 shared-version-errors | a.o good.so badaux.so badidx.so -o %o -t | messages
 shared-version-errors | a.o badaux.so good.so b.o -o %o -t | messages
 size-demoted | 16 refused
+sort-ties | 1 refused
 sort-ties | -pie a.o two.o -T ov.lds -o %o | output
 sort-ties | -pie two.o a.o -T ov.lds -o %o | output
 sort-ties | -shared a.o two.o -T ov.lds -o %o | output
@@ -129,7 +131,6 @@ sort-ties | -shared a.o two.o -T ov.lds -o %o -z pack-relative-relocs | output
 sort-ties | -shared a.o two.o -T ov.lds -o %o --pack-dyn-relocs=android | output
 sort-ties | -pie two.o a.o -T ov.lds -o %o --pack-dyn-relocs=android+relr | output
 sort-ties | -shared a2.o two.o -T ov.lds -o %o | output
-sort-ties | s.o f*.o -T same.lds -o %o --noinhibit-exec | output
 sort-ties-big | -pie big.o -T ov.lds -o %o | output
 sort-ties-big | -shared big.o -T ov.lds -o %o | output
 sort-ties-big | -pie big.o -T ov.lds -o %o -z pack-relative-relocs | output
