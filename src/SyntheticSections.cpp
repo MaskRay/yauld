@@ -35,7 +35,8 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   };
   constexpr u16 A = SAlloc;
   constexpr u16 AW = SAlloc | SWrite;
-  constexpr u16 AX = SAlloc | SExec;
+  // The code of the linker has no data.
+  const u16 AX = SAlloc | SExec | (ctx.arch->machineFlagIsCommon ? SMachine : 0);
   const Config &config = ctx.arg;
   const LinkerScript &script = *ctx.script;
   const bool isDynamic = ctx.hasDynsym;
@@ -96,12 +97,16 @@ static u64 countDynRelocs(Ctx &ctx) {
   return count;
 }
 
-// Whether .got.plt has the entries of the dynamic linker. What refers to _GLOBAL_OFFSET_TABLE_ needs them, too.
-static bool needsGotPltHeader(Ctx &ctx) {
-  if (ctx.pltSyms.size || ctx.needsGotBase)
+static bool refersToGotBase(Ctx &ctx) {
+  if (ctx.needsGotBase)
     return true;
   return std::any_of(ctx.linkerSyms.begin(), ctx.linkerSyms.end(),
-                     [](const LinkerSym &sym) { return sym.kind == LinkerSym::GotPlt; });
+                     [](const LinkerSym &sym) { return sym.kind == LinkerSym::GotBase; });
+}
+
+// Whether .got.plt has the entries of the dynamic linker. What refers to _GLOBAL_OFFSET_TABLE_ needs them, too.
+static bool needsGotPltHeader(Ctx &ctx) {
+  return ctx.pltSyms.size || (ctx.arch->gotBaseInGotPlt && refersToGotBase(ctx));
 }
 
 // .relro_padding fills the last page of the sections that are read-only after relocation.
@@ -166,7 +171,8 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynEhFrameHdr, 12 + 8 * u64(ctx.numFdes), hasEhFrame);
   add(SynEhFrame, ehFrameSize, hasEhFrame);
   add(SynPackageNote, 16 + alignTo(config.packageMetadata.size() + 1, 4));
-  add(SynGot, 8 * u64(ctx.gotEntries.size), ctx.gotEntries.size || ctx.gotRelaxed);
+  const bool hasGotBase = !arch.gotBaseInGotPlt && refersToGotBase(ctx);
+  add(SynGot, 8 * u64(ctx.gotEntries.size), ctx.gotEntries.size || ctx.gotRelaxed || hasGotBase);
   add(SynGotPlt, 8 * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
   add(SynRelaPlt, relaSize * numPlt, numPlt);
   // The header of .plt or, with .plt.sec, that of the latter
@@ -255,6 +261,7 @@ void yauld::computeDynamic(Ctx &ctx) {
   if (!config.shared && !config.zRodynamic)
     add(DT_DEBUG, 0);
 
+  const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
   // Relocations. Returns false if there is no such section. One that SECTIONS discards counts.
   auto addRange = [&](Synthetic syn, i64 tag, i64 sizeTag, u64 extraSize) {
     const bool exists = synOut(ctx, syn) || ctx.syn[syn].discarded;
@@ -277,9 +284,14 @@ void yauld::computeDynamic(Ctx &ctx) {
     add(dtRelrent, 8);
   }
   if (addRange(SynRelaPlt, DT_JMPREL, DT_PLTRELSZ, 0)) {
+    auto isVariantPcs = [&](u32 id) { return otherBits(ctx, id) & STO_AARCH64_VARIANT_PCS; };
+    if (isAArch64 && std::any_of(ctx.pltSyms.begin(), ctx.pltSyms.end(), isVariantPcs))
+      add(DT_AARCH64_VARIANT_PCS, 0);
     add(DT_PLTGOT, synAddr(ctx, SynGotPlt));
     add(DT_PLTREL, DT_RELA);
   }
+  if (isAArch64 && ctx.features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI)
+    add(DT_AARCH64_BTI_PLT, 0);
 
   add(DT_SYMTAB, synAddr(ctx, SynDynsym));
   add(DT_SYMENT, symSize);

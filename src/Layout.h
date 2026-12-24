@@ -188,11 +188,16 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &file, u32 symIndex, GotUse use) {
     fatal(ctx, file.name() + ": the scan has missed a GOT entry for " + symbolName(ctx, file, symIndex));
   return gotEntryVA(ctx, slot);
 }
+// Returns the bits of st_other that are not for the visibility.
+inline u8 otherBits(Ctx &ctx, u32 id) { return ctx.symDef[id].file ? elfSym(ctx, id).other & ~3 : 0; }
 // Returns the size of a symbol, or 0 if its address is a PLT entry.
 u64 sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex);
 // Reports a value that is not in [min, max]. loc: the place of the relocation in the output
 [[gnu::cold]] void rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc, i64 value,
-                              i64 min, u64 max);
+                              i64 min, u64 max, u32 numErrors = 0);
+// Reports a value that is not a multiple of align.
+[[gnu::cold]] void alignmentError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc,
+                                  u64 value, u32 align, u32 numErrors);
 
 // .symtab
 

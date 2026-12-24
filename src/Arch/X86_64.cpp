@@ -3,6 +3,7 @@
 // lld: Arch/X86_64.cpp
 
 #include "../Layout.h"
+#include "RelocValue.h"
 #include "Scan.h"
 
 using namespace yauld;
@@ -16,7 +17,9 @@ struct X86_64 final : Arch {
   X86_64(PltKind plt, bool hasPltSec) : plt(plt) {
     machine = EM_X86_64;
     emulations = {"elf_x86_64", "elf_amd64"};
-    outputFormat = "elf64-x86-64";
+    outputFormats = {"elf64-x86-64"};
+    machineFlag = shfLarge;
+    gotBaseInGotPlt = true;
     classes = X86_64Scan::classes.data();
     numClasses = X86_64Scan::classes.size();
     relaxesGot = X86_64Scan::relaxesGot;
@@ -70,6 +73,7 @@ struct X86_64 final : Arch {
   }
   bool isJump(const u8 *loc) const override { return *loc == 0xe9; }
   bool isJumpRel(u32 type) const override { return type == R_X86_64_PC32 || type == R_X86_64_PLT32; }
+  bool addendIsOffset(u32 type, bool isSectionSymbol) const override { return isSectionSymbol; }
   string relocName(u32 type) const override;
   // The TLS segment ends at the thread pointer.
   u64 threadPointer(u64 addr, u64 size, u64 align) const override {
@@ -460,31 +464,12 @@ void SlowRelocation::relaxTlsLd() const {
   if (rel.type == R_X86_64_NONE)
     return false;
 
-  // Find out whether the word has a relocation in .rela.dyn, which stores the addend.
-  const Target target = targetOf(ctx, file, rel.sym);
-  const bool isSize = rel.type == R_X86_64_SIZE32 || rel.type == R_X86_64_SIZE64;
-  bool hasDynRel = false;
-  if (rel.type == R_X86_64_64 || (isSize && target.preempt)) {
-    if (target.preempt)
-      hasDynRel = mayHaveDynRel(ctx, sec) && (!target.undef || ctx.arg.pic);
-    else
-      hasDynRel = ctx.arg.pic && target.inImage() && !usesRelr(ctx, sec, rel.offset);
-  }
-  if (hasDynRel && !ctx.arg.applyDynamicRelocs)
+  const RelocValue resolved = resolve(ctx, file, sec, rel, symVA);
+  if (resolved.isUnused)
     return false;
-
-  // S + A. For the relocation types that are not for TLS, the value of a TLS symbol is its offset in the segment.
-  u64 value = targetVA(ctx, file, rel, symVA);
-  i64 tpOffset = rel.addend;
-  if (!target.undef) {
-    tpOffset = value - ctx.threadPointer;
-    // As in lld, the value of a script's symbol that is not STT_TLS is an offset in the TLS segment.
-    if (!target.tls)
-      tpOffset += ctx.tlsBase;
-  }
-  if (target.tls && !target.undef)
-    value -= ctx.tlsBase;
-
+  const Target &target = resolved.target;
+  const u64 value = resolved.value;
+  const i64 tpOffset = resolved.tpOffset;
   const bool shared = ctx.arg.shared;
   const SlowRelocation slow{ctx, file, sec, rel, loc, pc};
   auto storeField = [&](u64 value) { storeValue(ctx, file, sec, rel, loc, value); };
@@ -503,11 +488,11 @@ void SlowRelocation::relaxTlsLd() const {
     storeField(value);
     break;
   case R_X86_64_64:
-    write<u64>(loc, hasDynRel && target.preempt ? rel.addend : value);
+    write<u64>(loc, resolved.hasDynRel && target.preempt ? rel.addend : value);
     break;
   case R_X86_64_SIZE32:
   case R_X86_64_SIZE64:
-    storeField(rel.addend + (hasDynRel ? 0 : sizeOf(ctx, file, rel.sym)));
+    storeField(rel.addend + (resolved.hasDynRel ? 0 : sizeOf(ctx, file, rel.sym)));
     break;
   // _GLOBAL_OFFSET_TABLE_ is the start of .got.plt.
   case R_X86_64_GOTPC32:

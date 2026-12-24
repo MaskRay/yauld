@@ -7,6 +7,8 @@ usage: check-program.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG+
 import argparse, concurrent.futures, filecmp, itertools, os, subprocess, tempfile
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/program")
+AARCH64_SYSROOT = "/usr/aarch64-linux-gnu"
+AARCH64_TARGET = ["--target=aarch64-linux-gnu", "-Wno-unused-command-line-argument", "-Wl,--sysroot=" + AARCH64_SYSROOT]
 MUST_LINK = {  # compiler options, linker options
     "pie-O0": ("-O0 -fPIE", "-pie"),
     "pie-gc": ("-O2 -fPIE -ffunction-sections -fdata-sections", "-pie -Wl,--gc-sections"),
@@ -27,6 +29,19 @@ MUST_LINK = {  # compiler options, linker options
     "debug-names-compressed": ("-O0 -fPIE -g -gpubnames -gz", "-pie -Wl,--debug-names,--compress-debug-sections=zlib"),
     "O2-retpoline": ("-O2 -fPIE -fcf-protection=none", "-pie -Wl,-O2,-z,retpolineplt"),
 }
+# Run by qemu
+AARCH64 = {
+    "aarch64-pie": ("-O2 -fPIE", "-pie"),
+    "aarch64-O0-gc": ("-O0 -fPIE -ffunction-sections -fdata-sections", "-pie -Wl,--gc-sections,--icf=all"),
+    "aarch64-no-pie": ("-O2 -fno-pic", "-no-pie"),
+    "aarch64-no-relax": ("-O2 -fPIC", "-no-pie -Wl,--no-relax"),
+    "aarch64-static": ("-O2 -fno-pic", "-static"),
+    "aarch64-static-pie": ("-O2 -fPIE", "-static-pie"),
+    "aarch64-now": ("-O2 -fPIC -g", "-pie -Wl,-z,now,-z,separate-code,--gdb-index"),
+    "aarch64-O2": ("-O2 -fPIE", "-pie -Wl,-O2"),
+    "aarch64-gcc-pie": ("-O2 -fPIE", "-pie"),
+}
+MUST_LINK |= AARCH64
 MATRIX = {
     f"{cc}{pic}{pie}{g}": (f"-O1 {pic} {g}", pie)
     for cc, pic, pie, g in itertools.product(("clang", "gcc"), ("-fno-pic", "-fPIE", "-fPIC"), ("-pie", "-no-pie"), ("", "-g"))
@@ -42,11 +57,17 @@ def check(a, d, name):
     cflags, ldflags = (s.split() for s in (MUST_LINK | MATRIX)[name])
     d = os.path.join(d, name)
     os.mkdir(d)
-    objs = [f"{d}/{s}.o" for s in ("main", "other", "cleanup")]
+    isStatic = "-static" in ldflags[0]
+    objs = [f"{d}/{s}.o" for s in ("main", "other", "cleanup", *["lib"] * isStatic)]
+    isAArch64 = name in AARCH64
+    target = AARCH64_TARGET if isAArch64 else []
+    lib = "libaarch64.so" if isAArch64 else "lib.so"
+    libs = [] if isStatic else [f"{d}/../{lib}", f"-Wl,-rpath,{d}/.."]
     for o in objs:
         src = os.path.basename(o)[:-2]
         extra = ["-fno-pic"] if name == "cleanup-fno-pic" and src == "cleanup" else []
-        r = run(a.gcc if name.startswith("gcc") else a.cc, *cflags, *extra, "-c", f"{SRC}/{src}.cpp", "-o", o)
+        cc = ["aarch64-linux-gnu-g++"] if "aarch64-gcc" in name else [a.gcc if name.startswith("gcc") else a.cc, *target]
+        r = run(*cc, *cflags, *extra, "-c", f"{SRC}/{src}.cpp", "-o", o)
         if r.returncode:
             return r.stderr
     if name == "thin-archive":
@@ -59,8 +80,8 @@ def check(a, d, name):
         if old:
             with open(d + "/out", "wb") as f:
                 f.write(b"\xff" * old)
-        r = run(a.cc, f"--ld-path={ld}", *ldflags, "-Wl,-z,pack-relative-relocs", *objs, d + "/../lib.so",
-                f"-Wl,-rpath,{d}/..", *extra, "-o", d + "/out")
+        r = run(a.cc, f"--ld-path={ld}", *target, *ldflags, "-Wl,-z,pack-relative-relocs", *objs, *libs, *extra, "-o",
+                d + "/out")
         if r.returncode:
             if name in MATRIX and ld == linker and "not supported yet" in r.stderr:
                 return "refused"
@@ -69,7 +90,7 @@ def check(a, d, name):
             return f"{ld} failed: {r.stderr}"
         out = f"{d}/{len(outputs)}"
         os.rename(d + "/out", out)
-        r = run(out)
+        r = run(*(["qemu-aarch64-static", "-L", AARCH64_SYSROOT] if isAArch64 else []), out)
         outputs.append((r.returncode, r.stdout, r.stderr))
     for i, how in (1, "new"), (2, "replaced"):
         if not filecmp.cmp(d + "/0", f"{d}/{i}", shallow=False):
@@ -87,8 +108,9 @@ def main():
     p.add_argument("--extra", default="", help="options for LINKER only")
     a = p.parse_args()
     with tempfile.TemporaryDirectory() as d:
-        subprocess.run([a.cc, "-O1", "-fPIC", "-shared", SRC + "/lib.cpp", "-fuse-ld=lld", "-o", d + "/lib.so"],
-                       check=True)
+        for lib, target in ("lib.so", []), ("libaarch64.so", AARCH64_TARGET):
+            subprocess.run([a.cc, *target, "-O1", "-fPIC", "-shared", SRC + "/lib.cpp", "-fuse-ld=lld", "-o", f"{d}/{lib}"],
+                           check=True)
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             results = list(pool.map(lambda n: check(a, d, n), MUST_LINK | MATRIX))
     for name, error in zip(MUST_LINK | MATRIX, results):

@@ -643,7 +643,7 @@ static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
     error(ctx, "incompatible section flags for " + str(out.name) + "\n>>> " + place() + ": " + hex(flags) +
                    "\n>>> output section " + str(out.name) + ": " + hex(out.flags));
   }
-  out.flags |= flags;
+  out.flags = mergeOutFlags(ctx, out.flags, flags);
   if (desc.nonAlloc)
     out.flags &= ~u64(SHF_ALLOC);
   out.align = std::max(out.align, 1u << placedAlign(ctx, file, sec));

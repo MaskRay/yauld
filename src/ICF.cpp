@@ -438,7 +438,7 @@ void Folder::hashRelocations() {
 // Compares everything except for what the relocations refer to.
 bool Folder::haveEqualContents(const Sec &a, const Sec &b) const {
   // The flags that stand for SHF_*.
-  constexpr u16 mask = SAlloc | SWrite | SExec | STls | SMerge | SStrings | SRetain | SLarge;
+  constexpr u16 mask = SAlloc | SWrite | SExec | STls | SMerge | SStrings | SRetain | SMachine;
   if (a.size != b.size || a.numRel != b.numRel || a.osec != b.osec || (a.flags ^ b.flags) & mask)
     return false;
   if (memcmp(ctx.objs[a.file]->data + a.off, ctx.objs[b.file]->data + b.off, a.size))

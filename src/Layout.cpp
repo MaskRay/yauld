@@ -38,7 +38,7 @@ void yauld::addSymbolsOfLinker(Ctx &ctx) {
       fatal(ctx, fileOf(ctx, gotSym) + " cannot redefine linker defined symbol '" + gotName + "'");
     // Without a reference from an object, .symtab does not have it.
     const bool isUsed = ctx.symState[gotSym] & UsedInObj;
-    define(ctx, gotName, STV_HIDDEN, LinkerSym::GotPlt);
+    define(ctx, gotName, STV_HIDDEN, LinkerSym::GotBase);
     if (!isUsed)
       ctx.symState[gotSym] &= ~UsedInObj;
   }
@@ -125,8 +125,8 @@ static void placeLinkerSyms(Ctx &ctx) {
     case LinkerSym::TlsBase:
     case LinkerSym::Assigned:
       break;
-    case LinkerSym::GotPlt:
-      placeIn(SynGotPlt);
+    case LinkerSym::GotBase:
+      placeIn(ctx.arch->gotBaseInGotPlt ? SynGotPlt : SynGot);
       break;
     case LinkerSym::Dynamic:
       placeIn(SynDynamic);

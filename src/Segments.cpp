@@ -128,7 +128,7 @@ bool yauld::precedes(const OutSec &a, const OutSec &b) {
 // Program headers
 
 u32 yauld::phdrFlags(const OutSec &out) {
-  u32 flags = PF_R;
+  u32 flags = out.flags & shfPureCode ? 0 : PF_R;
   if (out.flags & SHF_WRITE)
     flags |= PF_W;
   if (out.flags & SHF_EXECINSTR)
@@ -216,9 +216,13 @@ bool PhdrCreator::startsLoad(int out, u32 flags) const {
   if (load < 0 || followsRelro[out])
     return true;
   u32 incompatible = flags ^ loadPerms;
-  // Without the segment for read-only data, it may be executable.
-  if (!config.roSegment && !(flags & PF_W))
-    incompatible &= ~PF_X;
+  // Without the segment for read-only data, it may be executable. By default, code that is not readable has no segment.
+  if (!(flags & PF_W)) {
+    if (!config.roSegment)
+      incompatible &= ~PF_X;
+    if (!config.xoSegment)
+      incompatible &= ~PF_R;
+  }
   if (incompatible)
     return true;
 

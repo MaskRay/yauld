@@ -939,7 +939,9 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       if (ctx.e.noinhibitExec)
         overwrite(&rel.type, 0u);
     };
-    if (cls == CUnknown) {
+    if (cls == CUnsupported)
+      unsupported(ctx, locationOf(ctx, file, sec, rel.offset) + ": relocation " + ctx.arch->relocName(rel.type));
+    if (cls == CUnknown || cls == CTlsDebug) {
       diag(ctx, key,
            "unknown relocation (" + std::to_string(rel.type) + ") against symbol " + symbolName(ctx, file, rel.sym));
       ignore();
@@ -998,7 +1000,7 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
     // copy of a variable, or the address of a function is that of its PLT entry.
     auto needAddress = [&] {
       const u32 type = typeOf(ctx, target.id);
-      if (target.undef || shared || (pic && cls != CPc && cls != CSize)) {
+      if (target.undef || shared || (pic && cls != CPc && cls != CLow && cls != CSize)) {
         needPic();
         return;
       }
@@ -1028,14 +1030,25 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       need(NeedGot << use);
     };
 
+    // Without a PLT entry, the result is the address of the symbol.
+    if (cls == CPltAddress) {
+      cls = CPlt;
+      if (target.preempt)
+        need(NeedLanding);
+    }
+
     if (target.ifunc && cls == CPlt) {
       need(NeedPlt);
       continue;
     }
-    if (target.ifunc && (cls == CPc || cls == CAbs || cls == CWord || cls == CSize))
+    if (target.ifunc && (cls == CLow || cls == CPc || cls == CAbs || cls == CWord || cls == CSize))
       need(NeedAddress);
 
     switch (cls) {
+    case CLow:
+      if (target.preempt && (pic || !target.undef))
+        needAddress();
+      break;
     case CPc:
     case CPlt:
       if (target.tls && !pic)

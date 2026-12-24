@@ -20,7 +20,7 @@ static const char *sectionProblem(const char *name, const string &what) {
   return problem(string(":(") + name + "): " + what);
 }
 
-static void setUnsupported(ObjFile &file, const string &what) {
+void yauld::setUnsupported(ObjFile &file, const string &what) {
   if (!file.problem)
     file.problem = problem(what + " is not supported yet");
 }
@@ -139,6 +139,7 @@ static string_view keptPrefix(Ctx &ctx, string_view name) {
 static const char *readGnuProperty(Ctx &ctx, ObjFile &file, std::span<const u8> contents, u64 align) {
   constexpr u32 headerSize = 12;
   constexpr u32 propertyHeaderSize = 8;
+  constexpr u32 aarch64Pauth = 0xc0000001; // GNU_PROPERTY_AARCH64_FEATURE_PAUTH
   const u8 *begin = contents.data();
   const u8 *end = begin + contents.size();
   auto problemAt = [&](const u8 *at, const char *what) {
@@ -173,6 +174,8 @@ static const char *readGnuProperty(Ctx &ctx, ObjFile &file, std::span<const u8> 
             return problemAt(property, "FEATURE_1_AND entry is too short");
           file.features |= read<u32>(property + propertyHeaderSize);
         }
+        if (propertyType == aarch64Pauth && ctx.arch->machine == EM_AARCH64)
+          setUnsupported(file, "the PAuth ABI");
         property += propertySize;
       }
     }
@@ -344,6 +347,11 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
     discard(header);
     return nullptr;
   }
+  if (type >= SHT_LOPROC && type <= SHT_HIPROC &&
+      ctx.arch->readSection(file, type, {file.data + shdr.offset, shdr.size})) {
+    discard(header);
+    return nullptr;
+  }
   return addSection(header, type, shFlags, name);
 }
 
@@ -381,12 +389,12 @@ static const char *readCompressionHeader(ObjFile &file, Sec &sec, const char *na
 // Adds the flags that few sections have.
 template <bool CopyRelocs>
 const char *SectionDigester<CopyRelocs>::addUnusualFlags(Sec &sec, u16 &flags, u64 shFlags, const char *name) {
-  if (shFlags & ~(usualFlags | SHF_GNU_RETAIN | shfLarge | SHF_LINK_ORDER | SHF_COMPRESSED | SHF_EXCLUDE))
+  if (shFlags & ~(usualFlags | SHF_GNU_RETAIN | ctx.arch->machineFlag | SHF_LINK_ORDER | SHF_COMPRESSED | SHF_EXCLUDE))
     setUnsupported(file, "a section flag");
   if (shFlags & SHF_GNU_RETAIN)
     flags |= SRetain | SRoot;
-  if (shFlags & shfLarge)
-    flags |= SLarge;
+  if (shFlags & ctx.arch->machineFlag)
+    flags |= SMachine;
   if (shFlags & SHF_LINK_ORDER) {
     flags |= SLinkOrder;
     hasLinkOrder = true;
@@ -463,7 +471,7 @@ const char *SectionDigester<CopyRelocs>::addSection(u32 header, u32 type, u64 sh
   }
   if (isRoot(sec, type, name))
     flags |= SRoot;
-  if (unlikely(scriptKeeps) && isKept(ctx, file, name, outFlags(flags)))
+  if (unlikely(scriptKeeps) && isKept(ctx, file, name, outFlags(ctx, flags)))
     flags |= SRoot;
   sec.flags = flags;
   if (CopyRelocs)
@@ -771,8 +779,6 @@ static void digestGlobals(Ctx &ctx, ObjFile &file) {
     const bool isUndefined = sym.shndx == SHN_UNDEF;
     const bool isCommon = sym.shndx == SHN_COMMON;
     file.symInfo[i] = symInfoOf(sym);
-    if (sym.other & ~3)
-      setUnsupported(file, "a value of st_other");
     if (type == STT_SECTION)
       setUnsupported(file, "a global section symbol");
     if (binding != STB_GLOBAL && binding != STB_WEAK && binding != STB_GNU_UNIQUE)
@@ -1085,10 +1091,24 @@ bool yauld::digestNext(Ctx &ctx) {
 
 // Section headers of sections
 
+u64 yauld::outFlags(Ctx &ctx, u16 flags) {
+  u64 shFlags = 0;
+  shFlags |= flags & SAlloc ? SHF_ALLOC : 0;
+  shFlags |= flags & SWrite ? SHF_WRITE : 0;
+  shFlags |= flags & SExec ? SHF_EXECINSTR : 0;
+  shFlags |= flags & STls ? SHF_TLS : 0;
+  shFlags |= flags & SMerge ? SHF_MERGE : 0;
+  shFlags |= flags & SStrings ? SHF_STRINGS : 0;
+  shFlags |= flags & SRetain ? SHF_GNU_RETAIN : 0;
+  shFlags |= flags & SMachine ? ctx.arch->machineFlag : 0;
+  shFlags |= flags & SLinkOrder ? SHF_LINK_ORDER : 0;
+  return shFlags;
+}
+
 // The flags of a section for its output section. With -r, it also keeps flags without meaning to the linker.
 u64 yauld::outFlags(Ctx &ctx, const ObjFile &file, const Sec &sec) {
   if (!ctx.arg.relocatable || !file.shdrs)
-    return outFlags(sec.flags);
+    return outFlags(ctx, sec.flags);
   u64 dropped = SHF_INFO_LINK | SHF_COMPRESSED;
   if (ctx.arg.resolveGroups)
     dropped |= SHF_GROUP;

@@ -147,6 +147,7 @@ struct Config {
   bool nmagic = false;
   bool omagic = false;
   bool roSegment = true;
+  bool xoSegment = false; // for code that is not readable
   bool zRelro = true;
   bool zLrodataAfterBss = true;
   enum : u8 { NoSeparate, SeparateCode, SeparateLoadable } separate = NoSeparate;

@@ -15,13 +15,13 @@ enum : u16 {
   SExec = 1 << 2,
   STls = 1 << 3,
   SNobits = 1 << 4,
-  SMerge = 1 << 5,   // SHF_MERGE
-  SStrings = 1 << 6, // SHF_STRINGS
-  SPieces = 1 << 7,  // merged piece by piece
-  SEh = 1 << 8,      // .eh_frame
-  SRoot = 1 << 9,    // kept by --gc-sections
-  SRetain = 1 << 10, // SHF_GNU_RETAIN
-  SLarge = 1 << 11,  // SHF_X86_64_LARGE
+  SMerge = 1 << 5,    // SHF_MERGE
+  SStrings = 1 << 6,  // SHF_STRINGS
+  SPieces = 1 << 7,   // merged piece by piece
+  SEh = 1 << 8,       // .eh_frame
+  SRoot = 1 << 9,     // kept by --gc-sections
+  SRetain = 1 << 10,  // SHF_GNU_RETAIN
+  SMachine = 1 << 11, // see Arch::machineFlag
   SLinkOrder = 1 << 12,
   SHasDependents = 1 << 13, // see Dependent
   SRedirected = 1 << 15,    // has relocations in Ctx::redirects
@@ -47,7 +47,9 @@ struct Sec {
 };
 static_assert(sizeof(Sec) == 32);
 
-constexpr u64 shfLarge = 0x10000000; // SHF_X86_64_LARGE, unused on the other targets
+// Arch::machineFlag of the targets. No target supports the flag of another one.
+constexpr u64 shfLarge = 0x10000000;    // SHF_X86_64_LARGE
+constexpr u64 shfPureCode = 0x20000000; // SHF_AARCH64_PURECODE: not readable
 // The usual sh_flags. SectionDigester::addUnusualFlags() is for the others.
 constexpr u64 usualFlags =
     SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_GROUP | SHF_TLS;
@@ -342,7 +344,8 @@ enum : u16 {
   NeedGot = 16,                   // << GotUse
   NeedCopy = NeedGot << GotTlsLd, // a copy relocation
   NeedAddress = NeedCopy << 1,    // of a function: its PLT entry has to be its address
-  NeedMask = NeedPlt | (NeedCopy - NeedGot) | NeedCopy | NeedAddress,
+  NeedLanding = NeedAddress << 1, // an indirect branch may go to the PLT entry
+  NeedMask = NeedPlt | (NeedCopy - NeedGot) | NeedCopy | NeedAddress | NeedLanding,
 };
 
 // Flag bits of symVA and localVA.
@@ -590,7 +593,7 @@ struct LinkerSym {
   u32 id;
   enum Kind {
     Header,
-    GotPlt,
+    GotBase, // _GLOBAL_OFFSET_TABLE_
     Bss,
     End,
     Etext,
@@ -920,6 +923,9 @@ template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &file, const cha
   fatal(ctx, file.name() + (problem[0] == ':' ? "" : ": ") + problem);
 }
 
+// Ends the link if the file, which is being digested, is a part of it. what: is not supported yet
+void setUnsupported(ObjFile &file, const string &what);
+
 // file: as in SymDef
 string fileName(Ctx &ctx, u32 file);
 inline u32 orderOf(Ctx &ctx, u32 file) {
@@ -980,19 +986,7 @@ inline u64 mergeKey(const Sec &sec) {
   return u64(sec.osec) << 48 | u64(sec.entsize) << 32 | flags << 8 | p2align;
 }
 // Returns the SHF_* for flags of a section.
-inline u64 outFlags(u16 flags) {
-  u64 shFlags = 0;
-  shFlags |= flags & SAlloc ? SHF_ALLOC : 0;
-  shFlags |= flags & SWrite ? SHF_WRITE : 0;
-  shFlags |= flags & SExec ? SHF_EXECINSTR : 0;
-  shFlags |= flags & STls ? SHF_TLS : 0;
-  shFlags |= flags & SMerge ? SHF_MERGE : 0;
-  shFlags |= flags & SStrings ? SHF_STRINGS : 0;
-  shFlags |= flags & SRetain ? SHF_GNU_RETAIN : 0;
-  shFlags |= flags & SLarge ? shfLarge : 0;
-  shFlags |= flags & SLinkOrder ? SHF_LINK_ORDER : 0;
-  return shFlags;
-}
+u64 outFlags(Ctx &ctx, u16 flags);
 u64 outFlags(Ctx &ctx, const ObjFile &file, const Sec &sec);
 // Sets the size of a section of the linker.
 inline void setSize(Ctx &ctx, Sec &sec, u64 size) {
@@ -1060,7 +1054,6 @@ void writeDebugNames(Ctx &ctx, u8 *buf, u32 task);
 
 void combineFeatures(Ctx &ctx);
 void redirectBranches(Ctx &ctx);
-void relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va);
 
 // Reports
 

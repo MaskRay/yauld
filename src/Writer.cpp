@@ -102,16 +102,27 @@ u64 yauld::sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex) {
   return ctx.symFlags[id].load(relaxed) & NeedAddress ? 0 : elfSym(ctx, id).size;
 }
 
+// Returns the place of a relocation for messages. (lld: getErrorPlace, which takes .eh_frame for one section)
+static string placeOfReloc(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc) {
+  if (sec.flags & SEh)
+    return "<internal>:(.eh_frame+" + hex(loc - synAt(ctx, SynEhFrame)) + ")";
+  return locationOf(ctx, file, &sec, rel.offset);
+}
+
+void yauld::alignmentError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc, u64 value,
+                           u32 align, u32 numErrors) {
+  char msg[100];
+  snprintf(msg, sizeof msg, ": 0x%lX is not aligned to %u bytes", value, align);
+  diag(ctx, {u64(loc - ctx.out.buf), numErrors},
+       placeOfReloc(ctx, file, sec, rel, loc) + ": improper alignment for relocation " + ctx.arch->relocName(rel.type) +
+           msg);
+}
+
 // lld: reportRangeError
 void yauld::rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc, i64 value,
-                       i64 min, u64 max) {
-  // As in lld's getErrorPlace(), .eh_frame is one section.
+                       i64 min, u64 max, u32 numErrors) {
   const bool isEh = sec.flags & SEh;
-  string msg;
-  if (isEh)
-    msg = "<internal>:(.eh_frame+" + hex(loc - synAt(ctx, SynEhFrame)) + ")";
-  else
-    msg = locationOf(ctx, file, &sec, rel.offset);
+  string msg = placeOfReloc(ctx, file, sec, rel, loc);
   const bool isSigned = min != 0;
   msg += ": relocation " + ctx.arch->relocName(rel.type) + " out of range: ";
   msg += isSigned ? std::to_string(value) : std::to_string(u64(value));
@@ -133,7 +144,7 @@ void yauld::rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela
   }
   if (file.secName(&sec).starts_with(".debug"))
     msg += "; consider recompiling with -fdebug-types-section to reduce size of debug sections";
-  diag(ctx, {u64(loc - ctx.out.buf)}, msg);
+  diag(ctx, {u64(loc - ctx.out.buf), numErrors}, msg);
 }
 
 // Input sections
@@ -157,7 +168,9 @@ static std::optional<u64> tombstoneIn(Ctx &ctx, const ObjFile &file, const Sec &
   return tombstone;
 }
 
-static bool isAbsolute(RelClass relClass) { return relClass == CAbs || relClass == CWord || relClass == CTlsOff; }
+static bool isAbsolute(RelClass relClass) {
+  return relClass == CAbs || relClass == CWord || relClass == CTlsOff || relClass == CTlsDebug;
+}
 
 static bool isDefined(Ctx &ctx, const Target &target) {
   return !target.undef && (!target.id || kindOf(ctx, target.id) == KDefined);
@@ -245,9 +258,11 @@ bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
 
 // Handles all relocations. isDead: the target is in the output, but the section gets the tombstone.
 void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead) {
-  const RelClass relClass = arch.classOf(rel.type);
+  RelClass relClass = arch.classOf(rel.type);
   if (relClass == CNone)
     return;
+  if (!arch.isDebugRel(rel.type))
+    relClass = CUnknown;
   const Target target = targetOf(ctx, file, rel.sym);
   const bool hasAddress = isDefined(ctx, target) && !isDead;
   const DiagKey key{u64(loc - ctx.out.buf)};
@@ -383,7 +398,7 @@ static void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at)
   } else if (!isAlloc) {
     NonAllocRelocator(ctx, file, sec, at).run();
   } else if (sec.flags & SRedirected) {
-    relocateRedirected(ctx, file, sec, at, va);
+    ctx.arch->relocateRedirected(ctx, file, sec, at, va);
   } else {
     const Rela *rels = file.rels(&sec);
     ctx.arch->relocate(ctx, file, sec, rels, rels + sec.numRel, at, va);
@@ -683,8 +698,7 @@ static ElfSym symbolEntry(Ctx &ctx, u32 id, u32 name, bool isLocal) {
   const bool isInDso = defFile & dsoBit;
   // The dynamic linker resolves an ifunc of a shared library; here it is a function.
   entry.info |= isInDso && def.type() == STT_GNU_IFUNC ? STT_FUNC : def.type();
-  if (!isInDso)
-    entry.other |= def.other & ~3;
+  entry.other |= otherBits(ctx, id);
   if (kindOf(ctx, id) != KDefined)
     return entry;
 

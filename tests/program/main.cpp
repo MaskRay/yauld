@@ -1,3 +1,4 @@
+#include "address.h"
 #include <cstdio>
 #include <iostream>
 #include <string>
@@ -18,18 +19,6 @@ inline int counter() {
 int cleanup(int &);
 int *other_got();
 asm(".local first, second; .comm first,4,4; .comm second,4,4");
-#define GOT(sym)                                                                                                       \
-  ({                                                                                                                   \
-    int *p;                                                                                                            \
-    asm("mov 0(%%rip), %0; .reloc .-4, R_X86_64_GOTPCREL, " #sym "-4" : "=r"(p));                                      \
-    p;                                                                                                                 \
-  })
-#define ADDRESS(sym)                                                                                                   \
-  ({                                                                                                                   \
-    int *p;                                                                                                            \
-    asm("lea " #sym "(%%rip), %0" : "=r"(p));                                                                          \
-    p;                                                                                                                 \
-  })
 struct Guard {
   const char *n;
   ~Guard() { printf("unwind %s\n", n); }

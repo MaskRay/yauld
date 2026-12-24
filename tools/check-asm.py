@@ -52,6 +52,7 @@ local8:
 .p2align 3
 """
 M32 = "# for i386\n"
+A64 = "# for aarch64\n"  # The first file of a case has it for all files.
 G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
 FORMAT = 'OUTPUT_FORMAT("elf64-x86-64-freebsd", elf64-big, elf64-little) OUTPUT_FORMAT(elf64-x86-64)'
@@ -307,6 +308,73 @@ mov _end(%rip),%eax
 .comm com3,1,1
 .weak cp2
 """
+# All ways to refer to a symbol, by the instructions or data that depend on its address
+A64_REFS = {
+    "page": "adrp x1, {0}\nadd x1, x1, :lo12:{0}\nadrp x2, {0}+4096\nldrb w3, [x2, :lo12:{0}+4096]\nadrp x4, :pg_hi21_nc:{0}\n",
+    "got": "adrp x1, :got:{0}\nldr x1, [x1, :got_lo12:{0}]\n",
+    "got2": "adrp x1, :got:{0}\nldr x2, [x1, :got_lo12:{0}]\nldr x3, :got:{0}\nadrp x5, _GLOBAL_OFFSET_TABLE_\n"
+            "ldr x5, [x5, :gotpage_lo15:{0}]\n.word %gotpcrel({0})\n",
+    "branch": "bl {0}\nb {0}\ncbz x0, {0}\nb.eq {0}\ntbz x0, #3, {0}\n.word %pltpcrel({0})\n",
+    "near": "adr x1, {0}\nldr x1, {0}\n.xword {0} - .\n.word {0} - .\n",
+    "prel16": ".hword {0} - .\n",
+    "movprel": "".join(f"mov{k} x1, #:prel_g{g}:{{0}}\n" for k, g in (
+        ("z", "0"), ("k", "0_nc"), ("n", "1"), ("k", "1_nc"), ("z", "2"), ("k", "2_nc"), ("z", "3"))),
+    "abs": "".join(f"mov{k} x1, #:abs_g{g}:{{0}}\n" for k, g in (
+        ("z", "0"), ("k", "0_nc"), ("z", "1"), ("k", "1_nc"), ("z", "2"), ("k", "2_nc"), ("z", "3"), ("z", "0_s"),
+        ("n", "1_s"), ("z", "2_s"))) + ".hword {0}\n.hword 0\n.word {0}\n",
+    "low": "add x0, x0, :lo12:{0}\n" + "".join(f"ldr {r}, [x1, :lo12:{{0}}]\n" for r in ("h1", "w1", "x1", "q1")),
+    "data": ".data\n.p2align 3\n.quad {0}, {0}+9\n.section .rodata,\"a\"\n.p2align 3\n.quad {0}\n",
+}
+# With an undefined symbol, these relocations get to llvm_unreachable() in ld.lld.
+A64_UNDEFINED_BEHAVIOR = {("movprel", sym) for sym in ("weakund", "und", "sofn", "soobj")}
+A64_TLS_REFS = {
+    "desc": "adrp x0, :tlsdesc:{0}\nldr x1, [x0, :tlsdesc_lo12:{0}]\nadd x0, x0, :tlsdesc_lo12:{0}\n.reloc ., R_AARCH64_TLSDESC_CALL, {0}\nblr x1\n",
+    "ie": "adrp x7, :gottprel:{0}\nldr x7, [x7, :gottprel_lo12:{0}]\n",
+    "le": "add x1, x1, :tprel_hi12:{0}\nadd x2, x1, :tprel_hi12:{0}\nadd w1, w1, :tprel_hi12:{0}\n"
+          "add x1, x1, :tprel_lo12:{0}\nadd x1, x1, :tprel_lo12_nc:{0}\n" + "".join(
+              f"ldr {r}, [x1, :tprel_lo12{nc}:{{0}}]\n" for r in ("b1", "h1", "w1", "x1", "q1") for nc in ("", "_nc")) + "".join(
+              f"mov{k} x1, #:tprel_g{g}:{{0}}\n" for k, g in (("z", "0"), ("k", "0_nc"), ("z", "1"), ("k", "1_nc"), ("z", "2"))),
+    "debug": '.section .debug_x,""\n.xword %dtprel({0})\n',
+}
+A64_DEFS = A64 + """.globl _start, glob, hid, ifn, obj
+.hidden hid
+.weak weakund
+.type ifn, %gnu_indirect_function
+.type _start, %function
+.type glob, %function
+_start: ret
+glob: nop
+hid: nop
+loc: nop
+ifn: ret
+.type lifn, %gnu_indirect_function
+lifn: ret
+.data
+.p2align 4
+.type obj, %object
+obj: .quad 1, 2
+.size obj, 16
+.text
+"""
+A64_SYMS = ("glob", "hid", "loc", "weakund", "und", "ifn", "lifn", "abs", "habs", "obj", "sofn", "soobj", ".rodata.x")
+A64_ABS = ".globl abs, habs\n.hidden habs\nabs = 0x1230\nhabs = 0x10\n"
+A64_SO = (".globl sofn, soobj, sotls\n.type sofn, %function\nsofn: ret\n.data\n.p2align 4\n.type soobj, %object\nsoobj: .quad 5, 6\n.size soobj, 16\n"
+          '.section .tdata,"awT"\nsotls: .quad 1\n')
+A64_TLS = """.section .tdata,"awT",%progbits
+.p2align 5
+.quad 1
+.globl t1, t2
+.hidden t2
+t1: .quad 2
+t2: .quad 3
+local: .quad 4
+.section .tbss,"awT",%nobits
+local2: .quad 0
+.weak tund
+.text
+"""
+A64_PIC = "-no-pie", "-pie", "-shared", "-shared -Bsymbolic", "-static"
+KEEP_GOING = "--noinhibit-exec --unresolved-symbols=ignore-all"  # Compares the output in spite of errors.
 PROPERTY = '.section .note.gnu.property,"a",@note\n.p2align 3\n.long 4,16,5\n.asciz "GNU"\n.long 0xc0000002,4,3,0\n'
 
 # Definitions that the output may export, and all references that a shared library may have to them.
@@ -443,6 +511,58 @@ OPTIONS = {  # the files, and the command lines that link them
         "-e d -init a -fini=c -u b --start-lib 1.o 2.o 3.o 4.o --end-lib lib.so --gc-sections",
         "-u none -e none -y none 1.o lib.so", "-e 0x123 1.o", "-e 12z 1.o", "-y _end -y end -y etext -u end 1.o",
         "1.o --start-lib 2.o --start-lib 3.o", "1.o 2.o 3.o 4.o --allow-multiple-definition -z muldefs"]),
+    **{"aarch64-" + kind: ([A64_DEFS + '.section .rodata.x,"a"\n.quad 0\n.text\n' + "".join(
+        f'.section .text.{i},"ax"\n' + refs.format(sym) for i, sym in enumerate(A64_SYMS)
+        if (kind, sym) not in A64_UNDEFINED_BEHAVIOR), A64_ABS, A64_SO], [
+            f"{pic} 1.o 2.o lib2.so {o}" for pic in A64_PIC for o in (
+                "", "--no-relax", "--gc-sections --icf=all", "--emit-relocs", "-O2 -z notext", "-Bsymbolic-functions -z now", KEEP_GOING, KEEP_GOING + " -z notext")] + [
+            "-r 1.o", "-no-pie 1.o 2.o lib2.so --unresolved-symbols=ignore-all", "-shared 1.o 2.o lib2.so --unresolved-symbols=ignore-all",
+            "-pie 1.o 2.o lib2.so --unresolved-symbols=ignore-all --apply-dynamic-relocs"])
+       for kind, refs in A64_REFS.items()},
+    **{"aarch64-tls-" + kind: ([A64_DEFS + A64_TLS + "".join(
+        f'.section .text.{i},"ax"\n' + refs.format(sym) for i, sym in enumerate(("t1", "t2", "local", "local2", "local+8", "sotls", "tund"))), A64_SO], [
+            f"{pic} 1.o lib2.so {o}" for pic in A64_PIC for o in ("", "--no-relax", "--emit-relocs", "--gc-sections", KEEP_GOING)])
+       for kind, refs in A64_TLS_REFS.items()},
+    # Pairs that can be relaxed, only in part or not at all: other registers, a gap, an addend, a lone load
+    "aarch64-relax": ([A64_DEFS + "".join(f'.section .text.r{i},"ax"\n' + code for i, code in enumerate((
+        "adrp x1, :got:hid\nldr x1, [x1, :got_lo12:hid]\nadrp x2, :got:hid\nldr x2, [x2, :got_lo12:hid]\n",
+        "adrp x1, :got:hid\nldr x1, [x1, :got_lo12:hid]\nadrp x2, :got:hid\nnop\nldr x2, [x2, :got_lo12:hid]\n",
+        "adrp x1, :got:hid\nldr x1, [x1, :got_lo12:hid]\nldr x2, [x3, :got_lo12:hid]\n",
+        "adrp x1, :got:hid\nldr x2, [x1, :got_lo12:hid]\nadrp x1, :got:loc\nldr x1, [x1, :got_lo12:loc]\n",
+        "adrp x1, :got:hid+8\nldr x1, [x1, :got_lo12:hid+8]\n", "adrp x1, :got:hid\nldr x1, [x1, :got_lo12:loc]\n",
+        "adrp x1, :got:far\nldr x1, [x1, :got_lo12:far]\nadrp x1, far\nadd x1, x1, :lo12:far\n",
+        "adrp x1, hid\nadd x2, x1, :lo12:hid\nadrp x1, hid\nadd w1, w1, :lo12:hid\nadrp x1, hid\nadd x1, x1, :lo12:loc\n",
+        "adrp x1, hid\n.reloc ., R_AARCH64_NONE\nadd x1, x1, :lo12:hid\n", "adrp x1, hid\n",
+        "adrp x1, :got:hid\n.reloc ., R_AARCH64_NONE, loc\nldr x1, [x1, :got_lo12:hid]\n"))) +
+        '.section .far,"aw"\nfar: .quad 1\n', ""], [
+        f"{pic} 1.o {o}" for pic in A64_PIC for o in ("", "--no-relax", "--section-start=.far=0x4000000", "--section-start=.far=0x180000000")]),
+    # Values that are out of range or not aligned
+    "aarch64-range": ([A64_DEFS + "".join(refs.format("big+1") for refs in [*A64_REFS.values()][1:-1]) + "".join(
+        refs.format("tbig+1") for refs in A64_TLS_REFS.values()) + '.section .tbss,"awT",%nobits\n.zero 0x1000000\n.globl tbig\n.hidden tbig\ntbig: .zero 8\n' +
+        '.section .big,"aw",%nobits\n.globl big\n.hidden big\nbig: .quad 0\n', ""], [
+        f"-pie 1.o {o} --error-limit=0" for o in ("", "--section-start=.big=0x4000000", "--noinhibit-exec --section-start=.big=0x4000000")]),
+    "aarch64-variant-pcs": ([A64_DEFS + ".variant_pcs glob\n.variant_pcs loc\n.variant_pcs und\nbl glob\nbl sofn\nbl und\n",
+                             A64_SO + ".variant_pcs sofn\n", ".globl glob\nglob: ret\n", ".variant_pcs glob\nbl glob\n"], [
+        f"{pic} {o} {files}" for pic in ("-pie", "-shared") for o in ("", "--unresolved-symbols=ignore-all") for files in (
+            "1.o", "1.o 2.o", "2.o 1.o", "1.o --defsym x=0", "3.o 4.o", "4.o 3.o", "4.o", "4.o 2.o")]),
+    "aarch64-plt": ([A64_DEFS + "bl sofn\nbl ifn\nadrp x0, sofn\nbl glob\nadrp x1, ifn\n.data\n.quad ifn, lifn, sofn\n", A64_SO], [
+        f"{pic} 1.o lib2.so {o}" for pic in A64_PIC for o in ("", "-z now", "--emit-relocs", "--pack-dyn-relocs=none", "-z separate-code",
+                                                            "--hash-style=both --build-id", "-z separate-loadable-segments")]),
+    "aarch64-xo": ([A64 + ".globl _start\n_start: ret\n"] + [f'.section .{name},"{flags}",%progbits,unique,1\nret\n' for name, flags in (
+        ("text", "axy"), ("foo", "axy"), ("foo", "ax"), ("bar", "axy"))] + [".globl _start\n.section .text.x,\"axy\"\n_start: bl sofn\n"], [
+        f"{o} {files}" for o in ("", "--xosegment", "--xosegment --no-rosegment", "--no-rosegment", "--xosegment -z separate-code", "-z separate-code", "-N")
+        for files in ("1.o 2.o", "1.o 3.o 4.o", "1.o 3.o", "1.o 4.o 3.o 5.o", "6.o --unresolved-symbols=ignore-all -shared")] + ["-r 1.o 3.o 4.o"]),
+    # Branches to jumps, also in the middle of a section, through more than one, in a circle and to what may be preempted
+    "aarch64-jumps": ([A64_DEFS + "bl j1\nb j2\nbl j3+4\nbl circle\nbl jso\nbl jund\n.word %pltpcrel(j1)\n.word %pltpcrel(j2+4)\nbl .text.j\nbl .text.j+4\nb.eq j1\n"
+                       '.section .text.j,"ax"\n.globl j1, j2, j3\n.hidden j1, j2, j3\nj1: b glob\nj2: b j1\nj3: nop\nb hid\n'
+                       "circle: b circle\njso: b sofn\njund: b weakund\n", A64_SO], [
+        f"{pic} {o} 1.o lib2.so" for pic in A64_PIC[:4] for o in ("--branch-to-branch", "-O2", "-O2 --gc-sections --icf=all")]),
+    # All loads of x from the GOT are relaxed, also those after a branch that goes elsewhere than its relocation says
+    "aarch64-redirected-got": ([A64 + ".globl _start, x\n.hidden x\n_start:\n" + "adrp x0, :got:x\nldr x0, [x0, :got_lo12:x]\nbl j\n" * 3 +
+                                '.section .text.j,"ax"\nj: b k\n.section .text.k,"ax"\nk: ret\n.data\nx: .quad 0\n'], ["-pie --branch-to-branch 1.o", "-pie 1.o"]),
+    "aarch64-emulation": ([A64 + ".globl _start\n_start: ret\n"], [
+        "1.o -m aarch64linux", "1.o -m aarch64elf", "1.o -m elf_x86_64", "-m aarch64linux -EL 1.o",
+        "1.o -M", "1.o --image-base=0x100000", "1.o -z max-page-size=4096", "1.o -z max-page-size=16384 -z relro"]),
     # A size of the description, and the property
     **{"property-" + name: ([START + f'.section .note.gnu.property,"a",@note\n.p2align {align}\n.long 4,{size},5\n.asciz "GNU"\n.long {words}\n', ""],
                             ["1.o", "1.o -r", "-pie 1.o"]) for name, align, size, words in (
@@ -2288,8 +2408,9 @@ def check(a, name, files, lines, scripts={}):
     lib2.so has the last file, linked with the version script lib2.ver and the name `soname` if there are such scripts."""
     allSame, report = True, []
     with tempfile.TemporaryDirectory() as d:
+        target = "--target=aarch64-linux-gnu" if files[0].startswith(A64) else "-m64"
         for i, text in enumerate(["", *files]):
-            subprocess.run([a.cc, "-m32" if text.startswith(M32) else "-m64", "-c", "-x", "assembler", "-", "-o",
+            subprocess.run([a.cc, "-m32" if text.startswith(M32) else target, "-c", "-x", "assembler", "-", "-o",
                             f"{d}/{i}.o"], input=text, text=True, check=True)
             if "# PATCH " in text:
                 patch(f"{d}/{i}.o", text.split("# PATCH ")[1])

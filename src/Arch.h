@@ -2,39 +2,44 @@
 
 #pragma once
 #include "Link.h"
+#include <span>
 
 namespace yauld {
 // What a relocation asks of the linker. The scans decide by this class only.
 enum RelClass : u8 {
   CNone,
-  CPc,  // S + A - P
+  CLow, // the lowest 12 bits of S + A, which do not depend on where the output is loaded
+  CPc,  // S + A - P, also in pages
   CPlt, // the same, may go through a PLT entry
   // Classes up to here need nothing if the symbol is in the output.
   CAbs,        // S + A in less than a word, or part of it
   CWord,       // S + A in a word: may be dynamic
   CGotRelaxed, // a GOT load that Arch::relaxesGot() may do without
   CGot,
-  CTlsLe,   // offset from the thread pointer
-  CTlsOff,  // offset in the TLS segment; in code, as CTlsLe after the relaxation of CTlsLd
-  CSize,    // the size of the symbol plus A: may be dynamic
-  CTlsIe,   // the GOT entry with that offset
-  CTlsDesc, // the GOT entries with a TLS descriptor
+  CPltAddress, // as CPlt, the result may be the target of an indirect branch
+  CTlsLe,      // offset from the thread pointer
+  CTlsOff,     // offset in the TLS segment; in code, as CTlsLe after the relaxation of CTlsLd
+  CSize,       // the size of the symbol plus A: may be dynamic
+  CTlsIe,      // the GOT entry with that offset
+  CTlsDesc,    // the GOT entries with a TLS descriptor
   CTlsDescCall,
   CTlsGd,
-  CTlsLd, // with CTlsGd, the relocation of the call to __tls_get_addr follows
+  CTlsLd,    // with CTlsGd, the relocation of the call to __tls_get_addr follows
+  CTlsDebug, // the offset in the TLS segment, only in sections without SHF_ALLOC
   // Relative to _GLOBAL_OFFSET_TABLE_
   CGotBasePc,  // GOT + A - P
   CGotBaseRel, // S + A - GOT
   CGotBaseGot, // the address of the GOT entry + A - GOT
   CGotBasePlt, // as CGotBaseRel, may refer to a PLT entry
-  CUnknown,    // not for relocatable files
+  CUnsupported,
+  CUnknown, // not for relocatable files
 };
 
 // A target. The virtual functions are called for a pass or a section, not for each relocation.
 struct Arch {
   u16 machine;
   std::vector<string_view> emulations; // values of -m
-  string_view outputFormat;
+  std::vector<string_view> outputFormats;
   // Defaults
   u32 maxPageSize;
   u32 commonPageSize;
@@ -59,11 +64,17 @@ struct Arch {
   // Stores an unsigned 32-bit address.
   u32 abs32Rel;
 
+  // The SHF_* for SMachine
+  u64 machineFlag;
+  // Whether an output section has the flag only if all of its input sections do
+  bool machineFlagIsCommon;
   // The section type that .eh_frame can have in addition to SHT_PROGBITS, or 0
   u32 unwindType;
   // The type of the GNU property that is the AND of all files
   u32 featureAnd;
 
+  // Whether _GLOBAL_OFFSET_TABLE_ is the start of .got.plt instead of .got
+  bool gotBaseInGotPlt;
   // Whether symbols have the address of an entry in .plt.sec, while .plt only binds lazily.
   bool pltSec;
   u32 pltHeaderSize;
@@ -73,6 +84,10 @@ struct Arch {
 
   // For --branch-to-branch
 
+  // Whether the addend of a branch selects the target, instead of being a constant of the instruction or the data
+  virtual bool addendIsOffset(u32 type, bool isSectionSymbol) const = 0;
+  // Whether a branch keeps its relocation type if it is redirected to the target of a jump
+  bool keepsBranchType;
   // The addend of a relocation whose target is the symbol itself
   i32 branchAddend;
   // The offset of the relocation in a jump
@@ -87,7 +102,10 @@ struct Arch {
     return ehdr.ident[EI_CLASS] == ELFCLASS64 && ehdr.ident[EI_DATA] == ELFDATA2LSB && ehdr.machine == machine;
   }
   RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
-  bool usesPlt(u32 type) const { return classOf(type) == CPlt || classOf(type) == CGotBasePlt; }
+  bool usesPlt(u32 type) const {
+    const RelClass cls = classOf(type);
+    return cls == CPlt || cls == CPltAddress || cls == CGotBasePlt;
+  }
   virtual string relocName(u32 type) const = 0;
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
   bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &rel);
@@ -96,8 +114,14 @@ struct Arch {
   // Applies relocations of a section to the contents at `at`, whose address is va.
   virtual void relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *rel, const Rela *end, u8 *at,
                         u64 va) const = 0;
+  // Applies all relocations of a section, some of which Ctx::redirects replaces.
+  virtual void relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) const;
+  // Whether sections without SHF_ALLOC can have the relocation type
+  virtual bool isDebugRel(u32 type) const { return true; }
   // Stores the value of a relocation in a section without SHF_ALLOC.
   virtual void store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const = 0;
+  // Reads a section of a type from SHT_LOPROC on. Returns whether it is only for the linker.
+  virtual bool readSection(ObjFile &file, u32 type, std::span<const u8> contents) const { return false; }
   // Writes .plt, .plt.sec, .iplt and .got.plt.
   virtual void writePlt(Ctx &ctx) const = 0;
 
@@ -108,6 +132,12 @@ struct Arch {
   // Returns those of a file. Reports what it lacks.
   virtual u32 featuresOf(Ctx &ctx, const ObjFile &file) const = 0;
 };
+
+// Returns the flags of an output section with sections that have the flags a and b.
+inline u64 mergeOutFlags(Ctx &ctx, u64 a, u64 b) {
+  const u64 common = ctx.arch->machineFlagIsCommon ? ctx.arch->machineFlag : 0;
+  return (a | b) & ~((a ^ b) & common);
+}
 
 // Input sections of these types can be mixed in an output section, which then has type SHT_PROGBITS.
 inline bool mergesToProgbits(Ctx &ctx, u32 type) {
@@ -126,6 +156,7 @@ inline bool mergesToProgbits(Ctx &ctx, u32 type) {
 }
 
 const Arch *getX86_64();
+const Arch *getAArch64();
 // These return null if the target is not supported.
 const Arch *findArch(const Ehdr &ehdr);
 const Arch *findArch(string_view emulation);

@@ -38,6 +38,12 @@ struct ThreadInfo {
 };
 } // namespace
 
+// The same as mergeOutFlags() for Sec::flags
+static u16 mergeFlags(Ctx &ctx, u16 a, u16 b) {
+  const u16 common = ctx.arch->machineFlagIsCommon ? SMachine : 0;
+  return (a | b) & ~((a ^ b) & common);
+}
+
 // lld: OutputSection::commitSection. Adds the attributes of some sections of the class to those of the others.
 static void commit(Ctx &ctx, ClassInfo &info, const ClassInfo &added) {
   const u64 first = std::min(info.first, added.first);
@@ -54,7 +60,8 @@ static void commit(Ctx &ctx, ClassInfo &info, const ClassInfo &added) {
   }
   if (added.isIncompatible || (info.flags ^ added.flags) & STls)
     info.isIncompatible = true;
-  info.flags |= added.flags;
+  if (info.flags != added.flags)
+    info.flags = mergeFlags(ctx, info.flags, added.flags);
   info.p2align = std::max(info.p2align, added.p2align);
   if (info.entsize != added.entsize)
     info.entsize = 0;
@@ -136,6 +143,7 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
     out.cls = sec.osec;
     out.type = type;
     out.entsize = sec.entsize;
+    out.flags = outFlags(ctx, sec.flags);
   }
   OutSec &out = ctx.outs[outIndex];
   if (out.type != type) {
@@ -145,7 +153,7 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
   }
   if (out.entsize != sec.entsize)
     out.entsize = 0;
-  out.flags |= outFlags(sec.flags);
+  out.flags = mergeOutFlags(ctx, out.flags, outFlags(ctx, sec.flags));
   out.align = std::max(out.align, 1u << sec.p2align);
   if (!needed)
     return;
@@ -310,7 +318,7 @@ void InputLayout::createOutputs() {
     out.type = info.type;
     out.align = 1u << info.p2align;
     out.entsize = info.entsize;
-    out.flags = outFlags(info.flags);
+    out.flags = outFlags(ctx, info.flags);
   }
 }
 

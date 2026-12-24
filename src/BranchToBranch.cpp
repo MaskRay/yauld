@@ -33,8 +33,9 @@ static Redirect currentTarget(Ctx &ctx, const Sec *sec, u32 rel) {
   return {rel, sec->file, ctx.objs[sec->file]->rels(sec)[rel]};
 }
 
-static bool isSectionSymbol(Ctx &ctx, const Redirect &redirect) {
-  return ctx.objs[redirect.file]->syms[redirect.rela.sym].type() == STT_SECTION;
+static bool addendIsOffset(Ctx &ctx, const Redirect &redirect) {
+  const ElfSym &sym = ctx.objs[redirect.file]->syms[redirect.rela.sym];
+  return ctx.arch->addendIsOffset(redirect.rela.type, sym.type() == STT_SECTION);
 }
 
 // Returns the jump at the symbol of a relocation plus addend, if there is one.
@@ -67,9 +68,9 @@ static Jump jumpAt(Ctx &ctx, const Redirect &redirect, i64 addend) {
   return {sec, index, currentTarget(ctx, sec, index).rela.addend - ctx.arch->branchAddend};
 }
 
-// Returns the addend that selects the target of a call or jump: only section symbols have one.
+// Returns the addend that selects the target of a call or jump.
 static i64 targetAddend(Ctx &ctx, const Redirect &redirect) {
-  return isSectionSymbol(ctx, redirect) ? redirect.rela.addend - ctx.arch->branchAddend : 0;
+  return addendIsOffset(ctx, redirect) ? redirect.rela.addend - ctx.arch->branchAddend : 0;
 }
 
 // Redirects a relocation that refers to a jump.
@@ -87,10 +88,11 @@ static void redirect(Ctx &ctx, Sec *sec, u32 rel) {
 
   Redirect last = currentTarget(ctx, jump.sec, jump.rel);
   i64 addend = last.rela.addend;
-  if (!isSectionSymbol(ctx, original))
+  if (!addendIsOffset(ctx, original))
     addend += original.rela.addend - ctx.arch->branchAddend;
   last.index = rel;
-  last.rela = {original.rela.offset, last.rela.type, last.rela.sym, addend};
+  const u32 type = ctx.arch->keepsBranchType ? original.rela.type : last.rela.type;
+  last.rela = {original.rela.offset, type, last.rela.sym, addend};
   sec->flags |= SRedirected;
   ctx.redirects[sec].push_back(last);
 }
@@ -126,14 +128,14 @@ void yauld::redirectBranches(Ctx &ctx) {
       redirect(ctx, candidate.sec, candidate.rel);
 }
 
-// Applies the relocations of a section, some of which are redirected.
-void yauld::relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) {
-  const Rela *rels = file.rels(&sec), *next = rels;
+void Arch::relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) const {
+  const Rela *rels = file.rels(&sec);
+  const Rela *next = rels;
   for (const Redirect &redirect : ctx.redirects.find(&sec)->second) {
-    ctx.arch->relocate(ctx, file, sec, next, rels + redirect.index, at, va);
+    relocate(ctx, file, sec, next, rels + redirect.index, at, va);
     // The symbol is one of another file.
-    ctx.arch->relocate(ctx, *ctx.objs[redirect.file], sec, &redirect.rela, &redirect.rela + 1, at, va);
+    relocate(ctx, *ctx.objs[redirect.file], sec, &redirect.rela, &redirect.rela + 1, at, va);
     next = rels + redirect.index + 1;
   }
-  ctx.arch->relocate(ctx, file, sec, next, rels + sec.numRel, at, va);
+  relocate(ctx, file, sec, next, rels + sec.numRel, at, va);
 }
