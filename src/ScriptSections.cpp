@@ -379,6 +379,9 @@ void Matcher::processOutput(OutputDesc &out) {
 void Matcher::processCommands() {
   // For expressions
   ctx.outOfClass.assign(numClasses(ctx), -1);
+  // As in lld, this fails for a location counter in ORIGIN, which has no value yet.
+  for (const auto &[_, region] : script.regions)
+    region->origin();
 
   std::vector<OutputDesc *> overwrites;
   for (OutputDesc *out : script.overwrites) {
@@ -620,8 +623,7 @@ static string typeName(u32 type) {
   }
 }
 
-// Updates the attributes of an output section for a section that it gets. (lld: OutputSection::commitSection)
-static void commit(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
+void yauld::commitSection(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec) {
   OutputDesc &desc = *out.desc;
   const u32 type = secType(sec.type);
   const u64 flags = outFlags(ctx, file, sec);
@@ -666,7 +668,7 @@ void yauld::commitSections(Ctx &ctx) {
     forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
       for (const RunRef &run : in.sections)
         if (hasPlace(ctx, *run.file, run.first))
-          commit(ctx, out, *run.file, run.file->secs[run.first]);
+          commitSection(ctx, out, *run.file, run.file->secs[run.first]);
     });
   // The needed sections of the linker become live again when their sizes are known.
   for (u32 i = firstSec; i < ctx.synFile->numSecs; ++i)
@@ -677,7 +679,7 @@ void yauld::addSection(Ctx &ctx, ObjFile &file, u32 secIndex) {
   const Sec &sec = file.secs[secIndex];
   OutSec &out = ctx.outs[ctx.outOfClass[sec.osec]];
   addToLast(*out.desc, {&file, 0, secIndex, secIndex});
-  commit(ctx, out, file, sec);
+  commitSection(ctx, out, file, sec);
 }
 
 // The order of the output sections

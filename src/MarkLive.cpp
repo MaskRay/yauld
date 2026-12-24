@@ -1241,7 +1241,7 @@ void ExactScanner::scanEhFrames(ObjFile &file) {
     };
 
     for (EhPiece &cie : eh.cies)
-      if (cie.rel != noRel)
+      if (cie.rel != noRel && cie.out != dead)
         scanPiece(cie);
     for (EhPiece &fde : eh.fdes) {
       if (!functionOf(ctx, file, *eh.sec, fde))

@@ -137,6 +137,13 @@ void yauld::rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela
     msg += "; references section '" + file.secName(&file.secs[file.secOf(sym)]) + "'";
   else if (isAlloc)
     msg += "; references '" + symbolName(ctx, file, rel.sym) + "'";
+  const Sec *target = nullptr;
+  if (rel.sym >= file.firstGlobal)
+    target = ctx.symSec[file.symId[rel.sym - file.firstGlobal]];
+  else if (file.secOf(sym) >= firstSec)
+    target = &file.secs[file.secOf(sym)];
+  if (isAlloc && target && ctx.outOfClass[target->osec] >= 0)
+    msg += ctx.arch->rangeNote(rel.type, ctx.outs[ctx.outOfClass[target->osec]].flags);
   const string source = isEh ? "" : sourceOf(ctx, file, &sec, rel.offset, "");
   if (!source.empty())
     msg += "\n>>> referenced by " + source;

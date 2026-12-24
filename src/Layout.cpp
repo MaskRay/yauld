@@ -529,6 +529,8 @@ void yauld::layoutOutput(Ctx &ctx) {
   demoteSymbols(ctx);
   defineSymbols(ctx);
   phase(ctx, "demote");
+  if (!ctx.arg.relocatable)
+    layoutCies(ctx);
   scanExact(ctx);
   phase(ctx, "exact scan");
   layoutSymbolTables(ctx);

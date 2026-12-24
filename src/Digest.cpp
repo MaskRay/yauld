@@ -909,6 +909,7 @@ public:
   const char *run();
 
 private:
+  const char *checkRange(u32 index);
   const char *findSections();
   const char *readDynamic();
   void readVerdefs();
@@ -928,6 +929,17 @@ private:
 };
 } // namespace
 
+// llvm: ELFFile::getSectionContentsAsArray
+const char *DsoDigester::checkRange(u32 index) {
+  const Shdr &shdr = shdrs[index];
+  if (shdr.type == SHT_NOBITS || isInFile(shdr.offset, shdr.size, file.size))
+    return nullptr;
+  const bool isOverflow = shdr.offset + shdr.size < shdr.offset;
+  return problem("section [index " + std::to_string(index) + "] has a sh_offset (" + hex(shdr.offset) +
+                 ") + sh_size (" + hex(shdr.size) + ") that " +
+                 (isOverflow ? "cannot be represented" : "is greater than the file size (" + hex(file.size) + ")"));
+}
+
 // Finds the symbol table and the sections for dynamic linking.
 const char *DsoDigester::findSections() {
   const Ehdr &ehdr = *(const Ehdr *)file.data;
@@ -937,8 +949,8 @@ const char *DsoDigester::findSections() {
     return "65280 or more section headers in a shared library are not supported yet";
   shdrs = (const Shdr *)(file.data + ehdr.shoff);
   for (const Shdr &shdr : std::span(shdrs, ehdr.shnum)) {
-    if (shdr.type != SHT_NOBITS && !isInFile(shdr.offset, shdr.size, file.size))
-      return "invalid shared library";
+    if (const char *invalid = checkRange(&shdr - shdrs))
+      return invalid;
     switch (shdr.type) {
     case SHT_DYNSYM:
       file.syms = (const ElfSym *)(file.data + shdr.offset);

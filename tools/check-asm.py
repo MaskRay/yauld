@@ -640,6 +640,16 @@ OPTIONS = {  # the files, and the command lines that link them
                  '.section .text.kept,"ax"\nnop\n.section .text.global,"ax"\n.globl global\nglobal: nop\n.section .text.dropped,"ax"\nret\n',
                  ".globl shared\nshared: ret\n"],
                 [f"--gc-sections --print-gc-sections --as-needed 1.o lib2.so {o}" for o in ("", "-pie", "--emit-relocs")]),
+    "section-mismatch": ([START + "".join(f'.section {name},"{flags}",@{type}{",8" if "M" in flags else ""},unique,{i}\n.quad 1\n' for i, (name, flags, type) in enumerate((
+        (".b", "aw", "nobits"), (".a", "aw", "note"), (".b", "aw", "note"), (".b", "awT", "progbits"), (".a", "aw", "init_array"), (".x", "aM", "note"),
+        (".x", "aw", "0x7"), (".x", "aM", "unwind"), (".got", "aw", "note")))).replace(".quad 1", ".zero 8", 1) + ".data\n.quad .data\n", ""], [
+        f"{o} 1.o" for o in ("-shared", "-shared --noinhibit-exec", "-r", "-T t", "--icf=all --gc-sections")],
+        {"t": "SECTIONS { .text : { *(.text) } }"}),
+    # The second file has an equal CIE, which is not in the output.
+    "messages": (['.section bar,"axG",@progbits,foo,comdat\n.cfi_startproc\n.cfi_personality 0x8c, foo\n.cfi_endproc\n',
+        '.text\nmov large(%rip), %rax\nlea .Llarge(%rip), %rax\n.section ldata,"awl",@progbits\n.globl large\nlarge: .Llarge: .long 1\n', ""], [
+        "-shared 1.o 1.o", "2.o -T large", "2.o -T format", "2.o -T format-list"],
+        {"large": "SECTIONS { .text 0x100000 : { *(.text) } ldata 0x80200000 : { *(ldata) } }", "format": "OUTPUT_FORMAT(xyz)", "format-list": "OUTPUT_FORMAT(x y z)"}),
     # Adjacent words, equal relocations, and others for the different groups of --pack-dyn-relocs=android
     "android-relocs": (["""call pre@plt
 call ifn@plt

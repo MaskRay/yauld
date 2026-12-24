@@ -244,6 +244,8 @@ bool isKept(Ctx &ctx, const ObjFile &file, string_view name, u64 flags);
 void matchSections(Ctx &ctx);
 // Sets the attributes of Ctx::outs, after merging.
 void commitSections(Ctx &ctx);
+// Updates the attributes of an output section for a section that it gets. (lld: OutputSection::commitSection)
+void commitSection(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec &sec);
 // Adds a section for copy relocations.
 void addSection(Ctx &ctx, ObjFile &file, u32 secIndex);
 void orderOutputs(Ctx &ctx);

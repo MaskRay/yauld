@@ -75,6 +75,10 @@ struct X86_64 final : Arch {
   bool isJumpRel(u32 type) const override { return type == R_X86_64_PC32 || type == R_X86_64_PLT32; }
   bool addendIsOffset(u32 type, bool isSectionSymbol) const override { return isSectionSymbol; }
   string relocName(u32 type) const override;
+  const char *rangeNote(u32 type, u64 targetFlags) const override {
+    const bool isSmallToLarge = type == R_X86_64_PC32 && targetFlags & SHF_X86_64_LARGE;
+    return isSmallToLarge ? "; R_X86_64_PC32 should not reference a section marked SHF_X86_64_LARGE" : "";
+  }
   // The TLS segment ends at the thread pointer.
   u64 threadPointer(u64 addr, u64 size, u64 align) const override {
     return addr + size + ((-addr - size) & (align - 1));

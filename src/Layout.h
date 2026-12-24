@@ -312,6 +312,8 @@ constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux); // of a
 
 // EhFrame.cpp
 
+// Merges equal CIEs of all files. EhPiece::out of all but the first one stays `dead`.
+void layoutCies(Ctx &ctx);
 // Returns the size of .eh_frame.
 u64 layoutEhFrame(Ctx &ctx);
 // Returns the offset in .eh_frame of an offset in an input section.

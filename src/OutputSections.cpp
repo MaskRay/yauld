@@ -135,10 +135,6 @@ u64 yauld::placeWithThunks(Ctx &ctx, const OutSec &out) {
   return dot - out.addr;
 }
 
-[[noreturn]] static void failTypes(Ctx &ctx, u32 cls) {
-  fatal(ctx, withoutRecovery(ctx, "incompatible types or flags of input sections for " + str(className(ctx, cls))));
-}
-
 void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
   const Sec &sec = file.secs[secIndex];
   if (needed)
@@ -150,9 +146,9 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
     return;
   }
 
-  const u32 type = secType(sec.type);
-  const u32 entsize = entsizeOf(ctx, sec.entsizeCode);
   int &outIndex = ctx.outOfClass[sec.osec];
+  OutputDesc desc{};
+  desc.hasInputs = outIndex >= 0;
   if (outIndex < 0) {
     if (!needed)
       return;
@@ -160,20 +156,11 @@ void yauld::appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed) {
     OutSec &out = ctx.outs.emplace_back();
     out.name = className(ctx, sec.osec);
     out.cls = sec.osec;
-    out.type = type;
-    out.entsize = entsize;
-    out.flags = outFlags(ctx, sec.flags);
   }
   OutSec &out = ctx.outs[outIndex];
-  if (out.type != type) {
-    if (!mergesToProgbits(ctx, out.type) || !mergesToProgbits(ctx, type))
-      failTypes(ctx, sec.osec);
-    out.type = SHT_PROGBITS;
-  }
-  if (out.entsize != entsize)
-    out.entsize = 0;
-  out.flags = mergeOutFlags(ctx, out.flags, outFlags(ctx, sec.flags));
-  out.align = std::max(out.align, 1u << sec.p2align);
+  out.desc = &desc;
+  commitSection(ctx, out, file, sec);
+  out.desc = nullptr;
   if (!needed)
     return;
   file.secOff[secIndex] = alignTo(out.size, 1ull << sec.p2align);
@@ -213,6 +200,7 @@ private:
   void addToRun(Run &run, u64 size, u8 p2align, const ObjFile &file);
   void collectOrdered(ObjFile &file, Vec<OrderedSection> &ordered);
   void createOutputs();
+  void reportIncompatible(u32 cls);
   void placeRuns();
   void setOffsets(u32 filePos);
   void placeOrderedClasses();
@@ -313,6 +301,18 @@ void InputLayout::summarize(u32 filePos) {
     collectOrdered(file, info.ordered);
 }
 
+// Adds the sections of a class to an output section one by one for the messages.
+void InputLayout::reportIncompatible(u32 cls) {
+  OutputDesc desc{};
+  OutSec out;
+  out.name = className(ctx, cls);
+  out.desc = &desc;
+  for (const ObjFile *file : ctx.liveObjs)
+    for (u32 i = firstSec; i < file->numSecs; ++i)
+      if (file->secs[i].osec == cls && (hasPlace(ctx, *file, i) || file->state[i].load(relaxed) & Folded))
+        commitSection(ctx, out, *file, file->secs[i]);
+}
+
 // Creates the output sections, in the order of their first input sections.
 void InputLayout::createOutputs() {
   std::vector<ClassInfo> classes(numCls);
@@ -330,7 +330,7 @@ void InputLayout::createOutputs() {
   for (u32 cls : classOrder) {
     const ClassInfo &info = classes[cls];
     if (info.isIncompatible)
-      failTypes(ctx, cls);
+      reportIncompatible(cls);
     ctx.outOfClass[cls] = ctx.outs.size();
     OutSec &out = ctx.outs.emplace_back();
     out.name = className(ctx, cls);

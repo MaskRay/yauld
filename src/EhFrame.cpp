@@ -151,10 +151,9 @@ static CieKey keyOf(const ObjFile &file, const Sec &sec, const EhPiece &cie) {
   return {bytes, u64(file.id) << 32 | symIndex};
 }
 
-// Merges the CIEs of all files and returns their size.
-static u32 layoutCies(Ctx &ctx) {
+void yauld::layoutCies(Ctx &ctx) {
   std::unordered_map<CieKey, u32, CieHash> offsets;
-  u32 size = 0;
+  u32 &size = ctx.ciesSize;
   u8 p2align = 0;
   for (ObjFile *file : ctx.liveObjs)
     for (EhSec &eh : file->ehs) {
@@ -179,11 +178,10 @@ static u32 layoutCies(Ctx &ctx) {
   // Descriptions may have SUBALIGN.
   if (!ctx.script->hasDescriptions)
     synSec(ctx, SynEhFrame).p2align = p2align;
-  return size;
 }
 
 u64 yauld::layoutEhFrame(Ctx &ctx) {
-  u64 size = layoutCies(ctx);
+  u64 size = ctx.ciesSize;
   std::vector<u64> firstOffset; // of the FDEs, by position in liveObjs
   for (const ObjFile *file : ctx.liveObjs) {
     firstOffset.push_back(size);

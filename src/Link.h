@@ -870,6 +870,7 @@ struct Ctx {
   Vec<u64> relr;
   string androidRelocs; // contents of .rela.dyn with --pack-dyn-relocs=android
   // .eh_frame
+  u32 ciesSize = 0;
   u32 numFdes = 0;
   Vec<u32> firstFde; // by position in liveObjs
   FdeEntry *fdeEntries = nullptr;

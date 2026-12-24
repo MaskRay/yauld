@@ -234,6 +234,7 @@ ELF/dynsym-pie.s
 ELF/edata-etext.s
 ELF/edata-no-bss.s
 ELF/eh-frame-cfi-b-key.s
+ELF/eh-frame-dyn-rel.s
 ELF/eh-frame-fde-encoding.s
 ELF/eh-frame-hdr-abs-fde.s
 ELF/eh-frame-hdr-augmentation.s
@@ -390,6 +391,7 @@ ELF/icf8.s
 ELF/ignore-plugin.test
 ELF/image-base.s
 ELF/incompatible-ar-first.s
+ELF/incompatible-section-flags.s
 ELF/init-fini-progbits.s
 ELF/init-fini.s
 ELF/init_fini_priority.s
@@ -437,6 +439,7 @@ ELF/invalid/symtab-symbols.test
 ELF/invalid/tls-symbol.s
 ELF/invalid/undefined-local-symbol-in-dso.test
 ELF/invalid/verdef-no-symtab.test
+ELF/invalid/verneed-shared.test
 ELF/invalid/x86-64-tlsdesc-gd.s
 ELF/just-symbols-cref.s
 ELF/just-symbols.s
@@ -558,6 +561,7 @@ ELF/linkerscript/insert-broken.test
 ELF/linkerscript/insert-duplicate.test
 ELF/linkerscript/insert-multi.test
 ELF/linkerscript/insert-not-exist.test
+ELF/linkerscript/invalid.test
 ELF/linkerscript/lazy-symbols.test
 ELF/linkerscript/linker-script-in-search-path.s
 ELF/linkerscript/linkerscript.s
@@ -577,6 +581,7 @@ ELF/linkerscript/map-file2.test
 ELF/linkerscript/memory-at.test
 ELF/linkerscript/memory-attr.test
 ELF/linkerscript/memory-data-commands.test
+ELF/linkerscript/memory-err.s
 ELF/linkerscript/memory-gap-explicit-expr.test
 ELF/linkerscript/memory-ignored-dot-assign.test
 ELF/linkerscript/memory-ignored-output-address.test
@@ -1032,6 +1037,7 @@ ELF/x86-64-gotpc-offset.s
 ELF/x86-64-gotpc-relax-nopic.s
 ELF/x86-64-gotpc-relax-und-dso.s
 ELF/x86-64-gotpc-relax.s
+ELF/x86-64-pc32-overflow-large.s
 ELF/x86-64-pcrel.s
 ELF/x86-64-plt-high-addr.s
 ELF/x86-64-relax-got-abs.s

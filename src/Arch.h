@@ -120,6 +120,8 @@ struct Arch {
                         u64 va) const = 0;
   // Applies all relocations of a section, some of which ObjFile::redirects replaces.
   virtual void relocateRedirected(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at, u64 va) const;
+  // Returns an addition to the message about a value that is out of range. targetFlags: of the output section with it
+  virtual const char *rangeNote(u32 type, u64 targetFlags) const { return ""; }
   // Whether sections without SHF_ALLOC can have the relocation type
   virtual bool isDebugRel(u32 type) const { return true; }
   // Stores the value of a relocation in a section without SHF_ALLOC.
