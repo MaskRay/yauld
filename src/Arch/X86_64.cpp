@@ -387,9 +387,8 @@ constexpr u16 movabsRax = 0xb848;
 // General-dynamic to initial-exec or local-exec. The input is leaq x@tlsgd(%rip), %rdi, followed by a call of
 // __tls_get_addr with padding, or by: movabsq $__tls_get_addr@pltoff, %rax; addq %reg, %rax; callq *%rax.
 void SlowRelocation::relaxTlsGd(bool isPreemptible, i64 tpOffset) const {
-  const bool fits = rel.offset >= 4 && rel.offset + 12 <= sec.size;
-  const bool isLarge = fits && read<u16>(loc + 4) == movabsRax;
-  if (!fits || (isLarge && rel.offset + 19 > sec.size))
+  const bool isLarge = rel.offset >= 3 && rel.offset + 19 <= sec.size && read<u16>(loc + 4) == movabsRax;
+  if (!isLarge && (rel.offset < 4 || rel.offset + 12 > sec.size))
     unsupported(ctx, locationBefore(0) + ": this R_X86_64_TLSGD sequence");
 
   // The sequence of the large code model starts one byte later, and the rest of it becomes a nop.

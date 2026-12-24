@@ -187,6 +187,11 @@ u64 yauld::offsetInOutput(Ctx &ctx, const ObjFile &file, const Sec &sec, u64 off
   return offsetOf(ctx, sec) + off;
 }
 
+void yauld::reportOutside(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u64 off) {
+  const u64 relOff = (const u8 *)&rel - file.relBase;
+  diag(ctx, {file.pos, relOff}, file.place(&sec) + ": offset " + hex(off) + " is outside the section");
+}
+
 void yauld::placeSynthetics(Ctx &ctx) {
   for (int i = 0; i < numSynthetics; ++i) {
     SynPlace &place = ctx.syn[i];

@@ -338,11 +338,14 @@ void NonAllocRelocator::run() {
 }
 
 // Calls fn(rel, discarded) for relocations of an input section as -r and --emit-relocs write them. discarded: null, or
-// the section symbol of a section that is not in the output, which the relocation refers to.
+// the section symbol of a section that is not in the output, which the relocation refers to. isSilent: report no
+// errors, because another call does.
 template <class F>
-static void forEachCopiedRel(Ctx &ctx, const ObjFile &file, const Sec &sec, std::span<const Rela> rels, F fn) {
+static void forEachCopiedRel(Ctx &ctx, const ObjFile &file, const Sec &sec, std::span<const Rela> rels, bool isSilent,
+                             F fn) {
   const u64 addr = ctx.outs[ctx.outOfClass[sec.osec]].addr;
-  for (Rela rel : rels) {
+  for (const Rela &input : rels) {
+    Rela rel = input;
     rel.offset = addr + offsetInOutput(ctx, file, sec, rel.offset);
     if (unlikely(rel.sym >= file.numSyms))
       failFile(ctx, file, "invalid symbol index");
@@ -352,10 +355,18 @@ static void forEachCopiedRel(Ctx &ctx, const ObjFile &file, const Sec &sec, std:
     const ElfSym *discarded = nullptr;
     if (rel.sym < file.firstGlobal && sym.type() == STT_SECTION) {
       const u32 secIndex = file.secOf(sym);
-      if (file.state[secIndex].load(relaxed) & Live)
-        rel.addend = offsetInOutput(ctx, file, file.secs[secIndex], sym.value + rel.addend);
-      else
+      const Sec &target = file.secs[secIndex];
+      const u64 off = sym.value + rel.addend;
+      if (!(file.state[secIndex].load(relaxed) & Live)) {
         discarded = &sym;
+      } else if (target.flags & SPieces && off >= target.size) {
+        // As in lld, the end is not in a piece, and the addend alone is the address.
+        rel.addend -= ctx.outs[ctx.outOfClass[target.osec]].addr;
+        if (off > target.size && !isSilent)
+          reportOutside(ctx, file, target, input, off);
+      } else {
+        rel.addend = offsetInOutput(ctx, file, target, off);
+      }
     }
     rel.sym = symtabIndex(ctx, file, rel.sym);
     fn(rel, discarded);
@@ -366,22 +377,23 @@ static void forEachCopiedRel(Ctx &ctx, const ObjFile &file, const Sec &sec, std:
 static void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at) {
   // The section that the relocations apply to
   const Sec &sec = file.secs[relSec.relOff];
-  forEachCopiedRel(ctx, file, sec, {file.rels(&sec), sec.numRel}, [&](Rela rel, const ElfSym *discarded) {
-    if (discarded) {
-      rel.type = 0;
-      const string name = file.secName(&sec);
-      const bool isDebug = !(sec.flags & SAlloc) && name.starts_with(".debug");
-      if (!isDebug && name != ".eh_frame" && name != ".gcc_except_table") {
-        const string target = str(file.shstrtab + file.shdrs[file.headerOf(*discarded)].name);
-        diag(ctx, {u64(at - ctx.out.buf)},
-             "relocation refers to a discarded section: " + target + "\n>>> referenced by " +
-                 placeOf(ctx, file, &relSec, rel.offset),
-             /*isWarning=*/true);
-      }
-    }
-    write<Rela>(at, rel);
-    at += sizeof(Rela);
-  });
+  forEachCopiedRel(ctx, file, sec, {file.rels(&sec), sec.numRel}, /*isSilent=*/false,
+                   [&](Rela rel, const ElfSym *discarded) {
+                     if (discarded) {
+                       rel.type = 0;
+                       const string name = file.secName(&sec);
+                       const bool isDebug = !(sec.flags & SAlloc) && name.starts_with(".debug");
+                       if (!isDebug && name != ".eh_frame" && name != ".gcc_except_table") {
+                         const string target = str(file.shstrtab + file.shdrs[file.headerOf(*discarded)].name);
+                         diag(ctx, {u64(at - ctx.out.buf)},
+                              "relocation refers to a discarded section: " + target + "\n>>> referenced by " +
+                                  placeOf(ctx, file, &relSec, rel.offset),
+                              /*isWarning=*/true);
+                       }
+                     }
+                     write<Rela>(at, rel);
+                     at += sizeof(Rela);
+                   });
 }
 
 // Encodes the relocations of the SHT_CREL sections for -r and --emit-relocs, whose sizes depend on them.
@@ -401,8 +413,8 @@ void yauld::encodeCrels(Ctx &ctx) {
       Rela previous;
     };
     // Calls fn(rel) for relocations as they are written.
-    auto forEach = [&](const Part &part, std::span<const Rela> rels, auto fn) {
-      forEachCopiedRel(ctx, *part.file, *part.sec, rels, [&](const Rela &rel, const ElfSym *discarded) {
+    auto forEach = [&](const Part &part, std::span<const Rela> rels, bool isSilent, auto fn) {
+      forEachCopiedRel(ctx, *part.file, *part.sec, rels, isSilent, [&](const Rela &rel, const ElfSym *discarded) {
         fn(discarded ? Rela{rel.offset, 0, 0, 0} : rel);
       });
     };
@@ -416,14 +428,14 @@ void yauld::encodeCrels(Ctx &ctx) {
       const Part part{run.file, &sec, {run.file->rels(&sec), sec.numRel}, previous};
       parts.push_back(part);
       count += part.rels.size();
-      forEach(part, part.rels.last(1), [&](const Rela &rel) { previous = rel; });
+      forEach(part, part.rels.last(1), /*isSilent=*/true, [&](const Rela &rel) { previous = rel; });
     }
 
     out.encoded.resize(parts.size() + 1);
     out.encoded[0] = save(crelHeader(count));
     parallelFor(ctx, parts.size(), [&](size_t i) {
       CrelEncoder encoder(parts[i].previous);
-      forEach(parts[i], parts[i].rels, [&](const Rela &rel) { encoder.add(rel); });
+      forEach(parts[i], parts[i].rels, /*isSilent=*/false, [&](const Rela &rel) { encoder.add(rel); });
       out.encoded[i + 1] = save(encoder.contents);
     });
     out.size = 0;

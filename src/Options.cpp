@@ -378,6 +378,8 @@ static constexpr struct {
 static constexpr OptId noEffect[] = {
     OPT_ignored,
     OPT_plugin,
+    OPT_check_dynamic_relocations,
+    OPT_no_check_dynamic_relocations,
     OPT_merge_exidx_entries,
     OPT_no_merge_exidx_entries,
     OPT_mmap_output_file,
@@ -918,8 +920,18 @@ static void readEmulation(Ctx &ctx, const OptArgList &args) {
     name.remove_suffix(freebsdSuffix.size());
     ctx.osabi = ELFOSABI_FREEBSD;
   }
+  // The names that lld knows besides those of Arch::emulations. (lld: parseEmulation)
+  constexpr string_view otherNames =
+      " aarch64elfb aarch64linuxb armelf armelf_linux_eabi armelfb armelfb_linux_eabi elf32_x86_64 elf32btsmip "
+      "elf32btsmipn32 elf32ltsmip elf32ltsmipn32 elf32lriscv elf32ppc elf32ppclinux elf32lppc elf32lppclinux "
+      "elf32loongarch elf64btsmip elf64ltsmip elf64lriscv elf64ppc elf64lppc elf_i386 elf_iamcu elf64_sparc msp430elf "
+      "elf64_amdgpu elf64loongarch elf64_s390 hexagonelf ";
   ctx.arch = findArch(name);
   arg->handled = ctx.arch;
+  if (!ctx.arch && otherNames.find(" " + str(name) + " ") == string_view::npos) {
+    error(ctx, "unknown emulation: " + ctx.arg.emulation);
+    arg->handled = true;
+  }
 }
 
 // --icf and the order of sections

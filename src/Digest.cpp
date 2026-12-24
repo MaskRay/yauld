@@ -634,7 +634,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(co
   const u32 numMembers = shdr.size / sizeof(u32) - 1;
   const u32 groupFlags = read<u32>(words);
   if (groupFlags > GRP_COMDAT)
-    setUnsupported(file, "a section group flag");
+    return "unsupported SHT_GROUP format";
   auto member = [&](u32 i) { return read<u32>(words + sizeof(u32) * (i + 1)); };
   bool hasAlloc = false;
   for (u32 i = 0; i < numMembers; ++i) {
@@ -875,8 +875,6 @@ static void digestGlobals(Ctx &ctx, ObjFile &file) {
         setUnsupported(file, "a common STT_TLS symbol");
       if (type == STT_GNU_IFUNC)
         file.definesIfunc = true;
-      if (type == STT_GNU_IFUNC && !header)
-        setUnsupported(file, "an STT_GNU_IFUNC symbol without a section");
     }
 
     const char *name = file.strtab + sym.name;

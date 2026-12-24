@@ -177,6 +177,8 @@ inline u64 fileOffset(Ctx &ctx, const Merged &merged) {
 
 // Values for relocations
 
+// Reports a relocation for an offset past the end of a merge section.
+void reportOutside(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u64 off);
 // Returns S + A. symVA: the value of the symbol in Ctx::symVA or ObjFile::localVA
 inline u64 targetVA(Ctx &ctx, const ObjFile &file, const Rela &rel, u64 symVA) {
   if (!(symVA & slowVA))
@@ -191,10 +193,8 @@ inline u64 targetVA(Ctx &ctx, const ObjFile &file, const Rela &rel, u64 symVA) {
   const u64 off = sym.value + rel.addend;
   if (off < sec.size)
     return ctx.outs[ctx.outOfClass[sec.osec]].addr + mergedOffset(ctx, file, sec, off);
-  if (off > sec.size) {
-    const u64 relOff = (const u8 *)&rel - file.relBase;
-    diag(ctx, {file.pos, relOff}, file.place(&sec) + ": offset " + hex(off) + " is outside the section");
-  }
+  if (off > sec.size)
+    reportOutside(ctx, file, sec, rel, off);
   // As in lld
   return rel.addend;
 }

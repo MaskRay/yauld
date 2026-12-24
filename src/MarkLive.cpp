@@ -147,9 +147,14 @@ static void splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
         string("corrupted .eh_frame: ") + problem + "\n>>> defined in " + placeOf(ctx, file, &sec, offset);
     fatal(ctx, withoutRecovery(ctx, msg));
   };
-  for (u32 i = 1; i < sec.numRel; ++i)
-    if (rels[i - 1].offset > rels[i].offset)
-      unsupported(ctx, file.name() + ": .eh_frame with unsorted relocations");
+  // The output of -r may have them in another order.
+  auto precedes = [](const Rela &a, const Rela &b) { return a.offset < b.offset; };
+  if (unlikely(!std::is_sorted(rels, rels + sec.numRel, precedes))) {
+    if (ctx.arg.copyRelocs)
+      unsupported(ctx, file.name() + ": --emit-relocs for .eh_frame with unsorted relocations");
+    makeWritable(rels, sec.numRel * sizeof(Rela));
+    std::stable_sort((Rela *)rels, (Rela *)rels + sec.numRel, precedes);
+  }
 
   // Most FDEs have two relocations: for the function and for its exception table.
   eh.fdes.reserve(sec.numRel / 2 + 1);

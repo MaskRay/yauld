@@ -718,6 +718,14 @@ lc: .short 5
 li: .long 3
 """], [f"1.o --discard-none{o}" for o in ("", " -S", " -S -O0", " -T t -Map=-", " -T t -S -shared", " -T t --emit-relocs")] + ["1.o -T t --gc-sections -shared"],
         {"t": "SECTIONS { .text : { *(.text) } /DISCARD/ : { *(.eh_frame*) } }"}),
+    # Offsets at and past the end of merge sections
+    "merge-ends": ([START + '.data\n.quad .foo+8, .rodata.str1.1+4\n.section .foo,"aM",@progbits,8\n.quad 0\n'
+                    '.section .rodata.str1.1,"aMS",@progbits,1\n.asciz "abc"\n',
+                    '.data\n.quad .foo+9\n.section .foo,"aM",@progbits,8\n.quad 0\n', ""],
+                   [f"{i}.o {o}" for i in (1, 2) for o in ("", "-r", "--emit-relocs -shared", "-r --noinhibit-exec")]),
+    # Undefined ifunc symbols
+    "undefined-ifunc": ([START + ".type u,@gnu_indirect_function\n.weak u\ncall u\nmov u@GOTPCREL(%rip), %rax\n.data\n.quad u\n",
+                         ".globl u\nu: ret\n"], [f"1.o {o}" for o in ("-shared", "2.o", "lib2.so", "lib2.so -pie", "-r")]),
     # Section types that lld does not know
     "section-types": ([START + "".join(f'.section {name},"{flags}",@{type}\n.quad 0\n' for name, flags, type in (
         ("s1", "a", 0x60000005), ("s2", "", 0x80000005), ("s3", "", 0xffffffff), (".shstrtab", "", 0x60000000))),

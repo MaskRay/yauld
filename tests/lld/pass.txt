@@ -90,6 +90,7 @@ ELF/aarch64-tlsdesc.s
 ELF/aarch64-tlsld-ldst.s
 ELF/aarch64-tstbr14-reloc.s
 ELF/aarch64-undefined-weak.s
+ELF/aarch64-variant_pcs.s
 ELF/abs-hidden.s
 ELF/allow-multiple-definition.s
 ELF/allow-shlib-undefined-weak.s
@@ -205,6 +206,7 @@ ELF/discard-locals.s
 ELF/discard-merge-locals.s
 ELF/discard-none.s
 ELF/driver-access.test
+ELF/driver.test
 ELF/dso-undef-extract-lazy.s
 ELF/dso-undef-size.s
 ELF/dso_handle.s
@@ -259,6 +261,7 @@ ELF/eh-frame-padding-no-rosegment.s
 ELF/eh-frame-plt.s
 ELF/eh-frame-relocation.s
 ELF/eh-frame-type.test
+ELF/eh-frame-unordered-r_offset.s
 ELF/eh-frame-znotext.s
 ELF/ehdr_start.s
 ELF/ehframe-relocation.s
@@ -436,6 +439,7 @@ ELF/invalid/merge-zero-size.test
 ELF/invalid/multiple-relocations-sections.test
 ELF/invalid/non-terminated-string.test
 ELF/invalid/sht-group-merge.test
+ELF/invalid/sht-group.test
 ELF/invalid/symbol-name.test
 ELF/invalid/symtab-sh-info.s
 ELF/invalid/symtab-symbols.test
@@ -1094,6 +1098,7 @@ ELF/x86-64-tls-le-align.s
 ELF/x86-64-tls-le-undef.s
 ELF/x86-64-tls-opt-noplt.s
 ELF/x86-64-tls-pie.s
+ELF/x86-64-tls-pltoff64.s
 ELF/x86-64-tlsdesc-gd-mixed.s
 ELF/x86-64-tlsdesc-gd.s
 ELF/x86-64-tlsdesc-ld.s
