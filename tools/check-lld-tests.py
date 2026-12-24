@@ -58,6 +58,8 @@ def compare(conf, args, out):
         kind = "CRASHED"
     elif got[0] and "not supported yet" in got[1]:
         kind = "refused"
+    elif want[0] not in (0, 1):
+        kind = "the reference crashed"
     elif want[0]:
         kind = "rejected by both" if got[0] else "WRONGLY ACCEPTED"
         if got[0] and got[1] != want[1]:
