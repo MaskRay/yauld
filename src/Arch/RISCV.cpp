@@ -2,7 +2,7 @@
 
 // lld: Arch/RISCV.cpp
 
-#include "../Layout.h"
+#include "../RISCVRelax.h"
 #include "RelocValue.h"
 #include "Scan.h"
 #include <algorithm>
@@ -120,15 +120,11 @@ enum Opcode : u32 {
   Sub = 0x40000033,
 };
 constexpr u32 nop = Addi;
-enum Reg : u32 { X0 = 0, T0 = 5, T1 = 6, T2 = 7, A0 = 10, T3 = 28 };
+enum Reg : u32 { X0 = 0, Tp = 4, T0 = 5, T1 = 6, T2 = 7, A0 = 10, T3 = 28 };
 
 static u32 iType(Opcode op, Reg rd, Reg rs1, u32 imm) { return op | rd << 7 | rs1 << 15 | imm << 20; }
 static u32 rType(Opcode op, Reg rd, Reg rs1, Reg rs2) { return op | rd << 7 | rs1 << 15 | rs2 << 20; }
 static u32 uType(Opcode op, Reg rd, u32 imm) { return op | rd << 7 | imm << 12; }
-
-// The upper 20 bits of an address, to which the sign-extended lower 12 bits are added
-static u32 hi20(u32 value) { return (value + 0x800) >> 12; }
-static u32 lo12(u32 value) { return value & 0xfff; }
 
 // Returns the bits [last, first] of a value, shifted to `to`.
 static u32 bitsAt(u64 value, u32 first, u32 last, u32 to) {
@@ -278,15 +274,14 @@ void RISCV::store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel
   storeAt(Place{ctx, file, sec, rel, loc}, value);
 }
 
-static bool isBeforeInSection(const Rela &a, const Rela &b) { return a.offset < b.offset; }
-
 namespace {
 // Relocates a section with SHF_ALLOC. (lld: RISCV::relocateAlloc)
 class Relocator {
 public:
-  // The relocations are sorted by offset.
-  Relocator(Ctx &ctx, const ObjFile &file, const Sec &sec, std::span<const Rela> rels, u8 *at, u64 va)
-      : ctx(ctx), file(file), sec(sec), rels(rels), at(at), va(va) {}
+  // The relocations are sorted by offset. kinds: per relocation, or null
+  Relocator(Ctx &ctx, const ObjFile &file, const Sec &sec, std::span<const Rela> rels, const Relaxation *kinds, u8 *at,
+            u64 va)
+      : ctx(ctx), file(file), sec(sec), rels(rels), kinds(kinds), at(at), va(va) {}
   void run();
 
 private:
@@ -296,11 +291,13 @@ private:
   u64 valueOf(const Rela &rel, u64 pc) const;
   const Rela *findHi20(const Rela &lo) const;
   void relocateTlsDesc(const Rela &rel, u8 *loc, u64 pc, bool isRelaxable);
+  void relocateRelaxed(const Rela &rel, Relaxation kind, u8 *loc, u64 pc);
 
   Ctx &ctx;
   const ObjFile &file;
   const Sec &sec;
   const std::span<const Rela> rels;
+  const Relaxation *const kinds;
   u8 *const at;
   const u64 va; // of `at`
 
@@ -419,10 +416,28 @@ void Relocator::relocateTlsDesc(const Rela &rel, u8 *loc, u64 pc, bool isRelaxab
   }
 }
 
-// Whether a relocation neither changes anything nor separates its neighbours
-static bool isIgnored(Ctx &ctx, const Rela &rel) {
-  const RelClass cls = ctx.arch->classOf(rel.type);
-  return cls == CNone || (!ctx.arg.relax && (cls == CHint || cls == CRelax));
+// Relocates the instruction that relaxation has left.
+void Relocator::relocateRelaxed(const Rela &rel, Relaxation kind, u8 *loc, u64 pc) {
+  auto storeAs = [&](u32 type) {
+    const Rela left{rel.offset, type, rel.sym, rel.addend};
+    storeAt({ctx, file, sec, left, loc}, valueOf(rel, pc));
+  };
+  auto setBase = [&](Reg base) { write<u32>(loc, (read<u32>(loc) & ~(31 << 15)) | base << 15); };
+  switch (kind) {
+  case Relaxation::None:
+  case Relaxation::Removed:
+    return;
+  case Relaxation::Jal:
+    return storeAs(R_RISCV_JAL);
+  case Relaxation::RvcJump:
+    return storeAs(R_RISCV_RVC_JUMP);
+  case Relaxation::FromTp:
+    setBase(Tp);
+    return storeAs(rel.type);
+  case Relaxation::FromZero:
+    setBase(X0);
+    return storeAs(rel.type);
+  }
 }
 
 void Relocator::run() {
@@ -431,6 +446,10 @@ void Relocator::run() {
     const RelClass cls = ctx.arch->classOf(rel.type);
     if (cls == CNone || cls == CHint || cls == CRelax)
       continue;
+    if (kinds && kinds[i] != Relaxation::None) {
+      relocateRelaxed(rel, kinds[i], at + rel.offset, va + rel.offset);
+      continue;
+    }
     checkEnd(ctx, sec, rel, fieldSize(rel.type));
     u8 *loc = at + rel.offset;
     const u64 pc = va + rel.offset;
@@ -472,13 +491,18 @@ void Relocator::run() {
 
 void RISCV::relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *rel, const Rela *end, u8 *at,
                      u64 va) const {
+  if (const RelaxedSection *section = relaxedOf(file, sec)) {
+    const std::vector<Rela> moved = copyRelaxed(ctx, *section, at);
+    Relocator(ctx, file, sec, moved, section->kinds, at, va).run();
+    return;
+  }
   if (std::is_sorted(rel, end, isBeforeInSection)) {
-    Relocator(ctx, file, sec, {rel, end}, at, va).run();
+    Relocator(ctx, file, sec, {rel, end}, /*kinds=*/nullptr, at, va).run();
     return;
   }
   std::vector<Rela> sorted(rel, end);
   std::stable_sort(sorted.begin(), sorted.end(), isBeforeInSection);
-  Relocator(ctx, file, sec, sorted, at, va).run();
+  Relocator(ctx, file, sec, sorted, /*kinds=*/nullptr, at, va).run();
 }
 
 // PLT

@@ -125,7 +125,7 @@ static u64 endOf(const Run &run, u64 pos) {
 }
 
 // The sections of thunks can have a larger alignment than the output section, which then counts from its address.
-u64 yauld::placeWithThunks(Ctx &ctx, const OutSec &out) {
+u64 yauld::placeMoved(Ctx &ctx, const OutSec &out) {
   // Places the sections of a run from an offset on, and returns its end.
   auto place = [&](const RunRef &run, u64 start) {
     ObjFile &file = *run.file;

@@ -31,7 +31,7 @@ enum RelClass : u8 {
   CTlsGdOnly, // the GOT entries for __tls_get_addr, also in an executable
   CTlsGd,
   CTlsLd,    // with CTlsGd, the relocation of the call to __tls_get_addr follows
-  CHint,     // changes nothing, but marks an instruction that can be relaxed
+  CHint,     // matters for relaxation only
   CRelax,    // allows to relax the relocation before it
   CTlsDebug, // the offset in the TLS segment, only in sections without SHF_ALLOC
   // Relative to _GLOBAL_OFFSET_TABLE_

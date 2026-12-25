@@ -1033,21 +1033,17 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       continue;
 
     const DiagKey key = scanKey(file, sec, i);
-    // With --noinhibit-exec, errors are warnings, and the relocation has no effect.
+    // An invalid relocation has no effect: with --noinhibit-exec, errors are warnings, and others go to the map.
     auto ignore = [&] {
-      if (!ctx.e.noinhibitExec)
-        return;
-      if (ctx.arg.copyRelocs)
+      if (!ctx.arg.copyRelocs)
+        overwrite(&rel.type, 0u);
+      else if (ctx.e.noinhibitExec)
         unsupported(ctx, "--noinhibit-exec for an invalid relocation with --emit-relocs");
-      overwrite(&rel.type, 0u);
     };
     if (cls == CUnsupported)
       unsupported(ctx, locationOf(ctx, file, sec, rel.offset) + ": relocation " + ctx.arch->relocName(rel.type));
-    if (cls == CRelax) {
-      if (ctx.arg.relax)
-        unsupported(ctx, "relaxation for RISC-V without --no-relax");
+    if (cls == CRelax)
       continue;
-    }
     if (cls == CUnknown || cls == CTlsDebug) {
       // lld does not find the place in a synthetic section, or past the end of a section.
       const bool hasPlace = !(sec->flags & (SEh | SPieces)) && rel.offset < sec->size;

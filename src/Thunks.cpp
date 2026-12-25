@@ -504,7 +504,7 @@ void ThunkCreator::insertSections(const std::vector<std::vector<ThunkSection *>>
       }
       ctx.classRuns[out->cls] = runs;
       OutSec &changed = ctx.outs[ctx.outOfClass[out->cls]];
-      changed.hasThunks = true;
+      changed.isMoved = true;
       changed.placedSize.reset();
     }
   }

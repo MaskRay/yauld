@@ -54,7 +54,8 @@ local8:
 M32 = "# for i386\n"
 CREL = "# with SHT_CREL\n"
 A64 = "# for aarch64\n"  # The first file of a case has it for all files.
-RV = "# for riscv64\n.option norelax\n"  # The same
+RV64 = "# for riscv64\n"  # The same
+RV = RV64 + ".option norelax\n"
 G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
 FORMAT = 'OUTPUT_FORMAT("elf64-x86-64-freebsd", elf64-big, elf64-little) OUTPUT_FORMAT(elf64-x86-64)'
@@ -436,6 +437,86 @@ local2: .quad 0
 .weak tund
 .text
 """
+# Everything that relaxation changes. The functions f1 and f2 are the same.
+RV_RELAX = (RV64 + """.option relax
+.globl _start, f1, f2, wrap, alias
+.type _start, %function
+.weak und
+_start: call f1
+tail f2
+call t0, f1
+jal f2
+.p2align 4
+call und
+call sofn
+call loc
+.size _start, . - _start
+.type loc, %function
+loc: beqz a0, _start
+c.nop
+.p2align 5
+lla a0, obj
+la a1, sofn
+lui a1, %hi(abs)
+addi a1, a1, %lo(abs)
+sw a2, %lo(abs+4)(a1)
+lui a1, %hi(obj)
+addi a1, a1, %lo(obj)
+call wrap
+.option push
+.option norelax
+call f1
+.p2align 3
+.option pop
+.size loc, . - loc
+.p2align 3
+alias = .
+.type lifn, %gnu_indirect_function
+lifn: call lifn
+nop
+# The space for a c.nop
+.p2align 1
+.type wrap, %function
+wrap: tail _start
+.size wrap, . - wrap
+"""+ "".join(f'.section .text.f{i},"ax"\n.type f{i}, %function\nf{i}: .cfi_startproc\ncall loc2\n.cfi_def_cfa_offset 16\n.p2align 4\ncall loc2\nm{i}: ret\n'
+             f".size f{i}, . - f{i}\n.cfi_endproc\n" for i in (1, 2)) + """.section .text.g,"ax"
+loc2: ret
+.data
+obj: .quad f1, f2, m1, m2, loc, lifn, alias
+.section .rodata.x,"a"
+.word m1 - f1, m2 - f1, loc - ., wrap - _start
+.uleb128 m2 - f2
+.section .debug_x,""
+.quad f2, loc
+.word m1 - f1
+""")
+RV_RELAX_TLS = "".join(f"""lui a1, %tprel_hi({sym})
+add a1, a1, tp, %tprel_add({sym})
+lw a2, %tprel_lo({sym})(a1)
+sw a2, %tprel_lo({sym}+4)(a1)
+1: auipc a2, %tlsdesc_hi({sym})
+{gap}ld a3, %tlsdesc_load_lo(1b)(a2)
+{gap}addi a0, a2, %tlsdesc_add_lo(1b)
+{gap}jalr t0, 0(a3), %tlsdesc_call(1b)
+""" for sym in ("t1", "t2", "local2") for gap in ("", "nop\n"))
+# With an ALIGN of the same offset as a dynamic relocation
+RV_RELAX_DYN = RV64 + ".option relax\n.globl _start, glob\n_start: call glob\n.p2align 3\n.quad glob, loc, 0\nloc: call loc\n.p2align 3\n.quad loc, glob\nglob: ret\n"
+
+
+def staggered(num, distance, size, middle="", backward=False):
+    """Returns jumps that are a distance apart, each with a target `size` bytes after it, or before it: some only reach
+    theirs after the others have become shorter."""
+    jumps, targets = (size, 0) if backward else (0, size)
+    events = sorted([(i * distance + jumps, f"tail f{i}\n", 8) for i in range(num)] + [(i * distance + targets, f"f{i}:\n", 0) for i in range(num)] +
+                    [(size // distance // 2 * distance + 20, middle, 0)])
+    text, pos = RV64 + ".option relax\n.globl _start\n_start:\n", 0
+    for at, line, length in events:
+        text += f".space {at - pos}\n{line}"
+        pos = at + length
+    return text + "ret\n"
+
+
 A64_PIC = "-no-pie", "-pie", "-shared", "-shared -Bsymbolic", "-static"
 KEEP_GOING = "--noinhibit-exec --unresolved-symbols=ignore-all"  # Compares the output in spite of errors.
 # The read-only section makes the code two segments, and the file short.
@@ -629,6 +710,25 @@ OPTIONS = {  # the files, and the command lines that link them
         (f"apart{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.reloc .+1, R_RISCV_SUB_ULEB128, _start\n.word 0\n"),
         (f"end{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.word 0\n"))) +
         '.section .debug_lone,""\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.word 0\n', ""], [f"--threads=1 --no-relax 1.o {o}" for o in ("", "--noinhibit-exec")]),
+    "riscv-relax": ([RV_RELAX, RV_ABS + ".weak __real_wrap\n.option relax\ncall __real_wrap\nret\n", RV_SO], [f"{pic} 1.o 2.o lib2.so {o}" for pic in ("-no-pie", "-pie --noinhibit-exec", "-shared -z notext --noinhibit-exec") for o in (
+        "", "--no-relax", "--icf=all", "--gc-sections --icf=all --eh-frame-hdr -z pack-relative-relocs", "--wrap=wrap --defsym __wrap_wrap=f2", "-Map=/dev/stdout", "-Ttext=0x100", "-z separate-code",
+        "-T relax.lds", "--sort-section=alignment -s")], {
+            "relax.lds": "SECTIONS { .text 0x700 : { *(.text.*) a = .; *(.text) . = ALIGN(64); b = .; } .data : { *(.data*) QUAD(b - a) QUAD(SIZEOF(.text)) } }"}),
+    "riscv-relax-tls": ([RV64 + ".option relax\n.globl _start\n_start:\n" + RV_RELAX_TLS + "1: auipc a2, %tlsdesc_hi(sotls)\nld a3, %tlsdesc_load_lo(1b)(a2)\naddi a0, a2, %tlsdesc_add_lo(1b)\njalr t0, 0(a3), %tlsdesc_call(1b)\n" + RV_TLS, RV_SO], [
+        f"{pic} 1.o lib2.so {o}" for pic in ("-no-pie", "-pie") for o in ("", "--no-relax", "--defsym t2=0x5000", "-T tls.lds", "-T tls0.lds")], {
+        "tls0.lds": "SECTIONS { .tdata 0 : { *(.tdata) } .text 0x1000 : { *(.text) } }", "tls.lds": "SECTIONS { .tdata 0x210 : { *(.tdata) } .text 0x1000 : { *(.text) } }"}),
+    "riscv-relax-dyn": ([RV_RELAX_DYN, ""], [f"{pic} -z notext 1.o {o}" for pic in ("-pie", "-shared") for o in (
+        "", "--pack-dyn-relocs=none", "--pack-dyn-relocs=android+relr", "-z rel --apply-dynamic-relocs", "--no-relax")]),
+    # Links that take five passes. From the fifth on, no jump becomes shorter.
+    "riscv-relax-passes": ([staggered(30, 60, size, middle) for size, middle in ((2070, ""), (2060, ".p2align 4\n"), (2070, ".p2align 6\n"), (2050, ".p2align 9\n"))] + [
+        staggered(20, 100, (1 << 20) + 60, ".p2align 6\n"), staggered(30, 60, 2070, ".p2align 9\n", backward=True),
+        # Depends on the order in which a pass moves symbols and looks at calls
+        RV64 + ".option relax\nL1: tail L2\nL3: .space 10\ntail L4\n.space 1048532\ncall L1\n.space 4\nL2: .space 20\ntail L3\nL4:\n"], [
+            f"--threads=1 {i}.o {o}" for i in range(1, 8) for o in ("", "--section-start=.text=0xffff800000000000")]),
+    "riscv-relax-errors": ([RV64 + ".globl _start\n_start: nop\n" + "".join(f".reloc ., R_RISCV_ALIGN, {n}\n.space {n}\n" for n in (2, 14, 0, 2, 6)) + ".reloc ., R_RISCV_ALIGN, 6\n.reloc ., R_RISCV_32, _start\n.space 6\nret\n.space 8\n",
+                            RV64 + ".option relax\n.globl _start\n_start: nop\n.byte 0\n.reloc ., R_RISCV_ALIGN, 2\n.space 2\n.reloc ., R_RISCV_ALIGN, 14\n.space 14\n.byte 0\nlui a0, %hi(und)\nlw a0, %lo(und)(a0)\n"
+                            "call und\ncall abs\n", ".globl abs\nabs = 1\n"],
+                           [f"{files} {o}" for files in ("1.o", "2.o", "2.o 3.o") for o in ("", "--noinhibit-exec", "--no-relax --noinhibit-exec")]),
     # The global pointer, and the order of small sections
     "riscv-small-data": ([RV + ".globl _start\n_start: ret\n.data\n.quad __global_pointer$, __bss_start, _edata, _end\n" + "".join(
         f'.section {name},"aw",@{type}\n.space {i + 1}\n' for i, (name, type) in enumerate(small)) for small in (
@@ -3092,7 +3192,7 @@ def check(a, name, files, lines, scripts={}):
     allSame, report = True, []
     with tempfile.TemporaryDirectory() as d:
         target = ["--target=aarch64-linux-gnu"] if files[0].startswith(A64) else ["-m64"]
-        if files[0].startswith(RV):
+        if files[0].startswith(RV64):
             target = ["--target=riscv64-linux-gnu", "-mno-relax", "-mno-default-build-attributes"]
         for i, text in enumerate(["", *files]):
             crel = ["-Wa,--crel,--allow-experimental-crel"] if a.crel or CREL in text else []

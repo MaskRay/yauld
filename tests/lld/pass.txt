@@ -905,7 +905,12 @@ ELF/riscv-elf-flags.s
 ELF/riscv-flags.s
 ELF/riscv-pcrel-hilo-error-sections.s
 ELF/riscv-pcrel-hilo-error.s
+ELF/riscv-relax-call-intra-sec.s
+ELF/riscv-relax-call-stress.s
+ELF/riscv-relax-call2.s
+ELF/riscv-relax-synthetic-in-text.s
 ELF/riscv-reloc-64-pic.s
+ELF/riscv-reloc-leb128.s
 ELF/riscv-reloc-plt32.s
 ELF/riscv-tlsdesc-gd-mixed.s
 ELF/riscv-undefined-weak.s

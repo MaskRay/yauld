@@ -111,10 +111,10 @@ rel-x86 | 51 refused
 reloc-symbol-change | -pie -T tls.lds type.o -o %o | output
 reloc-symbol-change | -pie -T data.lds type.o -o %o | output
 reloc-symbol-change | -shared -T sec.lds sec.o -o %o | output
-riscv-dyn | 25 refused
-riscv-misc | 27 refused
-riscv-relax | 28 refused
-riscv-tls | 16 refused
+riscv-dyn | 10 refused
+riscv-misc | 18 refused
+riscv-relax | 15 refused
+riscv-tls | 8 refused
 script-symbol-version | 9 refused
 script-type-crel | 7 refused
 section-options | 21 refused

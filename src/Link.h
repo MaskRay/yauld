@@ -181,6 +181,7 @@ struct Dependent {
 
 enum DigestState : u8 { DigestNone, DigestClaimed, DigestDone, DigestIncompatible /* with the target */ };
 
+struct RelaxedSection;
 // A relocatable object file, or a file of the linker
 struct ObjFile {
   const u8 *data;
@@ -219,6 +220,7 @@ struct ObjFile {
   Sec *secs;             // in section header order, from firstSec on
   atomic<u8> *state;     // by index in secs
   u64 *secOff;           // by index in secs: offset in the output section
+  RelaxedSection **relaxedSecs; // by index in secs, or null
 
   // Symbols. "Per global" means by index in syms minus firstGlobal.
   const ElfSym *syms;
@@ -506,10 +508,10 @@ struct OutSec {
   u64 addr = 0;
   u64 off = 0;
   u64 size = 0;
-  int load = -1;          // the index of its PT_LOAD in Ctx::phdrs
-  bool relro = false;     // see isRelro()
-  bool hasThunks = false; // Ctx::classRuns has sections of Ctx::thunkFile
-  // hasThunks: the size of all input sections and the address for which it is right, unless a thunk has changed
+  int load = -1;        // the index of its PT_LOAD in Ctx::phdrs
+  bool relro = false;   // see isRelro()
+  bool isMoved = false; // thunks or relaxation change the offsets of the input sections
+  // isMoved: the size of all input sections and the address for which it is right, unless a section has changed
   std::optional<u64> placedSize;
   u64 placedAddr = 0;
   OutputDesc *desc = nullptr;       // from orderOutputs() or describeOutputs() on

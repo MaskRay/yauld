@@ -295,7 +295,7 @@ void assignValues(Ctx &ctx);
 // OutputSections.cpp
 
 // Gives the sections of an output section with thunks offsets, and returns its size. Not with descriptions
-u64 placeWithThunks(Ctx &ctx, const OutSec &out);
+u64 placeMoved(Ctx &ctx, const OutSec &out);
 
 // Finds the output sections, and gives the input sections offsets. Not with descriptions
 void layoutInputs(Ctx &ctx);

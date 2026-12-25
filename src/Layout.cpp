@@ -6,6 +6,7 @@
 #include "Compress.h"
 #include "Crel.h"
 #include "LinkerScript.h"
+#include "RISCVRelax.h"
 #include "Thunks.h"
 #include <algorithm>
 #include <utility>
@@ -261,7 +262,7 @@ static bool isWide(Ctx &ctx) {
 }
 
 // Creates thunks and assigns addresses until neither they nor the values of symbols nor the size of .relr.dyn change.
-static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
+static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks, RISCVRelaxer &relaxer) {
   constexpr int maxPasses = 5;
   constexpr int maxThunkPasses = 30;
   const bool hasDescriptions = ctx.script->hasDescriptions;
@@ -289,6 +290,13 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks) {
         if (isResized)
           assignAddresses(ctx);
         isResized |= thunks.patchErrata();
+      }
+    }
+    if (ctx.arch->machine == EM_RISCV) {
+      isResized = relaxer.run();
+      if (relaxer.pass >= maxThunkPasses && isResized) {
+        errorOrWarn(ctx, "address assignment did not converge");
+        return;
       }
     }
     if (restoreGotLoads(ctx)) {
@@ -344,7 +352,8 @@ static void finalizeAddresses(Ctx &ctx) {
     return;
   }
   ctx.thunks = new ThunkCreator(ctx);
-  iterateAddresses(ctx, *ctx.thunks);
+  RISCVRelaxer relaxer(ctx);
+  iterateAddresses(ctx, *ctx.thunks, relaxer);
   ctx.thunks->finish();
   finishLocalSymbols(ctx);
   for (const OutSec &out : ctx.outs) {
