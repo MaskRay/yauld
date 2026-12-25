@@ -14,31 +14,22 @@ enum class Relaxation : u8 {
   FromZero, // the base register is x0, for %lo
 };
 
-// Where a symbol starts or ends in a section
-struct SymbolAnchor {
-  u64 offset;
-  ObjFile *file;
-  u32 sym; // of the file
-  bool isEnd;
-};
-
 // A section that relaxation may shrink. The contents and relocations stay, and Sec::size is the size in the output.
 struct RelaxedSection {
   ObjFile *file;
   Sec *sec;
   u32 originalSize;
-  bool hasRvc;                // may have compressed instructions
   u64 maxRemovable;           // a bound for the number of bytes that can go
   std::span<const Rela> rels; // sorted by offset
   // Per relocation: the number of bytes that go at it and before
   u32 *removed;
   Relaxation *kinds;
-  std::vector<SymbolAnchor> anchors; // sorted by offset
-  u32 index = 0;                     // in the order of the output
-  atomic<int> lastPass{0};           // the last pass that is done with the section
+  u32 index = 0;           // in the order of the output
+  bool hasChanged = false; // in the last pass
+  atomic<int> lastPass{0}; // the last pass that is done with the section
 
-  // Returns how many bytes go before an offset in the input.
-  u32 removedBefore(u64 offset) const;
+  // Returns where an offset in the input is in the output.
+  u64 offsetAfter(u64 offset) const;
 };
 
 // Shrinks sections until their sizes no longer change. (lld: RISCV::relaxOnce)
@@ -52,16 +43,16 @@ public:
 
 private:
   void findSections();
-  void addAnchors();
+  void moveSymbols(u32 filePos);
   bool relax(RelaxedSection &section);
   u32 bytesToAlign(const RelaxedSection &section, u32 i, u64 va);
   u32 relaxCall(RelaxedSection &section, u32 i, u64 va, u32 maxRemoved);
-  u64 lastVA(const RelaxedSection &section, u32 i) const;
   u64 currentVA(const RelaxedSection &section, u32 i) const;
   u64 valueOf(const RelaxedSection &section, u32 i) const;
 
   Ctx &ctx;
   std::vector<RelaxedSection *> sections;      // in the order of the output
+  std::vector<u32> referredWrapped;            // the symbols of --wrap that move
   std::vector<const ElfSym *> originalSymbols; // by position in Ctx::liveObjs; ObjFile::syms has the moved ones
   u64 maxRemovable = 0;                        // how far a symbol can move, at most
 };
@@ -79,19 +70,22 @@ public:
 
 private:
   struct Synthesized {
-    const ObjFile *file; // of the section that gets the relocation
-    const Sec *base;     // that section
-    const Sec *aligned;
+    const Sec *base; // gets the relocation
+    const RunRef *aligned;
   };
-  void resizeRelocs(const ObjFile &file, const Sec &base, u32 numRel);
+  void resizeRelocs(const Sec &base, u32 numRel);
 
   Ctx &ctx;
   std::vector<Synthesized> aligns;
 };
 
-// Whether a relocation neither changes anything nor separates its neighbours
-bool isIgnored(Ctx &ctx, const Rela &rel);
 inline bool isBeforeInSection(const Rela &a, const Rela &b) { return a.offset < b.offset; }
+// Returns the relocations in the order of their offsets: a copy, unless they are sorted.
+std::span<const Rela> sortedRels(std::span<const Rela> rels);
+// Returns the index of the relocation after i that is not ignored, or the size.
+u32 nextOf(Ctx &ctx, std::span<const Rela> rels, u32 i);
+// Whether an R_RISCV_RELAX follows a relocation
+bool isRelaxable(Ctx &ctx, std::span<const Rela> rels, u32 i);
 // The upper 20 bits of an address, to which the sign-extended lower 12 bits are added
 inline u32 hi20(u32 value) { return (value + 0x800) >> 12; }
 inline u32 lo12(u32 value) { return value & 4095; }

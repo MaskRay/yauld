@@ -556,6 +556,7 @@ struct RunRef {
   u32 first;
   u32 last;
   u32 linkedTo = 0;       // of a single section with SHF_LINK_ORDER: index in ObjFile::secs
+  u32 nopsBefore = 0;     // size of the nops in place of an alignment, see AlignSynthesizer
   Run *summary = nullptr; // null if it is not that of all these sections
 };
 
@@ -863,9 +864,7 @@ struct Ctx {
   SynPlace syn[numSynthetics];
   std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
   atomic<u32> otherTypes[maxOtherTypes]{};         // see Sec::type
-  // Set by AlignSynthesizer: how many bytes of nops stand before a section in place of an alignment, and relocations to
-  // write instead of those of a section
-  std::unordered_map<const Sec *, u32> nopsBefore;
+  // Set by AlignSynthesizer: relocations to write instead of those of a section
   std::unordered_map<const Sec *, std::vector<Rela>> extendedRels;
   atomic<u32> largeEntsizes[maxLargeEntsizes]{}; // see Sec::entsizeCode
   Vec<Merged *> mergedSecs;

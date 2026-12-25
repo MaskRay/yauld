@@ -192,12 +192,6 @@ static u32 fieldSize(u32 type) {
   }
 }
 
-static void checkEnd(Ctx &ctx, const Sec &sec, const Rela &rel) {
-  if (rel.offset + fieldSize(rel.type) > sec.size)
-    unsupported(ctx,
-                locationOf(ctx, *ctx.objs[sec.file], &sec, rel.offset) + ": a relocation past the end of the section");
-}
-
 // Stores a value in the field of a relocation that changes nothing else.
 static void storeValue(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) {
   if (fieldSize(rel.type) == 8) {
@@ -226,7 +220,7 @@ static void storeValue(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela
 }
 
 void X86_64::store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const {
-  checkEnd(ctx, sec, rel);
+  checkEnd(ctx, sec, rel, fieldSize(rel.type));
   storeValue(ctx, file, sec, rel, loc, value);
 }
 
@@ -561,7 +555,7 @@ void X86_64::relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela 
                likely(!(symVA >> 62) && rel->offset + 8 <= sec.size && storesWords && !(pic && rel->offset & 1))) {
       write<u64>(loc, symVA + rel->addend);
     } else if (rel->type != R_X86_64_NONE) {
-      checkEnd(ctx, sec, *rel);
+      checkEnd(ctx, sec, *rel, fieldSize(rel->type));
       rel += relocateSlow(ctx, file, sec, *rel, loc, pc, symVA);
     }
   }

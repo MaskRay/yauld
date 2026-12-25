@@ -541,7 +541,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
     if constexpr (Scan::usesThunks)
       farAddends |= u64(rel->addend) + farAddend;
     const RelClass cls = rel->type < Scan::classes.size() ? Scan::classes[rel->type] : CUnknown;
-    if (cls == CNone) {
+    if (cls == CNone || (Scan::hasRelaxRel && cls == CRelax)) {
       if (Gc)
         follow(ctx, file, *rel, /*fromFde=*/false, stack);
       else if (rel->sym >= file.numSyms)
@@ -1320,9 +1320,11 @@ void ExactScanner::scanEhFrames(ObjFile &file) {
       if (ctx.arch->classOf(rels[i - 1].type) != CNone)
         diag(ctx, scanKey(file, eh.sec, i - 1), ".eh_frame: relocation is not in any piece");
 
-    // Most relocations are PC-relative and refer to a local symbol of a live section. scanRange() would do nothing.
+    // Most relocations are PC-relative, or differences, and refer to a local symbol of a live section. scanRange()
+    // would do nothing.
     auto isTrivial = [&](const Rela &rel) {
-      if (ctx.arch->classOf(rel.type) != CPc || rel.sym >= file.firstGlobal || file.syms[rel.sym].type() >= STT_TLS)
+      const RelClass cls = ctx.arch->classOf(rel.type);
+      if ((cls != CPc && cls != CDiff) || rel.sym >= file.firstGlobal || file.syms[rel.sym].type() >= STT_TLS)
         return false;
       const u32 secIndex = file.secOf(file.syms[rel.sym]);
       return secIndex >= firstSec && file.state[secIndex].load(relaxed) & Live;

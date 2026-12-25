@@ -528,10 +528,8 @@ void yauld::relocateDebugNames(Ctx &ctx) {
       if (unlikely(rel.sym >= file->numSyms))
         failFile(ctx, *file, "invalid symbol index");
       const Target target = targetOf(ctx, *file, rel.sym);
-      const bool isLocal = rel.sym < file->firstGlobal;
-      const u64 symVA = isLocal ? file->localVA[rel.sym] : ctx.symVA[file->symId[rel.sym - file->firstGlobal]];
       const bool isDefined = !target.undef && (!target.id || kindOf(ctx, target.id) == KDefined);
-      const u32 value = isDefined ? targetVA(ctx, *file, rel, symVA) : rel.addend;
+      const u32 value = isDefined ? targetVA(ctx, *file, rel, symbolVA(ctx, *file, rel.sym)) : rel.addend;
 
       for (InputIndex &index : input.indexes) {
         const u64 unitOff = rel.offset - index.unitsBase;

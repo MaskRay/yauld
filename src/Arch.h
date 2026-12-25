@@ -99,10 +99,10 @@ struct Arch {
   // If this is not 0, entries jump to the header, also those in .iplt.
   u32 pltSecHeaderSize;
 
-  // For --branch-to-branch
+  // For --branch-to-branch, which has no effect without isBranch()
 
   // Whether the addend of a branch selects the target, instead of being a constant of the instruction or the data
-  virtual bool addendIsOffset(u32 type, bool isSectionSymbol) const = 0;
+  virtual bool addendIsOffset(u32 type, bool isSectionSymbol) const { return false; }
   // Whether a branch keeps its relocation type if it is redirected to the target of a jump
   bool keepsBranchType;
   // The addend of a relocation whose target is the symbol itself
@@ -110,10 +110,10 @@ struct Arch {
   // The offset of the relocation in a jump
   u32 jumpField;
   // Whether a relocation is that of a branch, or of another use of the symbol as code
-  virtual bool isBranch(const Rela *rels, u32 i) const = 0;
+  virtual bool isBranch(const Rela *rels, u32 i) const { return false; }
   // Whether there is a jump. Reads one byte.
-  virtual bool isJump(const u8 *loc) const = 0;
-  virtual bool isJumpRel(u32 type) const = 0;
+  virtual bool isJump(const u8 *loc) const { return false; }
+  virtual bool isJumpRel(u32 type) const { return false; }
 
   bool accepts(const Ehdr &ehdr) const {
     return ehdr.ident[EI_CLASS] == ELFCLASS64 && ehdr.ident[EI_DATA] == ELFDATA2LSB && ehdr.machine == machine;
@@ -147,7 +147,7 @@ struct Arch {
   virtual void writePlt(Ctx &ctx) const = 0;
 
   // Returns the target with the kind of PLT that the options and Ctx::features ask for.
-  virtual const Arch *withPltOf(const Config &config, u32 features) const = 0;
+  virtual const Arch *withPltOf(const Config &config, u32 features) const { return this; }
 };
 
 // Returns the flags of an output section with sections that have the flags a and b.

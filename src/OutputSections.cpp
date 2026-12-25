@@ -374,7 +374,8 @@ void InputLayout::placeRuns() {
       u64 &size = sizes[run.cls];
       run.start = size;
       size = endOf(run, run.start);
-      ctx.classRuns[run.cls].push({ctx.liveObjs[filePos], size, run.first, run.last, /*linkedTo=*/0, &run});
+      ctx.classRuns[run.cls].push(
+          {ctx.liveObjs[filePos], size, run.first, run.last, /*linkedTo=*/0, /*nopsBefore=*/0, &run});
     }
 }
 

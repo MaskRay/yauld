@@ -61,9 +61,8 @@ private:
   void mergeAtomicAbi(const string &place, u32 value);
 
   Ctx &ctx;
-  Attributes merged;
+  std::map<u32, u32> numbers; // the values that are integers, by tag
   RISCVISAInfo isa;
-  bool hasArch = false;
   // The first section with an attribute, for messages
   string firstStackAlign;
   string firstAtomicAbi;
@@ -166,7 +165,6 @@ void AttributeMerger::report(const string &msg) {
 
 // Adds extensions. Of two versions, the later one stays. (lld: mergeArch)
 void AttributeMerger::mergeArch(const string &place, string_view arch) {
-  hasArch = true;
   RISCVISAInfo info;
   if (const string problem = info.parse(arch); !problem.empty()) {
     report(place + ": " + str(arch) + ": " + problem);
@@ -182,7 +180,7 @@ void AttributeMerger::mergeArch(const string &place, string_view arch) {
 
 // A6S goes with A6C and with A7, which exclude each other. (lld: mergeAtomic)
 void AttributeMerger::mergeAtomicAbi(const string &place, u32 value) {
-  const auto [it, isFirst] = merged.numbers.emplace(AtomicAbi, value);
+  const auto [it, isFirst] = numbers.emplace(AtomicAbi, value);
   u32 &old = it->second;
   if (isFirst)
     firstAtomicAbi = place;
@@ -224,7 +222,7 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
     return it->second;
   };
   if (const std::optional<u32> value = numberOf(StackAlign)) {
-    const auto [it, isFirst] = merged.numbers.emplace(StackAlign, *value);
+    const auto [it, isFirst] = numbers.emplace(StackAlign, *value);
     if (isFirst)
       firstStackAlign = place;
     else if (it->second != *value)
@@ -234,11 +232,11 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
   if (reader.attributes.arch)
     mergeArch(place, *reader.attributes.arch);
   if (const std::optional<u32> value = numberOf(UnalignedAccess))
-    merged.numbers[UnalignedAccess] |= *value;
+    numbers[UnalignedAccess] |= *value;
   // Files that disagree leave no attribute.
   for (AttributeTag tag : {PrivSpec, PrivSpecMinor, PrivSpecRevision})
     if (const std::optional<u32> value = numberOf(tag)) {
-      u32 &common = merged.numbers.emplace(tag, *value).first->second;
+      u32 &common = numbers.emplace(tag, *value).first->second;
       if (common != *value)
         common = 0;
     }
@@ -253,11 +251,11 @@ string AttributeMerger::finish() {
   string list;
   // lld iterates over an llvm::DenseMap.
   for (AttributeTag tag : {AtomicAbi, StackAlign, UnalignedAccess, PrivSpec, PrivSpecMinor, PrivSpecRevision})
-    if (const auto it = merged.numbers.find(tag); it != merged.numbers.end() && it->second) {
+    if (const auto it = numbers.find(tag); it != numbers.end() && it->second) {
       dwarf::appendULEB(list, tag);
       dwarf::appendULEB(list, it->second);
     }
-  if (hasArch && isa.xlen) {
+  if (isa.xlen) {
     if (isa.extensions.count("y") && isa.extensions.count("e"))
       unsupported(ctx, "an architecture with the extensions y and e");
     if (const string problem = isa.complete(); !problem.empty())

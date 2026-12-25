@@ -40,11 +40,6 @@ struct RISCV final : Arch {
     featureAnd = GNU_PROPERTY_RISCV_FEATURE_1_AND;
   }
 
-  // As in lld, --branch-to-branch has no effect.
-  bool isBranch(const Rela *rels, u32 i) const override { return false; }
-  bool isJump(const u8 *loc) const override { return false; }
-  bool isJumpRel(u32 type) const override { return false; }
-  bool addendIsOffset(u32 type, bool isSectionSymbol) const override { return false; }
   string relocName(u32 type) const override;
   bool isDebugRel(u32 type) const override;
   u32 elfFlags(Ctx &ctx) const override;
@@ -54,7 +49,6 @@ struct RISCV final : Arch {
                 u64 va) const override;
   void store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const override;
   void writePlt(Ctx &ctx) const override;
-  const Arch *withPltOf(const Config &config, u32 features) const override { return this; }
 };
 } // namespace
 
@@ -76,8 +70,7 @@ string RISCV::relocName(u32 type) const {
 
 bool RISCV::isDebugRel(u32 type) const {
   const RelClass cls = classOf(type);
-  return type == R_RISCV_32 || type == R_RISCV_64 || type == R_RISCV_32_PCREL || cls == CDiff || cls == CUlebSet ||
-         cls == CUlebSub;
+  return type == R_RISCV_32 || type == R_RISCV_64 || type == R_RISCV_32_PCREL || cls == CDiff || cls == CUlebSub;
 }
 
 // lld: RISCV::calcEFlags
@@ -119,9 +112,9 @@ static u32 iType(Opcode op, Reg rd, Reg rs1, u32 imm) { return op | rd << 7 | rs
 static u32 rType(Opcode op, Reg rd, Reg rs1, Reg rs2) { return op | rd << 7 | rs1 << 15 | rs2 << 20; }
 static u32 uType(Opcode op, Reg rd, u32 imm) { return op | rd << 7 | imm << 12; }
 
-// Returns the bits [last, first] of a value, shifted to `to`.
-static u32 bitsAt(u64 value, u32 first, u32 last, u32 to) {
-  return u32(value >> last & ((1u << (first - last + 1)) - 1)) << to;
+// Returns the bits [high, low] of a value, shifted to `to`.
+static u32 bitsAt(u64 value, u32 high, u32 low, u32 to) {
+  return u32(value >> low & ((1u << (high - low + 1)) - 1)) << to;
 }
 
 // Replace the operand of auipc and lui, and of the instructions that add the lower 12 bits.
@@ -278,12 +271,9 @@ public:
   void run();
 
 private:
-  u64 symVAOf(const Rela &rel) const {
-    return rel.sym >= file.firstGlobal ? ctx.symVA[file.symId[rel.sym - file.firstGlobal]] : file.localVA[rel.sym];
-  }
   u64 valueOf(const Rela &rel, u64 pc) const;
   const Rela *findHi20(const Rela &lo) const;
-  void relocateTlsDesc(const Rela &rel, u8 *loc, u64 pc, bool isRelaxable);
+  void relocateTlsDesc(const Rela &rel, u8 *loc, u64 pc, bool hasRelax);
   void relocateRelaxed(const Rela &rel, Relaxation kind, u8 *loc, u64 pc);
 
   Ctx &ctx;
@@ -303,12 +293,18 @@ private:
 
 // Returns what a relocation at the address pc evaluates to. (lld: InputSectionBase::getRelocTargetVA)
 u64 Relocator::valueOf(const Rela &rel, u64 pc) const {
-  const RelocValue resolved = resolve(ctx, file, sec, rel, symVAOf(rel));
+  const RelClass cls = ctx.arch->classOf(rel.type);
+  const u64 symVA = symbolVA(ctx, file, rel.sym);
+  // An ordinary symbol
+  if (likely(!(symVA >> 62) && (cls == CPc || cls == CPlt)))
+    return symVA + rel.addend - pc;
+
+  const RelocValue resolved = resolve(ctx, file, sec, rel, symVA);
   const Target &target = resolved.target;
   const u64 toPlace = rel.addend - pc;
   // As in lld, the value of a symbol that is not STT_TLS is ignored.
   const u64 tpOffset = target.tls ? resolved.tpOffset : rel.addend;
-  switch (ctx.arch->classOf(rel.type)) {
+  switch (cls) {
   case CPc:
   case CPlt:
     // An undefined symbol without a PLT entry: a branch goes to itself, the rest to address 0.
@@ -376,13 +372,14 @@ const Rela *Relocator::findHi20(const Rela &lo) const {
 // The input is auipc tX, :tlsdesc_hi:foo; ld tY, :tlsdesc_load_lo:(tX); addi a0, tX, :tlsdesc_add_lo:; jalr t0, 0(tY).
 // An executable gets nop; nop; auipc a0, :gottprel_hi:foo; ld a0, :gottprel_lo:(a0) for initial-exec, and nop; nop;
 // lui a0, :tprel_hi:foo; addi a0, a0, :tprel_lo:foo for local-exec. (lld: tlsdescToIe, tlsdescToLe)
-void Relocator::relocateTlsDesc(const Rela &rel, u8 *loc, u64 pc, bool isRelaxable) {
+void Relocator::relocateTlsDesc(const Rela &rel, u8 *loc, u64 pc, bool hasRelax) {
   const Place place{ctx, file, sec, rel, loc};
   const bool isHi20 = rel.type == R_RISCV_TLSDESC_HI20;
+  const bool isAdd = rel.type == R_RISCV_TLSDESC_ADD_LO12;
   if (isHi20) {
     tlsDescValue = valueOf(rel, pc);
     isTlsLe = !ctx.arg.shared && !targetOf(ctx, file, rel.sym).preempt;
-    isTlsDescRelaxed = isRelaxable;
+    isTlsDescRelaxed = hasRelax;
   }
   if (ctx.arg.shared) {
     if (rel.type != R_RISCV_TLSDESC_CALL)
@@ -393,10 +390,9 @@ void Relocator::relocateTlsDesc(const Rela &rel, u8 *loc, u64 pc, bool isRelaxab
   // The offset of the GOT entry is relative to the auipc, which is where the addi was.
   if (isHi20 && !isTlsLe)
     tlsDescValue += rel.offset;
-  if (rel.type == R_RISCV_TLSDESC_ADD_LO12 && !isTlsLe)
+  if (isAdd && !isTlsLe)
     tlsDescValue -= rel.offset;
   const bool isShort = isTlsLe && fitsSigned(tlsDescValue, 12);
-  const bool isAdd = rel.type == R_RISCV_TLSDESC_ADD_LO12;
   if (rel.type == R_RISCV_TLSDESC_CALL) {
     if (isTlsLe)
       write<u32>(loc, iType(Addi, A0, isShort ? X0 : A0, lo12(tlsDescValue)));
@@ -434,7 +430,7 @@ void Relocator::relocateRelaxed(const Rela &rel, Relaxation kind, u8 *loc, u64 p
 }
 
 void Relocator::run() {
-  for (size_t i = 0; i < rels.size(); ++i) {
+  for (u32 i = 0; i < rels.size(); ++i) {
     const Rela &rel = rels[i];
     const RelClass cls = ctx.arch->classOf(rel.type);
     if (cls == CNone || cls == CHint || cls == CRelax)
@@ -446,13 +442,10 @@ void Relocator::run() {
     checkEnd(ctx, sec, rel, fieldSize(rel.type));
     u8 *loc = at + rel.offset;
     const u64 pc = va + rel.offset;
-    auto next = rels.begin() + i + 1;
-    while (next != rels.end() && isIgnored(ctx, *next))
-      ++next;
     const Place place{ctx, file, sec, rel, loc};
     switch (rel.type) {
     case R_RISCV_64: {
-      const RelocValue resolved = resolve(ctx, file, sec, rel, symVAOf(rel));
+      const RelocValue resolved = resolve(ctx, file, sec, rel, symbolVA(ctx, file, rel.sym));
       if (!resolved.isUnused)
         write<u64>(loc, resolved.hasDynRel && resolved.target.preempt ? rel.addend : resolved.value);
       break;
@@ -460,22 +453,24 @@ void Relocator::run() {
     case R_RISCV_PCREL_LO12_I:
     case R_RISCV_PCREL_LO12_S: {
       const Rela *hi = findHi20(rel);
-      storeAt(place, hi ? valueOf(*hi, addressOf(symVAOf(rel))) : 0);
+      storeAt(place, hi ? valueOf(*hi, addressOf(symbolVA(ctx, file, rel.sym))) : 0);
       break;
     }
     case R_RISCV_TLSDESC_HI20:
     case R_RISCV_TLSDESC_LOAD_LO12:
     case R_RISCV_TLSDESC_ADD_LO12:
     case R_RISCV_TLSDESC_CALL:
-      relocateTlsDesc(rel, loc, pc, next != rels.end() && next->type == R_RISCV_RELAX);
+      relocateTlsDesc(rel, loc, pc, isRelaxable(ctx, rels, i));
       break;
-    case R_RISCV_SET_ULEB128:
+    case R_RISCV_SET_ULEB128: {
+      const u32 next = nextOf(ctx, rels, i);
       // As in lld, the rest of the section stays as it is after an error.
-      if (next == rels.end() || next->type != R_RISCV_SUB_ULEB128 || next->offset != rel.offset)
+      if (next == rels.size() || rels[next].type != R_RISCV_SUB_ULEB128 || rels[next].offset != rel.offset)
         return reportUnpaired(ctx, file, sec, rel, loc);
-      storeUleb128(ctx, file, sec, rel, loc, valueOf(rel, pc) - valueOf(*next, pc));
-      i = next - rels.begin();
+      storeUleb128(ctx, file, sec, rel, loc, valueOf(rel, pc) - valueOf(rels[next], pc));
+      i = next;
       break;
+    }
     default:
       storeAt(place, valueOf(rel, pc));
     }
@@ -489,13 +484,7 @@ void RISCV::relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *
     Relocator(ctx, file, sec, moved, section->kinds, at, va).run();
     return;
   }
-  if (std::is_sorted(rel, end, isBeforeInSection)) {
-    Relocator(ctx, file, sec, {rel, end}, /*kinds=*/nullptr, at, va).run();
-    return;
-  }
-  std::vector<Rela> sorted(rel, end);
-  std::stable_sort(sorted.begin(), sorted.end(), isBeforeInSection);
-  Relocator(ctx, file, sec, sorted, /*kinds=*/nullptr, at, va).run();
+  Relocator(ctx, file, sec, sortedRels({rel, end}), /*kinds=*/nullptr, at, va).run();
 }
 
 // PLT

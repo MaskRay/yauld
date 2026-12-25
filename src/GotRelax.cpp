@@ -38,9 +38,7 @@ static std::vector<const Rela *> findUnreachable(Ctx &ctx, const ObjFile &file, 
     const u8 *loc = contents + rel.offset;
     if (!target.inImage() || target.ifunc || !ctx.arch->relaxesGot(ctx.arg.pic, loc, rel))
       continue;
-    const bool isLocal = rel.sym < file.firstGlobal;
-    const u64 symVA = isLocal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
-    const u64 value = targetVA(ctx, file, rel, symVA);
+    const u64 value = targetVA(ctx, file, rel, symbolVA(ctx, file, rel.sym));
     // An immediate operand is the address, without the addend for the end of the instruction.
     const i64 operand = ctx.arch->relaxesGot(/*pic=*/true, loc, rel) ? value - (va + rel.offset) : value - rel.addend;
     if (operand != i32(operand))

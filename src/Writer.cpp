@@ -238,9 +238,8 @@ class NonAllocRelocator {
 public:
   NonAllocRelocator(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at)
       : ctx(ctx), arch(*ctx.arch), file(file), sec(sec), at(at), tombstone(tombstoneIn(ctx, file, sec)) {}
-  void run();
-  // The same for -r, where most relocations only go to the output
-  void runRelocatable();
+  // Relocatable: is Config::relocatable. Most relocations then only go to the output.
+  template <bool Relocatable> void run();
 
 private:
   bool isFolded(u32 symIndex) const;
@@ -304,7 +303,7 @@ bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
 u64 NonAllocRelocator::symVAOf(const Rela &rel) const {
   if (unlikely(rel.sym >= file.numSyms))
     failFile(ctx, file, "invalid symbol index");
-  return rel.sym < file.firstGlobal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
+  return symbolVA(ctx, file, rel.sym);
 }
 
 // Stores the difference of two addresses, or the tombstone if the first one is not in the output. rel: an
@@ -337,6 +336,8 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
   }
   const Target target = targetOf(ctx, file, rel.sym);
   const bool hasAddress = isDefined(ctx, target) && !(isDead && isAbsolute(relClass));
+  if (ctx.arg.relocatable && (!tombstone || hasAddress || !isAbsolute(relClass)))
+    return;
   const DiagKey key{u64(loc - ctx.out.buf)};
   u64 value = rel.addend;
   if (hasAddress) {
@@ -365,12 +366,12 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
   arch.store(ctx, file, sec, rel, loc, value);
 }
 
-void NonAllocRelocator::run() {
+template <bool Relocatable> void NonAllocRelocator::run() {
   // The address of a folded function is that of another one, but breakpoints on it should work.
   const bool seesFolding = ctx.folded.size && tombstone && className(ctx, sec.osec) != ".debug_line";
-  const Rela *rels = file.rels(&sec);
-  for (u32 i = 0; i < sec.numRel; ++i) {
-    const Rela &rel = rels[i];
+  const Rela *end = file.rels(&sec) + sec.numRel;
+  for (const Rela *it = file.rels(&sec); it != end; ++it) {
+    const Rela &rel = *it;
     u8 *loc = at + rel.offset;
     const u64 symVA = symVAOf(rel);
     const u64 value = symVA + rel.addend;
@@ -378,7 +379,7 @@ void NonAllocRelocator::run() {
 
     // Almost all relocations are absolute, and their symbols need nothing special.
     const bool hasFlags = symVA >> 62;
-    if (likely(!hasFlags && rel.offset + 8 <= sec.size && !isDead)) {
+    if (likely(!Relocatable && !hasFlags && rel.offset + 8 <= sec.size && !isDead)) {
       if (rel.type == arch.symbolicRel) {
         write<u64>(loc, value);
         continue;
@@ -388,39 +389,17 @@ void NonAllocRelocator::run() {
         continue;
       }
     }
-    if (symVA == slowVA && rel.type == arch.abs32Rel && rel.offset + 4 <= sec.size && relocateToString(rel, loc))
+    const bool mayBeString = !Relocatable && symVA == slowVA && rel.type == arch.abs32Rel;
+    if (mayBeString && rel.offset + 4 <= sec.size && relocateToString(rel, loc))
       continue;
     if (arch.classOf(rel.type) == CUlebSet) {
       // As in lld, the rest of the section stays as it is after an error.
-      if (!relocateUleb128(&rel))
+      if (!relocateUleb128(it))
         return;
-      ++i;
+      ++it;
       continue;
     }
     relocateSlowly(rel, loc, symVA, isDead);
-  }
-}
-
-void NonAllocRelocator::runRelocatable() {
-  const Rela *rels = file.rels(&sec);
-  for (u32 i = 0; i < sec.numRel; ++i) {
-    const Rela &rel = rels[i];
-    if (unlikely(rel.sym >= file.numSyms))
-      failFile(ctx, file, "invalid symbol index");
-    if (arch.classOf(rel.type) == CUlebSet) {
-      if (!relocateUleb128(&rel))
-        return;
-      ++i;
-      continue;
-    }
-    if (classInNonAlloc(arch, rel.type) == CUnknown) {
-      reportUnknown(ctx, file, sec, rel, at + rel.offset);
-      continue;
-    }
-    if (!tombstone || !isAbsolute(arch.classOf(rel.type)) || isDefined(ctx, targetOf(ctx, file, rel.sym)))
-      continue;
-    const bool is32Bit = rel.type == arch.abs32Rel;
-    arch.store(ctx, file, sec, rel, at + rel.offset, is32Bit ? u32(*tombstone) : *tombstone);
   }
 }
 
@@ -573,9 +552,9 @@ void yauld::encodeCrels(Ctx &ctx) {
   const bool isAlloc = sec.flags & SAlloc;
   if (ctx.arg.relocatable) {
     if (!isAlloc)
-      NonAllocRelocator(ctx, file, sec, at).runRelocatable();
+      NonAllocRelocator(ctx, file, sec, at).run</*Relocatable=*/true>();
   } else if (!isAlloc) {
-    NonAllocRelocator(ctx, file, sec, at).run();
+    NonAllocRelocator(ctx, file, sec, at).run</*Relocatable=*/false>();
   } else if (sec.flags & SRedirected) {
     ctx.arch->relocateRedirected(ctx, file, sec, at, va);
   } else {
@@ -699,16 +678,16 @@ static bool isRangeRelocated(Ctx &ctx, const ObjFile &file, const Sec &sec, cons
   if (ctx.arch->machine != EM_RISCV || fde.rel == noRel)
     return false;
   const Rela *rels = file.rels(&sec);
-  std::vector<u64> values;
+  u32 numRels = 0;
+  u64 values[2];
   for (u32 i = fde.rel; i < sec.numRel && rels[i].offset < offset + size; ++i) {
     if (rels[i].offset < offset)
       continue;
-    const u32 symIndex = rels[i].sym;
-    const u64 symVA =
-        symIndex < file.firstGlobal ? file.localVA[symIndex] : ctx.symVA[file.symId[symIndex - file.firstGlobal]];
-    values.push_back(targetVA(ctx, file, rels[i], symVA));
+    if (numRels < 2)
+      values[numRels] = targetVA(ctx, file, rels[i], symbolVA(ctx, file, rels[i].sym));
+    ++numRels;
   }
-  return !values.empty() && !(values.size() == 2 && values[0] == values[1]);
+  return numRels && !(numRels == 2 && values[0] == values[1]);
 }
 
 // Calls fn(eh, fde, entry) for the live FDEs of a file. (lld: EhFrameHeader::forEachFde)
@@ -743,9 +722,7 @@ static void forEachFde(Ctx &ctx, const ObjFile &file, auto fn) {
         continue;
       }
       const Rela &rel = rels[fde.rel];
-      const bool isLocal = rel.sym < file.firstGlobal;
-      const u64 symVA = isLocal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
-      const i64 pc = addressOf(symVA) + rel.addend - headerVA;
+      const i64 pc = addressOf(symbolVA(ctx, file, rel.sym)) + rel.addend - headerVA;
       const i64 fdeOff = synOut(ctx, SynEhFrame)->addr + fde.out - headerVA;
       fn(eh, fde, WideFdeEntry{pc, fdeOff});
     }
@@ -1197,9 +1174,7 @@ void yauld::computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out) {
   const u64 secVA = ctx.outs[ctx.outOfClass[words.sec->osec]].addr + offsetOf(ctx, *words.sec);
   for (u32 i : words.rela) {
     const Rela &rel = file.rels(words.sec)[i];
-    const bool isLocal = rel.sym < file.firstGlobal;
-    const u64 symVA = isLocal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
-    *out++ = {secVA + rel.offset, type, 0, i64(targetVA(ctx, file, rel, symVA))};
+    *out++ = {secVA + rel.offset, type, 0, i64(targetVA(ctx, file, rel, symbolVA(ctx, file, rel.sym)))};
   }
 }
 

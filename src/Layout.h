@@ -182,7 +182,12 @@ inline u64 fileOffset(Ctx &ctx, const Merged &merged) {
 u64 strippedOffset(const ObjFile &file, const Sec &sec, u64 off);
 // Reports a relocation for an offset past the end of a merge section.
 void reportOutside(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u64 off);
-// Returns S + A. symVA: the value of the symbol in Ctx::symVA or ObjFile::localVA
+// Returns the value of a symbol in the symbol table of a file as the functions below take it: that in Ctx::symVA or
+// ObjFile::localVA.
+inline u64 symbolVA(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  return symIndex < file.firstGlobal ? file.localVA[symIndex] : ctx.symVA[file.symId[symIndex - file.firstGlobal]];
+}
+// Returns S + A. symVA: the value of the symbol from symbolVA()
 inline u64 targetVA(Ctx &ctx, const ObjFile &file, const Rela &rel, u64 symVA) {
   if (!(symVA & slowVA))
     return addressOf(symVA) + rel.addend;
