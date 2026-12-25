@@ -69,7 +69,8 @@ static bool isRelative(Ctx &ctx, const ObjFile &file, const Rela &rel) {
   return targetOf(ctx, file, rel.sym).inImage();
 }
 
-u32 yauld::gotRelType(Ctx &ctx, const GotEntry &entry) {
+// Returns the type of the dynamic relocation of a GOT entry, or 0.
+static u32 gotRelType(Ctx &ctx, const GotEntry &entry) {
   const Arch &arch = *ctx.arch;
   const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
   // Then the offset in the TLS segment and the module are known.

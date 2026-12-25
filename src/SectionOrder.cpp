@@ -1,8 +1,7 @@
 //===- SectionOrder.cpp - the order of input sections ---------------------===//
 
-// --symbol-ordering-file, call graph profiles and --shuffle-sections give input
-// sections priorities, by which sortSections() sorts each input section
-// description. (lld: buildSectionOrder in Writer.cpp, CallGraphSort.cpp)
+// --symbol-ordering-file, call graph profiles and --shuffle-sections give input sections priorities, by which
+// sortSections() sorts each input section description. (lld: buildSectionOrder in Writer.cpp, CallGraphSort.cpp)
 
 #include "SectionOrder.h"
 #include "Arch.h"

@@ -14,8 +14,6 @@ inline bool usesRelr(Ctx &ctx, const Sec &sec, u64 off) { return ctx.arg.relrPac
 inline Synthetic sectionOfIrelative(Ctx &ctx) { return ctx.arg.androidPack ? SynRelaPlt : SynRelaDyn; }
 // Returns the size of a dynamic relocation.
 inline u32 dynRelSize(Ctx &ctx) { return ctx.arg.isRela ? sizeof(Rela) : sizeof(Elf64_Rel); }
-// Returns the type of the dynamic relocation of a GOT entry, or 0.
-u32 gotRelType(Ctx &ctx, const GotEntry &entry);
 
 // Finds all relative relocations.
 void collectRelative(Ctx &ctx);

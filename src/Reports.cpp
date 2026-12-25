@@ -162,5 +162,3 @@ void yauld::writeDependencyFile(Ctx &ctx) {
     diag(ctx, {}, "cannot write " + ctx.arg.dependencyFile + ": " + strerror(errno), /*isWarning=*/false,
          /*always=*/true);
 }
-
-// Relocations

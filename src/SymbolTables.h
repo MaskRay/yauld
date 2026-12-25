@@ -34,7 +34,6 @@ Slots &addSlots(Ctx &ctx, u32 id);
 u32 addGot(Ctx &ctx, u32 id, LocalSym local, GotUse use);
 
 enum SymtabPart { NotInSymtab, Localized, Global };
-bool localInSymtab(const ObjFile &file, u32 symIndex);
 // With -r, names have their versions.
 inline string_view nameInSymtab(Ctx &ctx, u32 id) { return ctx.arg.relocatable ? fullName(ctx, id) : symName(ctx, id); }
 // lld: retainKeepsInSymtab. Whether --retain-symbols-file leaves a global symbol in .symtab

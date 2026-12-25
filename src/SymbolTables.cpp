@@ -79,7 +79,7 @@ void yauld::demoteSymbols(Ctx &ctx) {
   parallelForSymbols(ctx, [&](u32 id) { demoteSymbol(ctx, id); });
 }
 
-bool yauld::localInSymtab(const ObjFile &file, u32 symIndex) {
+static bool localInSymtab(const ObjFile &file, u32 symIndex) {
   if (file.localLen[symIndex] == noName)
     return false;
   const ElfSym &sym = file.syms[symIndex];
