@@ -519,14 +519,18 @@ def attributes(text, scope=1):
     return f'.section .riscv.attributes,"",@0x70000003\n.byte 65\n.long {len(text) + 15}\n.asciz "riscv"\n.byte {scope}\n.long {len(text) + 5}\n.byte {", ".join(str(ord(c)) for c in text)}\n'
 
 
-def staggered(num, distance, size, middle="", backward=False):
+def staggered(num, distance, size, middle="", backward=False, sections=False):
     """Returns jumps that are a distance apart, each with a target `size` bytes after it, or before it: some only reach
-    theirs after the others have become shorter."""
+    theirs after the others have become shorter. sections: each jump and each target has a section, which starts with a call
+    that becomes shorter."""
     jumps, targets = (size, 0) if backward else (0, size)
     events = sorted([(i * distance + jumps, f"tail f{i}\n", 8) for i in range(num)] + [(i * distance + targets, f"f{i}:\n", 0) for i in range(num)] +
                     [(size // distance // 2 * distance + 20, middle, 0)])
     text, pos = RV64 + ".option relax\n.globl _start\n_start:\n", 0
-    for at, line, length in events:
+    for i, (at, line, length) in enumerate(events):
+        if sections:
+            text += f'.section .text.{i},"ax"\ncall f0\n'
+            pos = min(pos + 8, at)
         text += f".space {at - pos}\n{line}"
         pos = at + length
     return text + "ret\n"
@@ -738,12 +742,21 @@ OPTIONS = {  # the files, and the command lines that link them
     "riscv-relax-passes": ([staggered(30, 60, size, middle) for size, middle in ((2070, ""), (2060, ".p2align 4\n"), (2070, ".p2align 6\n"), (2050, ".p2align 9\n"))] + [
         staggered(20, 100, (1 << 20) + 60, ".p2align 6\n"), staggered(30, 60, 2070, ".p2align 9\n", backward=True),
         # Depends on the order in which a pass moves symbols and looks at calls
-        RV64 + ".option relax\nL1: tail L2\nL3: .space 10\ntail L4\n.space 1048532\ncall L1\n.space 4\nL2: .space 20\ntail L3\nL4:\n"], [
-            f"--threads=1 {i}.o {o}" for i in range(1, 8) for o in ("", "--section-start=.text=0xffff800000000000")]),
+        RV64 + ".option relax\nL1: tail L2\nL3: .space 10\ntail L4\n.space 1048532\ncall L1\n.space 4\nL2: .space 20\ntail L3\nL4:\n",
+        # Symbols between two relocations, and at one
+        RV64 + ".option relax\ncall L2\nL1: .space 2050\ntail L1\nL2: ret\n", RV64 + ".option relax\ncall L2\nL1: call L2\n.space 2046\ntail L1\nL2: ret\n",
+        # The address of an ifunc is that of its PLT entry, which does not move.
+        RV64 + ".option relax\n.globl ifn\n.type ifn, @gnu_indirect_function\ncall ifn\nifn: ret\n.section .text.b,\"ax\"\nlui a0, %hi(ifn)\naddi a0, a0, %lo(ifn)\n",
+        # Whether the jump reaches its target in the first pass depends on the call in the section before.
+        staggered(1, 60, 2052, backward=True, sections=True)] + [staggered(num, distance, size, middle, backward, sections=True) for num, distance, size, middle in ((30, 60, 2070, ""), (30, 60, 2090, ".p2align 6\n")) for backward in (False, True)], [
+            f"--verbose --threads={threads} {i}.o {o}" for threads in (1, 4) for i in range(1, 16) for o in ("", "--section-start=.text=0xffff800000000000", "--section-start=.iplt=0x800")]),
     "riscv-relax-errors": ([RV64 + ".globl _start\n_start: nop\n" + "".join(f".reloc ., R_RISCV_ALIGN, {n}\n.space {n}\n" for n in (2, 14, 0, 2, 6)) + ".reloc ., R_RISCV_ALIGN, 6\n.reloc ., R_RISCV_32, _start\n.space 6\nret\n.space 8\n",
                             RV64 + ".option relax\n.globl _start\n_start: nop\n.byte 0\n.reloc ., R_RISCV_ALIGN, 2\n.space 2\n.reloc ., R_RISCV_ALIGN, 14\n.space 14\n.byte 0\nlui a0, %hi(und)\nlw a0, %lo(und)(a0)\n"
-                            "call und\ncall abs\n", ".globl abs\nabs = 1\n"],
-                           [f"{files} {o}" for files in ("1.o", "2.o", "2.o 3.o") for o in ("", "--noinhibit-exec", "--no-relax --noinhibit-exec")]),
+                            "call und\ncall abs\n",
+                            # The errors of many sections keep their order. ld.lld would write an uninitialized byte.
+                            RV64 + ".globl _start\n_start: nop\n" + "".join(f'.section .text.{i},"ax"\n.space {i % 7 * 2 + 1}\n.reloc ., R_RISCV_ALIGN, {i % 3 * 8 + 6}\n.space {i % 3 * 8 + 6}\n' for i in range(60)),
+                            ".globl abs\nabs = 1\n"],
+                           [f"{files} {o}" for files in ("1.o", "2.o", "2.o 4.o") for o in ("", "--noinhibit-exec", "--no-relax --noinhibit-exec")] + ["--threads=4 --error-limit=0 3.o"]),
     # An extension of the third file lacks a version, the fourth one has unknown attributes, and the last one disagrees with
     # the first ones.
     "riscv-attributes": ([RV64 + ".globl _start\n_start: ret\n" + attributes("\4\20\5rv64i2p1_m2p0_c2p0_zcb1p0\0\6\0\16\2") + '.section .z,""\n.byte 1\n',

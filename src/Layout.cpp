@@ -354,6 +354,8 @@ static void finalizeAddresses(Ctx &ctx) {
   ctx.thunks = new ThunkCreator(ctx);
   RISCVRelaxer relaxer(ctx);
   iterateAddresses(ctx, *ctx.thunks, relaxer);
+  if (ctx.arch->machine == EM_RISCV)
+    log(ctx, "relaxation passes: " + std::to_string(relaxer.pass));
   ctx.thunks->finish();
   finishLocalSymbols(ctx);
   for (const OutSec &out : ctx.outs) {
