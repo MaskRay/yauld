@@ -6,11 +6,11 @@
 
 #include "Relocations.h"
 #include "Arch.h"
-#include "Binding.h"
 #include "Diagnostics.h"
 #include "DynRelocs.h"
 #include "InputFiles.h"
 #include "Layout.h"
+#include "MergeSections.h"
 #include "Names.h"
 #include "SymbolTables.h"
 #include <algorithm>

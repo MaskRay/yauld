@@ -1,10 +1,11 @@
 //===- MergeSections.cpp - Contents of SHF_MERGE sections -----------------===//
 
-// Finds the equal pieces of the sections that are merged and gives the different ones offsets. The pieces have been
-// hashed when the files were read. Shards, which are chosen by the hash, are independent of each other.
+// Splits sections into pieces, finds the equal ones, and gives the different ones offsets. Shards, which are chosen by
+// the hash, are independent of each other.
 
+#define XXH_INLINE_ALL
 #include "MergeSections.h"
-#include "Binding.h"
+#include "Compress.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <span>
 #include <unordered_map>
 #include <utility>
+#include <xxhash.h>
 
 using namespace yauld;
 
@@ -29,6 +31,117 @@ static u64 placeShards(Shard *shards, u64 align) {
     off += shard.size;
   }
   return off;
+}
+
+// Splitting
+
+// Creates Merge::buckets, which are about as large as the pieces.
+static void createBuckets(Merge &merge) {
+  const u32 size = merge.sec->size;
+  merge.bucketShift = std::bit_width(size / merge.numPieces) - 1;
+  merge.buckets = alloc<u32>(((size - 1) >> merge.bucketShift) + 1);
+  u32 bucket = 0;
+  for (u32 piece = 0; piece < merge.numPieces; ++piece)
+    for (; u64(bucket) << merge.bucketShift < merge.off[piece + 1]; ++bucket)
+      merge.buckets[bucket] = piece;
+}
+
+bool yauld::splitMerge(Ctx &ctx, ObjFile &file, Merge &merge, Vec<u32> &offsets, Vec<u32> &hashes) {
+  Sec &sec = *merge.sec;
+  const u32 entsize = entsizeOf(ctx, sec.entsizeCode);
+  merge.entsize = entsize;
+  const DiagKey key{file.pos, file.indexOf(&sec)};
+  auto where = [&] { return file.place(&sec) + ": "; };
+  if (sec.size % entsize) {
+    diag(ctx, key,
+         where() + "SHF_MERGE section size (" + std::to_string(sec.size) + ") must be a multiple of sh_entsize (" +
+             std::to_string(entsize) + ")",
+         /*isWarning=*/false, /*always=*/true);
+    return true;
+  }
+  if (sec.flags & SWrite)
+    diag(ctx, key, where() + "writable SHF_MERGE section is not supported");
+  if (sec.flags & SCompressed) {
+    u8 *data = alloc<u8>(sec.size);
+    if (const char *problem = decompress(file, file.headerOf(&sec), data))
+      diag(ctx, key, where() + "decompress failed: " + problem);
+    merge.data = data;
+  }
+
+  const u8 *data = merge.data;
+  // Without --gc-sections, and in sections that are not allocated, all pieces are live from the start.
+  const u32 isLive = !(sec.flags & SAlloc) || !ctx.arg.gcSections;
+  offsets.size = 0;
+  hashes.size = 0;
+  auto addPiece = [&](u32 offset, u32 size) __attribute__((always_inline)) {
+    offsets.push(offset);
+    hashes.push((u32(XXH3_64bits(data + offset, size)) & ~1u) | isLive);
+  };
+
+  bool isTerminated = true;
+  if (!(sec.flags & SStrings)) {
+    for (u32 offset = 0; offset < sec.size; offset += entsize)
+      addPiece(offset, entsize);
+  } else {
+    auto isNull = [&](u32 offset) {
+      return std::all_of(data + offset, data + offset + entsize, [](u8 byte) { return !byte; });
+    };
+    isTerminated = isNull(sec.size - entsize);
+    if (!isTerminated) {
+      // As in lld, there is one piece, which nothing keeps.
+      offsets.push(entsize);
+      hashes.push(0);
+    }
+
+    u32 offset = 0;
+    while (isTerminated && offset < sec.size) {
+      u32 end = offset;
+      if (entsize == 1)
+        end += strlen((const char *)data + offset);
+      else
+        while (!isNull(end))
+          end += entsize;
+      addPiece(offset, end - offset);
+      offset = end + entsize;
+    }
+  }
+
+  merge.numPieces = offsets.size;
+  // One more offset saves pieceAt() callers a special case for the last piece.
+  merge.off = alloc<u32>(offsets.size + 1);
+  memcpy(merge.off, offsets.data, offsets.size * sizeof(u32));
+  merge.off[offsets.size] = sec.size;
+  merge.hash = alloc<atomic<u32>>(offsets.size);
+  memcpy((void *)merge.hash, hashes.data, offsets.size * sizeof(u32));
+  merge.out = alloc<u32>(offsets.size);
+  merge.p2align = sec.p2align;
+  merge.key = mergeKey(sec);
+  // Debug sections refer to their strings in no order, and often.
+  constexpr u32 minPieces = 64;
+  if (!(sec.flags & SAlloc) && sec.flags & SStrings && merge.numPieces >= minPieces)
+    createBuckets(merge);
+  return isTerminated;
+}
+
+u32 yauld::pieceAt(const Merge &merge, u64 offset) {
+  if (!(merge.sec->flags & SStrings))
+    return std::min<u64>(offset / merge.entsize, merge.numPieces - 1);
+
+  if (merge.buckets && offset < merge.sec->size) {
+    // Two steps, which are enough for most pieces, need no branch that the CPU could mispredict.
+    const u32 *end = merge.off + merge.buckets[offset >> merge.bucketShift] + 1;
+    end += *end <= offset;
+    end += *end <= offset;
+    while (*end <= offset)
+      ++end;
+    return end - merge.off - 1;
+  }
+
+  // A binary search without such branches
+  u32 *first = merge.off;
+  for (u32 n = merge.numPieces; n > 1; n -= n / 2)
+    first = first[n / 2] <= offset ? first + n / 2 : first;
+  return first - merge.off;
 }
 
 // Tail merging

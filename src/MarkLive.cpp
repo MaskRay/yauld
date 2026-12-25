@@ -6,9 +6,9 @@
 #include "MarkLive.h"
 #include "Arch.h"
 #include "Arch/Scan.h"
-#include "Binding.h"
 #include "Diagnostics.h"
 #include "LinkerScript.h"
+#include "MergeSections.h"
 #include "Names.h"
 #include "Reports.h"
 #include <algorithm>

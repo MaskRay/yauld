@@ -22,6 +22,8 @@ inline u32 ehPointerSize(u8 encoding) {
     return 0;
   }
 }
+// Splits a section into CIEs and FDEs.
+void splitEh(Ctx &ctx, ObjFile &file, EhSec &eh);
 // Merges equal CIEs of all files. EhPiece::out of all but the first one stays `dead`.
 void layoutCies(Ctx &ctx);
 // Returns the size of .eh_frame.

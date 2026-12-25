@@ -1,8 +1,8 @@
 //===- SymbolTables.h - .symtab, and what symbols need ----------*- C++ -*-===//
 
 #pragma once
-#include "Binding.h"
 #include "Diagnostics.h"
+#include "MergeSections.h"
 
 namespace yauld {
 void readRetainedSymbols(Ctx &ctx);

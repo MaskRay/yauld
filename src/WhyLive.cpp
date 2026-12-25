@@ -4,11 +4,11 @@
 // thread, in the order of lld, and remembers why each section and symbol is live.
 
 #include "WhyLive.h"
-#include "Binding.h"
 #include "Diagnostics.h"
 #include "Digest.h"
 #include "LinkerScript.h"
 #include "MarkLive.h"
+#include "MergeSections.h"
 #include "Names.h"
 #include "SymbolTables.h"
 #include <algorithm>

@@ -4,11 +4,11 @@
 // have one hash, and splits them until the references of equal sections lead to equal ones. (lld: ICF.cpp)
 
 #include "ICF.h"
-#include "Binding.h"
 #include "DWARF.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "MarkLive.h"
+#include "MergeSections.h"
 #include "Names.h"
 #include "Relocations.h"
 #include "TimeTrace.h"

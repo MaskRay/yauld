@@ -7,6 +7,7 @@
 #include "Arch.h"
 #include "Diagnostics.h"
 #include "GotRelax.h"
+#include "InputFiles.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "OutputSections.h"
@@ -155,6 +156,64 @@ static CieKey keyOf(const ObjFile &file, const Sec &sec, const EhPiece &cie) {
   if (symIndex >= file.firstGlobal)
     return {bytes, file.symId[symIndex - file.firstGlobal]};
   return {bytes, u64(file.id) << 32 | symIndex};
+}
+
+// Splits an .eh_frame section into CIEs and FDEs. (lld: EhInputSection::split)
+void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
+  Sec &sec = *eh.sec;
+  const u8 *data = file.data + sec.off;
+  const Rela *rels = file.rels(&sec);
+  u32 offset = 0;
+  auto corrupt = [&](const char *problem) {
+    const string msg =
+        string("corrupted .eh_frame: ") + problem + "\n>>> defined in " + placeOf(ctx, file, &sec, offset);
+    fatal(ctx, withoutRecovery(ctx, msg));
+  };
+  // The output of -r may have them in another order.
+  auto precedes = [](const Rela &a, const Rela &b) { return a.offset < b.offset; };
+  if (unlikely(!std::is_sorted(rels, rels + sec.numRel, precedes))) {
+    if (ctx.arg.copyRelocs)
+      unsupported(ctx, file.name() + ": --emit-relocs for .eh_frame with unsorted relocations");
+    makeWritable(rels, sec.numRel * sizeof(Rela));
+    std::stable_sort((Rela *)rels, (Rela *)rels + sec.numRel, precedes);
+  }
+
+  // Most FDEs have two relocations: for the function and for its exception table.
+  eh.fdes.reserve(sec.numRel / 2 + 1);
+  u32 rel = 0;
+  while (offset < sec.size) {
+    if (sec.size - offset < 4)
+      corrupt("CIE/FDE too small");
+    u64 size = read<u32>(data + offset);
+    // A terminator
+    if (!size)
+      break;
+    size += 4;
+    if (size > sec.size - offset)
+      corrupt(size == u64(UINT32_MAX) + 4 ? "CIE/FDE too large" : "CIE/FDE ends past the end of the section");
+    if (size < 8)
+      corrupt("CIE is too small");
+
+    while (rel < sec.numRel && rels[rel].offset < offset)
+      ++rel;
+    const bool hasRel = rel < sec.numRel && rels[rel].offset < offset + size;
+    EhPiece piece{offset, u32(size), hasRel ? rel : noRel, 0, dead};
+
+    // The second word is 0 in a CIE. In an FDE, it is the distance back to its CIE.
+    if (u32 id = read<u32>(data + offset + 4)) {
+      const u32 cieOffset = offset + 4 - id;
+      const EhPiece *cie =
+          std::partition_point(eh.cies.begin(), eh.cies.end(), [=](auto &c) { return c.off < cieOffset; });
+      if (cie == eh.cies.end() || cie->off != cieOffset)
+        corrupt("invalid CIE reference");
+      piece.cie = cie - eh.cies.begin();
+      eh.fdes.push(piece);
+    } else {
+      eh.cies.push(piece);
+    }
+    offset += size;
+  }
+  eh.end = offset;
 }
 
 void yauld::layoutCies(Ctx &ctx) {
