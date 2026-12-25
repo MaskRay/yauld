@@ -1009,7 +1009,7 @@ static bool addRemapping(Ctx &ctx, string_view text, const string &location) {
   const string_view from = text.substr(0, equalSign);
   const string to(text.substr(equalSign + 1));
   if (from.find_first_of("?*[") == string_view::npos) {
-    ctx.arg.remappedInputs[string(from)] = to;
+    ctx.arg.remappedInputs[from] = to;
     return true;
   }
   GlobPattern pattern;

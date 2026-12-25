@@ -16,17 +16,13 @@
 #include <algorithm>
 #include <numeric>
 #include <random>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
-#define XXH_INLINE_ALL
-#include <xxhash.h>
 
 using namespace yauld;
 
 namespace {
 // Sections with a lower priority come first, and those without one last.
-using Priorities = std::unordered_map<const Sec *, int>;
+using Priorities = DenseMap<const Sec *, int>;
 
 // A symbol that has one of the names of an ordering file.
 struct NamedSymbol {
@@ -47,9 +43,9 @@ void yauld::readSymbolOrder(Ctx &ctx) {
   if (path.empty())
     return;
 
-  std::unordered_set<string_view> seen;
+  DenseSet<string_view> seen;
   for (string_view name : readLines(ctx, path)) {
-    if (seen.insert(name).second)
+    if (seen.insert(name))
       ctx.symbolOrder.push_back(name);
     else if (ctx.arg.warnSymbolOrdering)
       warn(ctx, path + ": duplicate ordered symbol: " + str(name));
@@ -59,7 +55,7 @@ void yauld::readSymbolOrder(Ctx &ctx) {
 // Symbols and their sections
 
 // Finds the local symbols with one of the names in `nameIndices`. Each element of the result belongs to a file.
-static SymbolLists findLocals(Ctx &ctx, const std::unordered_map<string_view, u32> &nameIndices) {
+static SymbolLists findLocals(Ctx &ctx, const DenseMap<string_view, u32> &nameIndices) {
   SymbolLists found(ctx.liveObjs.size);
   parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
@@ -76,7 +72,7 @@ static SymbolLists findLocals(Ctx &ctx, const std::unordered_map<string_view, u3
 
 // Finds the global symbols with one of the names in `nameIndices`. Each element of the result belongs to a chunk of
 // Ctx::symVector.
-static SymbolLists findGlobals(Ctx &ctx, const std::unordered_map<string_view, u32> &nameIndices) {
+static SymbolLists findGlobals(Ctx &ctx, const DenseMap<string_view, u32> &nameIndices) {
   SymbolLists found(divCeil(ctx.symVector.size, symChunkSize));
   parallelFor(ctx, found.size(), [&](size_t chunk) {
     const u32 begin = chunk * symChunkSize;
@@ -92,7 +88,7 @@ static SymbolLists findGlobals(Ctx &ctx, const std::unordered_map<string_view, u
 }
 
 // Finds the references of each file to one of the global symbols in `nameIndices`.
-static SymbolLists findReferences(Ctx &ctx, const std::unordered_map<u32, u32> &nameIndices) {
+static SymbolLists findReferences(Ctx &ctx, const DenseMap<u32, u32> &nameIndices) {
   SymbolLists found(ctx.liveObjs.size);
   parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
@@ -191,9 +187,9 @@ private:
   u64 numberOf(const Sec *sec) { return numbers.try_emplace(sec, numbers.size()).first->second; }
 
   Ctx &ctx;
-  std::unordered_map<const Sec *, u32> numbers;
+  DenseMap<const Sec *, u32> numbers;
   // From the numbers of two sections to an index into Ctx::calls.
-  std::unordered_map<u64, u32> callIndices;
+  DenseMap<u64, u32> callIndices;
 };
 } // namespace
 
@@ -212,7 +208,7 @@ static void readCallGraphFile(Ctx &ctx, CallGraph &graph) {
   const std::vector<string_view> lines = readLines(ctx, path);
 
   // Look up all names at once, because each look-up of a local symbol means a search through all files.
-  std::unordered_map<string_view, u32> nameIndices;
+  DenseMap<string_view, u32> nameIndices;
   auto addName = [&](string_view name) { nameIndices.try_emplace(name, nameIndices.size()); };
   for (string_view line : lines) {
     const size_t firstSpace = line.find(' ');
@@ -224,7 +220,7 @@ static void readCallGraphFile(Ctx &ctx, CallGraph &graph) {
     const string_view rest = line.substr(firstSpace + 1);
     addName(rest.substr(0, rest.find(' ')));
   }
-  std::unordered_map<u32, u32> idToNameIndex;
+  DenseMap<u32, u32> idToNameIndex;
   for (auto [name, index] : nameIndices)
     if (u32 id = findSymbol(ctx, name))
       idToNameIndex[id] = index;
@@ -345,7 +341,7 @@ static bool haveSameOutput(Ctx &ctx, const Call &call) {
 
 // --call-graph-profile-sort=cdsort
 static void sortByLocality(Ctx &ctx, Priorities &priorities) {
-  std::unordered_map<const Sec *, u32> numbers;
+  DenseMap<const Sec *, u32> numbers;
   std::vector<const Sec *> secs;
   std::vector<u64> sizes;
   auto numberOf = [&](const Sec *sec) {
@@ -435,7 +431,7 @@ private:
 
   Ctx &ctx;
   std::vector<Cluster> clusters;
-  std::unordered_map<const Sec *, int> clusterIndices;
+  DenseMap<const Sec *, int> clusterIndices;
   // By cluster: one that it has been merged into, or itself.
   std::vector<int> leaders;
 };
@@ -551,23 +547,10 @@ void ClusterSort::run(Priorities &priorities) {
 
 // --symbol-ordering-file
 
-// Warns about names that no symbol has, in lld's order: that of a DenseMap<CachedHashStringRef, SymbolOrderEntry>.
-static void warnAboutMissingSymbols(Ctx &ctx, const std::vector<bool> &isFound) {
-  if (!ctx.arg.warnSymbolOrdering)
-    return;
-  constexpr u64 stringHashSeed = 0xff51afd7ed558ccd;
-  std::vector<u32> hashes;
-  for (string_view name : ctx.symbolOrder)
-    hashes.push_back(XXH3_64bits(name.data(), name.size()) ^ stringHashSeed);
-  for (u32 i : denseMapOrder(hashes))
-    if (!isFound[i])
-      warn(ctx, "symbol ordering file: no such symbol: " + str(ctx.symbolOrder[i]));
-}
-
 // Gives sections the priorities of their symbols in --symbol-ordering-file.
 static void sortBySymbols(Ctx &ctx, Priorities &priorities) {
   const std::vector<string_view> &names = ctx.symbolOrder;
-  std::unordered_map<string_view, u32> nameIndices;
+  DenseMap<string_view, u32> nameIndices;
   for (string_view name : names)
     nameIndices.try_emplace(name, nameIndices.size());
 
@@ -588,7 +571,10 @@ static void sortBySymbols(Ctx &ctx, Priorities &priorities) {
   };
   addSymbols(findGlobals(ctx, nameIndices));
   addSymbols(findLocals(ctx, nameIndices));
-  warnAboutMissingSymbols(ctx, isFound);
+  if (ctx.arg.warnSymbolOrdering)
+    for (auto [name, index] : nameIndices) // in lld's order, which is that of a DenseMap
+      if (!isFound[index])
+        warn(ctx, "symbol ordering file: no such symbol: " + str(name));
 }
 
 // --shuffle-sections

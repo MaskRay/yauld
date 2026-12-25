@@ -16,15 +16,15 @@
 #include <algorithm>
 #include <numeric>
 #include <span>
-#include <unordered_map>
 
 using namespace yauld;
 
 void yauld::readRetainedSymbols(Ctx &ctx) {
   if (ctx.arg.retainSymbolsFile.empty())
     return;
-  const std::vector<string_view> names = readLines(ctx, ctx.arg.retainSymbolsFile);
-  ctx.retainedSymbols.emplace(names.begin(), names.end());
+  ctx.retainedSymbols.emplace();
+  for (string_view name : readLines(ctx, ctx.arg.retainSymbolsFile))
+    ctx.retainedSymbols->insert(name);
 }
 
 bool yauld::isListedOrUsed(Ctx &ctx, u32 id) {
@@ -447,7 +447,7 @@ static void layoutSymtab(Ctx &ctx) {
 // localized ones without an STT_FILE symbol.
 static void orderLocals(Ctx &ctx) {
   std::vector<std::vector<u32>> groups; // old indices of the symbols of one file
-  std::unordered_map<u32, u32> groupOf; // by the id of the file
+  DenseMap<u32, u32> groupOf;           // by the id of the file
   u32 nextIndex = 1;
   auto add = [&](u32 file, u32 numSyms) {
     const auto [it, isNew] = groupOf.try_emplace(file, groups.size());

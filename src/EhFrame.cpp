@@ -12,7 +12,6 @@
 #include "LinkerScript.h"
 #include "OutputSections.h"
 #include <algorithm>
-#include <unordered_map>
 
 using namespace yauld;
 
@@ -140,11 +139,7 @@ struct CieKey {
   string_view bytes;
   u64 personality; // symbol id, or for a local symbol its file and index
   bool operator==(const CieKey &) const = default;
-};
-struct CieHash {
-  size_t operator()(const CieKey &key) const {
-    return std::hash<string_view>()(key.bytes) ^ key.personality * 0x9e3779b97f4a7c15;
-  }
+  u32 hash() const { return DenseHash<string_view>()(bytes) ^ mixBits(personality); }
 };
 } // namespace
 
@@ -219,7 +214,7 @@ void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
 void yauld::layoutCies(Ctx &ctx) {
   if (!synSec(ctx, SynEhFrame).type)
     return;
-  std::unordered_map<CieKey, u32, CieHash> offsets;
+  DenseMap<CieKey, u32> offsets;
   u32 &size = ctx.ciesSize;
   u8 p2align = 0;
   for (ObjFile *file : ctx.liveObjs)

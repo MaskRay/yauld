@@ -196,20 +196,20 @@ struct LinkerScript {
   bool seenRelroEnd = false;
 
   // OutputDesc::cls of the output sections that are described, and of those that an expression or a symbol uses
-  std::unordered_set<int> describedClasses;
-  std::unordered_set<int> usedClasses;
+  DenseSet<int> describedClasses;
+  DenseSet<int> usedClasses;
   // All patterns, in the order in which they are tried, and the indices of those that match a section name
   std::vector<std::pair<InputDesc *, const SectionPattern *>> patterns;
-  PerThread<std::unordered_map<string_view, std::vector<u32>>> patternsOf;
+  PerThread<DenseMap<string_view, std::vector<u32>>> patternsOf;
   // Sections that no pattern matches, with the message of --orphan-handling
   std::vector<std::pair<const Sec *, string>> orphans;
 
   std::vector<string_view> referencedSymbols;
   // A symbol of a PROVIDE, and one that its value refers to
   std::vector<std::pair<string_view, string_view>> provides;
-  std::unordered_set<u32> unusedProvides; // the inputs define the symbol
-  std::unordered_map<u32, u32> definedAt; // Assignment::order by symbol id
-  u32 numOrdered = 1;                     // the next Assignment::order
+  DenseSet<u32> unusedProvides; // the inputs define the symbol
+  DenseMap<u32, u32> definedAt; // Assignment::order by symbol id
+  u32 numOrdered = 1;           // the next Assignment::order
 
   // While addresses are being assigned
   int dotBase = absoluteBase; // the output section that `.` is in, or absoluteBase: there is no `.`

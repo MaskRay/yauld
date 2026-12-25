@@ -40,7 +40,7 @@ private:
 
   Ctx &ctx;
   // Symbols by demangled name, for patterns in extern "C++". Filled by the first of these.
-  std::unordered_map<string, std::vector<u32>> demangled;
+  DenseMap<string, std::vector<u32>> demangled;
   // The result of find()
   Vec<u32> found;
 };
@@ -82,7 +82,7 @@ void Versioner::find(const SymbolPattern &pattern) {
     for (u32 id : ctx.symVector)
       if (canHaveVersion(id))
         demangled[demangleForVersion(fullName(ctx, id))].push_back(id);
-  auto it = demangled.find(str(pattern.name));
+  auto it = demangled.find(pattern.name);
   if (it == demangled.end())
     return;
   for (u32 id : it->second)

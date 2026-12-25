@@ -3,8 +3,6 @@
 #pragma once
 #include "Layout.h"
 #include <memory>
-#include <set>
-#include <unordered_map>
 
 namespace yauld {
 struct InputDesc;
@@ -105,9 +103,7 @@ private:
     u64 value;
     i64 addend;
     bool operator==(const Key &) const = default;
-  };
-  struct KeyHash {
-    size_t operator()(const Key &key) const;
+    u32 hash() const;
   };
   // The sections of a file in a range
   struct Range;
@@ -227,19 +223,19 @@ private:
   // As of the last scan: the addresses of the output sections, and the bytes that thunks take
   std::vector<u64> scannedAddrs;
   u64 scannedGrowth = 0;
-  std::unordered_map<const OutSec *, std::pair<u32, u32>> rangesOf; // the first and the end
-  std::vector<std::unique_ptr<Thunk>> thunks;                       // without landing pads
+  DenseMap<const OutSec *, std::pair<u32, u32>> rangesOf; // the first and the end
+  std::vector<std::unique_ptr<Thunk>> thunks;             // without landing pads
   std::vector<std::unique_ptr<Thunk>> landingPads;
   std::vector<std::unique_ptr<ThunkSection>> sections;
-  std::unordered_map<Key, std::vector<Thunk *>, KeyHash> thunksOf;
-  std::unordered_map<Key, Thunk *, KeyHash> landingPadOf;
-  std::unordered_map<const Sec *, ThunkSection *> sectionsBefore;
+  DenseMap<Key, std::vector<Thunk *>> thunksOf;
+  DenseMap<Key, Thunk *> landingPadOf;
+  DenseMap<const Sec *, ThunkSection *> sectionsBefore;
   std::vector<std::unique_ptr<Patch>> patches;
-  std::set<std::pair<const Sec *, u64>> patched;     // the sections and offsets of their instructions
-  std::unordered_map<const Sec *, u32> numAddedRels; // of patches for instructions without a relocation
-  std::vector<std::vector<MappingSym>> mappingSyms;  // by position in liveObjs, sorted
-  std::vector<ThunkSym> syms;                        // in the order of .symtab
-  u64 namesSize = 0;                                 // of their names in .strtab
-  size_t numSymsInSymtab = 0;                        // that the size of .symtab includes
+  DenseSet<Key> patched;                            // the places of their instructions
+  DenseMap<const Sec *, u32> numAddedRels;          // of patches for instructions without a relocation
+  std::vector<std::vector<MappingSym>> mappingSyms; // by position in liveObjs, sorted
+  std::vector<ThunkSym> syms;                       // in the order of .symtab
+  u64 namesSize = 0;                                // of their names in .strtab
+  size_t numSymsInSymtab = 0;                       // that the size of .symtab includes
 };
 } // namespace yauld

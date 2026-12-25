@@ -64,6 +64,4 @@ bool isCIdentifier(string_view s);
 // Parses all of s, which starts with a digit. base 0: as in C
 bool toInteger(const string &s, u64 &value, int base = 0);
 std::vector<string_view> splitLines(string_view s);
-// Returns the order in which an llvm::DenseMap iterates over keys with these hashes that were inserted in this order.
-std::vector<u32> denseMapOrder(const std::vector<u32> &hashes);
 } // namespace yauld

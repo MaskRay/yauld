@@ -2,9 +2,9 @@
 
 #pragma once
 #include "ELFTypes.h"
+#include "Support/DenseMap.h"
 #include "Support/Glob.h"
 #include <optional>
-#include <unordered_map>
 
 namespace yauld {
 struct Ctx;
@@ -56,7 +56,7 @@ struct Config {
   string sysroot;
   string dependencyFile;
   string retainSymbolsFile;
-  std::unordered_map<string, string> remappedInputs;         // --remap-inputs
+  DenseMap<string, string> remappedInputs;                   // --remap-inputs
   std::vector<std::pair<GlobPattern, string>> remappedGlobs; // the same for patterns; the first match counts
   std::vector<string> searchPaths;
   bool nostdlib = false; // SEARCH_DIR has no effect

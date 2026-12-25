@@ -14,7 +14,6 @@
 #include "OutputSections.h"
 #include "SymbolTables.h"
 #include <algorithm>
-#include <unordered_map>
 
 using namespace yauld;
 using dwarf::appendULEB;
@@ -39,8 +38,7 @@ bool yauld::isTagged(Ctx &ctx, const GotEntry &entry) {
 }
 
 // Counts the references of the relocations for a section. (lld: addTaggedSymbolReferences)
-static void addReferences(Ctx &ctx, const ObjFile &file, const Shdr &relocs,
-                          std::unordered_map<u32, u32> &numReferences) {
+static void addReferences(Ctx &ctx, const ObjFile &file, const Shdr &relocs, DenseMap<u32, u32> &numReferences) {
   if (relocs.type == SHT_REL) {
     error(ctx, "non-RELA relocations are not allowed with memtag globals");
     return;
@@ -66,7 +64,7 @@ void yauld::findTaggedSymbols(Ctx &ctx) {
   const bool isStatic = !ctx.arg.relocatable && !ctx.arg.shared && !synSec(ctx, SynInterp).type;
   if (!hasMemtag(ctx) || isStatic)
     return;
-  std::unordered_map<u32, u32> numReferences;
+  DenseMap<u32, u32> numReferences;
   for (const ObjFile *file : ctx.liveObjs)
     for (u32 i = 1; i < file->numShdrs; ++i) {
       const Shdr &shdr = file->shdrs[i];
@@ -80,7 +78,7 @@ void yauld::findTaggedSymbols(Ctx &ctx) {
       for (u32 id : std::span(file->symId, file->numSyms - file->firstGlobal)) {
         const auto it = numReferences.find(id);
         if (it != numReferences.end() && !it->second--)
-          numReferences.erase(it);
+          numReferences.erase(id);
       }
   if (!numReferences.empty() && ctx.arg.applyDynamicRelocs)
     error(ctx, "--apply-dynamic-relocs cannot be used with MTE globals");

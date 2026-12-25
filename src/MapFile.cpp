@@ -11,7 +11,6 @@
 #include "SymbolTables.h"
 #include <algorithm>
 #include <cerrno>
-#include <unordered_map>
 
 using namespace yauld;
 
@@ -27,7 +26,7 @@ struct MapSymbol {
 using SymbolsOfFiles = std::vector<std::vector<MapSymbol>>;
 
 // The order in which the objects refer to the symbols of shared libraries, by symbol id
-using CopyOrder = std::unordered_map<u32, u32>;
+using CopyOrder = DenseMap<u32, u32>;
 
 // Some lines of the map.
 struct Text {
@@ -323,7 +322,7 @@ static void writeCref(Ctx &ctx, FILE *file) {
     std::vector<const ObjFile *> references;
   };
   std::vector<Entry> table;
-  std::unordered_map<u32, u32> indices; // by symbol id
+  DenseMap<u32, u32> indices; // by symbol id
   for (const ObjFile *obj : ctx.liveObjs) {
     if (!obj->isObject())
       continue;

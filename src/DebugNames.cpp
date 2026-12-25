@@ -14,7 +14,6 @@
 #include "Support/DJB.h"
 #include <algorithm>
 #include <bit>
-#include <unordered_map>
 
 using namespace yauld;
 using namespace yauld::dwarf;
@@ -271,7 +270,7 @@ void DebugNames::readNames(Ctx &ctx, u32 fileIndex, const DWARFDataExtractor &da
     input.unitOffsets.resize(index.firstUnit + index.numUnits);
     index.names.resize(parsed.Hdr.NameCount);
 
-    std::unordered_map<u32, Entry *> entryAt; // by offset
+    DenseMap<u32, Entry *> entryAt; // by offset
     for (u32 i = 0; i < index.names.size(); ++i) {
       Name &name = index.names[i];
       index.numNamesRead = i + 1;
@@ -368,14 +367,11 @@ void DebugNames::mergeAbbrevs() {
     unitForm = DW_FORM_data4;
 
   // From the encoding without the code to the code in the output
-  std::unordered_map<string, u32> codes;
+  DenseMap<string, u32> codes;
   for (InputFile &input : files)
     for (NameIndex &parsed : input.parsed) {
-      // lld iterates over a DenseMap from the codes, which decides about the codes in the output.
-      std::vector<u32> hashes;
-      for (const Abbrev &abbrev : parsed.Abbrevs)
-        hashes.push_back(abbrev.Code * 37);
-      for (u32 i : denseMapOrder(hashes)) {
+      // The order decides about the codes in the output. It is that of a DenseMap in lld, too.
+      for (auto [code, i] : parsed.AbbrevOfCode) {
         Abbrev &abbrev = parsed.Abbrevs[i];
         std::vector<AttributeEncoding> attributes;
         for (AttributeEncoding attribute : abbrev.Attributes)

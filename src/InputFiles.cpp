@@ -16,7 +16,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <unordered_map>
 #include <utility>
 
 using namespace yauld;
@@ -427,7 +426,7 @@ static bool checkInput(Ctx &ctx, const Mapped &file) {
     error(ctx, "cannot open " + file.path + ": " + strerror(file.error));
     return false;
   }
-  if (ctx.seenDependencies.insert(file.path).second)
+  if (ctx.seenDependencies.insert(file.path))
     ctx.dependencies.push_back(file.path);
   if (ctx.tar)
     ctx.tar->append(relativeToRoot(file.path), {(const char *)file.data, file.size});
@@ -672,7 +671,7 @@ void yauld::addDependentLibraries(Ctx &ctx) {
 
 // Opens the files of all arguments in parallel. An archive that is listed again shares its members.
 static void openArgs(Ctx &ctx, std::vector<Arg> &args) {
-  std::unordered_map<string, u32> firstUse;
+  DenseMap<string, u32> firstUse;
   std::vector<u32> sameAs(args.size()); // the index of the first argument with the same file
   for (u32 i = 0; i < args.size(); ++i) {
     const Arg &arg = args[i];

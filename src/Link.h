@@ -5,8 +5,6 @@
 #include "ELFTypes.h"
 #include "ErrorHandler.h"
 #include "OutputFile.h"
-#include <unordered_map>
-#include <unordered_set>
 
 namespace yauld {
 struct Arch;
@@ -701,14 +699,14 @@ struct LinkerScript;
 // The contents of a section with strings, each of which it has once
 struct StringTable {
   string data = string(1, '\0');
-  std::unordered_map<string, u32> offsets;
+  DenseMap<string, u32> offsets;
   // Of data, a gap precedes what is from gapPos on. The writer fills it with other strings.
   u32 gapPos = 0;
   u32 gapSize = 0;
   u64 size() const { return data.size() + gapSize; }
   // Returns the offset of the string.
   u32 add(string_view s) {
-    const auto [it, isNew] = offsets.try_emplace(string(s), size());
+    const auto [it, isNew] = offsets.try_emplace(s, size());
     if (isNew)
       data.append(s) += '\0';
     return it->second;
@@ -770,25 +768,25 @@ struct Ctx {
   double lastPhase;
   std::vector<Phase> phases; // for --time-trace
 
-  std::unordered_map<const ObjFile *, dwarf::DWARFCache *> dwarfCaches; // for messages; guarded by e.mutex
+  DenseMap<const ObjFile *, dwarf::DWARFCache *> dwarfCaches; // for messages; guarded by e.mutex
 
   // Input files
   std::vector<InputItem> items;
   std::vector<ObjFile *> objs{nullptr};
   std::vector<DsoFile *> dsos;
-  std::unordered_map<string, std::vector<u32>> archives; // lazy members by path
-  std::vector<std::pair<string, u32>> archiveUses;       // path and number of members
+  DenseMap<string, std::vector<u32>> archives;     // lazy members by path
+  std::vector<std::pair<string, u32>> archiveUses; // path and number of members
   std::vector<Extraction> extractions;
-  std::unordered_set<string> openedReports;
-  std::unordered_map<u32, Backref> backrefs; // by symbol id
+  DenseSet<string> openedReports;
+  DenseMap<u32, Backref> backrefs; // by symbol id
   u32 nextBackref = 0;
   std::vector<Arg> dependentLibraries; // of extracted files, not in items yet
   std::vector<string> dependencies;
-  std::optional<std::unordered_set<string_view>> retainedSymbols; // the names in --retain-symbols-file
+  std::optional<DenseSet<string_view>> retainedSymbols; // the names in --retain-symbols-file
   FILE *dependencyFile = nullptr;
   TarWriter *tar = nullptr;           // for --reproduce
   std::vector<ObjFile *> thinMembers; // for `tar`, which does not have them yet
-  std::unordered_set<string> seenDependencies;
+  DenseSet<string> seenDependencies;
   u64 inputBytes = 0;
   // Of the files so far
   u32 lastOrder = 0;
@@ -800,8 +798,8 @@ struct Ctx {
   atomic<u32> nextSymId{1};
   Mutex classMutex;
   std::vector<string_view> classNames;
-  std::unordered_map<string_view, u32> classOf;
-  PerThread<std::unordered_map<string_view, u32>> classCache; // of classOf
+  DenseMap<string_view, u32> classOf;
+  PerThread<DenseMap<string_view, u32>> classCache; // of classOf
   struct IdRange {
     u32 next;
     u32 end;
@@ -819,33 +817,33 @@ struct Ctx {
   Sec **symSec = nullptr;
   u64 *symVA = nullptr;
 
-  u16 *symVersion = nullptr; // index into Config::versions with the hidden bit, 0 for VER_NDX_GLOBAL
-  std::unordered_map<u32, string_view> versionedNames; // in objects, by symbol id. foo@@v has the key foo
+  u16 *symVersion = nullptr;                 // index into Config::versions with the hidden bit, 0 for VER_NDX_GLOBAL
+  DenseMap<u32, string_view> versionedNames; // in objects, by symbol id. foo@@v has the key foo
 
   // Resolution, on the main thread while others digest files
   alignas(64) Vec<ResolveFrame> resolveStack;
   Vec<u32> symVector;
   Vec<ObjFile *> liveObjs; // in the order of extraction, between those of the linker
   Vec<DsoFile *> liveDsos;
-  std::unordered_map<string_view, DsoFile *> sonames;
-  bool hasBinary = false;                  // some ObjFile::isBinary
-  std::unordered_map<u32, Common> commons; // by symbol id
-  Vec<u32> commonSyms;                     // with a section in the first of liveObjs, in this order
+  DenseMap<string_view, DsoFile *> sonames;
+  bool hasBinary = false;        // some ObjFile::isBinary
+  DenseMap<u32, Common> commons; // by symbol id
+  Vec<u32> commonSyms;           // with a section in the first of liveObjs, in this order
   struct Wrapped {
     u32 sym;
     u32 real; // __real_sym
     u32 wrap; // __wrap_sym
   };
-  Vec<Wrapped> wrapped;                    // --wrap
-  std::unordered_map<u32, u32> redirected; // by symbol id, for --wrap. findSymbol() follows it
+  Vec<Wrapped> wrapped;          // --wrap
+  DenseMap<u32, u32> redirected; // by symbol id, for --wrap. findSymbol() follows it
 
   // Scan
-  std::unordered_map<u32, Vec<Sec *>> startStop; // the sections that a reference to an undefined symbol keeps
-  PerThread<Vec<Sec *>> tagged;                  // left to the exact scan
-  PerThread<Vec<Sec *>> relative;                // gathered in relativeSections
-  Vec<Sec *> relativeSections;                   // sections with relocations that become relative, unordered
-  Vec<DynReloc> dynRelocs;                       // unordered
-  std::vector<LocalNeed> localNeeds;             // by symbol
+  DenseMap<u32, Vec<Sec *>> startStop; // the sections that a reference to an undefined symbol keeps
+  PerThread<Vec<Sec *>> tagged;        // left to the exact scan
+  PerThread<Vec<Sec *>> relative;      // gathered in relativeSections
+  Vec<Sec *> relativeSections;         // sections with relocations that become relative, unordered
+  Vec<DynReloc> dynRelocs;             // unordered
+  std::vector<LocalNeed> localNeeds;   // by symbol
   atomic<bool> needsTlsLd{false};
   atomic<bool> definesShared{false}; // the scan needs a copy relocation or a canonical PLT entry
   atomic<bool> needsGotBase{false};
@@ -880,10 +878,10 @@ struct Ctx {
   ObjFile *thunkFile = nullptr;  // has the range extension thunks
   ThunkCreator *thunks = nullptr;
   SynPlace syn[numSynthetics];
-  std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
-  atomic<u32> otherTypes[maxOtherTypes]{};         // see Sec::type
+  DenseMap<const Sec *, u64> largeSizes;   // of sections with the size UINT32_MAX
+  atomic<u32> otherTypes[maxOtherTypes]{}; // see Sec::type
   // Set by AlignSynthesizer: relocations to write instead of those of a section
-  std::unordered_map<const Sec *, std::vector<Rela>> extendedRels;
+  DenseMap<const Sec *, std::vector<Rela>> extendedRels;
   atomic<u32> largeEntsizes[maxLargeEntsizes]{}; // see Sec::entsizeCode
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
@@ -903,11 +901,11 @@ struct Ctx {
   u32 *slotsOfSym = nullptr; // by symbol id: index into slots
   Vec<Slots> slots;          // the first element is for symbols that have none
   Vec<GotEntry> gotEntries;
-  std::unordered_set<u64> taggedSyms; // see findTaggedSymbols()
+  DenseSet<u64> taggedSyms; // see findTaggedSymbols()
   std::vector<TaggedGlobal> taggedGlobals;
   Sec *attributes = nullptr; // in the place of all .riscv.attributes sections, with these contents
   string attributeContents;
-  std::unordered_set<const Rela *> usesGot; // the CGotRelaxed relocations that restoreGotLoads() has found
+  DenseSet<const Rela *> usesGot; // the CGotRelaxed relocations that restoreGotLoads() has found
   Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;
   Vec<Ifunc> ifuncs;
@@ -940,8 +938,8 @@ struct Ctx {
   u32 numFdes = 0;
   Vec<u32> firstFde; // by position in liveObjs
   FdeEntry *fdeEntries = nullptr;
-  bool isEhFrameHdrWide = false;            // Its fields have 64 bits.
-  std::unordered_map<u32, u8> fdeEncodings; // DW_EH_PE_* by the output offset of the CIE
+  bool isEhFrameHdrWide = false;  // Its fields have 64 bits.
+  DenseMap<u32, u8> fdeEncodings; // DW_EH_PE_* by the output offset of the CIE
   // .symtab
   Vec<SymChunk> symChunks;
   std::vector<u32> sectionSyms;     // with copyRelocs: the classes of the output sections that have a symbol

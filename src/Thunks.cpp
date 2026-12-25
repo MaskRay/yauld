@@ -69,9 +69,9 @@ static bool isAssigned(Ctx &ctx, const Destination &destination) {
   return destination.sym >= file.firstGlobal && !ctx.symDef[file.symId[destination.sym - file.firstGlobal]].file;
 }
 
-size_t ThunkCreator::KeyHash::operator()(const Key &key) const {
+u32 ThunkCreator::Key::hash() const {
   constexpr u64 factor = 0x9e3779b97f4a7c15;
-  const u64 hash = (u64(key.base) * factor ^ key.value) * factor ^ u64(key.addend);
+  const u64 hash = (u64(base) * factor ^ value) * factor ^ u64(addend);
   return hash * factor >> 20;
 }
 
@@ -703,7 +703,7 @@ void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size
         const bool isLocal = destination.sym < user.firstGlobal;
         const void *symbol = isLocal ? (const void *)&user.syms[destination.sym]
                                      : &ctx.symDef[user.symId[destination.sym - user.firstGlobal]];
-        const size_t hash = KeyHash()({symbol, reached.sections, destination.addend});
+        const u32 hash = Key{symbol, reached.sections, destination.addend}.hash();
         Entry &entry = table[hash % numEntries];
         if (entry.symbol == symbol && entry.addend == destination.addend && entry.sections == reached.sections) {
           batch.users.push_back({&branch, entry.need});

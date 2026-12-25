@@ -97,7 +97,7 @@ void TarWriter::write(string_view bytes) {
 
 void TarWriter::append(const string &path, string_view contents) {
   const string fullPath = baseDir + "/" + path;
-  if (!paths.insert(fullPath).second)
+  if (!paths.insert(fullPath))
     return;
 
   // What does not fit the header goes to an extended one before it.

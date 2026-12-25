@@ -1724,7 +1724,7 @@ DWARFCache::DWARFCache(Ctx &ctx, const ObjFile &file, Diags &diags) : object(ctx
       // The linkage name tells apart variables of different namespaces.
       string_view name = toString(die.find(DW_AT_linkage_name), toString(die.find(DW_AT_name), ""));
       if (!name.empty())
-        variableLoc.insert({name, {lt, file, line}});
+        variableLoc.try_emplace(name, VarLoc{lt, file, line});
     });
   }
 }

@@ -546,10 +546,10 @@ static void requireGlob(Ctx &ctx, const string &pattern) {
 
 // lld: addWrappedSymbols
 static void addWrappedSymbols(Ctx &ctx) {
-  std::unordered_set<string_view> seen;
+  DenseSet<string_view> seen;
   for (const string &name : ctx.arg.wrap) {
     const u32 sym = findSymbol(ctx, name);
-    const bool isNew = seen.insert(name).second;
+    const bool isNew = seen.insert(name);
     if (!isNew || !sym || kindOf(ctx, sym) == KNone)
       continue;
     // The new references have the binding of the symbol.
@@ -574,7 +574,7 @@ namespace {
 class VersionCombiner {
 public:
   // replacements: by symbol id. This adds the symbols that are merged.
-  VersionCombiner(Ctx &ctx, std::unordered_map<u32, u32> &replacements) : ctx(ctx), replacements(replacements) {}
+  VersionCombiner(Ctx &ctx, DenseMap<u32, u32> &replacements) : ctx(ctx), replacements(replacements) {}
   void combine(u32 id);
 
 private:
@@ -587,7 +587,7 @@ private:
   bool isSameVersionOrPlace(u32 id, u32 unversioned, string_view version) const;
 
   Ctx &ctx;
-  std::unordered_map<u32, u32> &replacements;
+  DenseMap<u32, u32> &replacements;
 };
 } // namespace
 
@@ -640,12 +640,12 @@ void VersionCombiner::combine(u32 id) {
 
 // lld: redirectSymbols
 void yauld::redirectSymbols(Ctx &ctx) {
-  std::unordered_map<u32, u32> redirected;
+  DenseMap<u32, u32> redirected;
+  DenseMap<u32, u32> replacements;
   for (const auto &[sym, real, wrap] : ctx.wrapped) {
-    redirected[sym] = wrap;
-    redirected[real] = sym;
+    replacements[sym] = redirected[sym] = wrap;
+    replacements[real] = redirected[real] = sym;
   }
-  std::unordered_map<u32, u32> replacements = redirected;
   if (ctx.arg.versions.size() > 2 && !ctx.arg.relocatable) {
     VersionCombiner combiner(ctx, replacements);
     for (u32 id : ctx.symVector)

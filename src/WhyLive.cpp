@@ -12,7 +12,6 @@
 #include "Names.h"
 #include "SymbolTables.h"
 #include <algorithm>
-#include <unordered_map>
 
 using namespace yauld;
 
@@ -23,11 +22,7 @@ struct Item {
   u32 file = 0;  // of a section or a local symbol: index in Ctx::objs
   u32 index = 0; // in ObjFile::secs, of all symbols, or in ObjFile::syms
   bool operator==(const Item &) const = default;
-};
-struct ItemHash {
-  size_t operator()(const Item &item) const {
-    return std::hash<u64>()((u64(item.file) << 32 | item.index) * 4 + item.kind);
-  }
+  u32 hash() const { return mixBits((u64(file) << 32 | index) * 4 + kind); }
 };
 
 struct Reason {
@@ -64,7 +59,7 @@ private:
 
   Ctx &ctx;
   std::vector<std::vector<bool>> isLive; // by file and index in ObjFile::secs
-  std::unordered_map<Item, Reason, ItemHash> reasons;
+  DenseMap<Item, Reason> reasons;
   std::vector<Sec *> stack;
 };
 } // namespace

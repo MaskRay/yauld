@@ -8,8 +8,6 @@
 #include "DWARF.h"
 #include "InputFiles.h"
 #include "Support/RISCVISAInfo.h"
-#include <map>
-#include <unordered_set>
 
 using namespace yauld;
 
@@ -29,7 +27,7 @@ enum AtomicAbiValue : u32 { AnyAbi, A6C, A6S, A7 };
 
 // The attributes of a section. Of several with a tag, the first one counts.
 struct Attributes {
-  std::map<u32, u32> numbers;
+  DenseMap<u32, u32> numbers;
   std::optional<string_view> arch;
 };
 
@@ -62,13 +60,13 @@ private:
   void mergeAtomicAbi(const string &place, u32 value);
 
   Ctx &ctx;
-  std::map<u32, u32> numbers; // the values that are integers, by tag
+  DenseMap<u32, u32> numbers; // the values that are integers, by tag
   RISCVISAInfo isa;
   // The first section with an attribute, for messages
   string firstStackAlign;
   string firstAtomicAbi;
   // The contents of sections that were merged without a message. The same contents have no effect.
-  std::unordered_set<string_view> seen;
+  DenseSet<string_view> seen;
   bool hasMessage = false;
 };
 } // namespace
@@ -94,7 +92,7 @@ string AttributeReader::readAttributes(u32 size) {
     case PrivSpecRevision:
     case AtomicAbi: {
       const u64 value = data.getULEB128(&offset, &error);
-      attributes.numbers.emplace(tag, value);
+      attributes.numbers.try_emplace(tag, value);
       if (tag == UnalignedAccess && value > 1)
         return "unknown Unaligned_access value: " + std::to_string(value);
       continue;
@@ -181,7 +179,7 @@ void AttributeMerger::mergeArch(const string &place, string_view arch) {
 
 // A6S goes with A6C and with A7, which exclude each other. (lld: mergeAtomic)
 void AttributeMerger::mergeAtomicAbi(const string &place, u32 value) {
-  const auto [it, isFirst] = numbers.emplace(AtomicAbi, value);
+  const auto [it, isFirst] = numbers.try_emplace(AtomicAbi, value);
   u32 &old = it->second;
   if (isFirst)
     firstAtomicAbi = place;
@@ -205,7 +203,7 @@ void AttributeMerger::mergeAtomicAbi(const string &place, u32 value) {
 
 void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
   const string_view contents((const char *)file.data + sec.off, sec.size);
-  if (seen.count(contents))
+  if (seen.contains(contents))
     return;
   hasMessage = false;
   const string place = file.place(&sec);
@@ -223,7 +221,7 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
     return it->second;
   };
   if (const std::optional<u32> value = numberOf(StackAlign)) {
-    const auto [it, isFirst] = numbers.emplace(StackAlign, *value);
+    const auto [it, isFirst] = numbers.try_emplace(StackAlign, *value);
     if (isFirst)
       firstStackAlign = place;
     else if (it->second != *value)
@@ -237,7 +235,7 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
   // Files that disagree leave no attribute.
   for (AttributeTag tag : {PrivSpec, PrivSpecMinor, PrivSpecRevision})
     if (const std::optional<u32> value = numberOf(tag)) {
-      u32 &common = numbers.emplace(tag, *value).first->second;
+      u32 &common = numbers.try_emplace(tag, *value).first->second;
       if (common != *value)
         common = 0;
     }
@@ -250,11 +248,11 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
 // Returns the contents of the merged section. (lld: RISCVAttributesSection::writeTo)
 string AttributeMerger::finish() {
   string list;
-  // lld iterates over an llvm::DenseMap.
-  for (AttributeTag tag : {AtomicAbi, StackAlign, UnalignedAccess, PrivSpec, PrivSpecMinor, PrivSpecRevision})
-    if (const auto it = numbers.find(tag); it != numbers.end() && it->second) {
+  // In lld's order, which is that of a DenseMap
+  for (auto [tag, value] : numbers)
+    if (value) {
       dwarf::appendULEB(list, tag);
-      dwarf::appendULEB(list, it->second);
+      dwarf::appendULEB(list, value);
     }
   if (isa.xlen) {
     if (isa.extensions.count("y") && isa.extensions.count("e"))

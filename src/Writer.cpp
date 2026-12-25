@@ -24,7 +24,6 @@
 #include <cerrno>
 #include <span>
 #include <sys/mman.h>
-#include <unordered_map>
 
 using namespace yauld;
 

@@ -4,7 +4,6 @@
 #include "Diagnostics.h"
 #include <algorithm>
 #include <cerrno>
-#include <unordered_map>
 #include <utility>
 
 using namespace yauld;
@@ -14,7 +13,7 @@ using namespace yauld;
 FILE *yauld::openReport(Ctx &ctx, const string &path, const char *cannotOpen) {
   if (path == "-")
     return stdout;
-  const bool isNew = ctx.openedReports.insert(path).second;
+  const bool isNew = ctx.openedReports.insert(path);
   FILE *file = fopen(path.c_str(), isNew ? "w" : "a");
   if (!file)
     error(ctx, cannotOpen + path + ": " + strerror(errno));
@@ -35,7 +34,9 @@ void yauld::closeReport(Ctx &ctx, FILE *file, const string &path) {
 
 // --warn-backrefs
 static void warnBackrefs(Ctx &ctx) {
-  std::vector<std::pair<u32, Backref>> backrefs(ctx.backrefs.begin(), ctx.backrefs.end());
+  std::vector<std::pair<u32, Backref>> backrefs;
+  for (const auto &[id, backref] : ctx.backrefs)
+    backrefs.push_back({id, backref});
   std::sort(backrefs.begin(), backrefs.end(), [](auto &a, auto &b) { return a.second.index < b.second.index; });
 
   for (const auto &[id, backref] : backrefs) {
@@ -56,7 +57,7 @@ static void printArchiveStats(Ctx &ctx) {
   if (!out)
     return;
 
-  std::unordered_map<string_view, u32> numExtracted;
+  DenseMap<string_view, u32> numExtracted;
   for (const ObjFile *file : ctx.liveObjs)
     if (!file->member.empty())
       ++numExtracted[file->path];

@@ -1,8 +1,7 @@
 //===- Reproduce.h - The archive of --reproduce -----------------*- C++ -*-===//
 
 #pragma once
-#include "Support/Base.h"
-#include <unordered_set>
+#include "Support/DenseMap.h"
 
 namespace yauld {
 // A tar file. It is complete after each append(), so that it is of use if the link crashes.
@@ -19,7 +18,7 @@ private:
   int fd = -1;
   u64 pos = 0;
   string baseDir;
-  std::unordered_set<string> paths;
+  DenseSet<string> paths;
 };
 
 // Returns the absolute path without the / at the start and without components that are . or .. .

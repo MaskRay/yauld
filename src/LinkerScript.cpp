@@ -123,14 +123,14 @@ void yauld::addReferencedSymbols(Ctx &ctx) {
   for (string_view name : script.referencedSymbols)
     addReference(name);
 
-  std::unordered_map<string_view, std::vector<string_view>> referencesOf;
+  DenseMap<string_view, std::vector<string_view>> referencesOf;
   for (auto [name, reference] : script.provides)
     referencesOf[name].push_back(reference);
 
-  std::unordered_set<string_view> added;
+  DenseSet<string_view> added;
   std::vector<string_view> worklist;
   auto addProvided = [&](string_view name) {
-    if (referencesOf.contains(name) && isProvided(ctx, name) && added.insert(name).second)
+    if (referencesOf.contains(name) && isProvided(ctx, name) && added.insert(name))
       worklist.push_back(name);
   };
   for (auto [name, reference] : script.provides)

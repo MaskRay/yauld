@@ -597,7 +597,7 @@ struct DWARFDebugNames {
     u64 Base = 0;
     DWARFDebugNamesOffsets Offsets;
     std::vector<Abbrev> Abbrevs;
-    std::unordered_map<u32, u32> AbbrevOfCode;
+    DenseMap<u32, u32> AbbrevOfCode;
     Error extract(const DWARFDataExtractor &as);
   };
 
@@ -627,7 +627,7 @@ class DWARFCache {
   DWARFObject object;
   DWARFContext context;
   std::vector<const DWARFDebugLine::LineTable *> lineTables;
-  std::unordered_map<string_view, VarLoc> variableLoc;
+  DenseMap<string_view, VarLoc> variableLoc;
 
 public:
   // Line table problems are Diag::Report: lld warns with the bare message, once per line. The others get the file name.

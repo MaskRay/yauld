@@ -292,9 +292,9 @@ private:
   u32 nextPattern = 0;
 
   // The first output section with a class, or null if orphans have added it. Several can have the name of a class.
-  std::unordered_map<int, OutputDesc *> describedOf;
+  DenseMap<int, OutputDesc *> describedOf;
   // What addOrphan() has added, by class and by that of the section that it is linked to
-  std::unordered_map<u64, OutputDesc *> addedFor;
+  DenseMap<u64, OutputDesc *> addedFor;
   std::vector<Command> added;
 };
 } // namespace

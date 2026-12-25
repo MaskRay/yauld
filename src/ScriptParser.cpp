@@ -979,7 +979,7 @@ void ScriptParser::readSectionsStatement(string_view tok) {
 OutputDesc *ScriptParser::addOutput(string_view name) {
   // A second description with the same name has a class of its own.
   int cls = internClass(ctx, name);
-  const bool isNew = script.describedClasses.insert(cls).second;
+  const bool isNew = script.describedClasses.insert(cls);
   if (!isNew)
     cls = newClass(ctx, name);
   OutputDesc *out = new OutputDesc{};

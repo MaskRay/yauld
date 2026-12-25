@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <array>
 #include <span>
-#include <unordered_map>
 #include <utility>
 #include <xxhash.h>
 
@@ -360,7 +359,7 @@ private:
   bool mergesTails(const Merged &merged) const { return ctx.arg.optimize == 2 && merged.leader->flags & SStrings; }
 
   Ctx &ctx;
-  std::unordered_map<u64, u32> mergedOf; // by Merge::key: index into mergedSecs
+  DenseMap<u64, u32> mergedOf; // by Merge::key: index into mergedSecs
   std::vector<Chunk> chunks;
   std::vector<ShardTask> tasks;
 };

@@ -11,7 +11,6 @@
 #include <strings.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <unordered_map>
 #include <utility>
 
 using namespace yauld;
@@ -274,8 +273,9 @@ private:
   Ctx &ctx;
   const ObjFile &file;
   const string_view name;
-  // From the names of the local symbols of the file to their indices
-  std::unordered_map<string_view, u32> locals;
+  // From the names of the local symbols of the file to their indices. Of several that match, the first one in lld's
+  // order, that of a DenseMap, is suggested.
+  DenseMap<string_view, u32> locals;
 };
 } // namespace
 
@@ -486,7 +486,7 @@ void yauld::reportUndefined(Ctx &ctx, Vec<UndefRef> &refs) {
   std::sort(refs.begin(), refs.end(), [](const UndefRef &a, const UndefRef &b) { return a.key < b.key; });
 
   // Group the references by symbol, in the order of the first ones.
-  std::unordered_map<u64, u32> indices;
+  DenseMap<u64, u32> indices;
   std::vector<std::vector<const UndefRef *>> usesOfSymbols;
   for (const UndefRef &ref : refs) {
     const ObjFile &file = *ref.file;

@@ -216,7 +216,7 @@ ThunkSection *ThunkCreator::createPatch(const Part &part, u32 secIndex, u64 star
   const ObjFile &file = *part.run.file;
   const Sec &sec = file.secs[secIndex];
   const u64 va = part.range->out->addr + file.secOff[secIndex];
-  if (patched.contains({&sec, offset}))
+  if (patched.contains({&sec, offset, 0}))
     return nullptr;
 
   // The relocation of the instruction goes to the patch.
@@ -243,7 +243,7 @@ ThunkSection *ThunkCreator::createPatch(const Part &part, u32 secIndex, u64 star
   patch.name = "__CortexA53843419_" + upperHex(va + offset);
   patch.thunk.kind = Thunk::ErratumPatch;
   patch.thunk.patch = &patch;
-  patched.insert({&sec, offset});
+  patched.insert({&sec, offset, 0});
 
   ThunkSection &section = *sections.emplace_back(new ThunkSection{part.range->out, 0, pass}).get();
   addThunk(section, patch.thunk);
