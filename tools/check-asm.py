@@ -733,6 +733,10 @@ OPTIONS = {  # the files, and the command lines that link them
         "", "--no-relax", "--icf=all", "--gc-sections --icf=all --eh-frame-hdr -z pack-relative-relocs", "--wrap=wrap --defsym __wrap_wrap=f2", "-Map=/dev/stdout", "-Ttext=0x100", "-z separate-code",
         "-T relax.lds", "--sort-section=alignment -s")], {
             "relax.lds": "SECTIONS { .text 0x700 : { *(.text.*) a = .; *(.text) . = ALIGN(64); b = .; } .data : { *(.data*) QUAD(b - a) QUAD(SIZEOF(.text)) } }"}),
+    # f only moves if a file refers to __real_f. .text.f and .text.g are not folded, because each has another symbol 0.
+    "riscv-relax-symbols": ([RV64 + ".option relax\n.globl _start, f, __wrap_f\n_start: call f\n__wrap_f: ret\n.section .text.f,\"ax\"\ncall _start\nf: ret\n",
+                             RV64 + ".option relax\n.section .text.g,\"ax\"\ncall _start\ng: ret\n.data\n.quad g\n", RV64 + ".globl __real_f\n.data\n.quad __real_f\n", ""], [
+        f"1.o 2.o {o}" for o in ("", "--icf=all", "--wrap=f", "--wrap=f 3.o", "--wrap=f --icf=all 3.o")]),
     "riscv-relax-tls": ([RV64 + ".option relax\n.globl _start\n_start:\n" + RV_RELAX_TLS + "1: auipc a2, %tlsdesc_hi(sotls)\nld a3, %tlsdesc_load_lo(1b)(a2)\naddi a0, a2, %tlsdesc_add_lo(1b)\njalr t0, 0(a3), %tlsdesc_call(1b)\n" + RV_TLS, RV_SO], [
         f"{pic} 1.o lib2.so {o}" for pic in ("-no-pie", "-pie") for o in ("", "--no-relax", "--defsym t2=0x5000", "-T tls.lds", "-T tls0.lds")], {
         "tls0.lds": "SECTIONS { .tdata 0 : { *(.tdata) } .text 0x1000 : { *(.text) } }", "tls.lds": "SECTIONS { .tdata 0x210 : { *(.tdata) } .text 0x1000 : { *(.text) } }"}),
@@ -2346,6 +2350,10 @@ call .Lg
          "relocs.t": "SECTIONS { .rela.text : { *(.rela.text*) BYTE(1) } .rela.dyn : { *(.rela*) } .text : { *(.text*) } .rela.data : { *(.rela.dyn) } .data : { *(.data) } }",
          "eh.t": "SECTIONS { .text : { *(.text*) } .eh : { *(custom) *(.eh_frame) } . = 0x400000; .data : { *(.data) } }",
          "insert.t": "SECTIONS { .foo : { *(custom) } } INSERT AFTER .rela.text; SECTIONS { .foo2 : { *(nonalloc) } } INSERT BEFORE .debug_info;"}),
+    # What -r writes for relocations to discarded sections, depending on the section and the kind of relocation
+    "relocatable-dead": ([*2 * ['.section .text.d,"axG",@progbits,d,comdat\nnop\nd: nop\n' + "".join(
+        f'.section {name},""\n.quad d + 1\n.long d - ., d + 2\n.reloc ., R_X86_64_GOTOFF64, d\n.quad 5\n' for name in (".debug_x", ".debug_loc", ".other"))], ""],
+                         ["-r 1.o 2.o", "-r --noinhibit-exec 1.o 2.o", "-r -z dead-reloc-in-nonalloc=.other=7 1.o 2.o"]),
     "relocatable": (["""
 .globl _start, f, tls, ver, ifunc
 .hidden hidden
