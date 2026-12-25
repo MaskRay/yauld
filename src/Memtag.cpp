@@ -9,6 +9,7 @@
 #include "Arch.h"
 #include "Crel.h"
 #include "DWARF.h"
+#include "DynamicSections.h"
 #include "Layout.h"
 #include "OutputSections.h"
 #include "SymbolTables.h"

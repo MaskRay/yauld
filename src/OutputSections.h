@@ -15,6 +15,8 @@ void appendSection(Ctx &ctx, ObjFile &file, u32 secIndex, bool needed = true);
 void resizeSynthetic(Ctx &ctx, Synthetic syn, u64 size);
 // Returns the size of a section, which has to be less than 4 GiB.
 u32 checkedSize(Ctx &ctx, u64 size, string_view name);
+// Brings the output sections into their order.
+void sortOutputs(Ctx &ctx);
 // Orders sections with SHF_LINK_ORDER as those that they are linked to. (lld: Writer::resolveShfLinkOrder)
 void resolveLinkOrder(Ctx &ctx);
 // Returns the priority in a name like .init_array.123. (lld: getPriority)

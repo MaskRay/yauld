@@ -259,12 +259,8 @@ void addSection(Ctx &ctx, ObjFile &file, u32 secIndex);
 void orderOutputs(Ctx &ctx);
 // Does the same for the default layout.
 void describeOutputs(Ctx &ctx);
-// Returns the output section and the symbol that have changed, or -1 and 0.
-std::pair<int, u32> assignAddresses(Ctx &ctx);
 // Creates the segments of PHDRS.
 void createDescribedPhdrs(Ctx &ctx);
-void allocateHeaders(Ctx &ctx);
-void checkRegions(Ctx &ctx);
 // Reports the references that NOCROSSREFS prohibits.
 void checkCrossRefs(Ctx &ctx);
 void checkExecuteOnly(Ctx &ctx);

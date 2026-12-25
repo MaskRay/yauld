@@ -8,4 +8,6 @@ constexpr u32 verdefSize = sizeof(Elf64_Verdef) + sizeof(Elf64_Verdaux); // of a
 // Orders .dynsym, and creates the sections with versions and hash tables.
 void layoutDynamicSymbols(Ctx &ctx, const FoundSymbols &found);
 void computeDynamic(Ctx &ctx);
+// Computes .dynamic and sets its size.
+void layoutDynamic(Ctx &ctx);
 } // namespace yauld

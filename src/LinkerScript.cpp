@@ -280,6 +280,23 @@ u32 yauld::changedSymbol(Ctx &ctx, const SymbolValues &old) {
   return changed;
 }
 
+// lld: checkMemoryRegions
+static void checkRegions(Ctx &ctx) {
+  for (const OutSec &out : ctx.outs) {
+    auto check = [&](const MemoryRegion *region, u64 addr) {
+      if (!region)
+        return;
+      const u64 regionEnd = valueOf(ctx, region->origin()) + valueOf(ctx, region->length());
+      const u64 end = addr + out.size;
+      if (end > regionEnd)
+        error(ctx, "section '" + str(out.name) + "' will not fit in region '" + str(region->name) +
+                       "': overflowed by " + std::to_string(end - regionEnd) + " bytes");
+    };
+    check(out.desc->region, out.addr);
+    check(out.desc->lmaRegion, loadAddress(ctx, out));
+  }
+}
+
 // lld: LinkerScript::checkFinalScriptConditions
 void yauld::checkScriptConditions(Ctx &ctx) {
   if (ctx.e.count)

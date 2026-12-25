@@ -1,31 +1,12 @@
-//===- Layout.cpp - Addresses and the values of symbols -------------------===//
+//===- Layout.cpp - Places and values of symbols --------------------------===//
 
-// Runs the phases that make the output sections, assigns addresses, and computes the values of all symbols.
+// Where sections and symbols are in the output: defines the symbols of the linker, and computes the values of all.
 
 #include "Layout.h"
-#include "AndroidRelocs.h"
-#include "BranchToBranch.h"
-#include "DebugNames.h"
 #include "DynRelocs.h"
-#include "DynamicSections.h"
-#include "GdbIndex.h"
-#include "GotRelax.h"
-#include "ICF.h"
 #include "LinkerScript.h"
-#include "MapFile.h"
-#include "Memtag.h"
 #include "Names.h"
-#include "OutputSections.h"
-#include "RISCVRelax.h"
-#include "Relocatable.h"
-#include "Relocations.h"
 #include "Resolve.h"
-#include "SectionOrder.h"
-#include "Segments.h"
-#include "SyntheticSections.h"
-#include "Thunks.h"
-#include "TimeTrace.h"
-#include "Writer.h"
 #include <algorithm>
 #include <utility>
 
@@ -87,7 +68,7 @@ static int classOfName(Ctx &ctx, string_view name) {
 }
 
 // lld: Writer::addStartEndSymbols, addStartStopSymbols, and more of finalizeSections
-static void addSymbolsOfSections(Ctx &ctx) {
+void yauld::addSymbolsOfSections(Ctx &ctx) {
   auto addRange = [&](const string &start, const string &end, u32 visibility, int cls) {
     const bool definesStart = define(ctx, start, visibility, LinkerSym::ClassStart, cls);
     const bool definesEnd = define(ctx, end, visibility, LinkerSym::ClassEnd, cls);
@@ -132,7 +113,7 @@ static void addSymbolsOfSections(Ctx &ctx) {
 }
 
 // lld: setReservedSymbolSections. As in lld, segments that turn out to be empty count.
-static void placeLinkerSyms(Ctx &ctx) {
+void yauld::placeLinkerSyms(Ctx &ctx) {
   // The last class in a PT_LOAD segment, in a read-only one, and with contents
   int lastLoaded = elfHeader;
   int lastReadOnly = elfHeader;
@@ -232,162 +213,6 @@ u64 yauld::offsetInOutput(Ctx &ctx, const ObjFile &file, const Sec &sec, u64 off
 void yauld::reportOutside(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u64 off) {
   const u64 relOff = (const u8 *)&rel - file.relBase;
   diag(ctx, {file.pos, relOff}, file.place(&sec) + ": offset " + hex(off) + " is outside the section");
-}
-
-void yauld::placeSynthetics(Ctx &ctx) {
-  for (int i = 0; i < numSynthetics; ++i) {
-    SynPlace &place = ctx.syn[i];
-    if (place.out >= 0)
-      place.va = ctx.outs[place.out].addr + ctx.synFile->secOff[firstSec + i];
-  }
-}
-
-// Addresses
-
-// With -r, all addresses are 0. Groups shrink to the members that are left.
-static void finalizeRelocatable(Ctx &ctx) {
-  for (OutSec &out : ctx.outs) {
-    out.addr = 0;
-    const Vec<RunRef> &runs = ctx.classRuns[out.cls];
-    if (out.type != SHT_GROUP || !runs.size)
-      continue;
-    const ObjFile &file = *runs[0].file;
-    const Sec &group = file.secs[runs[0].first];
-    // ld.lld has them overlap others.
-    if (runs.size > 1 || group.type != SHT_GROUP)
-      unsupported(ctx, "an output section with a section group and other sections");
-    out.size = 4 + 4 * membersInOutput(ctx, file, group).size();
-  }
-  placeSynthetics(ctx);
-}
-
-void yauld::layoutDynamic(Ctx &ctx) {
-  computeDynamic(ctx);
-  resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
-}
-
-// Whether a branch from one output section to another may be out of range
-static bool isWide(Ctx &ctx) {
-  u64 start = ctx.imageBase;
-  u64 end = start;
-  for (const OutSec &out : ctx.outs)
-    if (out.flags & SHF_ALLOC) {
-      start = std::min(start, out.addr);
-      end = std::max(end, out.addr + out.size);
-    }
-  constexpr u64 reach = 128 << 20;
-  return end - start >= reach - 2 * farAddend;
-}
-
-// Creates thunks and assigns addresses until neither they nor the values of symbols nor the size of .relr.dyn change.
-static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks, RISCVRelaxer &relaxer) {
-  constexpr int maxPasses = 5;
-  constexpr int maxThunkPasses = 30;
-  const bool hasDescriptions = ctx.script->hasDescriptions;
-  if (!hasDescriptions)
-    orderRelative(ctx);
-  // After resolveLinkOrder() with descriptions, sections have no new offsets yet.
-  bool needsPass = hasDescriptions && ctx.hasLinkOrder;
-  int numPasses = 0;
-  int numThunkPasses = 0;
-  do {
-    bool isResized = false;
-    const bool mayNeedThunks =
-        ctx.arch->thunkSpacing && (ctx.hasFarBranch || ctx.arg.fixCortexA53Errata843419 || isWide(ctx));
-    if (mayNeedThunks || numThunkPasses) {
-      // Later passes look at few branches, for which the thunks compute the values.
-      ctx.hasOldValues = numThunkPasses && !ctx.hasFarBranch && !ctx.arg.fixCortexA53Errata843419;
-      if (!ctx.hasOldValues)
-        assignValues(ctx);
-      isResized = thunks.run();
-      if (++numThunkPasses >= maxThunkPasses && isResized) {
-        errorOrWarn(ctx, "address assignment did not converge");
-        return;
-      }
-      if (ctx.arg.fixCortexA53Errata843419) {
-        if (isResized)
-          assignAddresses(ctx);
-        isResized |= thunks.patchErrata();
-      }
-    }
-    if (ctx.arch->machine == EM_RISCV) {
-      isResized = relaxer.run();
-      if (relaxer.pass >= maxThunkPasses && isResized) {
-        errorOrWarn(ctx, "address assignment did not converge");
-        return;
-      }
-    }
-    if (restoreGotLoads(ctx)) {
-      isResized = true;
-      if (ctx.hasDynsym)
-        layoutDynamic(ctx);
-    }
-    if (hasDescriptions)
-      orderRelative(ctx);
-    if (ctx.arg.androidPack && synOut(ctx, SynRelaDyn)) {
-      assignValues(ctx);
-      if (encodeAndroidRelocs(ctx)) {
-        isResized = true;
-        resizeSynthetic(ctx, SynRelaDyn, ctx.androidRelocs.size());
-      }
-    }
-    if (synOut(ctx, SynRelrDyn) && encodeRelr(ctx)) {
-      isResized = true;
-      resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.size);
-    }
-    isResized |= layoutTaggedGlobals(ctx);
-    isResized |= updateEhFrameHdr(ctx);
-    const auto [section, symbol] = assignAddresses(ctx);
-    if (isResized)
-      continue;
-    if (section < 0 && !symbol) {
-      if (std::exchange(needsPass, false))
-        continue;
-      return;
-    }
-    if (++numPasses == maxPasses) {
-      if (section >= 0) {
-        const OutSec &out = ctx.outs[section];
-        errorOrWarn(ctx, "address (" + hex(out.addr) + ") of section '" + str(out.name) + "' does not converge");
-      }
-      if (symbol)
-        errorOrWarn(ctx, "assignment to symbol " + demangleId(ctx, symbol) + " does not converge");
-      return;
-    }
-  } while (!ctx.e.count);
-}
-
-// lld: Writer::finalizeAddressDependentContent
-static void finalizeAddresses(Ctx &ctx) {
-  AlignSynthesizer aligns(ctx);
-  if (ctx.arg.relocatable && ctx.arch->machine == EM_RISCV)
-    aligns.run();
-  assignAddresses(ctx);
-  if (ctx.hasLinkOrder)
-    resolveLinkOrder(ctx);
-  if (ctx.arg.relocatable) {
-    // In lld, a symbol keeps the input section of the expression.
-    if (ctx.script->hasDescriptions && assignAddresses(ctx).second)
-      unsupported(ctx, "-r with an assignment that needs the addresses of later sections");
-    finalizeRelocatable(ctx);
-    aligns.addRelocations();
-    return;
-  }
-  ctx.thunks = new ThunkCreator(ctx);
-  RISCVRelaxer relaxer(ctx);
-  iterateAddresses(ctx, *ctx.thunks, relaxer);
-  if (ctx.arch->machine == EM_RISCV)
-    log(ctx, "relaxation passes: " + std::to_string(relaxer.pass));
-  ctx.thunks->finish();
-  finishLocalSymbols(ctx);
-  for (const OutSec &out : ctx.outs) {
-    if (out.addr % out.align)
-      warn(ctx, "address (" + hex(out.addr) + ") of section " + str(out.name) + " is not a multiple of alignment (" +
-                    std::to_string(out.align) + ")");
-    if (!ctx.script->hasSections && out.flags & SHF_ALLOC && out.addr < ctx.imageBase)
-      errorOrWarn(ctx, "section '" + str(out.name) + "' address (" + hex(out.addr) + ") is smaller than image base (" +
-                           hex(ctx.imageBase) + "); specify --image-base");
-  }
 }
 
 // Values of symbols
@@ -576,7 +401,7 @@ void yauld::assignValues(Ctx &ctx) {
 }
 
 // The entry is a symbol or a number. (lld: getEntryAddr)
-static void assignEntry(Ctx &ctx) {
+void yauld::assignEntry(Ctx &ctx) {
   const string &entry = ctx.arg.entry;
   const u32 id = findSymbol(ctx, entry);
   u64 value;
@@ -591,132 +416,4 @@ static void assignEntry(Ctx &ctx) {
   } else if (ctx.arg.warnMissingEntry) {
     warn(ctx, "cannot find entry symbol " + entry + "; not setting start address");
   }
-}
-
-// Phases
-
-// Finds the output sections and the places of the input sections in them.
-static void layoutInputSections(Ctx &ctx) {
-  const bool hasDescriptions = ctx.script->hasDescriptions;
-  if (hasDescriptions)
-    matchSections(ctx);
-  mergeSections(ctx);
-  phase(ctx, "merge");
-  if (hasDescriptions)
-    commitSections(ctx);
-  if (ctx.arg.icf)
-    foldSections(ctx);
-  readCallGraph(ctx);
-  if (ctx.arg.branchToBranch)
-    redirectBranches(ctx);
-  if (!hasDescriptions)
-    layoutInputs(ctx);
-  phase(ctx, "runs");
-}
-
-// Brings the output sections into their order.
-static void sortOutputs(Ctx &ctx) {
-  for (OutSec &out : ctx.outs) {
-    out.startVA = startOption(ctx, out.name);
-    out.rank = rankOf(ctx, out);
-  }
-  if (ctx.script->hasDescriptions)
-    orderOutputs(ctx);
-  else
-    describeOutputs(ctx);
-
-  for (int i = 0; i < int(ctx.outs.size()); ++i) {
-    // What -z nosectionheader leaves out takes no space.
-    if (!ctx.arg.sectionHeader && !(ctx.outs[i].flags & SHF_ALLOC))
-      ctx.outs[i].type = SHT_NOBITS;
-    ctx.outOfClass[ctx.outs[i].cls] = i;
-    ctx.outs[i].shName = ctx.shstrtab.add(ctx.outs[i].name);
-  }
-  for (int i = 0; i < numSynthetics; ++i)
-    if (ctx.syn[i].out >= 0)
-      ctx.syn[i].out = ctx.outOfClass[synSec(ctx, Synthetic(i)).osec];
-  for (int out : ctx.outOfClass)
-    ctx.shndxOfClass.push_back(shndxOf(ctx, out));
-  // SECTIONS may discard .eh_frame, but not the symbols in it.
-  const u32 ehFrameClass = synSec(ctx, SynEhFrame).osec;
-  for (u32 cls : {u32(OStripped), ehFrameClass})
-    if (ctx.outOfClass[cls] < 0)
-      ctx.shndxOfClass[cls] = reservedShndx(SHN_ABS);
-}
-
-void yauld::layoutOutput(Ctx &ctx) {
-  createSyntheticSections(ctx);
-  if (ctx.arg.debugNames)
-    mergeDebugNames(ctx);
-  if (ctx.arg.gdbIndex)
-    createGdbIndex(ctx);
-  layoutInputSections(ctx);
-
-  if (!ctx.arg.relocatable)
-    addSymbolsOfSections(ctx);
-  demoteSymbols(ctx);
-  defineSymbols(ctx);
-  phase(ctx, "demote");
-  if (!ctx.arg.relocatable)
-    layoutCies(ctx);
-  findTaggedSymbols(ctx);
-  scanExact(ctx);
-  phase(ctx, "exact scan");
-  layoutSymbolTables(ctx);
-  checkSharedReferences(ctx);
-  phase(ctx, "symbols");
-  const u64 ehFrameSize = layoutEhFrame(ctx);
-  reportDiags(ctx);
-  phase(ctx, "eh_frame");
-
-  addSyntheticSections(ctx, ehFrameSize);
-  sortOutputs(ctx);
-  if (synOut(ctx, SynShstrtab))
-    resizeSynthetic(ctx, SynShstrtab, ctx.shstrtab.data.size());
-  linkSyntheticSections(ctx);
-  const bool hasHeaders = !ctx.arg.oformatBinary;
-  if (!ctx.arg.relocatable && hasHeaders) {
-    if (ctx.script->phdrs.empty())
-      createPhdrs(ctx);
-    else
-      createDescribedPhdrs(ctx);
-    if (ctx.attributes)
-      addAttributesPhdr(ctx);
-  }
-  ctx.headerSize = hasHeaders ? sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr) : 0;
-  // The addresses in .dynamic are not known yet, but its size and .dynstr are.
-  if (ctx.hasDynsym) {
-    layoutDynamic(ctx);
-    resizeSynthetic(ctx, SynDynstr, ctx.dynstr.data.size());
-  }
-
-  placeLinkerSyms(ctx);
-  checkCrossRefs(ctx);
-  finalizeAddresses(ctx);
-  checkScriptConditions(ctx);
-  if (ctx.script->hasSections)
-    allocateHeaders(ctx);
-  removeEmptyLoads(ctx);
-  checkExecuteOnly(ctx);
-  phase(ctx, "addresses");
-  assignValues(ctx);
-  if (sizeOfDebugNames(ctx))
-    relocateDebugNames(ctx);
-  encodeCrels(ctx);
-  if (!ctx.e.count)
-    compressSections(ctx);
-  assignFileOffsets(ctx);
-  writeMapAndCref(ctx);
-  if (ctx.arg.printMemoryUsage)
-    printMemoryUsage(ctx);
-  checkSections(ctx);
-  checkErrors(ctx);
-  checkSupported(ctx);
-  if (hasHeaders)
-    assignEntry(ctx);
-  if (ctx.hasDynsym)
-    computeDynamic(ctx);
-  if (ctx.arg.oformatBinary)
-    dropUnallocated(ctx);
-  phase(ctx, "values");
 }

@@ -185,14 +185,13 @@ inline u64 gotVA(Ctx &ctx, const ObjFile &file, u32 symIndex, GotUse use) {
 // Returns the bits of st_other that are not for the visibility.
 inline u8 otherBits(Ctx &ctx, u32 id) { return ctx.symDef[id].file ? elfSym(ctx, id).other & ~3 : 0; }
 
-// Phases and parts of them
+// Phases
 
+// The symbols that the linker defines: those that need no section, those of sections, and where all of them are.
 void addSymbolsOfLinker(Ctx &ctx);
-void layoutOutput(Ctx &ctx);
-// Sets the addresses of the sections of the linker.
-void placeSynthetics(Ctx &ctx);
+void addSymbolsOfSections(Ctx &ctx);
+void placeLinkerSyms(Ctx &ctx);
 // Sets symVA and localVA of all symbols, once output sections have their addresses.
 void assignValues(Ctx &ctx);
-// Computes .dynamic and sets its size.
-void layoutDynamic(Ctx &ctx);
+void assignEntry(Ctx &ctx);
 } // namespace yauld

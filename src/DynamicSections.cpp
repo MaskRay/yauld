@@ -9,6 +9,7 @@
 #include "LinkerScript.h"
 #include "Memtag.h"
 #include "Names.h"
+#include "OutputSections.h"
 #include <algorithm>
 #include <span>
 
@@ -431,4 +432,9 @@ void yauld::computeDynamic(Ctx &ctx) {
     add(DT_VERNEEDNUM, verneed->info);
   }
   add(DT_NULL, 0);
+}
+
+void yauld::layoutDynamic(Ctx &ctx) {
+  computeDynamic(ctx);
+  resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
 }

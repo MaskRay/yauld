@@ -9,6 +9,7 @@
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "Names.h"
+#include "Segments.h"
 #include <algorithm>
 #include <charconv>
 #include <span>
@@ -506,4 +507,33 @@ void yauld::resolveLinkOrder(Ctx &ctx) {
   // The keys depend on the old offsets.
   for (OutSec *out : sorted)
     out->size = placeOrdered(ctx, out->cls);
+}
+
+void yauld::sortOutputs(Ctx &ctx) {
+  for (OutSec &out : ctx.outs) {
+    out.startVA = startOption(ctx, out.name);
+    out.rank = rankOf(ctx, out);
+  }
+  if (ctx.script->hasDescriptions)
+    orderOutputs(ctx);
+  else
+    describeOutputs(ctx);
+
+  for (int i = 0; i < int(ctx.outs.size()); ++i) {
+    // What -z nosectionheader leaves out takes no space.
+    if (!ctx.arg.sectionHeader && !(ctx.outs[i].flags & SHF_ALLOC))
+      ctx.outs[i].type = SHT_NOBITS;
+    ctx.outOfClass[ctx.outs[i].cls] = i;
+    ctx.outs[i].shName = ctx.shstrtab.add(ctx.outs[i].name);
+  }
+  for (int i = 0; i < numSynthetics; ++i)
+    if (ctx.syn[i].out >= 0)
+      ctx.syn[i].out = ctx.outOfClass[synSec(ctx, Synthetic(i)).osec];
+  for (int out : ctx.outOfClass)
+    ctx.shndxOfClass.push_back(shndxOf(ctx, out));
+  // SECTIONS may discard .eh_frame, but not the symbols in it.
+  const u32 ehFrameClass = synSec(ctx, SynEhFrame).osec;
+  for (u32 cls : {u32(OStripped), ehFrameClass})
+    if (ctx.outOfClass[cls] < 0)
+      ctx.shndxOfClass[cls] = reservedShndx(SHN_ABS);
 }
