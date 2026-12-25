@@ -4,8 +4,11 @@
 // them. An output section has a class, the number of its name. Its input sections are in the order of the input, except
 // for .init_array and the like and sections with SHF_LINK_ORDER.
 
+#include "OutputSections.h"
+#include "Arch.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Names.h"
 #include <algorithm>
 #include <charconv>
 #include <span>

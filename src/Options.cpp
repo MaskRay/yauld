@@ -4,8 +4,8 @@
 // each argument, and then one function for each topic asks for the options that it needs. What nobody has asked for is
 // not supported.
 
+#include "Options.h"
 #include "Arch.h"
-#include "InputFiles.h"
 #include "LinkerScript.h"
 #include "Reproduce.h"
 #include <algorithm>
@@ -436,15 +436,6 @@ static constexpr string_view llvmOptions[] = {
 };
 
 // Values
-
-bool yauld::toInteger(const string &s, u64 &value, int base) {
-  char *end;
-  errno = 0;
-  value = strtoull(s.c_str(), &end, base);
-  // strtoull() would skip spaces and take a sign.
-  const bool startsWithDigit = !s.empty() && isdigit((unsigned char)s[0]);
-  return startsWithDigit && !*end && !errno;
-}
 
 // Parses all of a string as a hexadecimal number.
 template <class T> static bool parseHex(string_view s, T &value) {

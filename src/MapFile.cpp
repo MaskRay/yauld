@@ -2,8 +2,13 @@
 
 // Threads write the lines of the runs of input sections, which are then printed in order. (lld: MapFile.cpp)
 
+#include "MapFile.h"
+#include "Arch.h"
+#include "Diagnostics.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Reports.h"
+#include "SymbolTables.h"
 #include <algorithm>
 #include <cerrno>
 #include <unordered_map>

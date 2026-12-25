@@ -4,12 +4,22 @@
 // shards of merged sections, .eh_frame, the symbol table and dynamic relocations. One task, writeSmall(), writes the
 // headers and all small sections of the linker. A task writes only bytes that belong to it, and the gaps between them.
 
+#include "Writer.h"
+#include "Arch.h"
+#include "BuildId.h"
 #include "Compress.h"
-#include "Crel.h"
+#include "DebugNames.h"
+#include "DynRelocs.h"
+#include "EhFrame.h"
+#include "GdbIndex.h"
 #include "Layout.h"
 #include "LinkerScript.h"
-#include "OutputFile.h"
+#include "Memtag.h"
+#include "Relocatable.h"
+#include "Relocations.h"
+#include "SymbolTables.h"
 #include "Thunks.h"
+#include "TimeTrace.h"
 #include <algorithm>
 #include <cerrno>
 #include <span>

@@ -4,8 +4,16 @@
 // orderOutputs() the order of the output sections. assignAddresses() also does the default layout.
 
 #include "Arch.h"
+#include "Diagnostics.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "MarkLive.h"
+#include "Names.h"
+#include "Options.h"
+#include "OutputSections.h"
+#include "SectionOrder.h"
+#include "Segments.h"
+#include "SymbolTables.h"
 #include <algorithm>
 #include <bit>
 #include <span>

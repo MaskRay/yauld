@@ -5,8 +5,10 @@
 // other fields of each relocation. All numbers are SLEB128. Offsets and addends are relative to those of the previous
 // relocation.
 
+#include "AndroidRelocs.h"
+#include "Arch.h"
 #include "Crel.h"
-#include "Layout.h"
+#include "DynRelocs.h"
 #include <algorithm>
 #include <span>
 #include <tuple>

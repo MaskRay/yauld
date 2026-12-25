@@ -7,10 +7,11 @@
 //
 // The names of each input index are sorted by shard once, so that a task reads only those of its shard.
 
+#include "DebugNames.h"
 #include "DJB.h"
 #include "DWARF.h"
 #include "Layout.h"
-#include "MarkLive.h"
+#include "Relocations.h"
 #include <algorithm>
 #include <bit>
 #include <unordered_map>

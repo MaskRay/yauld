@@ -4,9 +4,13 @@
 // scanExact(). (lld: MarkLive.cpp, RelocScan.h)
 
 #include "MarkLive.h"
+#include "Arch.h"
 #include "Arch/Scan.h"
-#include "Layout.h"
+#include "Binding.h"
+#include "Diagnostics.h"
 #include "LinkerScript.h"
+#include "Names.h"
+#include "Reports.h"
 #include <algorithm>
 #include <span>
 

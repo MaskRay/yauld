@@ -2,7 +2,8 @@
 
 // --time-trace writes them in the trace event format, for chrome://tracing and similar viewers.
 
-#include "Link.h"
+#include "TimeTrace.h"
+#include "Reports.h"
 #include <sys/prctl.h>
 #include <unistd.h>
 

@@ -3,11 +3,29 @@
 // Runs the phases that make the output sections, assigns addresses, and computes the values of all symbols.
 
 #include "Layout.h"
-#include "Compress.h"
-#include "Crel.h"
+#include "AndroidRelocs.h"
+#include "BranchToBranch.h"
+#include "DebugNames.h"
+#include "DynRelocs.h"
+#include "DynamicSections.h"
+#include "GdbIndex.h"
+#include "GotRelax.h"
+#include "ICF.h"
 #include "LinkerScript.h"
+#include "MapFile.h"
+#include "Memtag.h"
+#include "Names.h"
+#include "OutputSections.h"
 #include "RISCVRelax.h"
+#include "Relocatable.h"
+#include "Relocations.h"
+#include "Resolve.h"
+#include "SectionOrder.h"
+#include "Segments.h"
+#include "SyntheticSections.h"
 #include "Thunks.h"
+#include "TimeTrace.h"
+#include "Writer.h"
 #include <algorithm>
 #include <utility>
 

@@ -42,3 +42,9 @@ u32 ObjFile::headerOf(const Sec *sec) const {
 string ObjFile::secName(const Sec *sec) const {
   return shdrs ? shstrtab + shdrs[headerOf(sec)].name : str(names[indexOf(sec)]);
 }
+
+const ElfSym &yauld::elfSym(Ctx &ctx, SymDef def) {
+  return def.file & dsoBit ? ctx.dsos[def.file & ~dsoBit]->syms[def.sym] : ctx.objs[def.file]->syms[def.sym];
+}
+
+const ElfSym &yauld::elfSym(Ctx &ctx, u32 id) { return elfSym(ctx, ctx.symDef[id]); }

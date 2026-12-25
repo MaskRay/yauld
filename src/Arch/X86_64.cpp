@@ -2,7 +2,12 @@
 
 // lld: Arch/X86_64.cpp
 
+#include "../Arch.h"
+#include "../Diagnostics.h"
+#include "../DynRelocs.h"
 #include "../Layout.h"
+#include "../Relocations.h"
+#include "../SymbolTables.h"
 #include "RelocValue.h"
 #include "Scan.h"
 

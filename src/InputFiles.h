@@ -31,17 +31,13 @@ struct Arg {
   bool isScript() const { return kind == Script || kind == DefaultScript; }
 };
 
-// Options.cpp
-
-// Does not return for --help, --version, and -v.
-std::vector<Arg> parseCommandLine(Ctx &ctx, int argc, char **argv);
-// Checks options against each other.
-void checkOptions(Ctx &ctx);
-void setPageSizes(Ctx &ctx);
-
-// InputFiles.cpp
-
 void mapFile(Mapped &file);
+// Changes a mapped file.
+void makeWritable(const void *p, size_t size);
+template <class T> void overwrite(const void *at, T value) {
+  makeWritable(at, sizeof(T));
+  memcpy((void *)at, &value, sizeof(T));
+}
 // Maps a file that --dependency-file lists. Reports an error.
 bool mapInput(Ctx &ctx, Mapped &file);
 // Returns the lines of such a file that are neither empty nor comments, or none after an error.
@@ -60,19 +56,7 @@ string findScript(Ctx &ctx, const string &name);
 void readFiles(Ctx &ctx, std::vector<Arg> &args);
 // Opens and adds one file.
 void addInput(Ctx &ctx, Arg &arg);
-void readVersionScripts(Ctx &ctx);
 // Appends to Ctx::dependentLibraries.
 void findDependentLibraries(Ctx &ctx, const ObjFile &file);
 void addDependentLibraries(Ctx &ctx);
-
-// Digest.cpp
-
-// Returns false if another thread has claimed the file.
-template <class T> bool digestNow(Ctx &ctx, T &file);
-// Whether --gc-sections keeps sections with this name.
-bool hasReservedName(const char *name);
-// Whether lld accepts a section with this type and flags. (lld: isKnownSpecificSectionType)
-bool isKnownType(u32 type, u64 flags);
-// Digests some file. Returns false if none is left.
-bool digestNext(Ctx &ctx);
 } // namespace yauld

@@ -34,7 +34,4 @@ public:
 private:
   Rela previous;
 };
-
-// Gives SHT_CREL output sections, which -r and --emit-relocs create, their contents and sizes.
-void encodeCrels(Ctx &ctx);
 } // namespace yauld

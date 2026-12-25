@@ -4,10 +4,17 @@
 // them.
 
 #define XXH_INLINE_ALL
+#include "Binding.h"
 #include "Compress.h"
 #include "Crel.h"
+#include "Diagnostics.h"
+#include "InputFiles.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Names.h"
+#include "Reports.h"
+#include "Resolve.h"
+#include "Versions.h"
 #include <algorithm>
 #include <span>
 #include <xxhash.h>

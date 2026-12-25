@@ -2,6 +2,8 @@
 
 // The order of the output sections, the program headers without PHDRS, and where everything is in the file.
 
+#include "Segments.h"
+#include "Arch.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>

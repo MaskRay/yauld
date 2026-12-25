@@ -1,7 +1,20 @@
 //===- main.cpp - The phases of a link ------------------------------------===//
 
 #include "Arch.h"
+#include "Binding.h"
+#include "InputFiles.h"
+#include "Layout.h"
 #include "LinkerScript.h"
+#include "MarkLive.h"
+#include "Options.h"
+#include "RISCVAttributes.h"
+#include "Reports.h"
+#include "Resolve.h"
+#include "SectionOrder.h"
+#include "SymbolTables.h"
+#include "TimeTrace.h"
+#include "WhyLive.h"
+#include "Writer.h"
 #include <cstdlib>
 
 using namespace yauld;

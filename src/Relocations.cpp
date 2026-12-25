@@ -4,8 +4,15 @@
 // relocateNonAlloc() applies relocations where no instructions are: all others are up to the target.
 // (lld: Relocations.cpp, InputSection.cpp)
 
+#include "Relocations.h"
+#include "Arch.h"
+#include "Binding.h"
+#include "Diagnostics.h"
+#include "DynRelocs.h"
+#include "InputFiles.h"
 #include "Layout.h"
-#include "LinkerScript.h"
+#include "Names.h"
+#include "SymbolTables.h"
 #include <algorithm>
 #include <span>
 

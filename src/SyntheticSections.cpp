@@ -2,8 +2,21 @@
 
 // Creates the sections that have no input, gives them sizes and places in the output, and computes .dynamic.
 
+#include "SyntheticSections.h"
+#include "Arch.h"
+#include "BuildId.h"
+#include "DebugNames.h"
+#include "DynRelocs.h"
+#include "DynamicSections.h"
+#include "GdbIndex.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Memtag.h"
+#include "Names.h"
+#include "OutputSections.h"
+#include "Relocatable.h"
+#include "Resolve.h"
+#include "Segments.h"
 #include <algorithm>
 #include <tuple>
 

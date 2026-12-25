@@ -4,8 +4,9 @@
 // use. The output has one section for all, in the place of the first one.
 // https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#attributes
 
+#include "RISCVAttributes.h"
 #include "DWARF.h"
-#include "Link.h"
+#include "InputFiles.h"
 #include "RISCVISAInfo.h"
 #include <map>
 #include <unordered_set>

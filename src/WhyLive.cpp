@@ -3,9 +3,14 @@
 // markLive() visits sections in parallel, so what refers to a section first varies. This repeats its walk on one
 // thread, in the order of lld, and remembers why each section and symbol is live.
 
-#include "InputFiles.h"
+#include "WhyLive.h"
+#include "Binding.h"
+#include "Diagnostics.h"
+#include "Digest.h"
 #include "LinkerScript.h"
 #include "MarkLive.h"
+#include "Names.h"
+#include "SymbolTables.h"
 #include <algorithm>
 #include <unordered_map>
 

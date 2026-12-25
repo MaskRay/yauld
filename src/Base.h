@@ -315,13 +315,6 @@ void reportDiags(Ctx &ctx);
 // Like reportDiags(), but exits if there has been any error.
 void checkErrors(Ctx &ctx);
 
-// Changes a mapped input file, to go on after an error.
-void makeWritable(const void *p, size_t size);
-template <class T> void overwrite(const void *at, T value) {
-  makeWritable(at, sizeof(T));
-  memcpy((void *)at, &value, sizeof(T));
-}
-
 // Sets a flag that all threads set. Most calls only read it, which leaves the cache line shared.
 inline void setFlag(atomic<bool> &flag) {
   if (!flag.load(relaxed))

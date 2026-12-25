@@ -4,7 +4,11 @@
 // are relative to, and assign() gives them their values. (lld: LinkerScript.cpp)
 
 #include "LinkerScript.h"
+#include "Arch.h"
+#include "Diagnostics.h"
 #include "Layout.h"
+#include "Names.h"
+#include "Resolve.h"
 #include <algorithm>
 
 using namespace yauld;

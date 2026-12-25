@@ -1,6 +1,7 @@
 //===- Reports.cpp - Files and messages about the link --------------------===//
 
-#include "Link.h"
+#include "Reports.h"
+#include "Diagnostics.h"
 #include <algorithm>
 #include <cerrno>
 #include <unordered_map>

@@ -4,9 +4,15 @@
 // has the local symbols of the files, those of output sections and resolvers, localized symbols, and global symbols.
 // Writes the entries.
 
+#include "SymbolTables.h"
+#include "DynamicSections.h"
 #include "InputFiles.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Names.h"
+#include "OutputSections.h"
+#include "Relocations.h"
+#include "Resolve.h"
 #include <algorithm>
 #include <numeric>
 #include <span>

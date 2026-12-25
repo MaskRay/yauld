@@ -3,8 +3,11 @@
 // A recursive-descent parser. It turns SECTIONS and assignments into the commands of LinkerScript; expressions become
 // closures that are evaluated when addresses are assigned. Commands such as INPUT and ENTRY take effect at once.
 
+#include "Arch.h"
+#include "InputFiles.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Names.h"
 #include "ScriptLexer.h"
 #include <algorithm>
 #include <bit>

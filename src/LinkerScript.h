@@ -220,6 +220,7 @@ struct LinkerScript {
 
 void readLinkerScript(Ctx &ctx, const Arg &arg);
 void readDefsym(Ctx &ctx, string_view text);
+void readVersionScripts(Ctx &ctx);
 // Fills in LinkerScript::patterns after the last script.
 void collectPatterns(Ctx &ctx);
 // Returns null if there is no such region.
@@ -268,4 +269,7 @@ void checkRegions(Ctx &ctx);
 void checkCrossRefs(Ctx &ctx);
 void checkExecuteOnly(Ctx &ctx);
 void printMemoryUsage(Ctx &ctx);
+
+// Returns the merge sections in the order of input section descriptions.
+std::vector<Merge *> mergesInOrder(Ctx &ctx);
 } // namespace yauld

@@ -3,8 +3,11 @@
 // Opens the files of the command line, of linker scripts and of dependent libraries, and lists the members of archives.
 // Digest.cpp reads what is in them.
 
+#include "InputFiles.h"
 #include "Arch.h"
+#include "Diagnostics.h"
 #include "LinkerScript.h"
+#include "Names.h"
 #include "Reproduce.h"
 #include <algorithm>
 #include <cstdlib>
@@ -90,6 +93,30 @@ void yauld::mapThin(Ctx &ctx, ObjFile &file) {
   if (const int error = tryMapThin(ctx, file))
     fatal(ctx, str(file.path) + ": could not get the buffer for a child of the archive: '" + thinPath(file) +
                    "': " + strerror(error));
+}
+
+// Returns the lines without surrounding space. Skips empty lines and comments.
+static std::vector<string_view> splitIntoLines(string_view text) {
+  constexpr const char *space = " \t\n\v\f\r";
+  std::vector<string_view> lines;
+  while (!text.empty()) {
+    string_view line = text.substr(0, text.find('\n'));
+    text.remove_prefix(std::min(line.size() + 1, text.size()));
+
+    const size_t begin = line.find_first_not_of(space);
+    if (begin == string_view::npos || line[begin] == '#')
+      continue;
+    const size_t end = line.find_last_not_of(space) + 1;
+    lines.push_back(line.substr(begin, end - begin));
+  }
+  return lines;
+}
+
+std::vector<string_view> yauld::readLines(Ctx &ctx, const string &path) {
+  Mapped file{path};
+  if (!mapInput(ctx, file))
+    return {};
+  return splitIntoLines({(const char *)file.data, file.size});
 }
 
 // Paths

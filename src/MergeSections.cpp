@@ -3,6 +3,8 @@
 // Finds the equal pieces of the sections that are merged and gives the different ones offsets. The pieces have been
 // hashed when the files were read. Shards, which are chosen by the hash, are independent of each other.
 
+#include "MergeSections.h"
+#include "Binding.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include <algorithm>

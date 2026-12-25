@@ -3,9 +3,12 @@
 // Writes the relocation sections of the input to the output, for other sections and symbols, and links sections with
 // the ones that they refer to.
 
+#include "Relocatable.h"
 #include "Crel.h"
+#include "Diagnostics.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "SymbolTables.h"
 #include <algorithm>
 #include <span>
 

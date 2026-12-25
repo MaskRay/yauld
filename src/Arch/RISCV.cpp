@@ -2,7 +2,11 @@
 
 // lld: Arch/RISCV.cpp
 
+#include "../Arch.h"
+#include "../Diagnostics.h"
+#include "../Layout.h"
 #include "../RISCVRelax.h"
+#include "../Relocations.h"
 #include "RelocValue.h"
 #include "Scan.h"
 #include <algorithm>

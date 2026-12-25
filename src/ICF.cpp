@@ -3,10 +3,15 @@
 // --icf: folds equal read-only sections into the first one in input order. Starts with the classes of sections that
 // have one hash, and splits them until the references of equal sections lead to equal ones. (lld: ICF.cpp)
 
-#include "Arch.h"
+#include "ICF.h"
+#include "Binding.h"
 #include "DWARF.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "MarkLive.h"
+#include "Names.h"
+#include "Relocations.h"
+#include "TimeTrace.h"
 #include <algorithm>
 #define XXH_INLINE_ALL
 #include <xxhash.h>

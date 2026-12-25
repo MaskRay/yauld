@@ -2,8 +2,13 @@
 
 // The order of .dynsym, symbol versions, hash tables, and .dynamic
 
+#include "DynamicSections.h"
+#include "Arch.h"
+#include "DynRelocs.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Memtag.h"
+#include "Names.h"
 #include <algorithm>
 #include <span>
 

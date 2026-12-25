@@ -9,7 +9,10 @@
 // The last one moves to a patch, and a branch to the patch takes its place. A patch is a section of its own among those
 // of the thunks. (lld: AArch64ErrataFix.cpp)
 
+#include "Arch.h"
+#include "Layout.h"
 #include "LinkerScript.h"
+#include "Relocations.h"
 #include "Thunks.h"
 #include <algorithm>
 

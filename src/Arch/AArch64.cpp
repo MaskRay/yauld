@@ -2,8 +2,14 @@
 
 // lld: Arch/AArch64.cpp
 
+#include "../Arch.h"
 #include "../DWARF.h"
+#include "../Digest.h"
+#include "../DynRelocs.h"
 #include "../Layout.h"
+#include "../Memtag.h"
+#include "../Relocations.h"
+#include "../SymbolTables.h"
 #include "RelocValue.h"
 #include "Scan.h"
 #include <algorithm>

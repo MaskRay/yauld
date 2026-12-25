@@ -3,9 +3,10 @@
 // --branch-to-branch: a call or jump to a jump goes to the target of the latter. The relocations of the input stay as
 // they are; ObjFile::redirects has the ones that replace them. (lld: applyBranchToBranchOptImpl)
 
+#include "BranchToBranch.h"
 #include "Arch.h"
 #include "Layout.h"
-#include "MarkLive.h"
+#include "Relocations.h"
 #include <algorithm>
 
 using namespace yauld;

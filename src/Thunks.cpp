@@ -6,9 +6,10 @@
 // decides where thunks are. (lld: ThunkCreator, AArch64Thunk)
 
 #include "Thunks.h"
-#include "Arch.h"
 #include "LinkerScript.h"
-#include "MarkLive.h"
+#include "OutputSections.h"
+#include "Relocations.h"
+#include "Resolve.h"
 #include <algorithm>
 
 using namespace yauld;

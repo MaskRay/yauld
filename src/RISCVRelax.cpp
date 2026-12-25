@@ -8,9 +8,11 @@
 // sections in parallel. Where the new offset of a symbol may matter, it waits for the section before that defines it.
 
 #include "RISCVRelax.h"
-#include "Arch.h"
 #include "Arch/RelocValue.h"
 #include "LinkerScript.h"
+#include "MarkLive.h"
+#include "OutputSections.h"
+#include "Relocations.h"
 #include "Thunks.h"
 #include <algorithm>
 #include <bit>

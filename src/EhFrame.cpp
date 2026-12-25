@@ -3,8 +3,13 @@
 // Merges equal CIEs and gives CIEs and live FDEs offsets. All CIEs precede the FDEs. Writes .eh_frame and
 // .eh_frame_hdr.
 
+#include "EhFrame.h"
+#include "Arch.h"
+#include "Diagnostics.h"
+#include "GotRelax.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "OutputSections.h"
 #include <algorithm>
 #include <unordered_map>
 

@@ -3,8 +3,12 @@
 // Collects the words that the dynamic loader adds the load base to, for .relr.dyn and .rela.dyn. They are found one
 // input section at a time, with offsets that remain valid while the addresses change. Writes all dynamic relocations.
 
+#include "DynRelocs.h"
+#include "Arch.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "Memtag.h"
+#include "Relocations.h"
 #include <algorithm>
 #include <utility>
 

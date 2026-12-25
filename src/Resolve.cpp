@@ -4,9 +4,12 @@
 // digest the files. An undefined symbol may extract a member of an archive at once, in the middle of a file. A stack
 // of the files that are being read takes the place of recursion.
 
-#include "Glob.h"
+#include "Resolve.h"
+#include "Diagnostics.h"
+#include "Digest.h"
+#include "InputFiles.h"
 #include "LinkerScript.h"
-#include "MarkLive.h"
+#include "Names.h"
 #include <algorithm>
 #include <span>
 #include <utility>
@@ -15,12 +18,6 @@ using namespace yauld;
 
 // How many symbols ahead symState is prefetched
 constexpr u32 prefetchDistance = 8;
-
-static const ElfSym &elfSymOf(Ctx &ctx, SymDef def) {
-  return def.file & dsoBit ? ctx.dsos[def.file & ~dsoBit]->syms[def.sym] : ctx.objs[def.file]->syms[def.sym];
-}
-
-const ElfSym &yauld::elfSym(Ctx &ctx, u32 id) { return elfSymOf(ctx, ctx.symDef[id]); }
 
 // Insertion
 
@@ -212,7 +209,7 @@ static ObjFile *resolveUndefined(Ctx &ctx, u32 id, u8 info, SymDef ref) {
     ctx.symDef[id] = ref;
   } else if (kind == KLazy) {
     if (binding == Weak)
-      state = withType((state & ~BindingMask) | Weak, ref.file ? elfSymOf(ctx, ref).type() : 0);
+      state = withType((state & ~BindingMask) | Weak, ref.file ? elfSym(ctx, ref).type() : 0);
     else
       extracted = ctx.objs[ctx.symDef[id].file];
   } else if (kind != KDefined && !isFromDso) {

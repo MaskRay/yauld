@@ -5,9 +5,13 @@
 // the tags according to .memtag.globals.dynamic.
 // https://github.com/ARM-software/abi-aa/blob/main/memtagabielf64/memtagabielf64.rst
 
+#include "Memtag.h"
+#include "Arch.h"
 #include "Crel.h"
 #include "DWARF.h"
 #include "Layout.h"
+#include "OutputSections.h"
+#include "SymbolTables.h"
 #include <algorithm>
 #include <unordered_map>
 

@@ -4,7 +4,9 @@
 
 #pragma once
 #include "../Arch.h"
+#include "../DynRelocs.h"
 #include "../Layout.h"
+#include "../Relocations.h"
 
 namespace yauld {
 inline bool fitsSigned(i64 value, u32 bits) { return value << (64 - bits) >> (64 - bits) == value; }

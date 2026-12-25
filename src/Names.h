@@ -53,4 +53,21 @@ private:
     atsSeen |= atMask;
   }
 }
+
+// Threads take this many symbol ids at a time.
+constexpr u32 symIdBatch = 256;
+void addKnownClasses(Ctx &ctx);
+u32 numClasses(Ctx &ctx);
+string_view className(Ctx &ctx, u32 cls);
+u32 internClass(Ctx &ctx, string_view name);
+// Returns another class with the name.
+u32 newClass(Ctx &ctx, string_view name);
+// Returns the id of a name.
+u32 intern(Ctx &ctx, string_view name);
+// Returns 0 if there is none.
+u32 findSymbol(Ctx &ctx, string_view name);
+
+string demangle(string_view name);
+// Returns the name as it is with --no-demangle.
+string demangle(Ctx &ctx, string_view name);
 } // namespace yauld

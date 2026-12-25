@@ -1,7 +1,8 @@
 //===- Diagnostics.cpp - messages about symbols, places, reports ----------===//
 
+#include "Diagnostics.h"
 #include "DWARF.h"
-#include "MarkLive.h"
+#include "Names.h"
 #include <algorithm>
 #include <cerrno>
 #include <llvm/Demangle/Demangle.h>

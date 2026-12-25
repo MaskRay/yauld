@@ -1,7 +1,7 @@
 //===- BuildId.cpp - --build-id with a hash of the output file ------------===//
 
+#include "BuildId.h"
 #include "Layout.h"
-#include "OutputFile.h"
 #include <llvm-c/blake3.h>
 #define XXH_INLINE_ALL
 #include <xxhash.h>

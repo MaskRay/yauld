@@ -4,9 +4,11 @@
 // The main thread resolves the symbols at the same time. A problem of an object matters only if it becomes part of the
 // link, so that what is not supported is recorded in ObjFile::problem. Functions return what is invalid, or null.
 
+#include "Digest.h"
 #include "Arch.h"
 #include "Compress.h"
 #include "Crel.h"
+#include "InputFiles.h"
 #include "LinkerScript.h"
 #include "Names.h"
 #include <algorithm>

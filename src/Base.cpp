@@ -419,6 +419,15 @@ string yauld::hex(u64 value) {
   return buf;
 }
 
+bool yauld::toInteger(const string &s, u64 &value, int base) {
+  char *end;
+  errno = 0;
+  value = strtoull(s.c_str(), &end, base);
+  // strtoull() would skip spaces and take a sign.
+  const bool startsWithDigit = !s.empty() && isdigit((unsigned char)s[0]);
+  return startsWithDigit && !*end && !errno;
+}
+
 // Inserts the keys into a hash table with linear probing, as llvm::DenseMap does.
 std::vector<u32> yauld::denseMapOrder(const std::vector<u32> &hashes) {
   constexpr size_t minBuckets = 64;

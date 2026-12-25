@@ -5,10 +5,13 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "GotRelax.h"
 #include "Arch.h"
+#include "DynRelocs.h"
 #include "Layout.h"
-#include "LinkerScript.h"
-#include "MarkLive.h"
+#include "OutputSections.h"
+#include "Relocations.h"
+#include "SymbolTables.h"
 #include "Thunks.h"
 
 using namespace yauld;

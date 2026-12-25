@@ -939,21 +939,12 @@ struct Ctx {
   OutputFile out;
 };
 
-inline bool mayHaveDynRel(Ctx &ctx, const Sec &sec) {
-  return sec.flags & SWrite || !(ctx.arg.zText || sec.flags & SEh);
-}
-// Whether .relr.dyn, instead of .rela.dyn, has the relative relocation at the offset in a section
-inline bool usesRelr(Ctx &ctx, const Sec &sec, u64 off) { return ctx.arg.relrPack && sec.p2align && !(off & 1); }
-
 // Returns the name without the version.
 inline string_view symName(Ctx &ctx, u32 id) {
   const SymKey &key = ctx.symKeys[id];
   const string_view name((const char *)(key.name << 16 >> 16), key.len);
   return unlikely(ctx.symState[id] & Versioned) ? name.substr(0, name.find('@')) : name;
 }
-// These have the version.
-string_view fullName(Ctx &ctx, u32 id);
-string demangleId(Ctx &ctx, u32 id);
 
 // Parts of an element of symState
 inline Kind kindOf(Ctx &ctx, u32 id) { return Kind(ctx.symState[id] & KindMask); }
@@ -1004,31 +995,10 @@ template <class T> [[noreturn]] void failFile(Ctx &ctx, const T &file, const cha
   fatal(ctx, file.name() + (problem[0] == ':' ? "" : ": ") + problem);
 }
 
-// Ends the link if the file, which is being digested, is a part of it. what: is not supported yet
-void setUnsupported(ObjFile &file, const string &what);
-
-// file: as in SymDef
-string fileName(Ctx &ctx, u32 file);
 inline u32 orderOf(Ctx &ctx, u32 file) {
   if (!file)
     return 0;
   return file & dsoBit ? ctx.dsos[file & ~dsoBit]->order : ctx.objs[file]->order;
-}
-// Returns the name of the file that defines the symbol, or of the first one that refers to it.
-string fileOf(Ctx &ctx, u32 id);
-// Reports an error, and runs --error-handling-script.
-void errorWithScript(Ctx &ctx, const string &msg, const char *tag, const string &name);
-string demangle(string_view name);
-// Returns the name as it is with --no-demangle.
-string demangle(Ctx &ctx, string_view name);
-
-// For --trace-symbol. state: that of the symbol; file: as in SymDef
-// Returns foo for __real_foo after redirectSymbols() has made the latter a copy, for messages. (lld: SymbolTable::wrap)
-u32 wrappedOf(Ctx &ctx, u32 id);
-[[gnu::cold]] void printTraced(Ctx &ctx, u32 id, u32 file, const char *what);
-inline void traceSymbol(Ctx &ctx, u32 id, u32 state, u32 file, const char *what) {
-  if (unlikely(state & Traced))
-    printTraced(ctx, id, file, what);
 }
 
 // The symbol is KShared or, if the output has a copy or a canonical PLT entry of it, KDefined.
@@ -1036,6 +1006,7 @@ inline bool isOfDso(Ctx &ctx, u32 id) { return kindOf(ctx, id) >= KShared && ctx
 inline DsoFile &dsoOf(Ctx &ctx, u32 id) { return *ctx.dsos[ctx.symDef[id].file & ~dsoBit]; }
 
 // The symbol table entry and type of a symbol that an object or a shared library defines or references
+const ElfSym &elfSym(Ctx &ctx, SymDef def);
 const ElfSym &elfSym(Ctx &ctx, u32 id);
 inline u32 withType(u32 state, u32 type) { return (state & ~TypeMask) | type << TypeShift; }
 inline u32 typeOf(Ctx &ctx, u32 id) {
@@ -1043,22 +1014,6 @@ inline u32 typeOf(Ctx &ctx, u32 id) {
     return elfSym(ctx, id).type();
   return (ctx.symState[id] & TypeMask) >> TypeShift;
 }
-
-// Names.cpp
-
-// Threads take this many symbol ids at a time.
-constexpr u32 symIdBatch = 256;
-
-void addKnownClasses(Ctx &ctx);
-u32 numClasses(Ctx &ctx);
-string_view className(Ctx &ctx, u32 cls);
-u32 internClass(Ctx &ctx, string_view name);
-// Returns another class with the name.
-u32 newClass(Ctx &ctx, string_view name);
-// Returns the id of a name.
-u32 intern(Ctx &ctx, string_view name);
-// Returns 0 if there is none.
-u32 findSymbol(Ctx &ctx, string_view name);
 
 // Properties of sections
 
@@ -1089,88 +1044,4 @@ inline void setSize(Ctx &ctx, Sec &sec, u64 size) {
   if (unlikely(sec.size == UINT32_MAX))
     ctx.largeSizes[&sec] = size;
 }
-
-// Resolve.cpp
-
-// Interns the name and appends it to symVector.
-u32 insertSymbol(Ctx &ctx, string_view name);
-void resolveSymbols(Ctx &ctx);
-// Applies --wrap and versions in names to the symbols of all files.
-void redirectSymbols(Ctx &ctx);
-// Adds a reference, as from -u, and extracts what defines the symbol.
-u32 addUndefined(Ctx &ctx, string_view name, u8 info = 0);
-// Adds a file of the linker.
-ObjFile *addInternalObj(Ctx &ctx, u32 numSections);
-// lld: replaceCommonSymbols. Gives the common symbols sections of a file that precedes all others.
-void addCommonSections(Ctx &ctx);
-void checkSharedReferences(Ctx &ctx);
-
-// Other phases
-
-void addSymbolsOfLinker(Ctx &ctx);
-void assignVersions(Ctx &ctx);
-void bindSymbols(Ctx &ctx);
-void markLive(Ctx &ctx);
-void printGcSections(Ctx &ctx);
-void printWhyLive(Ctx &ctx);
-// --icf
-void foldSections(Ctx &ctx);
-void layoutOutput(Ctx &ctx);
-void writeOutput(Ctx &ctx);
-void writeBuildId(Ctx &ctx);
-
-// TimeTrace.cpp
-
-void startPhases(Ctx &ctx);
-// Tells the end of a phase. If the environment variable YAULD_TIME is set, prints its time.
-void phase(Ctx &ctx, const char *name);
-void writeTimeTrace(Ctx &ctx);
-
-// SectionOrder.cpp
-
-// --symbol-ordering-file
-void readSymbolOrder(Ctx &ctx);
-void readRetainedSymbols(Ctx &ctx);
-// For --call-graph-profile-sort
-void readCallGraph(Ctx &ctx);
-// Orders sections within each input section description.
-void sortSections(Ctx &ctx);
-
-// --gdb-index. A size of 0 means that there is no such section in the output. Tasks write it in parallel.
-
-void createGdbIndex(Ctx &ctx);
-u64 sizeOfGdbIndex(Ctx &ctx);
-u32 numGdbIndexTasks(Ctx &ctx);
-void writeGdbIndex(Ctx &ctx, u8 *buf, u32 task);
-
-// --debug-names
-
-void mergeDebugNames(Ctx &ctx);
-u64 sizeOfDebugNames(Ctx &ctx);
-// This needs the addresses.
-void relocateDebugNames(Ctx &ctx);
-u32 numDebugNamesTasks();
-void writeDebugNames(Ctx &ctx, u8 *buf, u32 task);
-
-// Features and --branch-to-branch
-
-void combineFeatures(Ctx &ctx);
-void mergeRISCVAttributes(Ctx &ctx);
-// Reports what a file lacks.
-void reportMissing(Ctx &ctx, Config::Report policy, const string &message);
-void redirectBranches(Ctx &ctx);
-
-// Reports
-
-void writeMapAndCref(Ctx &ctx);
-// --dependency-file, on any thread
-void writeDependencyFile(Ctx &ctx);
-// Opens a file, or standard output if the path is "-". A report with the path of another one is appended to it.
-// Returns null after an error.
-FILE *openReport(Ctx &ctx, const string &path, const char *cannotOpen = "cannot open ");
-void closeReport(Ctx &ctx, FILE *file, const string &path);
-// Closes the file, and returns whether all writes have succeeded.
-bool isWritten(FILE *file);
-// For --warn-backrefs, --print-archive-stats and --why-extract
-void reportExtractions(Ctx &ctx);
 } // namespace yauld

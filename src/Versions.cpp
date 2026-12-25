@@ -2,8 +2,9 @@
 
 // Version scripts, --dynamic-list, --exclude-libs, and versions in the names of symbols. (lld: SymbolTable.cpp)
 
-#include "Glob.h"
-#include "InputFiles.h"
+#include "Versions.h"
+#include "Diagnostics.h"
+#include "Names.h"
 #include <algorithm>
 
 using namespace yauld;
