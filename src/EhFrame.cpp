@@ -1,6 +1,7 @@
-//===- EhFrame.cpp - Layout of .eh_frame ----------------------------------===//
+//===- EhFrame.cpp - .eh_frame and .eh_frame_hdr --------------------------===//
 
-// Merges equal CIEs and gives CIEs and live FDEs offsets. All CIEs precede the FDEs.
+// Merges equal CIEs and gives CIEs and live FDEs offsets. All CIEs precede the FDEs. Writes .eh_frame and
+// .eh_frame_hdr.
 
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -221,4 +222,214 @@ u64 yauld::ehOffset(const ObjFile &file, const Sec &sec, u64 off) {
     return off;
   const u64 start = piece->out == dead ? 0 : piece->out;
   return start + (off - piece->off);
+}
+
+// Writing
+
+// Copies a CIE or FDE and relocates it.
+static void copyEhPiece(Ctx &ctx, const ObjFile &file, const Sec &sec, const EhPiece &piece) {
+  u8 *at = synAt(ctx, SynEhFrame) + piece.out;
+  ctx.out.prepare(at - ctx.out.buf, piece.size);
+  memcpy(at, file.data + sec.off + piece.off, piece.size);
+  // The size may include padding.
+  write<u32>(at, piece.size - 4);
+  if (piece.rel == noRel)
+    return;
+
+  const Rela *rels = file.rels(&sec);
+  const Rela *begin = rels + piece.rel;
+  const Rela *end = begin;
+  while (end != rels + sec.numRel && end->offset < piece.off + piece.size)
+    ++end;
+  ctx.arch->relocate(ctx, file, sec, begin, end, at - piece.off, synAddr(ctx, SynEhFrame) + piece.out - piece.off);
+}
+
+namespace {
+// An FdeEntry before it is known whether 32 bits are enough
+struct WideFdeEntry {
+  i64 pc; // INT64_MAX if the FDE covers nothing
+  i64 fde;
+};
+} // namespace
+
+// Whether relocations change the size of the range of an FDE, which is 0 in the input. offset: of the field in the
+// section (lld: hasZeroPcRange)
+static bool isRangeRelocated(Ctx &ctx, const ObjFile &file, const Sec &sec, const EhPiece &fde, u64 offset, u32 size) {
+  if (ctx.arch->machine != EM_RISCV || fde.rel == noRel)
+    return false;
+  const Rela *rels = file.rels(&sec);
+  u32 numRels = 0;
+  u64 values[2];
+  for (u32 i = fde.rel; i < sec.numRel && rels[i].offset < offset + size; ++i) {
+    if (rels[i].offset < offset)
+      continue;
+    if (numRels < 2)
+      values[numRels] = targetVA(ctx, file, rels[i], symbolVA(ctx, file, rels[i].sym));
+    ++numRels;
+  }
+  return numRels && !(numRels == 2 && values[0] == values[1]);
+}
+
+// Calls fn(eh, fde, entry) for the live FDEs of a file. (lld: EhFrameHeader::forEachFde)
+static void forEachFde(Ctx &ctx, const ObjFile &file, auto fn) {
+  const u64 headerVA = synAddr(ctx, SynEhFrameHdr);
+  const bool hasHeader = synOut(ctx, SynEhFrameHdr);
+  for (const EhSec &eh : file.ehs) {
+    const Sec &sec = *eh.sec;
+    const u8 *data = file.data + sec.off;
+    const Rela *rels = file.rels(&sec);
+    // The size of the addresses in the FDEs of the last CIE, or 0 if it is not known
+    u32 pointerSize = 0;
+    u32 lastCie = ~0u;
+    for (const EhPiece &fde : eh.fdes) {
+      if (fde.out == dead)
+        continue;
+      if (!hasHeader) {
+        fn(eh, fde, WideFdeEntry{});
+        continue;
+      }
+
+      if (fde.cie != lastCie) {
+        lastCie = fde.cie;
+        pointerSize = ehPointerSize(ctx.fdeEncodings.find(eh.cies[fde.cie].cie)->second);
+      }
+      const u8 *rangeSize = data + fde.off + 8 + pointerSize;
+      const bool hasRange = pointerSize && fde.size >= 8 + 2 * pointerSize;
+      const bool isZero =
+          hasRange && std::all_of(rangeSize, rangeSize + pointerSize, [](u8 byte) { return byte == 0; });
+      if (isZero && !isRangeRelocated(ctx, file, sec, fde, rangeSize - data, pointerSize)) {
+        fn(eh, fde, WideFdeEntry{INT64_MAX, 0});
+        continue;
+      }
+      const Rela &rel = rels[fde.rel];
+      const i64 pc = addressOf(symbolVA(ctx, file, rel.sym)) + rel.addend - headerVA;
+      const i64 fdeOff = synOut(ctx, SynEhFrame)->addr + fde.out - headerVA;
+      fn(eh, fde, WideFdeEntry{pc, fdeOff});
+    }
+  }
+}
+
+// Writes the CIEs and FDEs of a file, and its entries for .eh_frame_hdr to ctx.fdeEntries.
+void yauld::writeEhFrame(Ctx &ctx, u32 pos) {
+  const ObjFile &file = *ctx.liveObjs[pos];
+  for (const EhSec &eh : file.ehs)
+    for (const EhPiece &cie : eh.cies)
+      if (cie.out != dead)
+        copyEhPiece(ctx, file, *eh.sec, cie);
+
+  u8 *ehFrame = synAt(ctx, SynEhFrame);
+  FdeEntry *entry = ctx.fdeEntries + ctx.firstFde[pos];
+  forEachFde(ctx, file, [&](const EhSec &eh, const EhPiece &fde, const WideFdeEntry &wide) {
+    copyEhPiece(ctx, file, *eh.sec, fde);
+    write<u32>(ehFrame + fde.out + 4, fde.out + 4 - eh.cies[fde.cie].cie);
+    if (ctx.isEhFrameHdrWide)
+      return;
+    if (unlikely(wide.pc != i32(wide.pc) && wide.pc != INT64_MAX))
+      unsupported(ctx, file.name() + ": an FDE for an address that is not in the image");
+    // writeEhFrameHdr() drops the entries of FDEs that cover nothing.
+    *entry++ = {i32(std::min<i64>(wide.pc, INT32_MAX)), i32(wide.fde)};
+  });
+}
+
+bool yauld::updateEhFrameHdr(Ctx &ctx) {
+  if (!synOut(ctx, SynEhFrameHdr))
+    return false;
+  ctx.isEhFrameHdrWide = false;
+  if (isSmallImage(ctx))
+    return false;
+  assignValues(ctx);
+  const i64 ehFrame = synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4;
+  atomic<bool> isWide = ehFrame != i32(ehFrame);
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t i) {
+    forEachFde(ctx, *ctx.liveObjs[i], [&](const EhSec &, const EhPiece &, const WideFdeEntry &entry) {
+      if (entry.pc != INT64_MAX && (entry.pc != i32(entry.pc) || entry.fde != i32(entry.fde)))
+        isWide.store(true, relaxed);
+    });
+  });
+  ctx.isEhFrameHdrWide = isWide;
+  // It never shrinks, as the addresses could alternate otherwise.
+  const u64 size = 16 + sizeof(WideFdeEntry) * u64(ctx.numFdes);
+  if (!isWide || synSec(ctx, SynEhFrameHdr).size >= size)
+    return false;
+  resizeSynthetic(ctx, SynEhFrameHdr, size);
+  return true;
+}
+
+// Sorts the entries by address. They consist of a few sorted runs, because the files are mostly in the order of the
+// output. Returns the sorted array, which is ctx.fdeEntries or a new one.
+static FdeEntry *sortFdeEntries(Ctx &ctx) {
+  auto isLess = [](const FdeEntry &a, const FdeEntry &b) { return a.pc < b.pc; };
+  std::vector<u32> runs{0}; // where each run starts, and then the end
+  for (u32 i = 1; i < ctx.numFdes; ++i)
+    if (isLess(ctx.fdeEntries[i], ctx.fdeEntries[i - 1]))
+      runs.push_back(i);
+  runs.push_back(ctx.numFdes);
+
+  FdeEntry *from = ctx.fdeEntries;
+  FdeEntry *to = alloc<FdeEntry>(ctx.numFdes);
+  while (runs.size() > 2) {
+    // Merge each two runs.
+    std::vector<u32> merged;
+    for (size_t i = 0; i + 1 < runs.size(); i += 2) {
+      const u32 begin = runs[i];
+      const u32 middle = runs[i + 1];
+      const u32 end = i + 2 < runs.size() ? runs[i + 2] : middle;
+      std::merge(from + begin, from + middle, from + middle, from + end, to + begin, isLess);
+      merged.push_back(begin);
+    }
+    merged.push_back(ctx.numFdes);
+    runs.swap(merged);
+    std::swap(from, to);
+  }
+  return from;
+}
+
+// Writes .eh_frame_hdr with fields of 64 bits.
+static void writeWideEhFrameHdr(Ctx &ctx) {
+  std::vector<WideFdeEntry> entries;
+  for (const ObjFile *file : ctx.liveObjs)
+    forEachFde(ctx, *file, [&](const EhSec &, const EhPiece &, const WideFdeEntry &entry) {
+      if (entry.pc != INT64_MAX)
+        entries.push_back(entry);
+    });
+  std::stable_sort(entries.begin(), entries.end(),
+                   [](const WideFdeEntry &a, const WideFdeEntry &b) { return a.pc < b.pc; });
+  auto hasSamePc = [](const WideFdeEntry &a, const WideFdeEntry &b) { return a.pc == b.pc; };
+  entries.erase(std::unique(entries.begin(), entries.end(), hasSamePc), entries.end());
+
+  const u64 off = ctx.syn[SynEhFrameHdr].off;
+  const u64 size = synSec(ctx, SynEhFrameHdr).size;
+  const u64 entriesSize = entries.size() * sizeof(WideFdeEntry);
+  u8 *at = ctx.out.buf + off;
+  ctx.out.prepare(off, size);
+  write<u32>(at, 0x3c031c01); // version 1; DW_EH_PE_pcrel | sdata8, udata4, datarel | sdata8
+  write<u64>(at + 4, synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4);
+  write<u32>(at + 12, entries.size());
+  memcpy(at + 16, entries.data(), entriesSize);
+  ctx.out.fillGap(off + 16 + entriesSize, off + size);
+}
+
+// lld: EhFrameHeader::writeTo
+void yauld::writeEhFrameHdr(Ctx &ctx) {
+  if (ctx.isEhFrameHdrWide) {
+    writeWideEhFrameHdr(ctx);
+    return;
+  }
+  FdeEntry *begin = sortFdeEntries(ctx);
+  FdeEntry *end =
+      std::unique(begin, begin + ctx.numFdes, [](const FdeEntry &a, const FdeEntry &b) { return a.pc == b.pc; });
+  // writeEhFrame() has given this address to all FDEs that cover nothing.
+  if (end != begin && end[-1].pc == INT32_MAX)
+    --end;
+
+  const u64 off = ctx.syn[SynEhFrameHdr].off;
+  const u64 size = synSec(ctx, SynEhFrameHdr).size;
+  const u64 entriesSize = (end - begin) * sizeof(FdeEntry);
+  u8 *at = ctx.out.buf + off;
+  ctx.out.prepare(off, size);
+  write<u32>(at, 0x3b031b01); // version 1; DW_EH_PE_pcrel | sdata4, udata4, datarel | sdata4
+  write<u32>(at + 4, synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4);
+  write<u32>(at + 8, end - begin);
+  memcpy(at + 12, begin, entriesSize);
+  ctx.out.fillGap(off + 12 + entriesSize, off + size);
 }

@@ -2,6 +2,7 @@
 
 // Decides which symbols .symtab and .dynsym have, and gives symbols GOT and PLT entries and copy relocations. .symtab
 // has the local symbols of the files, those of output sections and resolvers, localized symbols, and global symbols.
+// Writes the entries.
 
 #include "InputFiles.h"
 #include "Layout.h"
@@ -200,19 +201,6 @@ static void defineSharedSymbols(Ctx &ctx) {
 
 // Counting
 
-namespace {
-// What a pass over symVector finds. Each has one element for each chunk of symVector.
-struct FoundSymbols {
-  explicit FoundSymbols(u32 numChunks)
-      : dynamic(numChunks), dynamicNames(numChunks), shared(numChunks), needy(numChunks) {}
-
-  std::vector<Vec<u32>> dynamic; // ids of the symbols for .dynsym
-  std::vector<u64> dynamicNames; // the size of their names in .dynstr
-  std::vector<Vec<u32>> shared;  // ids of those that a shared library defines
-  std::vector<Vec<u32>> needy;   // ids of the symbols with one of the flags Need*
-};
-} // namespace
-
 static u32 sizeInStrtab(string_view name) { return name.empty() ? 0 : name.size() + 1; }
 
 static void countLocals(Ctx &ctx, ObjFile &file) {
@@ -276,6 +264,28 @@ static FoundSymbols countSymbols(Ctx &ctx) {
 }
 
 // GOT and PLT entries
+
+LocalNeed *yauld::findLocalNeed(Ctx &ctx, LocalSym local) {
+  auto it = std::lower_bound(ctx.localNeeds.begin(), ctx.localNeeds.end(), local,
+                             [](const LocalNeed &need, LocalSym local) { return need.local < local; });
+  return it != ctx.localNeeds.end() && it->local == local ? &*it : nullptr;
+}
+
+bool yauld::isCanonical(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  if (file.syms[symIndex].type() != STT_GNU_IFUNC)
+    return false;
+  if (symIndex >= file.firstGlobal)
+    return ctx.symFlags[file.symId[symIndex - file.firstGlobal]].load(relaxed) & NeedAddress;
+  const LocalNeed *need = findLocalNeed(ctx, {file.pos, symIndex});
+  return need && need->flags & NeedAddress;
+}
+
+u64 yauld::sizeOf(Ctx &ctx, const ObjFile &file, u32 symIndex) {
+  if (symIndex < file.firstGlobal)
+    return isCanonical(ctx, file, symIndex) ? 0 : file.syms[symIndex].size;
+  const u32 id = file.symId[symIndex - file.firstGlobal];
+  return ctx.symFlags[id].load(relaxed) & NeedAddress ? 0 : elfSym(ctx, id).size;
+}
 
 Slots &yauld::addSlots(Ctx &ctx, u32 id) {
   u32 &index = ctx.slotsOfSym[id];
@@ -510,281 +520,11 @@ static void indexSymbols(Ctx &ctx) {
   });
 }
 
-// .dynsym and versions
-
-namespace {
-// A version that the output needs of a shared library
-struct NeededVersion {
-  u32 id = 0;         // in the output, or 0: it does not
-  bool isWeak = true; // all references are
-};
-// By DsoFile::id and version index
-using NeededVersions = std::vector<std::vector<NeededVersion>>;
-
-// An entry of .gnu.version_r
-struct Vernaux {
-  u32 hash;
-  u16 flags;
-  u16 id;
-  u32 name;
-};
-struct Verneed {
-  u32 file; // offset in .dynstr
-  std::vector<Vernaux> versions;
-};
-} // namespace
-
-static u32 hashSysV(string_view s) {
-  u32 hash = 0;
-  for (char c : s) {
-    hash = (hash << 4) + u8(c);
-    hash ^= hash >> 24 & 0xf0;
-  }
-  return hash & 0x0fffffff;
-}
-
-// Fills dynSyms, and adds the names to .dynstr in the same order.
-static void addDynamicSymbols(Ctx &ctx, const FoundSymbols &found) {
-  const u32 numChunks = found.dynamic.size();
-  std::vector<std::pair<u32, u64>> starts(numChunks); // in dynSyms and in .dynstr
-  u32 numSyms = 0;
-  u64 nameEnd = ctx.dynstr.data.size();
-  for (u32 i = 0; i < numChunks; ++i) {
-    starts[i] = {numSyms, nameEnd};
-    numSyms += found.dynamic[i].size;
-    nameEnd += found.dynamicNames[i];
-  }
-  ctx.dynSyms.reserve(numSyms);
-  ctx.dynSyms.size = numSyms;
-  ctx.dynstr.data.resize(nameEnd);
-  parallelFor(ctx, numChunks, [&](size_t i) {
-    auto [symIndex, nameOff] = starts[i];
-    for (u32 id : found.dynamic[i]) {
-      const string_view name = symName(ctx, id);
-      ctx.dynSyms[symIndex++] = {id, u32(nameOff)};
-      memcpy(ctx.dynstr.data.data() + nameOff, name.data(), name.size());
-      nameOff += name.size() + 1;
-    }
-  });
-}
-
-// Finds the versions of the symbols of shared libraries. lastVersion: the last identifier of a version so far
-static NeededVersions findNeededVersions(Ctx &ctx, const FoundSymbols &found, u32 &lastVersion) {
-  NeededVersions needed(ctx.dsos.size());
-  for (const Vec<u32> &ids : found.shared)
-    for (u32 id : ids) {
-      const DsoFile &dso = dsoOf(ctx, id);
-      const u32 versionIndex = dso.versionOf(ctx.symDef[id].sym) & versionMask;
-      if (versionIndex == VER_NDX_GLOBAL)
-        continue;
-      needed[dso.id].resize(dso.verdefs.size);
-      NeededVersion &version = needed[dso.id][versionIndex];
-      if (!version.id)
-        version.id = ++lastVersion;
-      if (!(ctx.symState[id] & Weak))
-        version.isWeak = false;
-    }
-  return needed;
-}
-
-// .gnu.version_d has the output itself and the versions with a name. (lld: VersionDefinitionSection)
-static void createVerdef(Ctx &ctx) {
-  const u32 numVersions = ctx.arg.versions.size() - 1;
-  if (numVersions < 2 || !ctx.hasDynsym)
-    return;
-  ctx.verdef.reserve(verdefSize * numVersions);
-  ctx.verdef.size = verdefSize * numVersions;
-  for (u32 id = 1; id <= numVersions; ++id) {
-    const bool isOutput = id == 1;
-    string_view name = ctx.arg.versions[id].name;
-    if (isOutput)
-      name = ctx.arg.soname.empty() ? ctx.arg.output : ctx.arg.soname;
-    Elf64_Verdef verdef{};
-    verdef.vd_version = VER_DEF_CURRENT;
-    verdef.vd_flags = isOutput ? VER_FLG_BASE : 0;
-    verdef.vd_ndx = id;
-    verdef.vd_cnt = 1;
-    verdef.vd_hash = hashSysV(name);
-    verdef.vd_aux = sizeof(Elf64_Verdef);
-    verdef.vd_next = id < numVersions ? verdefSize : 0;
-    u8 *entry = ctx.verdef.data + verdefSize * (id - 1);
-    write<Elf64_Verdef>(entry, verdef);
-    write<Elf64_Verdaux>(entry + sizeof(Elf64_Verdef), {ctx.dynstr.add(str(name)), 0});
-  }
-}
-
-// Collects the versions of each shared library, and adds their names to .dynstr.
-static std::vector<Verneed> collectVerneeds(Ctx &ctx, const NeededVersions &needed, u32 &lastVersion) {
-  constexpr const char *relrVersion = "GLIBC_ABI_DT_RELR";
-  std::vector<Verneed> verneeds;
-  for (DsoFile *dso : ctx.liveDsos) {
-    const std::vector<NeededVersion> &versions = needed[dso->id];
-    if (versions.empty())
-      continue;
-    Verneed &verneed = verneeds.emplace_back();
-    verneed.file = ctx.dynstr.add(str(dso->soname));
-    const bool isLibc = dso->soname.starts_with("libc.so.");
-    bool isGlibc2 = false;
-    dso->vernaux = alloc<u32>(versions.size());
-    for (u32 i = 0; i < versions.size(); ++i) {
-      const auto [id, isWeak] = versions[i];
-      if (!id)
-        continue;
-      const string_view name = dso->verdefs[i];
-      dso->vernaux[i] = id;
-      isGlibc2 |= isLibc && name.starts_with("GLIBC_2.");
-      verneed.versions.push_back({hashSysV(name), u16(isWeak ? VER_FLG_WEAK : 0), u16(id), ctx.dynstr.add(name)});
-    }
-    // An older glibc, which does not know DT_RELR, is to reject the output.
-    if (isGlibc2 && ctx.arg.relrGlibc) {
-      const u16 id = ++lastVersion;
-      verneed.versions.push_back({hashSysV(relrVersion), 0, id, ctx.dynstr.add(relrVersion)});
-    }
-  }
-  return verneeds;
-}
-
-// .gnu.version_r has an Elf64_Verneed for each shared library, and then an Elf64_Vernaux for each version.
-static void createVerneed(Ctx &ctx, const NeededVersions &needed, u32 &lastVersion) {
-  const std::vector<Verneed> verneeds = collectVerneeds(ctx, needed, lastVersion);
-  u32 size = 0;
-  for (const Verneed &verneed : verneeds)
-    size += sizeof(Elf64_Verneed) + sizeof(Elf64_Vernaux) * verneed.versions.size();
-  ctx.verneed.reserve(size);
-  ctx.verneed.size = size;
-  ctx.numVerneed = verneeds.size();
-
-  u8 *entry = ctx.verneed.data;
-  u8 *auxEntry = entry + sizeof(Elf64_Verneed) * verneeds.size();
-  for (const Verneed &verneed : verneeds) {
-    Elf64_Verneed header{};
-    header.vn_version = VER_NEED_CURRENT;
-    header.vn_cnt = verneed.versions.size();
-    header.vn_file = verneed.file;
-    header.vn_aux = auxEntry - entry;
-    header.vn_next = &verneed == &verneeds.back() ? 0 : sizeof(Elf64_Verneed);
-    write<Elf64_Verneed>(entry, header);
-    entry += sizeof(Elf64_Verneed);
-    for (const Vernaux &version : verneed.versions) {
-      const u32 next = &version == &verneed.versions.back() ? 0 : sizeof(Elf64_Vernaux);
-      write<Elf64_Vernaux>(auxEntry, {version.hash, version.flags, version.id, version.name, next});
-      auxEntry += sizeof(Elf64_Vernaux);
-    }
-  }
-}
-
-// Hash tables
-
-// Whether a linker script discards .dynsym. The other dynamic sections stay.
-static bool hasNoDynsym(Ctx &ctx) { return ctx.synFile->stateOf(&synSec(ctx, SynDynsym)) & Discarded; }
-
-// lld: GnuHashTableSection. Symbols that are defined are sorted by bucket and follow the others in .dynsym. The table
-// has a header, a Bloom filter, the index of the first symbol of each bucket, and the hashes, where the lowest bit
-// marks the last one of a bucket.
-static void buildGnuHash(Ctx &ctx) {
-  constexpr u32 headerWords = 4;
-  constexpr u32 bloomShift = 26;
-  DynSym *hashed = std::stable_partition(ctx.dynSyms.begin(), ctx.dynSyms.end(),
-                                         [&](const DynSym &sym) { return kindOf(ctx, sym.id) != KDefined; });
-  // As in lld, the table is empty if a script discards .dynsym.
-  const bool isDiscarded = hasNoDynsym(ctx);
-  const u32 numHashed = isDiscarded ? 0 : ctx.dynSyms.end() - hashed;
-  const u32 numBuckets = isDiscarded ? 0 : std::max(numHashed / 4, 1u);
-  const std::vector<DynSym> unsorted(hashed, hashed + numHashed);
-  std::vector<u32> symHashes(numHashed);
-  parallelFor(
-      ctx, numHashed,
-      [&](size_t i) {
-        u32 hash = 5381;
-        for (char c : symName(ctx, unsorted[i].id))
-          hash = hash * 33 + u8(c);
-        symHashes[i] = hash;
-      },
-      symChunkSize);
-
-  // The size of the filter, in words of 64 bits, is the next power of 2 from which each symbol has 12 bits.
-  const u32 bloomSize = std::bit_ceil(numHashed * 12 / 64 + 1);
-  const u32 firstHashed = ctx.dynSyms.size + 1 - numHashed;
-  const u32 numWords = headerWords + 2 * bloomSize + numBuckets + numHashed;
-  ctx.gnuHash.reserve(numWords);
-  ctx.gnuHash.size = numWords;
-  u32 *header = ctx.gnuHash.data;
-  u8 *bloom = (u8 *)(header + headerWords);
-  u32 *buckets = header + headerWords + 2 * bloomSize;
-  u32 *hashes = buckets + numBuckets;
-  header[0] = numBuckets;
-  header[1] = firstHashed;
-  header[2] = bloomSize;
-  header[3] = bloomShift;
-
-  // Sort by bucket. Within one, the symbols stay in their order.
-  std::vector<u32> bucketEnds(numBuckets);
-  for (u32 hash : symHashes)
-    ++bucketEnds[hash % numBuckets];
-  u32 end = 0;
-  for (u32 bucket = 0; bucket < numBuckets; ++bucket) {
-    const u32 numInBucket = bucketEnds[bucket];
-    buckets[bucket] = numInBucket ? firstHashed + end : 0;
-    bucketEnds[bucket] = end;
-    end += numInBucket;
-  }
-  for (u32 i = 0; i < numHashed; ++i) {
-    const u32 hash = symHashes[i];
-    const u32 pos = bucketEnds[hash % numBuckets]++;
-    hashed[pos] = unsorted[i];
-    hashes[pos] = hash & ~1u;
-    u8 *word = bloom + 8 * (hash / 64 & (bloomSize - 1));
-    write<u64>(word, read<u64>(word) | 1ull << hash % 64 | 1ull << (hash >> bloomShift) % 64);
-  }
-  for (u32 bucket = 0; bucket < numBuckets; ++bucket)
-    if (buckets[bucket])
-      hashes[bucketEnds[bucket] - 1] |= 1;
-}
-
-// .hash has the numbers of buckets and symbols, the first symbol of each bucket, and the next one for each symbol.
-static void buildSysvHash(Ctx &ctx) {
-  const u32 numSyms = ctx.dynSyms.size + 1;
-  ctx.sysvHash.reserve(2 + 2 * numSyms);
-  ctx.sysvHash.size = 2 + 2 * numSyms;
-  ctx.sysvHash[0] = numSyms;
-  ctx.sysvHash[1] = numSyms;
-  u32 *buckets = ctx.sysvHash.data + 2;
-  u32 *chains = buckets + numSyms;
-  if (hasNoDynsym(ctx))
-    return;
-  for (u32 i = 1; i < numSyms; ++i) {
-    u32 &bucket = buckets[hashSysV(symName(ctx, ctx.dynSyms[i - 1].id)) % numSyms];
-    chains[i] = bucket;
-    bucket = i;
-  }
-}
-
 void yauld::finishLocalSymbols(Ctx &ctx) {
   if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers || ctx.arg.copyRelocs))
     orderLocals(ctx);
   if (ctx.arg.copyRelocs)
     indexSymbols(ctx);
-}
-
-// Sets Slots::dynsym. The order of dynSyms is final now.
-static void indexDynamicSymbols(Ctx &ctx) {
-  // Without .dynsym, relocations have no symbols.
-  if (hasNoDynsym(ctx))
-    return;
-  const u32 numSyms = ctx.dynSyms.size;
-  const u32 firstNew = ctx.slots.size;
-  ctx.slots.reserve(firstNew + numSyms);
-  ctx.slots.size = firstNew + numSyms;
-  parallelFor(
-      ctx, numSyms,
-      [&](size_t i) {
-        u32 &index = ctx.slotsOfSym[ctx.dynSyms[i].id];
-        ctx.slots[firstNew + i] = {};
-        if (!index)
-          index = firstNew + i;
-        ctx.slots[index].dynsym = i + 1;
-      },
-      symChunkSize);
 }
 
 void yauld::layoutSymbolTables(Ctx &ctx) {
@@ -798,14 +538,257 @@ void yauld::layoutSymbolTables(Ctx &ctx) {
   if (ctx.arg.relocatable)
     finishLocalSymbols(ctx);
 
-  u32 lastVersion = ctx.arg.versions.size() - 1;
-  addDynamicSymbols(ctx, found);
-  const NeededVersions needed = findNeededVersions(ctx, found, lastVersion);
-  createVerdef(ctx);
-  createVerneed(ctx, needed, lastVersion);
-  if (ctx.hasDynsym && ctx.arg.gnuHash)
-    buildGnuHash(ctx);
-  if (ctx.hasDynsym && ctx.arg.sysvHash)
-    buildSysvHash(ctx);
-  indexDynamicSymbols(ctx);
+  layoutDynamicSymbols(ctx, found);
+}
+
+// Writing the entries
+
+// Returns the address that the value of a TLS symbol is relative to.
+static u64 tlsBaseFor(Ctx &ctx, const ObjFile &file) {
+  if (!ctx.hasTlsSegment && !ctx.arg.relocatable)
+    diag(ctx, {file.pos}, file.name() + " has an STT_TLS symbol but doesn't have a PT_TLS segment");
+  return ctx.tlsBase;
+}
+
+// Sets st_shndx for a section index or reservedShndx(). Returns whether it can hold that.
+static inline bool setShndx(ElfSym &sym, u32 shndx) {
+  sym.shndx = shndx;
+  if (likely(shndx < SHN_LORESERVE || shndx >= reservedShndx(SHN_LORESERVE)))
+    return true;
+  sym.shndx = SHN_XINDEX;
+  return false;
+}
+
+// Does this for an entry of .symtab.
+static inline void setSymtabShndx(Ctx &ctx, ElfSym &sym, u32 shndx) {
+  if (!setShndx(sym, shndx) && !ctx.symtabShndx.empty())
+    ctx.symtabShndx[&sym - (ElfSym *)synAt(ctx, SynSymtab)] = shndx;
+}
+
+// The address of the ifunc is its PLT entry. The dynamic linker must not call that as a resolver.
+// Returns the section index.
+static u32 setCanonical(Ctx &ctx, ElfSym &sym) {
+  sym.info = (sym.info & 0xf0) | STT_FUNC;
+  sym.size = 0;
+  return ctx.syn[SynIplt].out + 1;
+}
+
+// Appends a name to .strtab at `pos` and returns its offset, 0 for an empty one.
+static u32 addName(char *strtab, auto &pos, string_view name) {
+  if (name.empty())
+    return 0;
+  const u32 off = pos;
+  memcpy(strtab + off, name.data(), name.size());
+  strtab[off + name.size()] = 0;
+  pos += name.size() + 1;
+  return off;
+}
+
+// Writes the local symbols of a file to .symtab and their names to .strtab.
+void yauld::writeLocals(Ctx &ctx, const ObjFile &file) {
+  ElfSym *at = (ElfSym *)synAt(ctx, SynSymtab) + file.localStart;
+  char *strtab = (char *)synAt(ctx, SynStrtab);
+  u32 namePos = file.localName;
+  ctx.out.prepare((u8 *)at - ctx.out.buf, file.numLocals * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, file.localNameSize);
+  if (!file.fileSym.empty())
+    *at++ = {addName(strtab, namePos, file.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
+
+  for (u32 i = 1; i < file.firstGlobal; ++i) {
+    if (!localInSymtab(file, i))
+      continue;
+    ElfSym sym = file.syms[i];
+    u32 shndx = reservedShndx(SHN_ABS);
+    sym.name = addName(strtab, namePos, {file.strtab + sym.name, file.localLen[i]});
+    const u32 secIndex = file.secOf(file.syms[i]);
+    if (secIndex != noSec) {
+      if (secIndex >= firstSec)
+        shndx = ctx.shndxOfClass[file.secs[secIndex].osec];
+      sym.value = addressOf(file.localVA[i]);
+      if (sym.type() == STT_TLS)
+        sym.value -= tlsBaseFor(ctx, file);
+      if (isCanonical(ctx, file, i))
+        shndx = setCanonical(ctx, sym);
+    }
+    *at = sym;
+    setSymtabShndx(ctx, *at++, shndx);
+  }
+}
+
+static u32 bindingOf(Ctx &ctx, u32 id, bool isLocal) {
+  const u32 state = ctx.symState[id];
+  if (isLocal)
+    return STB_LOCAL;
+  if (state & Weak)
+    return STB_WEAK;
+  return state & Unique && ctx.arg.gnuUnique ? STB_GNU_UNIQUE : STB_GLOBAL;
+}
+
+// The next two functions fill all of an entry but st_shndx, and return the section index or reservedShndx().
+
+// The symbol is one that the linker defines or that only options and scripts refer to.
+static u32 fillLinkerSymbol(Ctx &ctx, u32 id, ElfSym &entry) {
+  const u32 type = typeOf(ctx, id);
+  entry.info |= type;
+  if (kindOf(ctx, id) != KDefined)
+    return SHN_UNDEF;
+  const LinkerSym &sym = ctx.linkerSyms[ctx.symDef[id].sym];
+  if (sym.kind != LinkerSym::TlsBase) {
+    entry.value = addressOf(ctx.symVA[id]);
+    if (type == STT_TLS)
+      entry.value -= ctx.tlsBase;
+  }
+  return shndxOfBase(ctx, sym.cls);
+}
+
+// The symbol is a global one in .symtab or .dynsym.
+static u32 fillSymbol(Ctx &ctx, u32 id, u32 name, bool isLocal, ElfSym &entry) {
+  entry = {name, u8(bindingOf(ctx, id, isLocal) << 4), u8(visOf(ctx, id)), 0, 0, 0};
+  const u32 defFile = ctx.symDef[id].file;
+  if (!defFile)
+    return fillLinkerSymbol(ctx, id, entry);
+
+  const ElfSym &def = elfSym(ctx, id);
+  const bool isInDso = defFile & dsoBit;
+  // The dynamic linker resolves an ifunc of a shared library; here it is a function.
+  entry.info |= isInDso && def.type() == STT_GNU_IFUNC ? STT_FUNC : def.type();
+  entry.other |= otherBits(ctx, id);
+  if (kindOf(ctx, id) != KDefined)
+    return SHN_UNDEF;
+
+  const Sec *sec = ctx.symSec[id];
+  if (isOfDso(ctx, id)) {
+    // The dynamic linker takes an undefined function with a value for the address of the function.
+    entry.value = addressOf(ctx.symVA[id]);
+    const bool isCopied = !slotsOf(ctx, id).plt;
+    if (!isCopied)
+      return SHN_UNDEF;
+    entry.size = def.size;
+    return ctx.shndxOfClass[sec->osec];
+  }
+
+  entry.size = def.size;
+  if (ctx.arg.relocatable && sec && ctx.objs[sec->file] == ctx.commonFile) {
+    entry.value = 1ull << sec->p2align;
+    return reservedShndx(SHN_COMMON);
+  }
+  entry.value = addressOf(ctx.symVA[id]);
+  if (def.type() == STT_TLS && sec)
+    entry.value -= tlsBaseFor(ctx, *ctx.objs[sec->file]);
+  if (def.type() == STT_GNU_IFUNC && ctx.symFlags[id].load(relaxed) & NeedAddress)
+    return setCanonical(ctx, entry);
+  return sec ? ctx.shndxOfClass[sec->osec] : reservedShndx(SHN_ABS);
+}
+
+// Writes the global symbols of a chunk to .symtab and their names to .strtab. Those that a version script or their
+// visibility makes local are among the local ones.
+void yauld::writeGlobals(Ctx &ctx, u32 chunkIndex) {
+  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
+  char *strtab = (char *)synAt(ctx, SynStrtab);
+  SymChunk pos = ctx.symChunks[chunkIndex];
+  SymChunk end{ctx.numLocalSyms, ctx.numSymtab, synSec(ctx, SynStrtab).size};
+  // The symbols of thunks come last among the local ones, and their names after all others.
+  if (ctx.thunkFile) {
+    end.localized = ctx.thunkFile->localStart;
+    end.name = ctx.thunkFile->localName;
+  }
+  if (chunkIndex + 1 < ctx.symChunks.size)
+    end = ctx.symChunks[chunkIndex + 1];
+  ctx.out.prepare((u8 *)(symtab + pos.localized) - ctx.out.buf, (end.localized - pos.localized) * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)(symtab + pos.global) - ctx.out.buf, (end.global - pos.global) * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)strtab + pos.name - ctx.out.buf, end.name - pos.name);
+
+  const size_t first = size_t(chunkIndex) * symChunkSize;
+  const size_t last = std::min<size_t>(ctx.symVector.size, first + symChunkSize);
+  for (size_t i = first; i < last; ++i) {
+    const u32 id = ctx.symVector[i];
+    const SymtabPart part = symtabPart(ctx, id);
+    if (part == NotInSymtab)
+      continue;
+    const u32 name = addName(strtab, pos.name, nameInSymtab(ctx, id));
+    auto &index = part == Global ? pos.global : pos.localized;
+    ElfSym &entry = symtab[index++];
+    setSymtabShndx(ctx, entry, fillSymbol(ctx, id, name, /*isLocal=*/part == Localized, entry));
+  }
+}
+
+// Writes the second symbols of ifuncs whose symbols have the addresses of PLT entries: those of the resolvers.
+void yauld::writeResolverSymbols(Ctx &ctx) {
+  if (!synOut(ctx, SynSymtab))
+    return;
+  ElfSym *entry = (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
+  char *strtab = (char *)synAt(ctx, SynStrtab);
+  u32 namePos = ctx.resolverNames;
+  for (const Ifunc &ifunc : ctx.ifuncs) {
+    if (!ifunc.isCanonical)
+      continue;
+    const ObjFile &file = fileOfIfunc(ctx, ifunc);
+    const ElfSym &def = ifunc.id ? elfSym(ctx, ifunc.id) : file.syms[ifunc.local.sym];
+    const u32 shndx = ctx.shndxOfClass[file.secs[file.secOf(def)].osec];
+    const string_view name = nameOfIfunc(ctx, ifunc);
+    ctx.out.prepare((u8 *)entry - ctx.out.buf, sizeof(ElfSym));
+    ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, name.size() + 1);
+    *entry = {namePos, STT_GNU_IFUNC, 0, 0, ifunc.resolver, def.size};
+    setSymtabShndx(ctx, *entry++, shndx);
+    memcpy(strtab + namePos, name.data(), name.size());
+    strtab[namePos + name.size()] = 0;
+    namePos += name.size() + 1;
+  }
+}
+
+// Writes the section symbols for --emit-relocs and -r, and the STT_FILE symbol before localized symbols.
+void yauld::writeSpecialSymbols(Ctx &ctx) {
+  if (!synOut(ctx, SynSymtab))
+    return;
+  const u64 symtabOff = ctx.syn[SynSymtab].off;
+  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
+  u32 index = ctx.firstResolver - ctx.sectionSyms.size();
+  ctx.out.prepare(symtabOff + index * sizeof(ElfSym), ctx.sectionSyms.size() * sizeof(ElfSym));
+  for (u32 cls : ctx.sectionSyms) {
+    symtab[index] = {0, STT_SECTION, 0, 0, ctx.outs[ctx.outOfClass[cls]].addr, 0};
+    setSymtabShndx(ctx, symtab[index++], ctx.shndxOfClass[cls]);
+  }
+
+  if (ctx.hasFileSym) {
+    const u32 fileIndex = ctx.symChunks[0].localized - 1;
+    ctx.out.prepare(symtabOff + fileIndex * sizeof(ElfSym), sizeof(ElfSym));
+    symtab[fileIndex] = {0, STT_FILE, 0, SHN_ABS, 0, 0};
+  }
+}
+
+// Writes .dynsym and .gnu.version.
+void yauld::writeDynamicSymbols(Ctx &ctx) {
+  ElfSym *dynsym = (ElfSym *)synAt(ctx, SynDynsym);
+  u8 *versym = synAt(ctx, SynVersym);
+  for (u32 i = 0; i < ctx.dynSyms.size; ++i) {
+    const u32 id = ctx.dynSyms[i].id;
+    setShndx(dynsym[i + 1], fillSymbol(ctx, id, ctx.dynSyms[i].name, /*isLocal=*/false, dynsym[i + 1]));
+    if (!versym)
+      continue;
+
+    u32 version = std::max<u32>(ctx.symVersion[id], VER_NDX_GLOBAL);
+    if (isOfDso(ctx, id)) {
+      constexpr u32 hiddenBit = 0x8000;
+      const DsoFile &dso = dsoOf(ctx, id);
+      const u32 dsoVersion = dso.versionOf(ctx.symDef[id].sym) & ~hiddenBit;
+      version = dsoVersion == VER_NDX_GLOBAL ? dsoVersion : dso.vernaux[dsoVersion];
+    } else if (kindOf(ctx, id) != KDefined) {
+      version = VER_NDX_LOCAL;
+    }
+    write<u16>(versym + 2 * (i + 1), version);
+  }
+}
+
+// Moves local symbols to where the order of lld has them.
+void yauld::reorderLocals(Ctx &ctx) {
+  if (ctx.localOrder.empty() || !synOut(ctx, SynSymtab))
+    return;
+  auto reorder = [&](auto *entries) {
+    const std::vector old(entries, entries + ctx.localOrder.size());
+    for (u32 i = 0; i < old.size(); ++i)
+      entries[ctx.localOrder[i]] = old[i];
+  };
+  reorder((ElfSym *)synAt(ctx, SynSymtab));
+  if (!ctx.symtabShndx.empty())
+    reorder(ctx.symtabShndx.data());
 }

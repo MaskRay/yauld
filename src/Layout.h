@@ -320,6 +320,18 @@ void linkCopiedSections(Ctx &ctx);
 void demoteSymbols(Ctx &ctx);
 // Gives symbols places in the symbol tables, the GOT and the PLT.
 void layoutSymbolTables(Ctx &ctx);
+// What a pass over symVector finds. Each has one element for each chunk of symVector.
+struct FoundSymbols {
+  explicit FoundSymbols(u32 numChunks)
+      : dynamic(numChunks), dynamicNames(numChunks), shared(numChunks), needy(numChunks) {}
+
+  std::vector<Vec<u32>> dynamic; // ids of the symbols for .dynsym
+  std::vector<u64> dynamicNames; // the size of their names in .dynstr
+  std::vector<Vec<u32>> shared;  // ids of those that a shared library defines
+  std::vector<Vec<u32>> needy;   // ids of the symbols with one of the flags Need*
+};
+// Orders .dynsym, and creates the sections with versions and hash tables.
+void layoutDynamicSymbols(Ctx &ctx, const FoundSymbols &found);
 // Orders the local symbols, and finds the final indices of all for relocations in the output. This is after the last
 // symbols have been added, those of thunks.
 void finishLocalSymbols(Ctx &ctx);
@@ -390,6 +402,28 @@ bool encodeRelr(Ctx &ctx);
 
 // Writer.cpp
 
+// Writes a section without SHF_ALLOC.
+void relocateNonAlloc(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at);
+// Writes a relocation section for -r and --emit-relocs.
+void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at);
+// Writes the CIEs and FDEs of a file, and its entries for .eh_frame_hdr to Ctx::fdeEntries. pos: in Ctx::liveObjs
+void writeEhFrame(Ctx &ctx, u32 pos);
+// Writes .eh_frame_hdr, after all of .eh_frame.
+void writeEhFrameHdr(Ctx &ctx);
+// Returns the number of relocations in .rela.dyn.
+u64 countDynRelocs(Ctx &ctx);
+// Writes the R_*_RELATIVE relocations of one section, and the other ones.
+void writeRelative(Ctx &ctx, const RelativeWords &words);
+void writeDynRelocs(Ctx &ctx);
+void writeRelaPlt(Ctx &ctx);
+void writeGot(Ctx &ctx);
+// Writes the local symbols of a file, and the global ones in Ctx::symChunks[chunkIndex].
+void writeLocals(Ctx &ctx, const ObjFile &file);
+void writeGlobals(Ctx &ctx, u32 chunkIndex);
+void writeResolverSymbols(Ctx &ctx);
+void writeSpecialSymbols(Ctx &ctx);
+void writeDynamicSymbols(Ctx &ctx);
+void reorderLocals(Ctx &ctx);
 // Computes the R_*_RELATIVE relocations in .rela.dyn for the words of one section.
 void computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out);
 // Returns the other relocations of .rela.dyn, but not those of ifuncs. They have no order.

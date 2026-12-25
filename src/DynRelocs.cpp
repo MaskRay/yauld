@@ -1,7 +1,7 @@
-//===- RelativeRelocs.cpp - Relative relocations --------------------------===//
+//===- DynRelocs.cpp - Dynamic relocations and the GOT --------------------===//
 
 // Collects the words that the dynamic loader adds the load base to, for .relr.dyn and .rela.dyn. They are found one
-// input section at a time, with offsets that remain valid while the addresses change.
+// input section at a time, with offsets that remain valid while the addresses change. Writes all dynamic relocations.
 
 #include "Layout.h"
 #include "LinkerScript.h"
@@ -265,4 +265,169 @@ bool yauld::encodeRelr(Ctx &ctx) {
   while (ctx.relr.size < oldSize)
     ctx.relr.push(1);
   return ctx.relr.size != oldSize;
+}
+
+// Returns the number of relocations in .rela.dyn.
+u64 yauld::countDynRelocs(Ctx &ctx) {
+  u64 count = ctx.numRelative + ctx.dynRelocs.size;
+  for (const GotEntry &entry : ctx.gotEntries) {
+    const u32 type = gotRelType(ctx, entry);
+    if (type && type != ctx.arch->relativeRel)
+      ++count;
+  }
+  for (const CopiedSym &copied : ctx.copiedSyms)
+    if (!copied.alias)
+      ++count;
+  return sectionOfIrelative(ctx) == SynRelaDyn ? count + ctx.ifuncs.size : count;
+}
+
+// Writing the GOT and dynamic relocations
+
+// Returns the addend of the dynamic relocation of a GOT entry or, if it has none, its contents.
+static u64 gotValue(Ctx &ctx, const GotEntry &entry) {
+  const bool isModuleId = entry.use == GotTlsLd || (entry.use == GotTlsGd && !entry.second);
+  const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
+  if (isModuleId && !isPreemptible && !ctx.arg.shared)
+    return 1; // that of the executable
+  if (isModuleId || isPreemptible)
+    return 0;
+  u64 va;
+  bool isUndefined;
+  if (entry.id) {
+    va = addressOf(ctx.symVA[entry.id]);
+    isUndefined = kindOf(ctx, entry.id) != KDefined;
+  } else {
+    const ObjFile &file = *ctx.liveObjs[entry.local.file];
+    const u32 symIndex = entry.local.sym;
+    va = targetVA(ctx, file, {0, 0, symIndex, 0}, file.localVA[symIndex]);
+    isUndefined = targetOf(ctx, file, symIndex).undef;
+  }
+  if (entry.use == GotAddress)
+    return va;
+  const bool isTpOffset = entry.use == GotTlsIe && !ctx.arg.shared;
+  if (!isUndefined)
+    va -= isTpOffset ? ctx.threadPointer : ctx.tlsBase;
+  return entry.use == GotTlsGd ? va - ctx.arch->dtpBias : va;
+}
+
+void yauld::computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out) {
+  const u32 type = ctx.arch->relativeRel;
+  if (words.sec == &synSec(ctx, SynGot)) {
+    for (u32 i : words.rela)
+      *out++ = {gotEntryVA(ctx, i + 1), type, 0, i64(gotValue(ctx, ctx.gotEntries[i]))};
+    return;
+  }
+
+  const ObjFile &file = *ctx.objs[words.sec->file];
+  const u64 secVA = ctx.outs[ctx.outOfClass[words.sec->osec]].addr + offsetOf(ctx, *words.sec);
+  for (u32 i : words.rela) {
+    const Rela &rel = file.rels(words.sec)[i];
+    *out++ = {secVA + rel.offset, type, 0, i64(targetVA(ctx, file, rel, symbolVA(ctx, file, rel.sym)))};
+  }
+}
+
+// Writes dynamic relocations, without the addends for -z rel.
+static void writeRels(Ctx &ctx, u8 *at, const Vec<Rela> &rels) {
+  ctx.out.prepare(at - ctx.out.buf, rels.size * dynRelSize(ctx));
+  if (ctx.arg.isRela) {
+    memcpy(at, rels.data, rels.size * sizeof(Rela));
+    return;
+  }
+  for (const Rela &rel : rels) {
+    memcpy(at, &rel, sizeof(Elf64_Rel));
+    at += sizeof(Elf64_Rel);
+  }
+}
+
+void yauld::writeRelative(Ctx &ctx, const RelativeWords &words) {
+  u8 *at = synAt(ctx, SynRelaDyn) + u64(words.firstRela) * dynRelSize(ctx);
+  if (ctx.arg.isRela) {
+    ctx.out.prepare(at - ctx.out.buf, words.rela.size * sizeof(Rela));
+    computeRelative(ctx, words, (Rela *)at);
+    return;
+  }
+  Vec<Rela> rels;
+  rels.reserve(words.rela.size);
+  rels.size = words.rela.size;
+  computeRelative(ctx, words, rels.data);
+  writeRels(ctx, at, rels);
+}
+
+static Rela irelativeOf(Ctx &ctx, const Ifunc &ifunc) {
+  return {gotPltEntryVA(ctx, ifunc.plt), ctx.arch->irelativeRel, 0, i64(ifunc.resolver)};
+}
+
+Vec<Rela> yauld::computeOtherDynRelocs(Ctx &ctx) {
+  Vec<Rela> rela;
+  for (const DynReloc &rel : ctx.dynRelocs) {
+    const u64 secVA = ctx.outs[ctx.outOfClass[rel.sec->osec]].addr + offsetOf(ctx, *rel.sec);
+    rela.push({secVA + rel.off, rel.type, slotsOf(ctx, rel.sym).dynsym, rel.addend});
+  }
+  for (const CopiedSym &copied : ctx.copiedSyms)
+    if (!copied.alias)
+      rela.push({addressOf(ctx.symVA[copied.id]), ctx.arch->copyRel, slotsOf(ctx, copied.id).dynsym, 0});
+  for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
+    const GotEntry &entry = ctx.gotEntries[i];
+    const u32 type = gotRelType(ctx, entry);
+    const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
+    if (type && type != ctx.arch->relativeRel)
+      rela.push(
+          {gotEntryVA(ctx, i + 1), type, isPreemptible ? slotsOf(ctx, entry.id).dynsym : 0, i64(gotValue(ctx, entry))});
+  }
+  return rela;
+}
+
+void yauld::writeGot(Ctx &ctx) {
+  u8 *header = synAt(ctx, SynGot);
+  if (!header)
+    return;
+  const u32 headerEntries = ctx.arch->gotHeaderEntries;
+  if (headerEntries)
+    write<u64>(header, synAddr(ctx, SynDynamic));
+  u8 *got = header + 8 * headerEntries;
+  for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
+    const GotEntry &entry = ctx.gotEntries[i];
+    const u32 type = gotRelType(ctx, entry);
+    const bool isRelative = type == ctx.arch->relativeRel;
+    bool hasContents;
+    if (entry.use == GotTlsDesc) // The second entry of a TLS descriptor stores the addend.
+      hasContents = entry.second && ctx.arg.applyDynamicRelocs;
+    else
+      hasContents = !type || ctx.arg.applyDynamicRelocs || (isRelative && ctx.arg.relrPack);
+    if (hasContents)
+      write<u64>(got + 8 * i, gotValue(ctx, entry));
+  }
+}
+
+// Writes the relocations of .rela.dyn that are not R_*_RELATIVE, or with --pack-dyn-relocs=android all.
+void yauld::writeDynRelocs(Ctx &ctx) {
+  u8 *at = synAt(ctx, SynRelaDyn);
+  if (ctx.arg.androidPack) {
+    if (at) {
+      ctx.out.prepare(at - ctx.out.buf, ctx.androidRelocs.size());
+      memcpy(at, ctx.androidRelocs.data(), ctx.androidRelocs.size());
+    }
+    return;
+  }
+  Vec<Rela> rela = computeOtherDynRelocs(ctx);
+
+  std::sort(rela.begin(), rela.end(),
+            [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
+  for (const Ifunc &ifunc : ctx.ifuncs)
+    rela.push(irelativeOf(ctx, ifunc));
+  if (rela.size)
+    writeRels(ctx, at + u64(dynRelSize(ctx)) * ctx.numRelative, rela);
+}
+
+void yauld::writeRelaPlt(Ctx &ctx) {
+  Vec<Rela> rela;
+  for (u32 i = 0; i < ctx.pltSyms.size; ++i) {
+    const i64 addend = ctx.arg.zMarkPlt ? pltEntryVA(ctx, i + 1) : 0;
+    rela.push({gotPltEntryVA(ctx, i + 1), ctx.arch->pltRel, slotsOf(ctx, ctx.pltSyms[i]).dynsym, addend});
+  }
+  if (sectionOfIrelative(ctx) == SynRelaPlt)
+    for (const Ifunc &ifunc : ctx.ifuncs)
+      rela.push(irelativeOf(ctx, ifunc));
+  if (rela.size)
+    writeRels(ctx, synAt(ctx, SynRelaPlt), rela);
 }

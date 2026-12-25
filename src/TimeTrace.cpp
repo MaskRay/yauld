@@ -1,4 +1,4 @@
-//===- TimeTrace.cpp - How long the phases of a link take ----------------===//
+//===- TimeTrace.cpp - How long the phases of a link take -----------------===//
 
 // --time-trace writes them in the trace event format, for chrome://tracing and similar viewers.
 

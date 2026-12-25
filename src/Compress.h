@@ -1,4 +1,4 @@
-//===- Compress.h - SHF_COMPRESSED ----------------------------------------===//
+//===- Compress.h - SHF_COMPRESSED ------------------------------*- C++ -*-===//
 
 #pragma once
 #include "Link.h"
