@@ -619,6 +619,13 @@ struct DynSym {
   u32 name; // offset in .dynstr
 };
 
+// Symbols whose names follow each other in .dynstr
+struct DynNames {
+  Vec<u32> ids;
+  u32 off;
+  u32 size;
+};
+
 // The places in .symtab and .strtab of the global symbols in a chunk of symVector
 struct SymChunk {
   // The first indices in .symtab
@@ -691,9 +698,13 @@ struct LinkerScript;
 struct StringTable {
   string data = string(1, '\0');
   std::unordered_map<string, u32> offsets;
+  // Of data, a gap precedes what is from gapPos on. The writer fills it with other strings.
+  u32 gapPos = 0;
+  u32 gapSize = 0;
+  u64 size() const { return data.size() + gapSize; }
   // Returns the offset of the string.
   u32 add(string_view s) {
-    const auto [it, isNew] = offsets.try_emplace(string(s), data.size());
+    const auto [it, isNew] = offsets.try_emplace(string(s), size());
     if (isNew)
       data.append(s) += '\0';
     return it->second;
@@ -902,6 +913,7 @@ struct Ctx {
   u32 resolverNames = 0;
   u32 numGotPlt = 0; // entries of .got.plt for the dynamic linker: the header and pltSyms
   Vec<DynSym> dynSyms;
+  Vec<DynNames> dynNames;
   StringTable dynstr;
   StringTable shstrtab;
   Vec<std::pair<i64, u64>> dynamicEntries;

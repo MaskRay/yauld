@@ -11,7 +11,9 @@
 #include "Names.h"
 #include "OutputSections.h"
 #include <algorithm>
+#include <array>
 #include <span>
+#include <utility>
 
 using namespace yauld;
 
@@ -48,29 +50,59 @@ static u32 hashSysV(string_view s) {
   return hash & 0x0fffffff;
 }
 
-// Fills dynSyms, and adds the names to .dynstr in the same order.
-static void addDynamicSymbols(Ctx &ctx, const FoundSymbols &found) {
+namespace {
+// A symbol in .gnu.hash
+struct HashedSym {
+  u32 hash;
+  DynSym sym;
+};
+} // namespace
+
+// Fills dynSyms and dynNames. The symbols in .gnu.hash follow the others. Returns them for buildGnuHash() to sort.
+static Vec<HashedSym> addDynamicSymbols(Ctx &ctx, const FoundSymbols &found) {
+  struct Place {
+    u32 other;
+    u32 hashed;
+  };
   const u32 numChunks = found.dynamic.size();
-  std::vector<std::pair<u32, u64>> starts(numChunks); // in dynSyms and in .dynstr
-  u32 numSyms = 0;
-  u64 nameEnd = ctx.dynstr.data.size();
+  std::vector<Place> places(numChunks);
+  Place end{};
+  u64 nameEnd = ctx.dynstr.size();
+  ctx.dynNames.reserve(numChunks);
   for (u32 i = 0; i < numChunks; ++i) {
-    starts[i] = {numSyms, nameEnd};
-    numSyms += found.dynamic[i].size;
+    places[i] = end;
+    ctx.dynNames.push({found.dynamic[i], u32(nameEnd), u32(found.dynamicNames[i])});
+    end.hashed += found.numHashed[i];
+    end.other += found.dynamic[i].size - found.numHashed[i];
     nameEnd += found.dynamicNames[i];
   }
-  ctx.dynSyms.reserve(numSyms);
-  ctx.dynSyms.size = numSyms;
-  ctx.dynstr.data.resize(nameEnd);
+  ctx.dynstr.gapPos = ctx.dynstr.data.size();
+  ctx.dynstr.gapSize = nameEnd - ctx.dynstr.data.size();
+
+  ctx.dynSyms.reserve(end.other + end.hashed);
+  ctx.dynSyms.size = end.other + end.hashed;
+  Vec<HashedSym> hashedSyms;
+  hashedSyms.reserve(end.hashed);
+  hashedSyms.size = end.hashed;
   parallelFor(ctx, numChunks, [&](size_t i) {
-    auto [symIndex, nameOff] = starts[i];
+    auto [other, hashed] = places[i];
+    u32 nameOff = ctx.dynNames[i].off;
     for (u32 id : found.dynamic[i]) {
       const string_view name = symName(ctx, id);
-      ctx.dynSyms[symIndex++] = {id, u32(nameOff)};
-      memcpy(ctx.dynstr.data.data() + nameOff, name.data(), name.size());
+      const DynSym sym{id, nameOff};
       nameOff += name.size() + 1;
+      if (!isInGnuHash(ctx, id)) {
+        ctx.dynSyms[other++] = sym;
+        continue;
+      }
+      u32 hash = 5381;
+      for (char c : name)
+        hash = hash * 33 + u8(c);
+      ctx.dynSyms[end.other + hashed] = sym;
+      hashedSyms[hashed++] = {hash, sym};
     }
   });
+  return hashedSyms;
 }
 
 // Finds the versions of the symbols of shared libraries. lastVersion: the last identifier of a version so far
@@ -183,29 +215,16 @@ static void createVerneed(Ctx &ctx, const NeededVersions &needed, u32 &lastVersi
 // Whether a linker script discards .dynsym. The other dynamic sections stay.
 static bool hasNoDynsym(Ctx &ctx) { return ctx.synFile->stateOf(&synSec(ctx, SynDynsym)) & Discarded; }
 
-// lld: GnuHashTableSection. Symbols that are defined are sorted by bucket and follow the others in .dynsym. The table
-// has a header, a Bloom filter, the index of the first symbol of each bucket, and the hashes, where the lowest bit
-// marks the last one of a bucket.
-static void buildGnuHash(Ctx &ctx) {
+// lld: GnuHashTableSection. The symbols are sorted by bucket and follow the others in .dynsym. The table has a header,
+// a Bloom filter, the index of the first symbol of each bucket, and the hashes, where the lowest bit marks the last one
+// of a bucket.
+static void buildGnuHash(Ctx &ctx, const Vec<HashedSym> &syms) {
   constexpr u32 headerWords = 4;
   constexpr u32 bloomShift = 26;
-  DynSym *hashed = std::stable_partition(ctx.dynSyms.begin(), ctx.dynSyms.end(),
-                                         [&](const DynSym &sym) { return kindOf(ctx, sym.id) != KDefined; });
   // As in lld, the table is empty if a script discards .dynsym.
   const bool isDiscarded = hasNoDynsym(ctx);
-  const u32 numHashed = isDiscarded ? 0 : ctx.dynSyms.end() - hashed;
+  const u32 numHashed = isDiscarded ? 0 : syms.size;
   const u32 numBuckets = isDiscarded ? 0 : std::max(numHashed / 4, 1u);
-  const std::vector<DynSym> unsorted(hashed, hashed + numHashed);
-  std::vector<u32> symHashes(numHashed);
-  parallelFor(
-      ctx, numHashed,
-      [&](size_t i) {
-        u32 hash = 5381;
-        for (char c : symName(ctx, unsorted[i].id))
-          hash = hash * 33 + u8(c);
-        symHashes[i] = hash;
-      },
-      symChunkSize);
 
   // The size of the filter, in words of 64 bits, is the next power of 2 from which each symbol has 12 bits.
   const u32 bloomSize = std::bit_ceil(numHashed * 12 / 64 + 1);
@@ -214,7 +233,7 @@ static void buildGnuHash(Ctx &ctx) {
   ctx.gnuHash.reserve(numWords);
   ctx.gnuHash.size = numWords;
   u32 *header = ctx.gnuHash.data;
-  u8 *bloom = (u8 *)(header + headerWords);
+  atomic<u64> *bloom = (atomic<u64> *)(header + headerWords);
   u32 *buckets = header + headerWords + 2 * bloomSize;
   u32 *hashes = buckets + numBuckets;
   header[0] = numBuckets;
@@ -222,28 +241,60 @@ static void buildGnuHash(Ctx &ctx) {
   header[2] = bloomSize;
   header[3] = bloomShift;
 
-  // Sort by bucket. Within one, the symbols stay in their order.
-  std::vector<u32> bucketEnds(numBuckets);
-  for (u32 hash : symHashes)
-    ++bucketEnds[hash % numBuckets];
-  u32 end = 0;
-  for (u32 bucket = 0; bucket < numBuckets; ++bucket) {
-    const u32 numInBucket = bucketEnds[bucket];
-    buckets[bucket] = numInBucket ? firstHashed + end : 0;
-    bucketEnds[bucket] = end;
-    end += numInBucket;
+  // Sort by range of buckets. Within one, the symbols stay in their order.
+  constexpr u32 numRanges = 64;
+  const u32 bucketsPerRange = divCeil(numBuckets, numRanges);
+  const u32 numChunks = divCeil(numHashed, symChunkSize);
+  std::vector<std::array<u32, numRanges>> positions(numChunks);
+  auto forEach = [&](size_t chunk, auto fn) {
+    const u32 end = std::min(numHashed, u32(chunk + 1) * symChunkSize);
+    for (u32 i = chunk * symChunkSize; i < end; ++i)
+      fn(syms[i], positions[chunk][syms[i].hash % numBuckets / bucketsPerRange]);
+  };
+  parallelFor(ctx, numChunks, [&](size_t chunk) {
+    forEach(chunk, [&](const HashedSym &sym, u32 &num) {
+      ++num;
+      bloom[sym.hash / 64 & (bloomSize - 1)].fetch_or(1ull << sym.hash % 64 | 1ull << (sym.hash >> bloomShift) % 64,
+                                                      relaxed);
+    });
+  });
+  u32 rangeBegin[numRanges + 1];
+  u32 pos = 0;
+  for (u32 range = 0; range < numRanges; ++range) {
+    rangeBegin[range] = pos;
+    for (std::array<u32, numRanges> &position : positions)
+      pos += std::exchange(position[range], pos);
   }
-  for (u32 i = 0; i < numHashed; ++i) {
-    const u32 hash = symHashes[i];
-    const u32 pos = bucketEnds[hash % numBuckets]++;
-    hashed[pos] = unsorted[i];
-    hashes[pos] = hash & ~1u;
-    u8 *word = bloom + 8 * (hash / 64 & (bloomSize - 1));
-    write<u64>(word, read<u64>(word) | 1ull << hash % 64 | 1ull << (hash >> bloomShift) % 64);
-  }
-  for (u32 bucket = 0; bucket < numBuckets; ++bucket)
-    if (buckets[bucket])
-      hashes[bucketEnds[bucket] - 1] |= 1;
+  rangeBegin[numRanges] = pos;
+  HashedSym *byRange = alloc<HashedSym>(numHashed);
+  parallelFor(ctx, numChunks,
+              [&](size_t chunk) { forEach(chunk, [&](const HashedSym &sym, u32 &pos) { byRange[pos++] = sym; }); });
+
+  // Sort by bucket.
+  DynSym *sorted = ctx.dynSyms.end() - numHashed;
+  parallelFor(ctx, numRanges, [&](size_t range) {
+    const std::span inRange(byRange + rangeBegin[range], byRange + rangeBegin[range + 1]);
+    // First the number of symbols, then the position of the next one
+    std::vector<u32> next(bucketsPerRange);
+    const u32 firstBucket = range * bucketsPerRange;
+    for (const HashedSym &sym : inRange)
+      ++next[sym.hash % numBuckets - firstBucket];
+    u32 pos = rangeBegin[range];
+    for (u32 i = 0; i < bucketsPerRange; ++i) {
+      if (next[i])
+        buckets[firstBucket + i] = firstHashed + pos;
+      pos += std::exchange(next[i], pos);
+    }
+    for (const HashedSym &sym : inRange) {
+      const u32 bucket = sym.hash % numBuckets - firstBucket;
+      const u32 place = next[bucket]++;
+      sorted[place] = sym.sym;
+      hashes[place] = sym.hash & ~1u;
+    }
+    for (u32 i = 0; i < bucketsPerRange; ++i)
+      if (firstBucket + i < numBuckets && buckets[firstBucket + i])
+        hashes[next[i] - 1] |= 1;
+  });
 }
 
 // .hash has the numbers of buckets and symbols, the first symbol of each bucket, and the next one for each symbol.
@@ -287,12 +338,12 @@ static void indexDynamicSymbols(Ctx &ctx) {
 
 void yauld::layoutDynamicSymbols(Ctx &ctx, const FoundSymbols &found) {
   u32 lastVersion = ctx.arg.versions.size() - 1;
-  addDynamicSymbols(ctx, found);
+  const Vec<HashedSym> hashed = addDynamicSymbols(ctx, found);
   const NeededVersions needed = findNeededVersions(ctx, found, lastVersion);
   createVerdef(ctx);
   createVerneed(ctx, needed, lastVersion);
   if (ctx.hasDynsym && ctx.arg.gnuHash)
-    buildGnuHash(ctx);
+    buildGnuHash(ctx, hashed);
   if (ctx.hasDynsym && ctx.arg.sysvHash)
     buildSysvHash(ctx);
   indexDynamicSymbols(ctx);

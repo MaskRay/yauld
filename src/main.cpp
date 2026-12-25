@@ -98,7 +98,7 @@ static void layoutOutput(Ctx &ctx) {
   // The addresses in .dynamic are not known yet, but its size and .dynstr are.
   if (ctx.hasDynsym) {
     layoutDynamic(ctx);
-    resizeSynthetic(ctx, SynDynstr, ctx.dynstr.data.size());
+    resizeSynthetic(ctx, SynDynstr, ctx.dynstr.size());
   }
 
   placeLinkerSyms(ctx);

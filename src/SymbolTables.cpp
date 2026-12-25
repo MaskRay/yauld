@@ -244,6 +244,7 @@ static void countChunk(Ctx &ctx, u32 chunkIndex, FoundSymbols &found) {
     if (ctx.hasDynsym && part == Global && (ctx.symState[id] & Exported || flags & Preempt)) {
       found.dynamic[chunkIndex].push(id);
       found.dynamicNames[chunkIndex] += symName(ctx, id).size() + 1;
+      found.numHashed[chunkIndex] += isInGnuHash(ctx, id);
       if (isOfDso(ctx, id))
         found.shared[chunkIndex].push(id);
     }
@@ -762,11 +763,24 @@ void yauld::writeSpecialSymbols(Ctx &ctx) {
   }
 }
 
-// Writes .dynsym and .gnu.version.
-void yauld::writeDynamicSymbols(Ctx &ctx) {
+// Writes the names of dynNames[index] to .dynstr.
+void yauld::writeDynamicNames(Ctx &ctx, u32 index) {
+  char *dynstr = (char *)synAt(ctx, SynDynstr);
+  const DynNames &names = ctx.dynNames[index];
+  ctx.out.prepare(ctx.syn[SynDynstr].off + names.off, names.size);
+  u32 pos = names.off;
+  for (u32 id : names.ids)
+    addName(dynstr, pos, symName(ctx, id));
+}
+
+// Writes the entries of dynSyms[begin, end) to .dynsym and .gnu.version.
+void yauld::writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end) {
   ElfSym *dynsym = (ElfSym *)synAt(ctx, SynDynsym);
   u8 *versym = synAt(ctx, SynVersym);
-  for (u32 i = 0; i < ctx.dynSyms.size; ++i) {
+  ctx.out.prepare(ctx.syn[SynDynsym].off + (begin + 1) * sizeof(ElfSym), (end - begin) * sizeof(ElfSym));
+  if (versym)
+    ctx.out.prepare(ctx.syn[SynVersym].off + (begin + 1) * sizeof(u16), (end - begin) * sizeof(u16));
+  for (u32 i = begin; i < end; ++i) {
     const u32 id = ctx.dynSyms[i].id;
     setShndx(dynsym[i + 1], fillSymbol(ctx, id, ctx.dynSyms[i].name, /*isLocal=*/false, dynsym[i + 1]));
     if (!versym)

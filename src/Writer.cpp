@@ -330,10 +330,17 @@ static void fillGaps(Ctx &ctx) {
       // The empty name
       ctx.out.fillGap(off, off + 1);
       break;
+    case SynDynsym:
+      ctx.out.fillGap(off, off + sizeof(ElfSym));
+      break;
+    case SynVersym:
+      ctx.out.fillGap(off, off + sizeof(u16));
+      break;
     case SynEhFrame:
       // The terminator
       ctx.out.fillGap(off + size - 4, off + size);
       break;
+    case SynDynstr:
     case SynEhFrameHdr:
     case SynRelaDyn:
     case SynDebugNames:
@@ -380,6 +387,19 @@ static void writeNotes(Ctx &ctx) {
   writeNote(ctx, SynGnuProperty, NT_GNU_PROPERTY_TYPE_0, gnu, {(const char *)property, sizeof property});
 }
 
+// Writes .dynstr except for the names of the symbols.
+static void writeDynstr(Ctx &ctx) {
+  if (!synOut(ctx, SynDynstr))
+    return;
+  const StringTable &table = ctx.dynstr;
+  auto copy = [&](u64 from, u64 to, u64 size) {
+    ctx.out.prepare(ctx.syn[SynDynstr].off + to, size);
+    memcpy(synAt(ctx, SynDynstr) + to, table.data.data() + from, size);
+  };
+  copy(0, 0, table.gapPos);
+  copy(table.gapPos, table.gapPos + table.gapSize, table.data.size() - table.gapPos);
+}
+
 // Writes the headers and all that is too small for tasks of its own.
 static void writeSmall(Ctx &ctx) {
   if (ctx.arg.oformatBinary) {
@@ -397,7 +417,7 @@ static void writeSmall(Ctx &ctx) {
   };
   copy(SynInterp, ctx.arg.interp.c_str(), ctx.arg.interp.size() + 1);
   writeNotes(ctx);
-  copy(SynDynstr, ctx.dynstr.data.data(), ctx.dynstr.data.size());
+  writeDynstr(ctx);
   if (const OutSec *shstrtab = synOut(ctx, SynShstrtab); shstrtab && shstrtab->encoded.empty())
     copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
   copy(SynVerdef, ctx.verdef.data, ctx.verdef.size);
@@ -407,7 +427,6 @@ static void writeSmall(Ctx &ctx) {
   copy(SynRelrDyn, ctx.relr.data, 8 * ctx.relr.size);
   copy(SynDynamic, ctx.dynamicEntries.data, 16 * ctx.dynamicEntries.size);
   writeSpecialSymbols(ctx);
-  writeDynamicSymbols(ctx);
   writeGot(ctx);
   writeDynRelocs(ctx);
   writeResolverSymbols(ctx);
@@ -436,6 +455,10 @@ struct Task {
     Locals,
     // ctx.symChunks[index]
     Globals,
+    // [begin, end) of ctx.dynSyms
+    DynSyms,
+    // ctx.dynNames[index]
+    DynNames,
     // [begin, end) of ctx.relativeWords
     Relative,
     // Task `index` of the section
@@ -559,6 +582,12 @@ static Vec<Task> makeTasks(Ctx &ctx) {
       return size;
     });
   addSymtabTasks(ctx, tasks);
+  for (u32 begin = 0; begin < ctx.dynSyms.size; begin += symChunkSize)
+    tasks.push({ctx.syn[SynDynsym].off + begin * sizeof(ElfSym), Task::DynSyms, 0, begin,
+                std::min(ctx.dynSyms.size, begin + symChunkSize)});
+  for (u32 i = 0; i < ctx.dynNames.size; ++i)
+    if (ctx.dynNames[i].ids.size && synOut(ctx, SynDynstr))
+      tasks.push({ctx.syn[SynDynstr].off + ctx.dynNames[i].off, Task::DynNames, i, 0, 0});
 
   // Without --pack-dyn-relocs=relr, all relative relocations are in .rela.dyn.
   u32 first = 0;
@@ -776,6 +805,12 @@ void yauld::writeOutput(Ctx &ctx) {
       std::copy_n(part.data(), part.size(), ctx.out.buf + task.off); // The part is null after an invalid level.
       break;
     }
+    case Task::DynSyms:
+      writeDynamicSymbols(ctx, task.begin, task.end);
+      break;
+    case Task::DynNames:
+      writeDynamicNames(ctx, task.index);
+      break;
     case Task::Eh:
       for (u32 pos = task.begin; pos < task.end; ++pos)
         writeEhFrame(ctx, pos);

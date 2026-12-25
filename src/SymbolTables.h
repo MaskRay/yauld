@@ -10,13 +10,16 @@ void demoteSymbols(Ctx &ctx);
 // What a pass over symVector finds. Each has one element for each chunk of symVector.
 struct FoundSymbols {
   explicit FoundSymbols(u32 numChunks)
-      : dynamic(numChunks), dynamicNames(numChunks), shared(numChunks), needy(numChunks) {}
+      : dynamic(numChunks), dynamicNames(numChunks), numHashed(numChunks), shared(numChunks), needy(numChunks) {}
 
   std::vector<Vec<u32>> dynamic; // ids of the symbols for .dynsym
   std::vector<u64> dynamicNames; // the size of their names in .dynstr
+  std::vector<u32> numHashed;    // how many of them are in .gnu.hash
   std::vector<Vec<u32>> shared;  // ids of those that a shared library defines
   std::vector<Vec<u32>> needy;   // ids of the symbols with one of the flags Need*
 };
+// Whether a symbol for .dynsym is in .gnu.hash
+inline bool isInGnuHash(Ctx &ctx, u32 id) { return ctx.arg.gnuHash && kindOf(ctx, id) == KDefined; }
 // Gives symbols places in the symbol tables, the GOT and the PLT.
 void layoutSymbolTables(Ctx &ctx);
 // Orders the local symbols, and finds the final indices of all for relocations in the output. This is after the last
@@ -74,6 +77,7 @@ void writeLocals(Ctx &ctx, const ObjFile &file);
 void writeGlobals(Ctx &ctx, u32 chunkIndex);
 void writeResolverSymbols(Ctx &ctx);
 void writeSpecialSymbols(Ctx &ctx);
-void writeDynamicSymbols(Ctx &ctx);
+void writeDynamicNames(Ctx &ctx, u32 index);
+void writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end);
 void reorderLocals(Ctx &ctx);
 } // namespace yauld
