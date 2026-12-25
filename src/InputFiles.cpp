@@ -756,7 +756,7 @@ static void inferTarget(Ctx &ctx) {
 
 void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   addKnownClasses(ctx);
-  ctx.pool.start(ctx, std::min(ctx.arg.threads, maxThreads));
+  ctx.pool.start(std::min(ctx.arg.threads, maxThreads));
   openArgs(ctx, args);
   const bool hasInput = addArgs(ctx, args);
   // lld loads the files of --just-symbols at once, and the others later.

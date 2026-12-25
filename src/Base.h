@@ -199,13 +199,13 @@ extern thread_local int threadId; // 0: the main thread
 struct alignas(64) ThreadPool {
   int numThreads = 1;
   // Starts threads - 1 workers.
-  void start(Ctx &ctx, int threads);
+  void start(int threads);
   // Runs newFn(arg) on the main thread and on every worker that shows up before the main thread is done with it.
   void run(void (*newFn)(void *), void *arg);
 
 private:
   static void *work(void *arg);
-  void createWorkers(Ctx &ctx);
+  void createWorkers();
 
   // The current job
   void (*fn)(void *) = nullptr;
