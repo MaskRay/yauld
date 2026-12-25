@@ -1,8 +1,8 @@
 //===- Config.h - Options ---------------------------------------*- C++ -*-===//
 
 #pragma once
-#include "Base.h"
-#include "Glob.h"
+#include "ELFTypes.h"
+#include "Support/Glob.h"
 #include <optional>
 #include <unordered_map>
 

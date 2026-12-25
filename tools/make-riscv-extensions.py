@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generates src/RISCVExtensions.inc from LLVM's RISCVFeatures.td.
+"""Generates src/Support/RISCVExtensions.inc from LLVM's RISCVFeatures.td.
 
-Usage: make-riscv-extensions.py LLVM_SOURCE [LLVM_TBLGEN] > src/RISCVExtensions.inc
+Usage: make-riscv-extensions.py LLVM_SOURCE [LLVM_TBLGEN] > src/Support/RISCVExtensions.inc
 """
 import json
 import subprocess

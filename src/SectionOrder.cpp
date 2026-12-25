@@ -6,7 +6,6 @@
 
 #include "SectionOrder.h"
 #include "Arch.h"
-#include "CodeLayout.h"
 #include "Crel.h"
 #include "Diagnostics.h"
 #include "InputFiles.h"
@@ -14,6 +13,7 @@
 #include "LinkerScript.h"
 #include "Names.h"
 #include "Reports.h"
+#include "Support/CodeLayout.h"
 #include <algorithm>
 #include <numeric>
 #include <random>

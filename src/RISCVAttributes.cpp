@@ -7,7 +7,7 @@
 #include "RISCVAttributes.h"
 #include "DWARF.h"
 #include "InputFiles.h"
-#include "RISCVISAInfo.h"
+#include "Support/RISCVISAInfo.h"
 #include <map>
 #include <unordered_set>
 

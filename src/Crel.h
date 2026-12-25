@@ -1,7 +1,7 @@
 //===- Crel.h - Compact relocations (SHT_CREL) ------------------*- C++ -*-===//
 
 #pragma once
-#include "Base.h"
+#include "ELFTypes.h"
 #include <span>
 
 namespace yauld {

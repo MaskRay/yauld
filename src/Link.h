@@ -1,13 +1,16 @@
 //===- Link.h - The data model shared by all phases -------------*- C++ -*-===//
 
 #pragma once
-#include "Base.h"
 #include "Config.h"
+#include "ELFTypes.h"
+#include "ErrorHandler.h"
 #include "OutputFile.h"
 #include <unordered_map>
 #include <unordered_set>
 
 namespace yauld {
+struct Arch;
+
 // Section flags. Everything later phases ask about an input section.
 enum : u16 {
   SAlloc = 1 << 0,

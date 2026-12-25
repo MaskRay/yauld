@@ -29,7 +29,7 @@ target_compile_definitions(blake3 PRIVATE LLVM_LIBRARY_VISIBILITY= "LLVM_ATTRIBU
   BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX512)
 target_compile_options(blake3 PRIVATE -w)
 
-file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/Arch/*.cpp)
+file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp src/Arch/*.cpp src/Support/*.cpp)
 add_executable(yauld ${SOURCES} ${DEMANGLE})
 # llvm/BinaryFormat/ELF.h has the ELF constants, not <elf.h>, which differs between systems.
 target_include_directories(yauld SYSTEM PRIVATE third_party/llvm/include third_party/llvm-stubs third_party/xxhash)
