@@ -900,12 +900,14 @@ ELF/resolution-shared.s
 ELF/resolution.s
 ELF/retain-symbols-file.s
 ELF/retain-und.s
+ELF/riscv-attributes-place.s
 ELF/riscv-eh-frame-hdr-zero-range.s
 ELF/riscv-elf-flags.s
 ELF/riscv-flags.s
 ELF/riscv-pcrel-hilo-error-sections.s
 ELF/riscv-pcrel-hilo-error.s
 ELF/riscv-relax-call-intra-sec.s
+ELF/riscv-relax-call-mixed-rvc.s
 ELF/riscv-relax-call-stress.s
 ELF/riscv-relax-call2.s
 ELF/riscv-relax-synthetic-in-text.s

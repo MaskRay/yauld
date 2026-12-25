@@ -884,6 +884,8 @@ struct Ctx {
   Vec<GotEntry> gotEntries;
   std::unordered_set<u64> taggedSyms; // see findTaggedSymbols()
   std::vector<TaggedGlobal> taggedGlobals;
+  Sec *attributes = nullptr; // in the place of all .riscv.attributes sections, with these contents
+  string attributeContents;
   std::unordered_set<const Rela *> usesGot; // the CGotRelaxed relocations that restoreGotLoads() has found
   Vec<CopiedSym> copiedSyms;
   Vec<u32> pltSyms;
@@ -1150,6 +1152,7 @@ void writeDebugNames(Ctx &ctx, u8 *buf, u32 task);
 // Features and --branch-to-branch
 
 void combineFeatures(Ctx &ctx);
+void mergeRISCVAttributes(Ctx &ctx);
 // Reports what a file lacks.
 void reportMissing(Ctx &ctx, Config::Report policy, const string &message);
 void redirectBranches(Ctx &ctx);

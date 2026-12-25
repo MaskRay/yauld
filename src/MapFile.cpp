@@ -229,7 +229,7 @@ static void writeRun(Ctx &ctx, Text &text, const OutSec &out, const RunRef &run,
     }
 
     // Merged sections belong to no file.
-    const string name = sec.flags & SPieces ? "<internal>" : file.name();
+    const string name = sec.flags & SPieces || &sec == ctx.attributes ? "<internal>" : file.name();
     text.addSection(va, size, 1u << placedAlign(ctx, file, sec), name, file.secName(&sec));
     std::span<const MapSymbol> own = symbolsOf(symbols[file.pos], i);
     const std::vector<MapSymbol> all = symbolsWithFolded(ctx, file, sec, symbols, own);

@@ -188,6 +188,8 @@ static std::vector<Match> orderMatches(Ctx &ctx, const InputDesc &in, const std:
 
 // Returns the place of a section for messages, for a common symbol that of its definition.
 static string sectionPlace(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  if (&sec == ctx.attributes)
+    return "<internal>:(" + file.secName(&sec) + ")";
   if (&file != ctx.commonFile)
     return file.place(&sec);
   const u32 id = ctx.commonSyms[file.indexOf(&sec) - firstSec];
@@ -303,6 +305,8 @@ void Matcher::findMatches() {
       const ObjFile *namedFile = &file;
       if (&file == ctx.commonFile)
         namedFile = ctx.objs[ctx.symDef[ctx.commonSyms[secIndex - firstSec]].file];
+      else if (&sec == ctx.attributes)
+        namedFile = &synFile;
       u32 pattern = noPattern;
       if (!isRelocs(file, sec))
         pattern = firstMatch(ctx, *namedFile, name, outFlags(ctx, file, sec), /*from=*/0);
@@ -608,7 +612,7 @@ std::vector<Merge *> yauld::mergesInOrder(Ctx &ctx) {
 // Attributes of output sections
 
 // Returns the name of a section type for messages. (lld: getELFSectionTypeName)
-static string typeName(u32 type) {
+static string typeName(Ctx &ctx, u32 type) {
   switch (type) {
 #define CASE(name)                                                                                                     \
   case name:                                                                                                           \
@@ -651,6 +655,8 @@ static string typeName(u32 type) {
     CASE(SHT_GNU_SFRAME)
     CASE(SHT_GNU_ATTRIBUTES)
 #undef CASE
+  case SHT_RISCV_ATTRIBUTES:
+    return ctx.arch->machine == EM_RISCV ? "SHT_RISCV_ATTRIBUTES" : "Unknown";
   default:
     return "Unknown";
   }
@@ -673,7 +679,8 @@ void yauld::commitSection(Ctx &ctx, OutSec &out, const ObjFile &file, const Sec 
       const bool canMerge = !desc.type && mergesToProgbits(ctx, out.type) && mergesToProgbits(ctx, type);
       if (!canMerge && out.type != SHT_NOBITS)
         errorOrWarn(ctx, "section type mismatch for " + file.secName(&sec) + "\n>>> " + place() + ": " +
-                             typeName(type) + "\n>>> output section " + str(out.name) + ": " + typeName(out.type));
+                             typeName(ctx, type) + "\n>>> output section " + str(out.name) + ": " +
+                             typeName(ctx, out.type));
       if (!desc.type)
         out.type = SHT_PROGBITS;
     }

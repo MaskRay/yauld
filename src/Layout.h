@@ -347,6 +347,7 @@ const u64 *startOption(Ctx &ctx, string_view name);
 bool isRelro(Ctx &ctx, const OutSec &out);
 // Creates the segments without PHDRS.
 void createPhdrs(Ctx &ctx);
+void addAttributesPhdr(Ctx &ctx);
 // PT_PHDR and the addresses keep the space for the program headers.
 void removeEmptyLoads(Ctx &ctx);
 void assignFileOffsets(Ctx &ctx);

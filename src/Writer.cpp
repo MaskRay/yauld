@@ -522,6 +522,10 @@ void yauld::encodeCrels(Ctx &ctx) {
     memset(at, 0, placedSize(ctx, file, sec));
     return;
   }
+  if (&sec == ctx.attributes) {
+    memcpy(at, ctx.attributeContents.data(), sec.size);
+    return;
+  }
   if (sec.type == SHT_RELA) {
     copyRelocs(ctx, file, sec, at);
     return;

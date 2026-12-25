@@ -53,7 +53,6 @@ struct RISCV final : Arch {
   void relocate(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela *rel, const Rela *end, u8 *at,
                 u64 va) const override;
   void store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, u8 *loc, u64 value) const override;
-  bool readSection(ObjFile &file, u32 type, std::span<const u8> contents) const override;
   void writePlt(Ctx &ctx) const override;
   const Arch *withPltOf(const Config &config, u32 features) const override { return this; }
 };
@@ -100,12 +99,6 @@ u32 RISCV::elfFlags(Ctx &ctx) const {
       error(ctx, file->name() + ": cannot link object files with different EF_RISCV_RVE");
   }
   return flags;
-}
-
-bool RISCV::readSection(ObjFile &file, u32 type, std::span<const u8> contents) const {
-  if (type == SHT_RISCV_ATTRIBUTES)
-    setUnsupported(file, "a .riscv.attributes section");
-  return type == SHT_RISCV_ATTRIBUTES;
 }
 
 // Instructions

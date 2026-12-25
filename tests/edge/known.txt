@@ -112,7 +112,7 @@ reloc-symbol-change | -pie -T tls.lds type.o -o %o | output
 reloc-symbol-change | -pie -T data.lds type.o -o %o | output
 reloc-symbol-change | -shared -T sec.lds sec.o -o %o | output
 riscv-dyn | 10 refused
-riscv-misc | 18 refused
+riscv-misc | 13 refused
 riscv-relax | 15 refused
 riscv-tls | 8 refused
 script-symbol-version | 9 refused

@@ -656,6 +656,8 @@ void yauld::layoutOutput(Ctx &ctx) {
       createPhdrs(ctx);
     else
       createDescribedPhdrs(ctx);
+    if (ctx.attributes)
+      addAttributesPhdr(ctx);
   }
   ctx.headerSize = hasHeaders ? sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr) : 0;
   // The addresses in .dynamic are not known yet, but its size and .dynstr are.

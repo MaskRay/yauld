@@ -33,6 +33,8 @@ int main(int argc, char **argv) {
   ctx.arch = ctx.arch->withPltOf(ctx.arg, ctx.features);
   ctx.elfFlags = ctx.arch->elfFlags(ctx);
   setPageSizes(ctx);
+  if (ctx.arch->machine == EM_RISCV)
+    mergeRISCVAttributes(ctx);
   phase(ctx, "bind");
 
   // Collect garbage and scan the relocations of what is live.

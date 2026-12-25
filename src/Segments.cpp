@@ -327,6 +327,16 @@ void PhdrCreator::run() {
 
 void yauld::createPhdrs(Ctx &ctx) { PhdrCreator(ctx).run(); }
 
+// Adds PT_RISCV_ATTRIBUTES, also to the segments of PHDRS. (lld: Writer::addPhdrForSection)
+void yauld::addAttributesPhdr(Ctx &ctx) {
+  const auto it = std::find_if(ctx.outs.begin(), ctx.outs.end(),
+                               [](const OutSec &out) { return out.type == SHT_RISCV_ATTRIBUTES; });
+  if (it == ctx.outs.end())
+    return;
+  OutPhdr &phdr = ctx.phdrs.emplace_back(OutPhdr{PT_RISCV_ATTRIBUTES, PF_R, 1, OutPhdr::Empty, OutPhdr::Empty});
+  extend(ctx, phdr, it - ctx.outs.begin());
+}
+
 // lld: Writer::fixSectionAlignments. Where the segments may share a page of the file, the address skips a page instead
 // of the file having a hole.
 u64 yauld::loadStart(Ctx &ctx, const OutPhdr &load, u64 dot) {

@@ -504,6 +504,21 @@ sw a2, %tprel_lo({sym}+4)(a1)
 RV_RELAX_DYN = RV64 + ".option relax\n.globl _start, glob\n_start: call glob\n.p2align 3\n.quad glob, loc, 0\nloc: call loc\n.p2align 3\n.quad loc, glob\nglob: ret\n"
 
 
+RV_ARCHS = """rv64i2 rv64i2p1_ rv64i2p1__m2p0 rv64i2p1_m2px rv64i2p1_m2p1x rv64i2p1_mp0 rv64i2p1_2p0 rv64i2p1_m4294967296p0 rv64i2p1_mx2p0 rv64i2p1_ix2p0 rv64i2p1_e2p0 rv64i2p1_z2p0 rv64i2p1_z3a2p0
+rv64i2p1_m2p0_m2p0 rv64I2p1 rv128i2p1 rv64 rv64m2p0
+rv64i2p1_f2p2_zfinx1p0 rv64i2p1_zvl64b1p0 rv64i2p1_zvl0b1p0 rv64i2p1_xsfvfbfexp16e0p5 rv64i2p1_c2p0_d2p2_zcmp1p0 rv64i2p1_zilsd1p0 rv32i2p1_xwchc2p2_zcb1p0 rv32i2p1_xwchc2p2_d2p2
+rv32i2p1_zclsd1p0_zcf1p0 rv64i2p1_zcy1p0 rv32y0p98_zcy0p98_zclsd1p0 rv32y0p98_zcy0p98_zcf1p0 rv64y0p98_c2p0_zcd1p0 rv64y0p98_c2p0_zcmp1p0 rv32i2p1_zcmp1p0_xqccmp0p3 rv32i2p1_zcmt1p0_xqccmt0p1
+rv64i2p1_zce1p0 rv64y0p98_zce1p0 rv64y0p98_c2p0_d2p2 rv32y0p98_c2p0_f2p2_d2p2 rv32i2p1_c2p0_f2p2_d2p2 rv32i2p1_zce1p0_f2p2 rv64i2p1_zca1p0 rv64i2p1_zca1p0_d2p2 rv64i2p1_zca1p0_zcd1p0
+rv32i2p1_zca1p0 rv32i2p1_zca1p0_f2p2 rv32i2p1_zca1p0_zcf1p0 rv32i2p1_zca1p0_zcd1p0 rv32y0p98_zca1p0 rv32y0p98_zca1p0_zcy0p98_d2p2 rv64y0p98_zca1p0_zcy0p98_d2p2 rv32y0p98_zca1p0_zcy0p98_f2p2 rv64i2p1_zca1p0_zcb1p0_zcmp1p0_zcmt1p0
+rv64i2p1_zcb1p0_zcmp1p0 rv64i2p1_zcb1p0_zcmt1p0 rv32i2p1_zcb1p0_zcmp1p0_zcmt1p0_f2p2 rv32i2p1_zcb1p0_zcmp1p0_zcmt1p0_zcf1p0 rv64y0p98_zcb1p0_c2p0 rv32y0p98_zcb1p0_zcmp1p0_zcmt1p0 rv64e2p0_c2p0 rv64i2p1_zaamo1p0_zalrsc1p0
+rv64i2p1_zba1p0_zbb1p0_zbs1p0_xb1p0_xa1p0_ssx1p0_zzz1p0_zmadeup1p0_w2p0_g2p0_goo1p0_c2p0_a2p1_f2p2 rv64i2p1_zkn1p0_zkr1p0_zkt1p0 rv64i2p1_zbkb1p0_zbkc1p0_zbkx1p0_zkne1p0_zknd1p0_zknh1p0_zkr1p0_zkt1p0 rv64i2p1_v1p0""".split()
+
+
+def attributes(text, scope=1):
+    """Returns a .riscv.attributes section: pairs of a tag and a number or, for odd tags, a string"""
+    return f'.section .riscv.attributes,"",@0x70000003\n.byte 65\n.long {len(text) + 15}\n.asciz "riscv"\n.byte {scope}\n.long {len(text) + 5}\n.byte {", ".join(str(ord(c)) for c in text)}\n'
+
+
 def staggered(num, distance, size, middle="", backward=False):
     """Returns jumps that are a distance apart, each with a target `size` bytes after it, or before it: some only reach
     theirs after the others have become shorter."""
@@ -729,6 +744,22 @@ OPTIONS = {  # the files, and the command lines that link them
                             RV64 + ".option relax\n.globl _start\n_start: nop\n.byte 0\n.reloc ., R_RISCV_ALIGN, 2\n.space 2\n.reloc ., R_RISCV_ALIGN, 14\n.space 14\n.byte 0\nlui a0, %hi(und)\nlw a0, %lo(und)(a0)\n"
                             "call und\ncall abs\n", ".globl abs\nabs = 1\n"],
                            [f"{files} {o}" for files in ("1.o", "2.o", "2.o 3.o") for o in ("", "--noinhibit-exec", "--no-relax --noinhibit-exec")]),
+    # An extension of the third file lacks a version, the fourth one has unknown attributes, and the last one disagrees with
+    # the first ones.
+    "riscv-attributes": ([RV64 + ".globl _start\n_start: ret\n" + attributes("\4\20\5rv64i2p1_m2p0_c2p0_zcb1p0\0\6\0\16\2") + '.section .z,""\n.byte 1\n',
+                          RV64 + '.section .a,""\n.byte 1\n' + attributes("\5rv64i2p0_a2p1_zve32f1p0_zvl32b1p0\0\6\1\10\2\16\1"),
+                          RV64 + attributes("\4\20\5rv64i2p1_m2\0\16\0"),
+                          RV64 + '.section .riscv.attributes,"",@0x70000003\n.p2align 2\n' + attributes("\1\0\40\7\41a\0\4\20\6\2\16\1", scope=2), RV64 + attributes("\4\40\10\3\16\3")],
+        [f"{files} {o}" for files in ("1.o", "1.o 2.o", "2.o 1.o", "1.o 5.o", "5.o 2.o", "1.o 2.o 5.o 5.o", "3.o 1.o 3.o", "4.o 4.o 1.o") for o in ("", "--noinhibit-exec")] + [
+            f"1.o 2.o {o}" for o in ("--gc-sections --print-gc-sections", "-Map=/dev/stdout", "-shared -s", "--compress-sections=.riscv*=zlib", "--oformat=binary", "--orphan-handling=warn -T some.lds", "-T phdrs.lds",
+                                     "-Map=/dev/stdout -T file.lds", "-T drop.lds", "-T nonalloc.lds")], {
+            "some.lds": "SECTIONS { .text : { *(.text) } }", "drop.lds": "SECTIONS { /DISCARD/ : { *(.riscv.attributes) } }",
+            "phdrs.lds": "PHDRS { p PT_LOAD; } SECTIONS { .text : { *(.text) } :p .riscv.attributes 0 : { *(.riscv.attributes) } }",
+            "file.lds": "SECTIONS { .f 0 : { 1.o(.riscv.attributes) } .x 0 : { *(EXCLUDE_FILE(1.o 2.o) .riscv.attributes) } }",
+            "nonalloc.lds": "SECTIONS { .n 0 : { *(.a .riscv.attributes .z) } }"}),
+    # Architecture strings: malformed ones, extensions that imply others, and those that exclude each other
+    "riscv-arch": ([RV64 + attributes(f"\5{arch}\0") for arch in RV_ARCHS], [
+        f"{files} -e 0" for files in [f"{i}.o" for i in range(1, len(RV_ARCHS) + 1)] + [" ".join(f"{RV_ARCHS.index(arch) + 1}.o" for arch in archs) for archs in (("rv64e2p0_c2p0", "rv64i2p1_v1p0"), ("rv64i2p1_v1p0", "rv32i2p1_zca1p0"))]]),
     # The global pointer, and the order of small sections
     "riscv-small-data": ([RV + ".globl _start\n_start: ret\n.data\n.quad __global_pointer$, __bss_start, _edata, _end\n" + "".join(
         f'.section {name},"aw",@{type}\n.space {i + 1}\n' for i, (name, type) in enumerate(small)) for small in (
