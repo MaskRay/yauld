@@ -863,7 +863,11 @@ struct Ctx {
   SynPlace syn[numSynthetics];
   std::unordered_map<const Sec *, u64> largeSizes; // of sections with the size UINT32_MAX
   atomic<u32> otherTypes[maxOtherTypes]{};         // see Sec::type
-  atomic<u32> largeEntsizes[maxLargeEntsizes]{};   // see Sec::entsizeCode
+  // Set by AlignSynthesizer: how many bytes of nops stand before a section in place of an alignment, and relocations to
+  // write instead of those of a section
+  std::unordered_map<const Sec *, u32> nopsBefore;
+  std::unordered_map<const Sec *, std::vector<Rela>> extendedRels;
+  atomic<u32> largeEntsizes[maxLargeEntsizes]{}; // see Sec::entsizeCode
   Vec<Merged *> mergedSecs;
   std::vector<LinkerSym> linkerSyms;
   u64 tlsBase = 0;

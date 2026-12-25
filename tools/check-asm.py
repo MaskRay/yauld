@@ -728,7 +728,7 @@ OPTIONS = {  # the files, and the command lines that link them
         (f"relax{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+9\n.reloc ., R_RISCV_RELAX\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.word 0x80\n"),
         (f"apart{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.reloc .+1, R_RISCV_SUB_ULEB128, _start\n.word 0\n"),
         (f"end{flags}", ".reloc ., R_RISCV_SET_ULEB128, _start+128\n.word 0\n"))) +
-        '.section .debug_lone,""\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.word 0\n', ""], [f"--threads=1 --no-relax 1.o {o}" for o in ("", "--noinhibit-exec")]),
+        '.section .debug_lone,""\n.reloc ., R_RISCV_SUB_ULEB128, _start\n.word 0\n', ""], [f"--threads=1 --no-relax 1.o {o}" for o in ("", "--noinhibit-exec", "-r", "-r --noinhibit-exec")]),
     "riscv-relax": ([RV_RELAX, RV_ABS + ".weak __real_wrap\n.option relax\ncall __real_wrap\nret\n", RV_SO], [f"{pic} 1.o 2.o lib2.so {o}" for pic in ("-no-pie", "-pie --noinhibit-exec", "-shared -z notext --noinhibit-exec") for o in (
         "", "--no-relax", "--icf=all", "--gc-sections --icf=all --eh-frame-hdr -z pack-relative-relocs", "--wrap=wrap --defsym __wrap_wrap=f2", "-Map=/dev/stdout", "-Ttext=0x100", "-z separate-code",
         "-T relax.lds", "--sort-section=alignment -s")], {
@@ -757,15 +757,26 @@ OPTIONS = {  # the files, and the command lines that link them
                             RV64 + ".globl _start\n_start: nop\n" + "".join(f'.section .text.{i},"ax"\n.space {i % 7 * 2 + 1}\n.reloc ., R_RISCV_ALIGN, {i % 3 * 8 + 6}\n.space {i % 3 * 8 + 6}\n' for i in range(60)),
                             ".globl abs\nabs = 1\n"],
                            [f"{files} {o}" for files in ("1.o", "2.o", "2.o 4.o") for o in ("", "--noinhibit-exec", "--no-relax --noinhibit-exec")] + ["--threads=4 --error-limit=0 3.o"]),
+    # Sections with an alignment but no R_RISCV_ALIGN for it follow a section with linker relaxation, or do not.
+    "riscv-relocatable": ([RV64 + ".option norelax\n.balign 16\nnop\n",
+                           RV64 + ".option relax\n.globl foo\nfoo: call foo\n.section .order,\"ao\",@progbits,foo\n.quad 1\n.section .text.b,\"ax\"\nc.nop\n.section .text.c,\"ax\"\ncall foo\n.data\n.quad foo, .text.c\n",
+                           RV64 + ".balign 2\nc.nop\n.section .text.b,\"ax\"\n.balign 8\nret\n.section .text.c,\"ax\"\n.balign 4\n.reloc ., R_RISCV_ALIGN, 2\nc.nop\nlla a0, foo\n",
+                           RV64 + ".balign 8\n.reloc ., R_RISCV_ALIGN, 6\nnop\nc.nop\ncall foo\n.section .text.c,\"ax\"\n.balign 8\n.reloc ., R_RISCV_ALIGN, 2\nc.nop\nc.nop\n.data\n.balign 8\n.quad .text.c + 2\n",
+                           RV64 + CREL + ".option relax\ncall foo\n.section .text.c,\"ax\"\n.balign 32\nc.nop\ncall foo\n",
+                           RV64 + ".balign 4\nnop\n.reloc ., R_RISCV_ALIGN, 2\nc.nop\n.section .text.c,\"ax\"\n.balign 4\nnop\n",
+                           *(RV64 + t + "# PATCH eflags=4" for t in (".option relax\ncall foo\n.byte 0\n", ".balign 8\nnop\n")), RV64 + "nop\n"],
+                          [f"-r {files} {o}" for files in ("1.o 2.o 1.o 3.o 4.o", "1.o 5.o 3.o 1.o 2.o 4.o", "2.o 5.o 5.o 3.o 6.o", "5.o", "7.o 8.o") for o in (
+                              "", "--no-relax", "-Map=/dev/stdout", "-T r.lds", "--sort-section=alignment", "--gc-sections -e foo")], {
+                              "r.lds": "SECTIONS { .text : { *(.text) a = .; *(.text.b) BYTE(1) *(.text.c) b = .; } =0x1234 .fill : { *(.data) . += 10; } =0x12345678 }"}),
     # An extension of the third file lacks a version, the fourth one has unknown attributes, and the last one disagrees with
     # the first ones.
     "riscv-attributes": ([RV64 + ".globl _start\n_start: ret\n" + attributes("\4\20\5rv64i2p1_m2p0_c2p0_zcb1p0\0\6\0\16\2") + '.section .z,""\n.byte 1\n',
                           RV64 + '.section .a,""\n.byte 1\n' + attributes("\5rv64i2p0_a2p1_zve32f1p0_zvl32b1p0\0\6\1\10\2\16\1"),
                           RV64 + attributes("\4\20\5rv64i2p1_m2\0\16\0"),
                           RV64 + '.section .riscv.attributes,"",@0x70000003\n.p2align 2\n' + attributes("\1\0\40\7\41a\0\4\20\6\2\16\1", scope=2), RV64 + attributes("\4\40\10\3\16\3")],
-        [f"{files} {o}" for files in ("1.o", "1.o 2.o", "2.o 1.o", "1.o 5.o", "5.o 2.o", "1.o 2.o 5.o 5.o", "3.o 1.o 3.o", "4.o 4.o 1.o") for o in ("", "--noinhibit-exec")] + [
+        [f"{files} {o}" for files in ("1.o", "1.o 2.o", "2.o 1.o", "1.o 5.o", "5.o 2.o", "1.o 2.o 5.o 5.o", "3.o 1.o 3.o", "4.o 4.o 1.o") for o in ("", "--noinhibit-exec", "-r")] + [
             f"1.o 2.o {o}" for o in ("--gc-sections --print-gc-sections", "-Map=/dev/stdout", "-shared -s", "--compress-sections=.riscv*=zlib", "--oformat=binary", "--orphan-handling=warn -T some.lds", "-T phdrs.lds",
-                                     "-Map=/dev/stdout -T file.lds", "-T drop.lds", "-T nonalloc.lds")], {
+                                     "-Map=/dev/stdout -T file.lds", "-T drop.lds", "-T nonalloc.lds", "--emit-relocs --no-relax", "-r -T nonalloc.lds", "-r --unique")], {
             "some.lds": "SECTIONS { .text : { *(.text) } }", "drop.lds": "SECTIONS { /DISCARD/ : { *(.riscv.attributes) } }",
             "phdrs.lds": "PHDRS { p PT_LOAD; } SECTIONS { .text : { *(.text) } :p .riscv.attributes 0 : { *(.riscv.attributes) } }",
             "file.lds": "SECTIONS { .f 0 : { 1.o(.riscv.attributes) } .x 0 : { *(EXCLUDE_FILE(1.o 2.o) .riscv.attributes) } }",
@@ -790,7 +801,7 @@ OPTIONS = {  # the files, and the command lines that link them
     # Differences with a folded function, whose address counts even where it gets a tombstone
     "riscv-folded": ([RV + ".globl _start, f1, f2\n_start: ret\n" + "".join(f'.section .text.f{i},"ax"\nf{i}: li a0, 1\nret\n' for i in (1, 2)) + "".join(
         f'.section {name},""\n.word f2\n.reloc ., R_RISCV_ADD32, f2\n.reloc ., R_RISCV_SUB32, _start\n.word 0\n.reloc ., R_RISCV_SET_ULEB128, f2+4\n.reloc ., R_RISCV_SUB_ULEB128, f2\n.word 0\n'
-        for name in (".debug_x", ".debug_line", ".other")), ""], ["1.o", "--icf=all 1.o", "--gc-sections 1.o", "--gc-sections --icf=all -u f2 1.o"]),
+        for name in (".debug_x", ".debug_line", ".other")), ""], ["1.o", "--icf=all 1.o", "--gc-sections 1.o", "--gc-sections --icf=all -u f2 1.o", "-r 1.o", "-r --gc-sections -e _start 1.o"]),
     # Files that cannot be linked with each other
     "riscv-flags": ([RV + ".globl _start\n_start: ret\n"], ["1.o", "1.o 1.o -b binary group", "-m elf64lriscv -b binary group", "-m elf64lriscv 1.o",
                     "-m elf_x86_64 1.o", "-m aarch64linux 1.o"]),
@@ -3177,8 +3188,8 @@ ENV = {**os.environ, "LLVM_DISABLE_SYMBOLIZATION": "1"}
 
 def patch(path, edits):
     """Sets st_shndx of symbols: SYMBOL=ST_SHNDX[:ENTRY], where ENTRY is for a new SHT_SYMTAB_SHNDX section. entries=N sets
-    the number of its entries, member=N the first member of the first section group, and crel=HEX the contents of the
-    first section with relocations, which becomes an SHT_CREL section."""
+    the number of its entries, member=N the first member of the first section group, crel=HEX the contents of the
+    first section with relocations, which becomes an SHT_CREL section, and eflags=N e_flags."""
     with open(path, "rb") as f:
         b = bytearray(f.read())
     shoff, n = struct.unpack_from("<Q", b, 0x28)[0], struct.unpack_from("<H", b, 0x3c)[0]
@@ -3191,6 +3202,9 @@ def patch(path, edits):
         index[b[name:b.index(0, name)].decode()] = i
     table = [0] * (size // 24)
     for name, value, entry in re.findall(r"(\w+)=(\w+)(?::(\d+))?", edits):
+        if name == "eflags":
+            struct.pack_into("<I", b, 0x30, int(value, 0))
+            continue
         if name == "member":
             struct.pack_into("<I", b, next(h[4] for h in headers if h[1] == 17) + 4, int(value))
             continue

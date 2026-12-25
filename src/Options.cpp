@@ -1694,8 +1694,7 @@ void yauld::checkOptions(Ctx &ctx) {
   checkErrors(ctx);
   if (isRISCV) {
     const std::pair<bool, const char *> missing[] = {
-        {config.relocatable, "-r"},
-        {config.copyRelocs && config.relax, "--emit-relocs without --no-relax"},
+        {config.copyRelocs && !config.relocatable && config.relax, "--emit-relocs without --no-relax"},
         {config.relaxGp, "--relax-gp"},
         {config.zZicfilpUnlabeledReport || config.zZicfilpFuncSigReport || config.hasZicfilp, "-z zicfilp"},
         {config.zZicfissReport || config.hasZicfiss, "-z zicfiss"},

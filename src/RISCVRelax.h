@@ -66,6 +66,29 @@ private:
   u64 maxRemovable = 0;                        // how far a symbol can move, at most
 };
 
+// For -r: sections without linker relaxation have an alignment but no R_RISCV_ALIGN, and would lose the alignment if
+// the next link shrinks a section before. Puts enough nops before them, with such a relocation. (lld:
+// RISCV::synthesizeAlign)
+class AlignSynthesizer {
+public:
+  explicit AlignSynthesizer(Ctx &ctx) : ctx(ctx) {}
+  // Finds the sections, before the first call to assignAddresses().
+  void run();
+  // Adds the relocations, once the sections have offsets.
+  void addRelocations();
+
+private:
+  struct Synthesized {
+    const ObjFile *file; // of the section that gets the relocation
+    const Sec *base;     // that section
+    const Sec *aligned;
+  };
+  void resizeRelocs(const ObjFile &file, const Sec &base, u32 numRel);
+
+  Ctx &ctx;
+  std::vector<Synthesized> aligns;
+};
+
 // Whether a relocation neither changes anything nor separates its neighbours
 bool isIgnored(Ctx &ctx, const Rela &rel);
 inline bool isBeforeInSection(const Rela &a, const Rela &b) { return a.offset < b.offset; }

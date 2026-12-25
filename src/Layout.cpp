@@ -341,6 +341,9 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks, RISCVRelaxer &relax
 
 // lld: Writer::finalizeAddressDependentContent
 static void finalizeAddresses(Ctx &ctx) {
+  AlignSynthesizer aligns(ctx);
+  if (ctx.arg.relocatable && ctx.arch->machine == EM_RISCV)
+    aligns.run();
   assignAddresses(ctx);
   if (ctx.hasLinkOrder)
     resolveLinkOrder(ctx);
@@ -349,6 +352,7 @@ static void finalizeAddresses(Ctx &ctx) {
     if (ctx.script->hasDescriptions && assignAddresses(ctx).second)
       unsupported(ctx, "-r with an assignment that needs the addresses of later sections");
     finalizeRelocatable(ctx);
+    aligns.addRelocations();
     return;
   }
   ctx.thunks = new ThunkCreator(ctx);

@@ -361,7 +361,8 @@ static std::optional<u32> fileOfSectionSym(Ctx &ctx, const OutSec &out) {
       const bool isMerged = sec.flags & SPieces;
       // .interp is not live yet, but it will be.
       const bool isInterp = &sec == &synSec(ctx, SynInterp);
-      const bool counts = !sec.isRelocs() && hasPlace(ctx, file, run.first) && (file.shdrs || isMerged);
+      const bool isSynthetic = (!file.shdrs && !isMerged) || &sec == ctx.attributes;
+      const bool counts = !sec.isRelocs() && hasPlace(ctx, file, run.first) && !isSynthetic;
       if (isInterp || counts) {
         result = isInterp || isMerged ? 0 : file.id;
         break;

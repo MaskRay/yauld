@@ -375,6 +375,80 @@ bool RISCVRelaxer::run() {
   return true;
 }
 
+// Relocatable output
+
+// Makes room for the relocations of a section.
+void AlignSynthesizer::resizeRelocs(const ObjFile &file, const Sec &base, u32 numRel) {
+  for (const Dependent &dependent : file.dependents) {
+    Sec &relocs = file.secs[dependent.sec];
+    if (dependent.on != file.indexOf(&base) || !relocs.isRelocs())
+      continue;
+    // As in lld, also the size of an SHT_CREL section in the map file, although it is encoded later.
+    relocs.size = checkedSize(ctx, u64(numRel) * sizeof(Rela), file.secName(&relocs));
+  }
+}
+
+void AlignSynthesizer::run() {
+  const bool hasRvc = ctx.elfFlags & EF_RISCV_RVC;
+  const std::array<u8, 4> nops = hasRvc ? std::array<u8, 4>{0x01, 0, 0x01, 0} : std::array<u8, 4>{0x13, 0, 0, 0};
+  for (OutSec &out : ctx.outs) {
+    if (!(out.flags & SHF_EXECINSTR))
+      continue;
+    if (!out.desc->filler)
+      out.desc->filler = nops;
+    if (!ctx.arg.relax)
+      continue;
+
+    // The first section with relaxation gets the relocations for the ones after it.
+    const ObjFile *baseFile = nullptr;
+    const Sec *base = nullptr;
+    u32 numRel = 0; // of the base, with the new ones
+    auto visit = [&](const ObjFile &file, const Sec &sec) {
+      const std::span<const Rela> rels(file.rels(&sec), sec.numRel);
+      if (!base) {
+        if (std::any_of(rels.begin(), rels.end(), [](const Rela &rel) { return rel.type == R_RISCV_RELAX; })) {
+          baseFile = &file;
+          base = &sec;
+          numRel = sec.numRel;
+        }
+        return;
+      }
+      const u32 align = 1u << sec.p2align;
+      if (align < 4)
+        return;
+      const u32 numNops = align - 2;
+      const bool isAligned = std::any_of(rels.begin(), rels.end(), [&](const Rela &rel) {
+        return !rel.offset && rel.type == R_RISCV_ALIGN && u64(rel.addend) >= numNops;
+      });
+      if (isAligned)
+        return;
+      ctx.nopsBefore[&sec] = numNops;
+      aligns.push_back({baseFile, base, &sec});
+      ++numRel;
+    };
+    forEachOf<InputDesc>(out.desc->commands, [&](InputDesc &in) {
+      for (const RunRef &run : std::span(ctx.classRuns[out.cls].begin() + in.first, in.num))
+        visit(*run.file, run.file->secs[run.first]);
+    });
+    if (base)
+      resizeRelocs(*baseFile, *base, numRel);
+  }
+}
+
+void AlignSynthesizer::addRelocations() {
+  for (const auto &[file, base, aligned] : aligns) {
+    std::vector<Rela> &rels = ctx.extendedRels[base];
+    if (rels.empty())
+      rels.assign(file->rels(base), file->rels(base) + base->numRel);
+    const u32 numNops = ctx.nopsBefore[aligned];
+    Rela rel{};
+    rel.offset = offsetOf(ctx, *aligned) - numNops - offsetOf(ctx, *base);
+    rel.type = R_RISCV_ALIGN;
+    rel.addend = numNops;
+    rels.push_back(rel);
+  }
+}
+
 // Writing
 
 // Writes the bytes of some nops.

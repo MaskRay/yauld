@@ -1267,7 +1267,10 @@ void AddressAssigner::placeInputs(OutSec &out, const InputDesc &in) {
     ObjFile &file = *run.file;
     const Sec &sec = file.secs[run.first];
     const u64 start = dot;
-    dot = alignTo(dot, 1ull << placedAlign(ctx, file, sec));
+    if (const auto it = ctx.nopsBefore.find(&sec); it != ctx.nopsBefore.end())
+      dot += it->second;
+    else
+      dot = alignTo(dot, 1ull << placedAlign(ctx, file, sec));
     file.secOff[run.first] = dot - out.addr;
     dot += placedSize(ctx, file, sec);
     run.end = dot - out.addr;

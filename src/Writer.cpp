@@ -232,23 +232,6 @@ void yauld::reportUnpaired(Ctx &ctx, const ObjFile &file, const Sec &sec, const 
        locationOf(ctx, file, &sec, rel.offset) + ": R_RISCV_SET_ULEB128 not paired with R_RISCV_SUB_ULEB128");
 }
 
-// Does with -r what relocateNonAlloc() does: checks the types, and handles targets that are not in the output.
-static void writeTombstones(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at) {
-  const std::optional<u64> tombstone = tombstoneIn(ctx, file, sec);
-  for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
-    if (unlikely(rel.sym >= file.numSyms))
-      failFile(ctx, file, "invalid symbol index");
-    if (classInNonAlloc(*ctx.arch, rel.type) == CUnknown) {
-      reportUnknown(ctx, file, sec, rel, at + rel.offset);
-      continue;
-    }
-    if (!tombstone || !isAbsolute(ctx.arch->classOf(rel.type)) || isDefined(ctx, targetOf(ctx, file, rel.sym)))
-      continue;
-    const bool is32Bit = rel.type == ctx.arch->abs32Rel;
-    ctx.arch->store(ctx, file, sec, rel, at + rel.offset, is32Bit ? u32(*tombstone) : *tombstone);
-  }
-}
-
 namespace {
 // Relocates a section without SHF_ALLOC, most of which have debug information. (lld: InputSection::relocateNonAlloc)
 class NonAllocRelocator {
@@ -256,12 +239,14 @@ public:
   NonAllocRelocator(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at)
       : ctx(ctx), arch(*ctx.arch), file(file), sec(sec), at(at), tombstone(tombstoneIn(ctx, file, sec)) {}
   void run();
+  // The same for -r, where most relocations only go to the output
+  void runRelocatable();
 
 private:
   bool isFolded(u32 symIndex) const;
   bool relocateToString(const Rela &rel, u8 *loc);
   u64 symVAOf(const Rela &rel) const;
-  void relocateUleb128(const Rela &set, const Rela &sub, u8 *loc);
+  bool relocateUleb128(const Rela *rel);
   void relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead);
 
   Ctx &ctx;
@@ -322,16 +307,23 @@ u64 NonAllocRelocator::symVAOf(const Rela &rel) const {
   return rel.sym < file.firstGlobal ? file.localVA[rel.sym] : ctx.symVA[file.symId[rel.sym - file.firstGlobal]];
 }
 
-// Stores the difference of two addresses, or the tombstone if the first one is not in the output.
-void NonAllocRelocator::relocateUleb128(const Rela &set, const Rela &sub, u8 *loc) {
-  const Rela *const rels[] = {&set, &sub};
+// Stores the difference of two addresses, or the tombstone if the first one is not in the output. rel: an
+// R_RISCV_SET_ULEB128. Returns false after an error if no R_RISCV_SUB_ULEB128 follows.
+bool NonAllocRelocator::relocateUleb128(const Rela *rel) {
+  u8 *loc = at + rel->offset;
+  const Rela *end = file.rels(&sec) + sec.numRel;
+  if (rel + 1 == end || arch.classOf(rel[1].type) != CUlebSub || rel[1].offset != rel->offset) {
+    reportUnpaired(ctx, file, sec, *rel, loc);
+    return false;
+  }
   u64 values[2];
   bool isInOutput[2];
   for (u32 i = 0; i < 2; ++i) {
-    isInOutput[i] = isDefined(ctx, targetOf(ctx, file, rels[i]->sym));
-    values[i] = isInOutput[i] ? targetVA(ctx, file, *rels[i], symVAOf(*rels[i])) : u64(rels[i]->addend);
+    isInOutput[i] = isDefined(ctx, targetOf(ctx, file, rel[i].sym));
+    values[i] = isInOutput[i] ? targetVA(ctx, file, rel[i], symVAOf(rel[i])) : u64(rel[i].addend);
   }
-  storeUleb128(ctx, file, sec, set, loc, tombstone && !isInOutput[0] ? *tombstone : values[0] - values[1]);
+  storeUleb128(ctx, file, sec, *rel, loc, tombstone && !isInOutput[0] ? *tombstone : values[0] - values[1]);
+  return true;
 }
 
 // Handles all relocations. isDead: the target is in the output, but absolute references to it get the tombstone.
@@ -400,12 +392,35 @@ void NonAllocRelocator::run() {
       continue;
     if (arch.classOf(rel.type) == CUlebSet) {
       // As in lld, the rest of the section stays as it is after an error.
-      if (i + 1 == sec.numRel || arch.classOf(rels[i + 1].type) != CUlebSub || rels[i + 1].offset != rel.offset)
-        return reportUnpaired(ctx, file, sec, rel, loc);
-      relocateUleb128(rel, rels[++i], loc);
+      if (!relocateUleb128(&rel))
+        return;
+      ++i;
       continue;
     }
     relocateSlowly(rel, loc, symVA, isDead);
+  }
+}
+
+void NonAllocRelocator::runRelocatable() {
+  const Rela *rels = file.rels(&sec);
+  for (u32 i = 0; i < sec.numRel; ++i) {
+    const Rela &rel = rels[i];
+    if (unlikely(rel.sym >= file.numSyms))
+      failFile(ctx, file, "invalid symbol index");
+    if (arch.classOf(rel.type) == CUlebSet) {
+      if (!relocateUleb128(&rel))
+        return;
+      ++i;
+      continue;
+    }
+    if (classInNonAlloc(arch, rel.type) == CUnknown) {
+      reportUnknown(ctx, file, sec, rel, at + rel.offset);
+      continue;
+    }
+    if (!tombstone || !isAbsolute(arch.classOf(rel.type)) || isDefined(ctx, targetOf(ctx, file, rel.sym)))
+      continue;
+    const bool is32Bit = rel.type == arch.abs32Rel;
+    arch.store(ctx, file, sec, rel, at + rel.offset, is32Bit ? u32(*tombstone) : *tombstone);
   }
 }
 
@@ -445,11 +460,18 @@ static void forEachCopiedRel(Ctx &ctx, const ObjFile &file, const Sec &sec, std:
   }
 }
 
+// Returns the relocations of a section for -r and --emit-relocs.
+static std::span<const Rela> relsToCopy(Ctx &ctx, const ObjFile &file, const Sec &sec) {
+  if (const auto it = ctx.extendedRels.find(&sec); it != ctx.extendedRels.end())
+    return it->second;
+  return {file.rels(&sec), sec.numRel};
+}
+
 // Writes a relocation section for -r and --emit-relocs. (lld: InputSection::copyRelocations)
 static void copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at) {
   // The section that the relocations apply to
   const Sec &sec = file.secs[relSec.relOff];
-  forEachCopiedRel(ctx, file, sec, {file.rels(&sec), sec.numRel}, /*isSilent=*/false,
+  forEachCopiedRel(ctx, file, sec, relsToCopy(ctx, file, sec), /*isSilent=*/false,
                    [&](Rela rel, const ElfSym *discarded) {
                      if (discarded) {
                        rel.type = 0;
@@ -497,7 +519,7 @@ void yauld::encodeCrels(Ctx &ctx) {
       const Sec &sec = run.file->secs[run.file->secs[run.first].relOff];
       if (!sec.numRel)
         continue;
-      const Part part{run.file, &sec, {run.file->rels(&sec), sec.numRel}, previous};
+      const Part part{run.file, &sec, relsToCopy(ctx, *run.file, sec), previous};
       parts.push_back(part);
       count += part.rels.size();
       forEach(part, part.rels.last(1), /*isSilent=*/true, [&](const Rela &rel) { previous = rel; });
@@ -551,7 +573,7 @@ void yauld::encodeCrels(Ctx &ctx) {
   const bool isAlloc = sec.flags & SAlloc;
   if (ctx.arg.relocatable) {
     if (!isAlloc)
-      writeTombstones(ctx, file, sec, at);
+      NonAllocRelocator(ctx, file, sec, at).runRelocatable();
   } else if (!isAlloc) {
     NonAllocRelocator(ctx, file, sec, at).run();
   } else if (sec.flags & SRedirected) {
