@@ -3,13 +3,13 @@
 // The layout that linker scripts describe: matchSections() decides which input sections an output section has, and
 // orderOutputs() the order of the output sections.
 
+#include "ScriptSections.h"
 #include "Arch.h"
 #include "Diagnostics.h"
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "MarkLive.h"
 #include "Names.h"
-#include "Options.h"
 #include "OutputSections.h"
 #include "SectionOrder.h"
 #include "Segments.h"

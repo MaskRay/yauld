@@ -23,6 +23,8 @@
 #include "Relocations.h"
 #include "Reports.h"
 #include "Resolve.h"
+#include "ScriptParser.h"
+#include "ScriptSections.h"
 #include "SectionOrder.h"
 #include "Segments.h"
 #include "SymbolTables.h"

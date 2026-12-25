@@ -8,6 +8,7 @@
 #include "Compress.h"
 #include "Layout.h"
 #include "LinkerScript.h"
+#include "ScriptSections.h"
 #include <algorithm>
 #include <array>
 #include <span>

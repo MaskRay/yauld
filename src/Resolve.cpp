@@ -10,6 +10,7 @@
 #include "InputFiles.h"
 #include "LinkerScript.h"
 #include "Names.h"
+#include "ScriptSections.h"
 #include <algorithm>
 #include <span>
 #include <utility>

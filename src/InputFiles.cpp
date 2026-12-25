@@ -6,9 +6,10 @@
 #include "InputFiles.h"
 #include "Arch.h"
 #include "Diagnostics.h"
-#include "LinkerScript.h"
 #include "Names.h"
 #include "Reproduce.h"
+#include "ScriptParser.h"
+#include "ScriptSections.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fcntl.h>

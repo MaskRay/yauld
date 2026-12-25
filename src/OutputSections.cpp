@@ -9,6 +9,7 @@
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "Names.h"
+#include "ScriptSections.h"
 #include "Segments.h"
 #include <algorithm>
 #include <charconv>
