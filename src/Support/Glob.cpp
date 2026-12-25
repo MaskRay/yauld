@@ -88,7 +88,7 @@ bool GlobPattern::match(string_view s) const {
   const string_view suffix = pattern.substr(pattern.size() - suffixSize);
   if (!s.starts_with(prefix) || !s.ends_with(suffix))
     return false;
-  return matchMiddle(s.substr(prefixSize, s.size() - prefixSize - suffixSize));
+  return middle == "*" || matchMiddle(s.substr(prefixSize, s.size() - prefixSize - suffixSize));
 }
 
 // Splits the pattern at '*' and matches each segment at its first occurrence past the previous match.
