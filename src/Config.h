@@ -7,6 +7,8 @@
 #include <unordered_map>
 
 namespace yauld {
+struct Ctx;
+
 // Positional options that apply to an input file
 struct InputState {
   bool asNeeded = false;
@@ -247,4 +249,12 @@ struct Config {
   bool fatLtoObjects = false;      // .llvm.lto matters
   u64 timeTraceGranularity = 500;  // shorter phases are left out
 };
+
+// Checks options against each other.
+void checkOptions(Ctx &ctx);
+void setPageSizes(Ctx &ctx);
+// Finds Ctx::features.
+void combineFeatures(Ctx &ctx);
+// Reports what a file lacks.
+void reportMissing(Ctx &ctx, Config::Report policy, const string &message);
 } // namespace yauld
