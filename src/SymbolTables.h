@@ -51,9 +51,7 @@ inline bool isRetained(Ctx &ctx, u32 id) { return likely(!ctx.retainedSymbols) |
     const Sec *sec = ctx.symSec[id];
     if (sec && sec->flags & SPieces) {
       const Merge &merge = ctx.objs[sec->file]->merges[sec->relOff];
-      const u32 piece = pieceAt(merge, elfSym(ctx, id).value);
-      const bool isLive = merge.hash[piece].load(relaxed) & 1;
-      if (!isLive)
+      if (!isPieceLive(merge, elfSym(ctx, id).value))
         return NotInSymtab;
     }
   } else if (ctx.arg.gcSections && !(ctx.symFlags[id].load(relaxed) & Marked)) {

@@ -2,7 +2,7 @@
 """Links small assembly files with ld.lld and LINKER and compares the output files and the messages.
 
 usage: check-asm.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG] [--extra=OPTION] [--crel]"""
-import argparse, concurrent.futures, os, re, resource, shlex, struct, subprocess, tempfile, zlib
+import argparse, concurrent.futures, itertools, os, re, resource, shlex, struct, subprocess, tempfile, zlib
 
 
 def functions(*names):
@@ -536,6 +536,12 @@ def staggered(num, distance, size, middle="", backward=False, sections=False):
     return text + "ret\n"
 
 
+def many_strings(first):
+    return '.globl _start\n_start: ret\n.section .debug_str,"MS",@progbits,1\n' + "".join(
+        f'.L{i}: .asciz "{i}"\n' for i in range(first, 150000)) + '.section .debug_info,""\n' + "".join(
+        f".long .L{i}, .L{i} + 1\n" for i in range(first, 150000, 100))
+
+
 A64_PIC = "-no-pie", "-pie", "-shared", "-shared -Bsymbolic", "-static"
 KEEP_GOING = "--noinhibit-exec --unresolved-symbols=ignore-all"  # Compares the output in spite of errors.
 # The read-only section makes the code two segments, and the file short.
@@ -899,9 +905,9 @@ OPTIONS = {  # the files, and the command lines that link them
     # Not even a thunk reaches these.
     "aarch64-thunk-range": ([A64_FAR + ".globl _start\n_start: bl far\nb far+4\n.word %pltpcrel(far)\n" + '.section .text.far,"ax"\nfar: bl _start\n.data\n.word %pltpcrel(far)\n'],
         [f"--threads=1 {o} -T t 1.o" for o in ("", "-pie")], {"t": THUNK_SCRIPT.format("0x200000000")}),
-    # So many different strings that the hash tables grow
-    "many-strings": (['.globl _start\n_start: ret\n.section .debug_str,"MS",@progbits,1\n' + "".join(f'.asciz "{i}"\n' for i in range(k, 150000)) for k in (0, 75000)],
-        ["1.o 2.o -z muldefs", "2.o 1.o -z muldefs", "-O2 1.o 2.o -z muldefs"]),
+    # So many different strings that the hash tables grow. With the last string of 2.o, which has no end, they keep lld's order.
+    "many-strings": ([many_strings(0), '.section .debug_str,"MS",@progbits,1\n.ascii "a"\n', many_strings(75000)],
+        ["1.o 3.o -z muldefs", "3.o 1.o -z muldefs", "-O2 1.o 3.o -z muldefs", "2.o 1.o 3.o -z muldefs --noinhibit-exec"]),
     # The first pass finds the kept function just in reach. A thunk before it in its output section moves it.
     "aarch64-thunk-folded": ([A64_FAR + '.globl _start, near2, far\n_start: bl near2\nbl local2\n.section .text.first,"ax"\nbl far\n.section .text.near1,"ax"\nmov x0, 1\nret\n'
         '.section .text.near2,"ax"\nnear2: local2: mov x0, 1\nret\n.data\nfar: .long 0\n'],
@@ -3194,6 +3200,20 @@ SCRIPTS = {"no-eh-frame.t": "SECTIONS { .text : { *(.text .text.*) } /DISCARD/ :
 ENV = {**os.environ, "LLVM_DISABLE_SYMBOLIZATION": "1"}
 
 
+def without_string_order(output):
+    """Sorts the strings of .debug_str, and replaces each word of .debug_info by the string at that offset."""
+    shoff, n, shstrndx = struct.unpack_from("<Q", output, 0x28)[0], *struct.unpack_from("<HH", output, 0x3c)
+    headers = [struct.unpack_from("<IIQQQQIIQQ", output, shoff + 64 * i) for i in range(n)]
+    names = headers[shstrndx][4]
+    places = {output[names + h[0]:output.index(0, names + h[0])]: (h[4], h[4] + h[5]) for h in headers}
+    (begin, end), (info, infoEnd) = places[b".debug_str"], places[b".debug_info"]
+    strings = output[begin:end]
+    targets = [strings[off:strings.index(0, off)] for off, in struct.iter_unpack("<I", output[info:infoEnd])]
+    rest = [output[i:j] for i, j in itertools.pairwise(sorted([0, begin, end, info, infoEnd, len(output)]))
+            if i not in (begin, info)]
+    return sorted(strings.split(b"\0")), targets, rest
+
+
 def patch(path, edits):
     """Sets st_shndx of symbols: SYMBOL=ST_SHNDX[:ENTRY], where ENTRY is for a new SHT_SYMTAB_SHNDX section. entries=N sets
     the number of its entries, member=N the first member of the first section group, crel=HEX the contents of the
@@ -3295,6 +3315,9 @@ def check(a, name, files, lines, scripts={}):
                     with open(d + "/out", "rb") as f:
                         output = f.read()
                     os.unlink(d + "/out")
+                    # Large .debug_str sections have an order of their own.
+                    if name == "many-strings" and "-O2" not in line and "2.o" not in line:
+                        output = without_string_order(output)
                 messages = r.stderr.replace(os.path.basename(ld) + ": ", "").replace(
                     "LLVM ERROR: IO failure on output stream", "error: cannot write /dev/full")
                 if "backward reference detected" in messages:  # ld.lld orders them by address

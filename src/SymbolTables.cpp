@@ -91,8 +91,7 @@ static bool localInSymtab(const ObjFile &file, u32 symIndex) {
   const Sec &sec = file.secs[secIndex];
   if (!(sec.flags & SPieces))
     return true;
-  const Merge &merge = file.merges[sec.relOff];
-  return merge.hash[pieceAt(merge, sym.value)].load(relaxed) & 1;
+  return isPieceLive(file.merges[sec.relOff], sym.value);
 }
 
 // Copy relocations and canonical PLT entries

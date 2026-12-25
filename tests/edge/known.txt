@@ -93,6 +93,8 @@ map-tls | -T a.lds a.o -o %o -Map=- --noinhibit-exec --gc-sections | messages
 map-tls | -T a.lds a.o -o %o -Map=- --noinhibit-exec --emit-relocs | messages
 map-tls | -T a.lds a.o b.o -o %o -Map=- --noinhibit-exec | messages
 merge-debug-str | a.o bad.o b.o badeh.o -o %o | messages
+merge-debug-str | a.o ma.o mb.o -o %o | output
+merge-debug-str | a.o mb.o ma.o b.o -o %o --compress-debug-sections=zlib | output
 merge-section-symbol | 12 refused
 ordering | 4 refused
 ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt | messages

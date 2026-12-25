@@ -35,11 +35,14 @@ static inline bool markTarget(ObjFile &file, u32 secIndex, u64 offset, bool bySe
   const Sec &sec = file.secs[secIndex];
   if (sec.flags & SPieces) {
     const Merge &merge = file.merges[sec.relOff];
-    if ((bySection && offset >= sec.size) || !merge.numPieces)
+    if ((bySection && offset >= sec.size) || !sec.size)
       return false;
-    atomic<u32> &hash = merge.hash[pieceAt(merge, offset)];
-    if (!(hash.load(relaxed) & 1))
-      hash.fetch_or(1, relaxed);
+    // All debug strings are live, and have no hashes.
+    if (merge.hash) {
+      atomic<u32> &hash = merge.hash[pieceAt(merge, offset)];
+      if (!(hash.load(relaxed) & 1))
+        hash.fetch_or(1, relaxed);
+    }
   }
   markSection(file, secIndex, stack);
   return true;

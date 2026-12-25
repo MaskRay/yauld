@@ -758,7 +758,7 @@ template <bool CopyRelocs> void SectionDigester<CopyRelocs>::createPieces() {
       sec.flags &= ~SRoot;
     if (sec.flags & SPieces) {
       sec.relOff = file.merges.size;
-      file.merges.push({&sec, file.data + sec.off, 0, 0, nullptr, nullptr, nullptr, 0, 0});
+      file.merges.push({&sec, file.data + sec.off, 0, 0, nullptr, nullptr, 0, 0});
     } else if (sec.flags & SEh) {
       file.ehs.push({&sec, {}, {}});
     }

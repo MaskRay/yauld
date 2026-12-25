@@ -402,7 +402,7 @@ static Place resolve(Ctx &ctx, const ObjFile &file, const Rela &rel) {
   if (!merge.numPieces || !(target.stateOf(sec) & Live) || (isSection && inputOffset >= sec->size))
     return symbolic;
   const u32 piece = pieceAt(merge, inputOffset);
-  const u64 outputOffset = merge.out[piece] + (inputOffset - merge.off[piece]);
+  const u64 outputOffset = merge.pieces[piece].out + (inputOffset - merge.pieces[piece].off);
   return {Place::Merged, merge.parent, outputOffset + (isSection ? 0 : addend)};
 }
 

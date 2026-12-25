@@ -123,14 +123,18 @@ struct Merge {
   const u8 *data;
   u32 numPieces;
   u32 parent;        // index in Ctx::mergedSecs
-  u32 *off;          // input offsets of the pieces
+  struct Piece {
+    u32 off; // in the input section
+    u32 out; // in the merged section, 0 for dropped pieces
+  };
+  Piece *pieces;     // and one more, for the end of the section
   atomic<u32> *hash; // hash of a piece; the lowest bit tells whether it is live
-  u32 *out;          // offsets in the merged section, 0 for dropped pieces
   u64 key;           // sections with equal keys are merged
   u8 p2align;
   u32 entsize;
-  u32 *buckets = nullptr; // for debug strings: the piece at each multiple of 1 << bucketShift
-  u8 bucketShift = 0;
+  // For debug strings: the piece at each multiple of bucketSize
+  static constexpr u32 bucketSize = 64;
+  u32 *buckets = nullptr;
 };
 
 constexpr u32 noRel = ~0u;

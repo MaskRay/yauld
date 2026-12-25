@@ -104,7 +104,7 @@ bool LiveTracer::isDead(Item symbol) {
     return false;
   const ElfSym &sym = symbol.kind == Item::Global ? elfSym(ctx, symbol.index) : file.syms[symbol.index];
   const Merge &merge = file.merges[sec->relOff];
-  return !(merge.hash[pieceAt(merge, sym.value)].load(relaxed) & 1);
+  return !isPieceLive(merge, sym.value);
 }
 
 string LiveTracer::describe(Item item) {

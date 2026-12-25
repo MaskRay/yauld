@@ -617,10 +617,11 @@ private:
   u8 *at;
   const std::optional<u64> tombstone;
 
-  // The merged section of the last reference to a string, its address and the index of the piece.
-  const Merge *lastMerge = nullptr;
-  u64 lastVA = 0;
-  u32 lastPiece = 0;
+  // The symbol of the last reference to a string, most often a section symbol, and what it stands for
+  u32 stringSym = 0;
+  u64 symValue = 0;
+  const Merge *strings = nullptr;
+  u64 stringsVA = 0; // address of the merged section
 };
 } // namespace
 
@@ -636,26 +637,20 @@ bool NonAllocRelocator::isFolded(u32 symIndex) const {
 
 // Relocates a 32-bit reference to a piece of a merged section. Returns false if this is none, or if it is not in range.
 bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
-  const ElfSym &sym = file.syms[rel.sym];
-  const Sec &target = file.secs[file.secOf(sym)];
-  const u64 offset = sym.value + rel.addend;
-  if (offset >= target.size)
+  if (rel.sym != stringSym) {
+    const ElfSym &sym = file.syms[rel.sym];
+    const Sec &target = file.secs[file.secOf(sym)];
+    stringSym = rel.sym;
+    symValue = sym.value;
+    strings = &file.merges[target.relOff];
+    stringsVA = ctx.outs[ctx.outOfClass[target.osec]].addr + offsetOf(ctx, *mergedOf(ctx, file, target).leader);
+  }
+  const u64 offset = symValue + rel.addend;
+  if (offset >= strings->sec->size)
     return false;
-
-  const Merge &merge = file.merges[target.relOff];
-  if (&merge != lastMerge) {
-    lastMerge = &merge;
-    lastVA = ctx.outs[ctx.outOfClass[target.osec]].addr + offsetOf(ctx, *mergedOf(ctx, file, target).leader);
-    lastPiece = 0;
-  }
-  // Most references go to the same piece as the last one, or to the next.
-  auto isInPiece = [&] { return merge.off[lastPiece] <= offset && offset < merge.off[lastPiece + 1]; };
-  if (!isInPiece()) {
-    ++lastPiece;
-    if (lastPiece >= merge.numPieces || !isInPiece())
-      lastPiece = pieceAt(merge, offset);
-  }
-  const u64 value = lastVA + merge.out[lastPiece] + (offset - merge.off[lastPiece]);
+  const u32 index = strings->buckets ? pieceInBucket(*strings, offset) : pieceAt(*strings, offset);
+  const Merge::Piece &piece = strings->pieces[index];
+  const u64 value = stringsVA + piece.out + (offset - piece.off);
   if (value > UINT32_MAX)
     return false;
   write<u32>(loc, value);

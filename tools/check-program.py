@@ -35,8 +35,9 @@ AARCH64 = {
     "aarch64-O0-gc": ("-O0 -fPIE -ffunction-sections -fdata-sections", "-pie -Wl,--gc-sections,--icf=all"),
     "aarch64-no-pie": ("-O2 -fno-pic", "-no-pie"),
     "aarch64-no-relax": ("-O2 -fPIC", "-no-pie -Wl,--no-relax"),
-    "aarch64-static": ("-O2 -fno-pic", "-static"),
-    "aarch64-static-pie": ("-O2 -fPIE", "-static-pie"),
+    # libc.a has so many debug strings that their order is not that of lld.
+    "aarch64-static": ("-O2 -fno-pic", "-static -Wl,--strip-debug"),
+    "aarch64-static-pie": ("-O2 -fPIE", "-static-pie -Wl,--strip-debug"),
     "aarch64-now": ("-O2 -fPIC -g", "-pie -Wl,-z,now,-z,separate-code,--gdb-index"),
     "aarch64-O2": ("-O2 -fPIE", "-pie -Wl,-O2"),
     "aarch64-gcc-pie": ("-O2 -fPIE", "-pie"),
