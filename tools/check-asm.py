@@ -908,6 +908,10 @@ OPTIONS = {  # the files, and the command lines that link them
     # So many different strings that the hash tables grow. With the last string of 2.o, which has no end, they keep lld's order.
     "many-strings": ([many_strings(0), '.section .debug_str,"MS",@progbits,1\n.ascii "a"\n', many_strings(75000)],
         ["1.o 3.o -z muldefs", "3.o 1.o -z muldefs", "-O2 1.o 3.o -z muldefs", "2.o 1.o 3.o -z muldefs --noinhibit-exec"]),
+    # The names are those after --wrap: __real_foo is gone, and in 2.o foo is, too.
+    "wrap-call-graph": ([START + "".join(DEFINE.format(*names) for names in (("a", "foo"), ("z", "__real_foo"), ("foo", "a"), ("__wrap_foo", "z"))),
+        START + "".join(DEFINE.format(*names) for names in (("a", "foo"), ("z", "a"), ("foo", "a"), ("__wrap_foo", "z")))],
+        [f"--wrap=foo --call-graph-ordering-file=calls {i}.o" for i in (1, 2)], {"calls": "z foo 9\na __wrap_foo 5\n__real_foo a 3\n"}),
     # Several names differ from the reference only in case. ld.lld suggests the first one in a DenseMap.
     "spelling": ([START + "call abcdef\n" + "".join(f"{n}: nop\n" for n in "AbcDeF abcDeF abCdEF aBCdeF aBCdEf ABcDef".split())], ["1.o"]),
     # Definitions in 6.o dismiss three backward references. 1.o gives their symbols ids that differ by 64, which is the

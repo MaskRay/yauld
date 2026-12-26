@@ -112,9 +112,13 @@ static u32 internHashed(Ctx &ctx, string_view name, u64 hash) {
 
 u32 yauld::intern(Ctx &ctx, string_view name) { return internHashed(ctx, name, XXH3_64bits(name.data(), name.size())); }
 
-u32 yauld::findSymbol(Ctx &ctx, string_view name) {
+u32 yauld::findUnwrapped(Ctx &ctx, string_view name) {
   const u64 hash = XXH3_64bits(name.data(), name.size());
-  const u32 id = lookUp(ctx, name, tagOf(hash), bucketOf(ctx, hash).load(acquire), 0);
+  return lookUp(ctx, name, tagOf(hash), bucketOf(ctx, hash).load(acquire), 0);
+}
+
+u32 yauld::findSymbol(Ctx &ctx, string_view name) {
+  const u32 id = findUnwrapped(ctx, name);
   const auto it = ctx.redirected.find(id);
   return it == ctx.redirected.end() ? id : it->second;
 }

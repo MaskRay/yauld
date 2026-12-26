@@ -66,6 +66,8 @@ u32 newClass(Ctx &ctx, string_view name);
 u32 intern(Ctx &ctx, string_view name);
 // Returns 0 if there is none.
 u32 findSymbol(Ctx &ctx, string_view name);
+// The same, but ignores --wrap: the symbol itself has the name.
+u32 findUnwrapped(Ctx &ctx, string_view name);
 
 string demangle(string_view name);
 // Returns the name as it is with --no-demangle.

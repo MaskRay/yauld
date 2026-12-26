@@ -222,7 +222,7 @@ static void readCallGraphFile(Ctx &ctx, CallGraph &graph) {
   }
   DenseMap<u32, u32> idToNameIndex;
   for (auto [name, index] : nameIndices)
-    if (u32 id = findSymbol(ctx, name))
+    if (u32 id = findUnwrapped(ctx, name))
       idToNameIndex[id] = index;
 
   // As in lld, if several symbols have a name, the last one counts, in the order of the files. In each file, the global
