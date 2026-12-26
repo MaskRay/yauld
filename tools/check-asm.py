@@ -1417,6 +1417,11 @@ piecelisted: .asciz "b"
             "1.o 3.o --start-lib 4.o --end-lib lib.so", "1.o 3.o lib.so --as-needed lib2.so",
             "lib.so --as-needed lib2.so 1.o 3.o", "1.o 2.o --start-lib 4.o --end-lib lib.so",
             "2.o 1.o lib.so --as-needed lib2.so"))]),
+    # f and g become undefined after the scan: f@V1 is an error in a live section, and others may not need a PLT entry.
+    "demoted-version": ([START + ".weak f\n.symver f, f@V1\ncall f\n", START + '.section .text.dead,"ax"\n.weak f\n.symver f, f@V1\ncall f\n',
+                         START + ".weak f, g\ncall f\nmov g@gotpcrel(%rip), %rax\n", ".globl f, g\n.type f,@function\n.type g,@function\nf: g: ret\n"], [
+        "1.o lib2.so", "1.o --as-needed lib2.so", "-shared 1.o --as-needed lib2.so --gc-sections --unresolved-symbols=ignore-all", "2.o --as-needed lib2.so --gc-sections",
+        "3.o --as-needed lib2.so", "3.o --as-needed lib2.so -z nodynamic-undefined-weak"], {"lib2.ver": "V1 { global: *; };"}),
     "range": ([START + ".data\n.long big\n",
                '.section .eh_frame,"a",@unwind\nc: .long 20\n.long 0\n.byte 1\n.asciz "zPR"\n'
                ".byte 1,120,16,6,3\n.long big\n.byte 27,0\n"

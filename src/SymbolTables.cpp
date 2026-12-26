@@ -34,6 +34,20 @@ bool yauld::isListedOrUsed(Ctx &ctx, u32 id) {
   return isUsed || ctx.retainedSymbols->contains(nameInSymtab(ctx, id));
 }
 
+// Makes a symbol of a shared library that is not needed undefined. Returns its state.
+[[gnu::noinline]] static u32 demoteShared(Ctx &ctx, u32 id) {
+  // The dynamic linker resolves an ifunc of a shared library; here it is a function.
+  u32 type = typeOf(ctx, id);
+  if (type == STT_GNU_IFUNC)
+    type = STT_FUNC;
+  const u32 state = ctx.symState[id];
+  ctx.symDef[id] = {};
+  // The scan has not seen that a reference to foo@v is now an error, or that the symbol is no longer preemptible.
+  if (state & UsedInObj && (state & Versioned || !ctx.dynamicUndefined))
+    setFlag(ctx.rescan);
+  return withType((state & ~(KindMask | BindingMask)) | KUndef | Weak, type);
+}
+
 // lld: demoteSymbolsAndComputeIsPreemptible. Symbols in dropped sections, unused definitions of archives and symbols of
 // shared libraries that are not needed become undefined.
 static void demoteSymbol(Ctx &ctx, u32 id) {
@@ -52,12 +66,7 @@ static void demoteSymbol(Ctx &ctx, u32 id) {
     state = (state & ~(KindMask | VersionLocal)) | KUndef;
     ctx.symDef[id] = {};
   } else if (oldKind == KShared && !dsoOf(ctx, id).needed.load(relaxed)) {
-    // The dynamic linker resolves an ifunc of a shared library; here it is a function.
-    u32 type = typeOf(ctx, id);
-    if (type == STT_GNU_IFUNC)
-      type = STT_FUNC;
-    state = withType((state & ~(KindMask | BindingMask)) | KUndef | Weak, type);
-    ctx.symDef[id] = {};
+    state = demoteShared(ctx, id);
   }
   ctx.symState[id] = state;
   const u32 kind = state & KindMask;
