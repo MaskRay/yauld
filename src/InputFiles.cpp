@@ -200,7 +200,7 @@ static bool isElf(Ctx &ctx, const string &name, const u8 *data, u64 size) {
   const u8 elfClass = data[EI_CLASS];
   if (elfClass != ELFCLASS32 && elfClass != ELFCLASS64)
     fatal(ctx, name + ": corrupted ELF file: invalid file class");
-  if (size < (elfClass == ELFCLASS64 ? sizeof(Ehdr) : sizeof(Elf32_Ehdr)))
+  if (size < formatOf(data).ehdr)
     fatal(ctx, name + ": corrupted ELF file: file is too short");
   return true;
 }
@@ -342,8 +342,8 @@ void ArchiveReader::run() {
 
 // --format=binary
 
-// Makes an object that has the contents of a file as its .data, and symbols for its start, end and size. readFiles()
-// sets the machine. (lld: BinaryFile::parse)
+// Makes a 64-bit object, for any target, that has the contents of a file as its .data, and symbols for its start, end
+// and size. (lld: BinaryFile::parse)
 static ObjFile *wrapBinary(const Mapped &file) {
   string prefix = "_binary_" + file.path;
   for (char &c : prefix)
@@ -547,9 +547,8 @@ static void addFile(Ctx &ctx, Arg &arg) {
   if (arg.kind == Arg::JustSymbols) {
     if (!isElf(ctx, file.path, file.data, file.size))
       fatal(ctx, file.path + ": not an ELF file");
-    const u64 shoff = ((const Ehdr *)file.data)->shoff;
-    const bool is64Bit = file.data[EI_CLASS] == ELFCLASS64;
-    if (is64Bit && (shoff > file.size || file.size - shoff < sizeof(Shdr)))
+    const u64 shoff = readEhdr(file.data).shoff;
+    if (shoff > file.size || file.size - shoff < formatOf(file.data).shdr)
       fatal(ctx, file.path + ": section header table goes past the end of the file: e_shoff = " + hex(shoff));
     ObjFile *obj = newObj(file.data, file.size, save(file.path), {});
     obj->justSymbols = true;
@@ -774,10 +773,6 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
   if (!ctx.arch)
     fatal(ctx, "target emulation unknown: -m or at least one .o file required");
   ctx.hasRarePrefixes = ctx.arg.zKeepTextPrefix || ctx.arg.zKeepDataPrefix;
-  if (ctx.hasBinary)
-    for (u32 id = 1; id < ctx.objs.size(); ++id)
-      if (ctx.objs[id]->isBinary)
-        ((Ehdr *)ctx.objs[id]->data)->machine = ctx.arch->machine;
 
   allocSymbols(ctx);
   // One bucket for each KiB of input

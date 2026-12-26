@@ -476,8 +476,8 @@ static void assignElfOffsets(Ctx &ctx) {
     }
   }
   // As in lld, there is space for the section headers even with -z nosectionheader.
-  ctx.shdrOff = alignTo(off, 8);
-  ctx.fileSize = ctx.shdrOff + numHeaders * sizeof(Shdr);
+  ctx.shdrOff = alignTo(off, ctx.arch->elf.word);
+  ctx.fileSize = ctx.shdrOff + u64(numHeaders) * ctx.arch->elf.shdr;
 
   // The location counter of SECTIONS may have gone back.
   for (const OutSec &out : ctx.outs) {

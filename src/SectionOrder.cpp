@@ -266,28 +266,15 @@ static void readCallGraphFile(Ctx &ctx, CallGraph &graph) {
   }
 }
 
-// Returns the symbols of the first relocation section of .llvm.call-graph-profile: a caller and a callee for each
-// count.
-static std::vector<u32> getProfileSymbols(Ctx &ctx, const ObjFile &file) {
-  std::vector<u32> symIndices;
-  for (u32 h = 1; h < file.numShdrs && symIndices.empty(); ++h) {
+// Returns the relocations of .llvm.call-graph-profile: a caller and a callee for each count.
+static std::vector<Rela> getProfileRelocs(Ctx &ctx, const ObjFile &file) {
+  std::vector<Rela> rels;
+  for (u32 h = 1; h < file.numShdrs && rels.empty(); ++h) {
     const Shdr &shdr = file.shdrs[h];
-    if (shdr.info != file.callGraph || (shdr.type != SHT_REL && !isRelocType(shdr.type)))
-      continue;
-    if (shdr.type != SHT_REL) {
-      for (const Rela &rel : readRelocs(ctx, file, shdr))
-        symIndices.push_back(rel.sym);
-      continue;
-    }
-    if (shdr.offset > file.size || shdr.size > file.size - shdr.offset)
-      failFile(ctx, file, "a section extends past the end of the file");
-    constexpr u32 relSize = 16; // r_offset and r_info
-    for (u64 off = 0; off + relSize <= shdr.size; off += relSize) {
-      const u64 info = read<u64>(file.data + shdr.offset + off + 8);
-      symIndices.push_back(info >> 32);
-    }
+    if (shdr.info == file.callGraph && isRelocType(shdr.type))
+      rels = readRelocs(ctx, file, shdr);
   }
-  return symIndices;
+  return rels;
 }
 
 // Reads the .llvm.call-graph-profile sections, which have a count of 8 bytes for each pair of symbols. (lld:
@@ -301,18 +288,18 @@ static void readCallGraphSections(Ctx &ctx, CallGraph &graph) {
       fatal(ctx, "section [index " + std::to_string(file->callGraph) +
                      "] has invalid sh_entsize: expected 8, but got " + std::to_string(shdr.entsize));
 
-    const std::vector<u32> symIndices = getProfileSymbols(ctx, *file);
-    if (symIndices.empty()) {
+    const std::vector<Rela> rels = getProfileRelocs(ctx, *file);
+    if (rels.empty()) {
       warn(ctx, "SHT_LLVM_CALL_GRAPH_PROFILE exists, but relocation section doesn't");
       continue;
     }
     const size_t numCounts = shdr.size / 8;
-    if (symIndices.size() != numCounts * 2)
+    if (rels.size() != numCounts * 2)
       fatal(ctx, "number of relocations doesn't match Weights");
 
     for (size_t i = 0; i < numCounts; ++i) {
-      const Sec *from = getSection(ctx, *file, symIndices[i * 2]);
-      const Sec *to = getSection(ctx, *file, symIndices[i * 2 + 1]);
+      const Sec *from = getSection(ctx, *file, rels[i * 2].sym);
+      const Sec *to = getSection(ctx, *file, rels[i * 2 + 1].sym);
       if (from && to)
         graph.addCall(from, to, read<u64>(file->data + shdr.offset + i * 8));
     }

@@ -218,7 +218,9 @@ static bool hasNoDynsym(Ctx &ctx) { return ctx.synFile->stateOf(&synSec(ctx, Syn
 // lld: GnuHashTableSection. The symbols are sorted by bucket and follow the others in .dynsym. The table has a header,
 // a Bloom filter, the index of the first symbol of each bucket, and the hashes, where the lowest bit marks the last one
 // of a bucket.
-static void buildGnuHash(Ctx &ctx, const Vec<HashedSym> &syms) {
+template <class BloomWord> static void buildGnuHash(Ctx &ctx, const Vec<HashedSym> &syms) {
+  constexpr u32 bloomBits = 8 * sizeof(BloomWord);
+  constexpr u32 bloomUnits = sizeof(BloomWord) / sizeof(u32);
   constexpr u32 headerWords = 4;
   constexpr u32 bloomShift = 26;
   // As in lld, the table is empty if a script discards .dynsym.
@@ -226,15 +228,15 @@ static void buildGnuHash(Ctx &ctx, const Vec<HashedSym> &syms) {
   const u32 numHashed = isDiscarded ? 0 : syms.size;
   const u32 numBuckets = isDiscarded ? 0 : std::max(numHashed / 4, 1u);
 
-  // The size of the filter, in words of 64 bits, is the next power of 2 from which each symbol has 12 bits.
-  const u32 bloomSize = std::bit_ceil(numHashed * 12 / 64 + 1);
+  // The size of the filter, in words of the target, is the next power of 2 from which each symbol has 12 bits.
+  const u32 bloomSize = std::bit_ceil(numHashed * 12 / bloomBits + 1);
   const u32 firstHashed = ctx.dynSyms.size + 1 - numHashed;
-  const u32 numWords = headerWords + 2 * bloomSize + numBuckets + numHashed;
+  const u32 numWords = headerWords + bloomUnits * bloomSize + numBuckets + numHashed;
   ctx.gnuHash.reserve(numWords);
   ctx.gnuHash.size = numWords;
   u32 *header = ctx.gnuHash.data;
-  atomic<u64> *bloom = (atomic<u64> *)(header + headerWords);
-  u32 *buckets = header + headerWords + 2 * bloomSize;
+  auto *bloom = (atomic<BloomWord> *)(header + headerWords);
+  u32 *buckets = header + headerWords + bloomUnits * bloomSize;
   u32 *hashes = buckets + numBuckets;
   header[0] = numBuckets;
   header[1] = firstHashed;
@@ -254,8 +256,8 @@ static void buildGnuHash(Ctx &ctx, const Vec<HashedSym> &syms) {
   parallelFor(ctx, numChunks, [&](size_t chunk) {
     forEach(chunk, [&](const HashedSym &sym, u32 &num) {
       ++num;
-      bloom[sym.hash / 64 & (bloomSize - 1)].fetch_or(1ull << sym.hash % 64 | 1ull << (sym.hash >> bloomShift) % 64,
-                                                      relaxed);
+      const BloomWord bits = 1ull << sym.hash % bloomBits | 1ull << (sym.hash >> bloomShift) % bloomBits;
+      bloom[sym.hash / bloomBits & (bloomSize - 1)].fetch_or(bits, relaxed);
     });
   });
   u32 rangeBegin[numRanges + 1];
@@ -343,7 +345,7 @@ void yauld::layoutDynamicSymbols(Ctx &ctx, const FoundSymbols &found) {
   createVerdef(ctx);
   createVerneed(ctx, needed, lastVersion);
   if (ctx.hasDynsym && ctx.arg.gnuHash)
-    buildGnuHash(ctx, hashed);
+    ctx.arch->elf.word == 8 ? buildGnuHash<u64>(ctx, hashed) : buildGnuHash<u32>(ctx, hashed);
   if (ctx.hasDynsym && ctx.arg.sysvHash)
     buildSysvHash(ctx);
   indexDynamicSymbols(ctx);
@@ -419,7 +421,7 @@ void yauld::computeDynamic(Ctx &ctx) {
   if (ctx.hasRelr && synOut(ctx, SynRelrDyn)) {
     add(config.androidRelrTags ? DT_ANDROID_RELR : DT_RELR, synAddr(ctx, SynRelrDyn));
     add(config.androidRelrTags ? DT_ANDROID_RELRSZ : DT_RELRSZ, synSec(ctx, SynRelrDyn).size);
-    add(config.androidRelrTags ? DT_ANDROID_RELRENT : DT_RELRENT, 8);
+    add(config.androidRelrTags ? DT_ANDROID_RELRENT : DT_RELRENT, ctx.arch->elf.word);
   }
   if (addRange(SynRelaPlt, DT_JMPREL, DT_PLTRELSZ, 0)) {
     static_assert(int(STO_RISCV_VARIANT_CC) == int(STO_AARCH64_VARIANT_PCS));
@@ -443,7 +445,7 @@ void yauld::computeDynamic(Ctx &ctx) {
   }
 
   add(DT_SYMTAB, synAddr(ctx, SynDynsym));
-  add(DT_SYMENT, sizeof(ElfSym));
+  add(DT_SYMENT, ctx.arch->elf.sym);
   add(DT_STRTAB, synAddr(ctx, SynDynstr));
   add(DT_STRSZ, synSec(ctx, SynDynstr).size);
   if (!config.zText)
@@ -487,5 +489,5 @@ void yauld::computeDynamic(Ctx &ctx) {
 
 void yauld::layoutDynamic(Ctx &ctx) {
   computeDynamic(ctx);
-  resizeSynthetic(ctx, SynDynamic, sizeof(ctx.dynamicEntries[0]) * ctx.dynamicEntries.size);
+  resizeSynthetic(ctx, SynDynamic, 2 * ctx.arch->elf.word * u64(ctx.dynamicEntries.size));
 }

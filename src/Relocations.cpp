@@ -750,7 +750,7 @@ template <bool Relocatable> void NonAllocRelocator::run() {
     // Almost all relocations are absolute, and their symbols need nothing special.
     const bool hasFlags = symVA >> 62;
     if (likely(!Relocatable && !hasFlags && rel.offset + 8 <= sec.size && !isDead)) {
-      if (rel.type == arch.symbolicRel) {
+      if (rel.type == arch.abs64Rel) {
         write<u64>(loc, value);
         continue;
       }

@@ -330,7 +330,7 @@ static void iterateAddresses(Ctx &ctx, ThunkCreator &thunks, RISCVRelaxer &relax
     }
     if (synOut(ctx, SynRelrDyn) && encodeRelr(ctx)) {
       isResized = true;
-      resizeSynthetic(ctx, SynRelrDyn, sizeof(u64) * ctx.relr.size);
+      resizeSynthetic(ctx, SynRelrDyn, ctx.arch->elf.word * u64(ctx.relr.size));
     }
     isResized |= layoutTaggedGlobals(ctx);
     isResized |= updateEhFrameHdr(ctx);

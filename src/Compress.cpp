@@ -3,21 +3,31 @@
 // lld: InputSection::decompress, OutputSection::maybeCompress
 
 #include "Compress.h"
+#include "Arch.h"
 #include <optional>
 #include <zlib.h>
 #include <zstd.h>
 
 using namespace yauld;
 
+Elf64_Chdr yauld::readChdr(const ObjFile &file, u64 off) {
+  const u8 *at = file.data + off;
+  if (file.data[EI_CLASS] == ELFCLASS64)
+    return read<Elf64_Chdr>(at);
+  const Elf32_Chdr chdr = read<Elf32_Chdr>(at);
+  return {chdr.ch_type, 0, chdr.ch_size, chdr.ch_addralign};
+}
+
 u64 yauld::decompressedSize(const ObjFile &file, u32 header) {
-  return read<Elf64_Chdr>(file.data + file.shdrs[header].offset).ch_size;
+  return readChdr(file, file.shdrs[header].offset).ch_size;
 }
 
 const char *yauld::decompress(const ObjFile &file, u32 header, u8 *out) {
   const Shdr &shdr = file.shdrs[header];
-  const Elf64_Chdr chdr = read<Elf64_Chdr>(file.data + shdr.offset);
-  const u8 *in = file.data + shdr.offset + sizeof chdr;
-  const size_t inSize = shdr.size - sizeof chdr;
+  const Elf64_Chdr chdr = readChdr(file, shdr.offset);
+  const u32 headerSize = formatOf(file.data).chdr;
+  const u8 *in = file.data + shdr.offset + headerSize;
+  const size_t inSize = shdr.size - headerSize;
   uLongf outSize = chdr.ch_size;
   if (chdr.ch_type == ELFCOMPRESS_ZSTD) {
     outSize = ZSTD_decompress(out, outSize, in, inSize);
@@ -113,13 +123,17 @@ std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression
     if (status != Z_OK)
       errorOrWarn(ctx, "--compress-sections: deflateInit2 returned " + std::to_string(status));
 
-  struct Header {
-    Elf64_Chdr chdr;
-    u8 zlib[2]; // CMF and FLG
-  };
-  Header &header = *alloc<Header>();
-  header = {{compression.type, 0, data.size(), 1}, {0x78, 1}};
-  parts[0] = {(char *)&header, sizeof header.chdr + (isZlib ? sizeof header.zlib : 0)};
+  string header;
+  if (ctx.arch->elf.elfClass == ELFCLASS32) {
+    const Elf32_Chdr chdr{compression.type, u32(data.size()), 1};
+    header.assign((const char *)&chdr, sizeof chdr);
+  } else {
+    const Elf64_Chdr chdr{compression.type, 0, data.size(), 1};
+    header.assign((const char *)&chdr, sizeof chdr);
+  }
+  if (isZlib)
+    header += "\x78\x01"; // CMF and FLG
+  parts[0] = save(header);
   if (isZlib) {
     uLong checksum = 1;
     for (size_t i = 0; i < numShards; ++i)

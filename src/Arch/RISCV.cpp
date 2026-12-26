@@ -33,6 +33,7 @@ struct RISCV final : Arch {
     copyRel = R_RISCV_COPY;
     irelativeRel = R_RISCV_IRELATIVE;
     abs32Rel = R_RISCV_32;
+    abs64Rel = R_RISCV_64;
     dtpBias = 0x800;
     maxPageSize = 4096;
     commonPageSize = 4096;

@@ -68,8 +68,8 @@ void yauld::findTaggedSymbols(Ctx &ctx) {
   for (const ObjFile *file : ctx.liveObjs)
     for (u32 i = 1; i < file->numShdrs; ++i) {
       const Shdr &shdr = file->shdrs[i];
-      const bool isRelocs = shdr.type == SHT_RELA || shdr.type == SHT_REL || shdr.type == SHT_CREL;
-      if (isRelocs && shdr.info < file->numShdrs && file->shdrs[shdr.info].type == SHT_AARCH64_MEMTAG_GLOBALS_STATIC)
+      if (isRelocType(shdr.type) && shdr.info < file->numShdrs &&
+          file->shdrs[shdr.info].type == SHT_AARCH64_MEMTAG_GLOBALS_STATIC)
         addReferences(ctx, *file, shdr, numReferences);
     }
 

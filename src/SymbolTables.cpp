@@ -5,6 +5,8 @@
 // Writes the entries.
 
 #include "SymbolTables.h"
+#include "Arch.h"
+#include "Digest.h"
 #include "DynamicSections.h"
 #include "InputFiles.h"
 #include "Layout.h"
@@ -107,8 +109,7 @@ static bool localInSymtab(const ObjFile &file, u32 symIndex) {
 
 // lld: SharedFile::isReadOnly. Whether the address in the shared library is read-only at run time
 static bool isReadOnly(const DsoFile &dso, u64 va) {
-  const Ehdr &header = *(const Ehdr *)dso.data;
-  for (const Phdr &phdr : std::span((const Phdr *)(dso.data + header.phoff), header.phnum)) {
+  for (const Phdr &phdr : phdrsOf(dso)) {
     const bool isMapped = phdr.type == PT_LOAD || phdr.type == PT_GNU_RELRO;
     if (isMapped && !(phdr.flags & PF_W) && va - phdr.vaddr < phdr.memsz)
       return true;
@@ -119,11 +120,8 @@ static bool isReadOnly(const DsoFile &dso, u64 va) {
 // lld: SharedSymbol::getAlignment. The alignment is not known, but the value and the section limit it.
 static u64 alignmentOf(const DsoFile &dso, const ElfSym &sym) {
   u64 align = sym.value ? sym.value & -sym.value : 1ull << 63;
-  const Ehdr &header = *(const Ehdr *)dso.data;
-  if (sym.shndx && sym.shndx < header.shnum) {
-    const Shdr *shdrs = (const Shdr *)(dso.data + header.shoff);
-    align = std::min<u64>(align, shdrs[sym.shndx].addralign);
-  }
+  if (sym.shndx && sym.shndx < dso.numShdrs)
+    align = std::min<u64>(align, dso.shdrs[sym.shndx].addralign);
   return align;
 }
 
@@ -566,7 +564,7 @@ static u64 tlsBaseFor(Ctx &ctx, const ObjFile &file) {
 }
 
 // Sets st_shndx for a section index or reservedShndx(). Returns whether it can hold that.
-static inline bool setShndx(ElfSym &sym, u32 shndx) {
+template <class Entry> static inline bool setShndx(Entry &sym, u32 shndx) {
   sym.shndx = shndx;
   if (likely(shndx < SHN_LORESERVE || shndx >= reservedShndx(SHN_LORESERVE)))
     return true;
@@ -574,15 +572,23 @@ static inline bool setShndx(ElfSym &sym, u32 shndx) {
   return false;
 }
 
-// Does this for an entry of .symtab.
-static inline void setSymtabShndx(Ctx &ctx, ElfSym &sym, u32 shndx) {
+// Calls fn with a null pointer to the type of the entries of .symtab and .dynsym, so that loops are compiled for each.
+static void withEntryType(Ctx &ctx, auto fn) {
+  if (ctx.arch->elf.elfClass == ELFCLASS64)
+    fn((ElfSym *)nullptr);
+  else
+    fn((ElfSym32 *)nullptr);
+}
+
+// Does the same as setShndx() for an entry of .symtab.
+template <class Entry> static inline void setSymtabShndx(Ctx &ctx, Entry &sym, u32 shndx) {
   if (!setShndx(sym, shndx) && !ctx.symtabShndx.empty())
-    ctx.symtabShndx[&sym - (ElfSym *)synAt(ctx, SynSymtab)] = shndx;
+    ctx.symtabShndx[&sym - (Entry *)synAt(ctx, SynSymtab)] = shndx;
 }
 
 // The address of the ifunc is its PLT entry. The dynamic linker must not call that as a resolver.
 // Returns the section index.
-static u32 setCanonical(Ctx &ctx, ElfSym &sym) {
+template <class Entry> static u32 setCanonical(Ctx &ctx, Entry &sym) {
   sym.info = (sym.info & 0xf0) | STT_FUNC;
   sym.size = 0;
   return ctx.syn[SynIplt].out + 1;
@@ -599,15 +605,14 @@ static u32 addName(char *strtab, auto &pos, string_view name) {
   return off;
 }
 
-// Writes the local symbols of a file to .symtab and their names to .strtab.
-void yauld::writeLocals(Ctx &ctx, const ObjFile &file) {
-  ElfSym *at = (ElfSym *)synAt(ctx, SynSymtab) + file.localStart;
+template <class Entry> static void writeLocals(Ctx &ctx, const ObjFile &file) {
+  Entry *at = (Entry *)synAt(ctx, SynSymtab) + file.localStart;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = file.localName;
-  ctx.out.prepare((u8 *)at - ctx.out.buf, file.numLocals * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)at - ctx.out.buf, file.numLocals * sizeof(Entry));
   ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, file.localNameSize);
   if (!file.fileSym.empty())
-    *at++ = {addName(strtab, namePos, file.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
+    *at++ = ElfSym{addName(strtab, namePos, file.fileSym), STT_FILE, 0, SHN_ABS, 0, 0};
 
   for (u32 i = 1; i < file.firstGlobal; ++i) {
     if (!localInSymtab(file, i))
@@ -630,6 +635,11 @@ void yauld::writeLocals(Ctx &ctx, const ObjFile &file) {
   }
 }
 
+// Writes the local symbols of a file to .symtab and their names to .strtab.
+void yauld::writeLocals(Ctx &ctx, const ObjFile &file) {
+  withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeLocals<Entry>(ctx, file); });
+}
+
 static u32 bindingOf(Ctx &ctx, u32 id, bool isLocal) {
   const u32 state = ctx.symState[id];
   if (isLocal)
@@ -642,7 +652,7 @@ static u32 bindingOf(Ctx &ctx, u32 id, bool isLocal) {
 // The next two functions fill all of an entry but st_shndx, and return the section index or reservedShndx().
 
 // The symbol is one that the linker defines or that only options and scripts refer to.
-static u32 fillLinkerSymbol(Ctx &ctx, u32 id, ElfSym &entry) {
+template <class Entry> static u32 fillLinkerSymbol(Ctx &ctx, u32 id, Entry &entry) {
   const u32 type = typeOf(ctx, id);
   entry.info |= type;
   if (kindOf(ctx, id) != KDefined)
@@ -657,8 +667,8 @@ static u32 fillLinkerSymbol(Ctx &ctx, u32 id, ElfSym &entry) {
 }
 
 // The symbol is a global one in .symtab or .dynsym.
-static u32 fillSymbol(Ctx &ctx, u32 id, u32 name, bool isLocal, ElfSym &entry) {
-  entry = {name, u8(bindingOf(ctx, id, isLocal) << 4), u8(visOf(ctx, id)), 0, 0, 0};
+template <class Entry> static u32 fillSymbol(Ctx &ctx, u32 id, u32 name, bool isLocal, Entry &entry) {
+  entry = ElfSym{name, u8(bindingOf(ctx, id, isLocal) << 4), u8(visOf(ctx, id)), 0, 0, 0};
   const u32 defFile = ctx.symDef[id].file;
   if (!defFile)
     return fillLinkerSymbol(ctx, id, entry);
@@ -695,10 +705,8 @@ static u32 fillSymbol(Ctx &ctx, u32 id, u32 name, bool isLocal, ElfSym &entry) {
   return sec ? ctx.shndxOfClass[sec->osec] : reservedShndx(SHN_ABS);
 }
 
-// Writes the global symbols of a chunk to .symtab and their names to .strtab. Those that a version script or their
-// visibility makes local are among the local ones.
-void yauld::writeGlobals(Ctx &ctx, u32 chunkIndex) {
-  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
+template <class Entry> static void writeGlobals(Ctx &ctx, u32 chunkIndex) {
+  Entry *symtab = (Entry *)synAt(ctx, SynSymtab);
   char *strtab = (char *)synAt(ctx, SynStrtab);
   SymChunk pos = ctx.symChunks[chunkIndex];
   SymChunk end{ctx.numLocalSyms, ctx.numSymtab, synSec(ctx, SynStrtab).size};
@@ -709,8 +717,8 @@ void yauld::writeGlobals(Ctx &ctx, u32 chunkIndex) {
   }
   if (chunkIndex + 1 < ctx.symChunks.size)
     end = ctx.symChunks[chunkIndex + 1];
-  ctx.out.prepare((u8 *)(symtab + pos.localized) - ctx.out.buf, (end.localized - pos.localized) * sizeof(ElfSym));
-  ctx.out.prepare((u8 *)(symtab + pos.global) - ctx.out.buf, (end.global - pos.global) * sizeof(ElfSym));
+  ctx.out.prepare((u8 *)(symtab + pos.localized) - ctx.out.buf, (end.localized - pos.localized) * sizeof(Entry));
+  ctx.out.prepare((u8 *)(symtab + pos.global) - ctx.out.buf, (end.global - pos.global) * sizeof(Entry));
   ctx.out.prepare((u8 *)strtab + pos.name - ctx.out.buf, end.name - pos.name);
 
   const size_t first = size_t(chunkIndex) * symChunkSize;
@@ -722,16 +730,19 @@ void yauld::writeGlobals(Ctx &ctx, u32 chunkIndex) {
       continue;
     const u32 name = addName(strtab, pos.name, nameInSymtab(ctx, id));
     auto &index = part == Global ? pos.global : pos.localized;
-    ElfSym &entry = symtab[index++];
+    Entry &entry = symtab[index++];
     setSymtabShndx(ctx, entry, fillSymbol(ctx, id, name, /*isLocal=*/part == Localized, entry));
   }
 }
 
-// Writes the second symbols of ifuncs whose symbols have the addresses of PLT entries: those of the resolvers.
-void yauld::writeResolverSymbols(Ctx &ctx) {
-  if (!synOut(ctx, SynSymtab))
-    return;
-  ElfSym *entry = (ElfSym *)synAt(ctx, SynSymtab) + ctx.firstResolver;
+// Writes the global symbols of a chunk to .symtab and their names to .strtab. Those that a version script or their
+// visibility makes local are among the local ones.
+void yauld::writeGlobals(Ctx &ctx, u32 chunkIndex) {
+  withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeGlobals<Entry>(ctx, chunkIndex); });
+}
+
+template <class Entry> static void writeResolverSymbols(Ctx &ctx) {
+  Entry *entry = (Entry *)synAt(ctx, SynSymtab) + ctx.firstResolver;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = ctx.resolverNames;
   for (const Ifunc &ifunc : ctx.ifuncs) {
@@ -741,9 +752,9 @@ void yauld::writeResolverSymbols(Ctx &ctx) {
     const ElfSym &def = ifunc.id ? elfSym(ctx, ifunc.id) : file.syms[ifunc.local.sym];
     const u32 shndx = ctx.shndxOfClass[file.secs[file.secOf(def)].osec];
     const string_view name = nameOfIfunc(ctx, ifunc);
-    ctx.out.prepare((u8 *)entry - ctx.out.buf, sizeof(ElfSym));
+    ctx.out.prepare((u8 *)entry - ctx.out.buf, sizeof(Entry));
     ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, name.size() + 1);
-    *entry = {namePos, STT_GNU_IFUNC, 0, 0, ifunc.resolver, def.size};
+    *entry = ElfSym{namePos, STT_GNU_IFUNC, 0, 0, ifunc.resolver, def.size};
     setSymtabShndx(ctx, *entry++, shndx);
     memcpy(strtab + namePos, name.data(), name.size());
     strtab[namePos + name.size()] = 0;
@@ -751,24 +762,33 @@ void yauld::writeResolverSymbols(Ctx &ctx) {
   }
 }
 
-// Writes the section symbols for --emit-relocs and -r, and the STT_FILE symbol before localized symbols.
-void yauld::writeSpecialSymbols(Ctx &ctx) {
-  if (!synOut(ctx, SynSymtab))
-    return;
+// Writes the second symbols of ifuncs whose symbols have the addresses of PLT entries: those of the resolvers.
+void yauld::writeResolverSymbols(Ctx &ctx) {
+  if (synOut(ctx, SynSymtab))
+    withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeResolverSymbols<Entry>(ctx); });
+}
+
+template <class Entry> static void writeSpecialSymbols(Ctx &ctx) {
   const u64 symtabOff = ctx.syn[SynSymtab].off;
-  ElfSym *symtab = (ElfSym *)synAt(ctx, SynSymtab);
+  Entry *symtab = (Entry *)synAt(ctx, SynSymtab);
   u32 index = ctx.firstResolver - ctx.sectionSyms.size();
-  ctx.out.prepare(symtabOff + index * sizeof(ElfSym), ctx.sectionSyms.size() * sizeof(ElfSym));
+  ctx.out.prepare(symtabOff + index * sizeof(Entry), ctx.sectionSyms.size() * sizeof(Entry));
   for (u32 cls : ctx.sectionSyms) {
-    symtab[index] = {0, STT_SECTION, 0, 0, ctx.outs[ctx.outOfClass[cls]].addr, 0};
+    symtab[index] = ElfSym{0, STT_SECTION, 0, 0, ctx.outs[ctx.outOfClass[cls]].addr, 0};
     setSymtabShndx(ctx, symtab[index++], ctx.shndxOfClass[cls]);
   }
 
   if (ctx.hasFileSym) {
     const u32 fileIndex = ctx.symChunks[0].localized - 1;
-    ctx.out.prepare(symtabOff + fileIndex * sizeof(ElfSym), sizeof(ElfSym));
-    symtab[fileIndex] = {0, STT_FILE, 0, SHN_ABS, 0, 0};
+    ctx.out.prepare(symtabOff + fileIndex * sizeof(Entry), sizeof(Entry));
+    symtab[fileIndex] = ElfSym{0, STT_FILE, 0, SHN_ABS, 0, 0};
   }
+}
+
+// Writes the section symbols for --emit-relocs and -r, and the STT_FILE symbol before localized symbols.
+void yauld::writeSpecialSymbols(Ctx &ctx) {
+  if (synOut(ctx, SynSymtab))
+    withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeSpecialSymbols<Entry>(ctx); });
 }
 
 // Writes the names of dynNames[index] to .dynstr.
@@ -781,11 +801,10 @@ void yauld::writeDynamicNames(Ctx &ctx, u32 index) {
     addName(dynstr, pos, symName(ctx, id));
 }
 
-// Writes the entries of dynSyms[begin, end) to .dynsym and .gnu.version.
-void yauld::writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end) {
-  ElfSym *dynsym = (ElfSym *)synAt(ctx, SynDynsym);
+template <class Entry> static void writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end) {
+  Entry *dynsym = (Entry *)synAt(ctx, SynDynsym);
   u8 *versym = synAt(ctx, SynVersym);
-  ctx.out.prepare(ctx.syn[SynDynsym].off + (begin + 1) * sizeof(ElfSym), (end - begin) * sizeof(ElfSym));
+  ctx.out.prepare(ctx.syn[SynDynsym].off + (begin + 1) * sizeof(Entry), (end - begin) * sizeof(Entry));
   if (versym)
     ctx.out.prepare(ctx.syn[SynVersym].off + (begin + 1) * sizeof(u16), (end - begin) * sizeof(u16));
   for (u32 i = begin; i < end; ++i) {
@@ -807,6 +826,11 @@ void yauld::writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end) {
   }
 }
 
+// Writes the entries of dynSyms[begin, end) to .dynsym and .gnu.version.
+void yauld::writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end) {
+  withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeDynamicSymbols<Entry>(ctx, begin, end); });
+}
+
 // Moves local symbols to where the order of lld has them.
 void yauld::reorderLocals(Ctx &ctx) {
   if (ctx.localOrder.empty() || !synOut(ctx, SynSymtab))
@@ -816,7 +840,7 @@ void yauld::reorderLocals(Ctx &ctx) {
     for (u32 i = 0; i < old.size(); ++i)
       entries[ctx.localOrder[i]] = old[i];
   };
-  reorder((ElfSym *)synAt(ctx, SynSymtab));
+  withEntryType(ctx, [&]<class Entry>(Entry *) { reorder((Entry *)synAt(ctx, SynSymtab)); });
   if (!ctx.symtabShndx.empty())
     reorder(ctx.symtabShndx.data());
 }

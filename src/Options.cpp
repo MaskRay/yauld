@@ -712,8 +712,9 @@ static void readOutputOptions(Ctx &ctx, const OptArgList &args) {
   config.newDtags = args.flag(OPT_enable_new_dtags, OPT_disable_new_dtags, true);
   config.gnuUnique = args.flag(OPT_gnu_unique, OPT_no_gnu_unique, true);
   config.rejectMismatch = !args.last({OPT_no_warn_mismatch});
-  config.isRela = args.zFlag("rela", "rel", true);
-  config.applyDynamicRelocs = args.flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false) || !config.isRela;
+  if (const OptArg *arg = args.lastZ({"rela", "rel"}))
+    config.zRela = arg->value == "rela";
+  config.applyDynamicRelocs = args.flag(OPT_apply_dynamic_relocs, OPT_no_apply_dynamic_relocs, false);
   config.zMarkPlt = args.zFlag("mark-plt", "nomark-plt", false);
   config.zNow = args.zFlag("now", "lazy", false);
   config.zText = args.zFlag("text", "notext", true);

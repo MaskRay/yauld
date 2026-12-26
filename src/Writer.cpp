@@ -154,9 +154,18 @@ static void writeShard(Ctx &ctx, const Merged &merged, const Shard &shard) {
 
 // Headers
 
+// Writes an entry of a table of the output. Entry32: its type in 32-bit files
+template <class Entry32, class Entry> static void writeEntry(Ctx &ctx, u8 *table, u64 index, const Entry &entry) {
+  if (ctx.arch->elf.elfClass == ELFCLASS64)
+    ((Entry *)table)[index] = entry;
+  else
+    ((Entry32 *)table)[index] = entry;
+}
+
 static void writeElfHeader(Ctx &ctx) {
+  const ElfFormat &elf = ctx.arch->elf;
   // OutputFile::close() writes the magic number.
-  const u8 ident[16] = {0, 0, 0, 0, ELFCLASS64, ELFDATA2LSB, EV_CURRENT};
+  const u8 ident[16] = {0, 0, 0, 0, elf.elfClass, ELFDATA2LSB, EV_CURRENT};
   Ehdr header{};
   memcpy(header.ident, ident, sizeof ident);
   header.ident[EI_OSABI] = ctx.osabi;
@@ -165,19 +174,19 @@ static void writeElfHeader(Ctx &ctx) {
   header.version = EV_CURRENT;
   header.flags = ctx.elfFlags;
   header.entry = ctx.entryVA;
-  header.ehsize = sizeof(Ehdr);
+  header.ehsize = elf.ehdr;
   header.phnum = ctx.phdrs.size();
-  header.shentsize = sizeof(Shdr);
+  header.shentsize = elf.shdr;
   if (ctx.arg.relocatable) {
     header.type = ET_REL;
   } else {
-    header.phoff = sizeof(Ehdr);
-    header.phentsize = sizeof(Phdr);
+    header.phoff = elf.ehdr;
+    header.phentsize = elf.phdr;
   }
   if (ctx.arg.sectionHeader) {
     header.shoff = ctx.shdrOff;
     // The first section header has what is too large for these.
-    Shdr &first = *(Shdr *)(ctx.out.buf + ctx.shdrOff);
+    Shdr first{};
     const u32 shnum = ctx.outs.size() + 1;
     const u32 shstrndx = ctx.syn[SynShstrtab].out + 1;
     if (shnum < SHN_LORESERVE)
@@ -190,8 +199,9 @@ static void writeElfHeader(Ctx &ctx) {
       header.shstrndx = SHN_XINDEX;
       first.link = shstrndx;
     }
+    writeEntry<Shdr32>(ctx, ctx.out.buf + ctx.shdrOff, 0, first);
   }
-  write<Ehdr>(ctx.out.buf, header);
+  writeEntry<Ehdr32>(ctx, ctx.out.buf, 0, header);
 }
 
 // Computes the offsets, addresses and sizes of a segment. headerLoad: the index of the PT_LOAD with the headers, or -1
@@ -203,7 +213,7 @@ static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
       phdr.offset = ctx.outs[out.first].off;
       phdr.vaddr = ctx.outs[out.first].addr;
     } else {
-      phdr.offset = out.first == OutPhdr::FileHeader ? 0 : sizeof(Ehdr);
+      phdr.offset = out.first == OutPhdr::FileHeader ? 0 : ctx.arch->elf.ehdr;
       phdr.vaddr = ctx.imageBase + phdr.offset;
     }
     if (out.last >= 0) {
@@ -211,7 +221,7 @@ static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
       phdr.filesz = last.off - phdr.offset + (last.type == SHT_NOBITS ? 0 : last.size);
       phdr.memsz = last.addr + last.size - phdr.vaddr;
     } else {
-      phdr.filesz = (out.last == OutPhdr::FileHeader ? sizeof(Ehdr) : ctx.headerSize) - phdr.offset;
+      phdr.filesz = (out.last == OutPhdr::FileHeader ? ctx.arch->elf.ehdr : ctx.headerSize) - phdr.offset;
       phdr.memsz = phdr.filesz;
     }
   }
@@ -237,27 +247,32 @@ static void writeHeaders(Ctx &ctx) {
   for (const OutPhdr &out : ctx.phdrs)
     if (out.type == PT_LOAD && (out.first == OutPhdr::FileHeader || out.first == OutPhdr::ProgramHeaders))
       headerLoad = &out - ctx.phdrs.data();
-  Phdr *phdr = (Phdr *)(ctx.out.buf + sizeof(Ehdr));
-  Phdr *lastLoad = nullptr;
+  std::vector<Phdr> phdrs;
+  int lastLoad = -1;
   for (const OutPhdr &out : ctx.phdrs) {
-    *phdr = programHeader(ctx, out, headerLoad);
     if (out.type == PT_LOAD)
-      lastLoad = phdr;
-    ++phdr;
+      lastLoad = phdrs.size();
+    phdrs.push_back(programHeader(ctx, out, headerLoad));
   }
   // Include the trap instructions after the last segment, so that strip and other tools keep them.
-  if (ctx.arg.separate != Config::NoSeparate && lastLoad && lastLoad->flags & PF_X) {
-    lastLoad->filesz = alignTo(lastLoad->filesz, ctx.maxPageSize);
-    lastLoad->memsz = std::max(lastLoad->memsz, lastLoad->filesz);
+  if (ctx.arg.separate != Config::NoSeparate && lastLoad >= 0 && phdrs[lastLoad].flags & PF_X) {
+    Phdr &phdr = phdrs[lastLoad];
+    phdr.filesz = alignTo(phdr.filesz, ctx.maxPageSize);
+    phdr.memsz = std::max(phdr.memsz, phdr.filesz);
   }
-  ctx.out.fillGap((u8 *)phdr - ctx.out.buf, ctx.headerSize);
+  const ElfFormat &elf = ctx.arch->elf;
+  for (size_t i = 0; i < phdrs.size(); ++i)
+    writeEntry<Phdr32>(ctx, ctx.out.buf + elf.ehdr, i, phdrs[i]);
+  ctx.out.fillGap(elf.ehdr + phdrs.size() * elf.phdr, ctx.headerSize);
 
   if (!ctx.arg.sectionHeader)
     return;
-  Shdr *shdr = (Shdr *)(ctx.out.buf + ctx.shdrOff) + 1;
-  for (const OutSec &out : ctx.outs)
-    *shdr++ = {out.shName, out.type, out.flags, out.addr,  out.off,
-               out.size,   out.link, out.info,  out.align, out.entsize};
+  for (size_t i = 0; i < ctx.outs.size(); ++i) {
+    const OutSec &out = ctx.outs[i];
+    const Shdr shdr{out.shName, out.type, out.flags, out.addr,  out.off,
+                    out.size,   out.link, out.info,  out.align, out.entsize};
+    writeEntry<Shdr32>(ctx, ctx.out.buf + ctx.shdrOff, i + 1, shdr);
+  }
 }
 
 // Gaps and small sections
@@ -310,7 +325,7 @@ static void fillGaps(Ctx &ctx) {
     pos = std::max(pos, out->off + out->size);
   }
   const bool hasShdrs = ctx.arg.sectionHeader && !ctx.arg.oformatBinary;
-  fillGap(pos, hasShdrs ? ctx.shdrOff + sizeof(Shdr) : ctx.fileSize);
+  fillGap(pos, hasShdrs ? ctx.shdrOff + ctx.arch->elf.shdr : ctx.fileSize);
 
   for (int i = 0; i < numSynthetics; ++i) {
     if (ctx.syn[i].out < 0)
@@ -323,14 +338,14 @@ static void fillGaps(Ctx &ctx) {
     switch (i) {
     case SynSymtab:
       // The null symbol
-      ctx.out.fillGap(off, off + sizeof(ElfSym));
+      ctx.out.fillGap(off, off + ctx.arch->elf.sym);
       break;
     case SynStrtab:
       // The empty name
       ctx.out.fillGap(off, off + 1);
       break;
     case SynDynsym:
-      ctx.out.fillGap(off, off + sizeof(ElfSym));
+      ctx.out.fillGap(off, off + ctx.arch->elf.sym);
       break;
     case SynVersym:
       ctx.out.fillGap(off, off + sizeof(u16));
@@ -423,15 +438,22 @@ static void writeSmall(Ctx &ctx) {
   copy(SynVerneed, ctx.verneed.data, ctx.verneed.size);
   copy(SynGnuHash, ctx.gnuHash.data, 4 * ctx.gnuHash.size);
   copy(SynHash, ctx.sysvHash.data, 4 * ctx.sysvHash.size);
-  copy(SynRelrDyn, ctx.relr.data, 8 * ctx.relr.size);
-  copy(SynDynamic, ctx.dynamicEntries.data, 16 * ctx.dynamicEntries.size);
+  auto copyWords = [&](Synthetic synthetic, const u64 *words, size_t numWords) {
+    if (ctx.arch->elf.word == 8)
+      copy(synthetic, words, 8 * numWords);
+    else if (u8 *at = synAt(ctx, synthetic))
+      for (size_t i = 0; i < numWords; ++i)
+        write<u32>(at + 4 * i, words[i]);
+  };
+  copyWords(SynRelrDyn, ctx.relr.data, ctx.relr.size);
+  copyWords(SynDynamic, (const u64 *)ctx.dynamicEntries.data, 2 * ctx.dynamicEntries.size);
   writeSpecialSymbols(ctx);
   writeGot(ctx);
   writeDynRelocs(ctx);
   writeResolverSymbols(ctx);
   if (ctx.arg.applyDynamicRelocs)
     for (const Ifunc &ifunc : ctx.ifuncs)
-      write<u64>(synAt(ctx, SynGotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynGotPlt)), ifunc.resolver);
+      writeWord(ctx, synAt(ctx, SynGotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynGotPlt)), ifunc.resolver);
 
   ctx.arch->writePlt(ctx);
   writeRelaPlt(ctx);
@@ -564,9 +586,9 @@ static void addSymtabTasks(Ctx &ctx, Vec<Task> &tasks) {
     return;
   const u64 symtabOff = ctx.syn[SynSymtab].off;
   addFileTasks(ctx, tasks, Task::Locals, symtabOff, smallTask,
-               [](const ObjFile &file) { return file.numLocals * sizeof(ElfSym); });
+               [&](const ObjFile &file) { return u64(file.numLocals) * ctx.arch->elf.sym; });
   for (u32 i = 0; i < ctx.symChunks.size; ++i)
-    tasks.push({symtabOff + ctx.symChunks[i].global * sizeof(ElfSym), Task::Globals, i, 0, 0});
+    tasks.push({symtabOff + u64(ctx.symChunks[i].global) * ctx.arch->elf.sym, Task::Globals, i, 0, 0});
 }
 
 static Vec<Task> makeTasks(Ctx &ctx) {
@@ -582,7 +604,7 @@ static Vec<Task> makeTasks(Ctx &ctx) {
     });
   addSymtabTasks(ctx, tasks);
   for (u32 begin = 0; begin < ctx.dynSyms.size; begin += symChunkSize)
-    tasks.push({ctx.syn[SynDynsym].off + begin * sizeof(ElfSym), Task::DynSyms, 0, begin,
+    tasks.push({ctx.syn[SynDynsym].off + u64(begin) * ctx.arch->elf.sym, Task::DynSyms, 0, begin,
                 std::min(ctx.dynSyms.size, begin + symChunkSize)});
   for (u32 i = 0; i < ctx.dynNames.size; ++i)
     if (ctx.dynNames[i].ids.size && synOut(ctx, SynDynstr))

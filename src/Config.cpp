@@ -114,6 +114,8 @@ void yauld::checkOptions(Ctx &ctx) {
   if (config.output.empty())
     config.output = "a.out";
 
+  config.isRela = config.zRela.value_or(!ctx.arch->usesRel);
+  config.applyDynamicRelocs |= !config.isRela;
   const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
   const bool isRISCV = ctx.arch->machine == EM_RISCV;
   const bool isX86 = ctx.arch->machine == EM_X86_64;

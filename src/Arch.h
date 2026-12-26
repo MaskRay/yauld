@@ -46,6 +46,10 @@ enum RelClass : u8 {
 // A target. The virtual functions are called for a pass or a section, not for each relocation.
 struct Arch {
   u16 machine;
+  ElfFormat elf = elf64;
+  // Whether relocation sections are SHT_REL: the contents of the sections have the addends. This is also the default
+  // for dynamic relocations.
+  bool usesRel;
   std::vector<string_view> emulations; // values of -m
   std::vector<string_view> outputFormats;
   // Defaults
@@ -69,8 +73,9 @@ struct Arch {
   u32 tlsModuleRel;
   u32 tlsOffsetRel;
   u32 tlsDescRel;
-  // Stores an unsigned 32-bit address.
+  // Store an address in 4 and in 8 bytes.
   u32 abs32Rel;
+  u32 abs64Rel = ~0u; // if there is one
   // What DTPREL relocations and the GOT entries like them subtract
   u32 dtpBias;
 
@@ -116,7 +121,7 @@ struct Arch {
   virtual bool isJumpRel(u32 type) const { return false; }
 
   bool accepts(const Ehdr &ehdr) const {
-    return ehdr.ident[EI_CLASS] == ELFCLASS64 && ehdr.ident[EI_DATA] == ELFDATA2LSB && ehdr.machine == machine;
+    return ehdr.ident[EI_CLASS] == elf.elfClass && ehdr.ident[EI_DATA] == ELFDATA2LSB && ehdr.machine == machine;
   }
   RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
   bool usesPlt(u32 type) const {
@@ -124,6 +129,8 @@ struct Arch {
     return cls == CPlt || cls == CPltAddress || cls == CGotBasePlt;
   }
   virtual string relocName(u32 type) const = 0;
+  // With usesRel, sets the addends of the relocations of a section.
+  virtual void readAddends(Ctx &ctx, std::span<const u8> contents, std::span<Rela> rels) const {}
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
   bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &rel);
   // Returns e_flags, after a check that the files can be linked with each other.
@@ -149,6 +156,14 @@ struct Arch {
   // Returns the target with the kind of PLT that the options and Ctx::features ask for.
   virtual const Arch *withPltOf(const Config &config, u32 features) const { return this; }
 };
+
+// Writes an address or a similar number to the output.
+inline void writeWord(Ctx &ctx, u8 *at, u64 value) {
+  if (ctx.arch->elf.word == 8)
+    write<u64>(at, value);
+  else
+    write<u32>(at, value);
+}
 
 // Returns the flags of an output section with sections that have the flags a and b.
 inline u64 mergeOutFlags(Ctx &ctx, u64 a, u64 b) {

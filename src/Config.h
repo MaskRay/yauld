@@ -132,7 +132,8 @@ struct Config {
   bool relrGlibc = false;
   bool applyDynamicRelocs = false;
   bool rejectMismatch = true; // --no-warn-mismatch: unknown section types are no errors.
-  bool isRela = true;         // whether dynamic relocations have addends
+  std::optional<bool> zRela;
+  bool isRela;                // whether dynamic relocations have addends
 
   // Sections
   bool gcSections = false;

@@ -1,7 +1,7 @@
 //===- DynRelocs.h - Dynamic relocations and the GOT ------------*- C++ -*-===//
 
 #pragma once
-#include "Link.h"
+#include "Arch.h"
 
 namespace yauld {
 inline bool mayHaveDynRel(Ctx &ctx, const Sec &sec) {
@@ -13,7 +13,7 @@ inline bool usesRelr(Ctx &ctx, const Sec &sec, u64 off) { return ctx.arg.relrPac
 // run too early. (lld: getIRelativeSection)
 inline Synthetic sectionOfIrelative(Ctx &ctx) { return ctx.arg.androidPack ? SynRelaPlt : SynRelaDyn; }
 // Returns the size of a dynamic relocation.
-inline u32 dynRelSize(Ctx &ctx) { return ctx.arg.isRela ? sizeof(Rela) : sizeof(Elf64_Rel); }
+inline u32 dynRelSize(Ctx &ctx) { return ctx.arg.isRela ? ctx.arch->elf.rela : ctx.arch->elf.rel; }
 
 // Finds all relative relocations.
 void collectRelative(Ctx &ctx);

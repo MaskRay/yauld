@@ -146,7 +146,7 @@ void yauld::addRelativeGot(Ctx &ctx, u32 first) {
     if (gotRelType(ctx, ctx.gotEntries[i]) != ctx.arch->relativeRel)
       continue;
     if (ctx.arg.relrPack && !isTagged(ctx, ctx.gotEntries[i]))
-      got.relr.push(8 * u64(ctx.arch->gotHeaderEntries + i));
+      got.relr.push(ctx.arch->elf.word * u64(ctx.arch->gotHeaderEntries + i));
     else
       got.rela.push(i);
   }
@@ -187,8 +187,8 @@ void yauld::orderRelative(Ctx &ctx) {
 
 namespace {
 // An address in .relr.dyn stands for one word. The bitmaps that follow it, with the lowest bit set, stand for some of
-// the next 63 words each.
-class RelrEncoder {
+// the next 63 words each, or 31 if Word is u32.
+template <class Word> class RelrEncoder {
 public:
   RelrEncoder(Vec<u64> &out) : out(out) {}
   void add(u64 addr);
@@ -198,7 +198,8 @@ public:
   }
 
 private:
-  static constexpr u32 bitmapBytes = 63 * 8;
+  static constexpr u32 wordSize = sizeof(Word);
+  static constexpr u32 bitmapBytes = (8 * wordSize - 1) * wordSize;
 
   Vec<u64> &out;
   u64 base = 0; // of the bitmap
@@ -208,11 +209,11 @@ private:
 } // namespace
 
 // Adds an address, which is greater than the previous one.
-void RelrEncoder::add(u64 addr) {
+template <class Word> void RelrEncoder<Word>::add(u64 addr) {
   for (;;) {
     const u64 off = addr - base;
-    if (hasBase && off < bitmapBytes && off % 8 == 0) {
-      bitmap |= 1ull << (off / 8);
+    if (hasBase && off < bitmapBytes && off % wordSize == 0) {
+      bitmap |= 1ull << (off / wordSize);
       return;
     }
     if (!hasBase || !bitmap)
@@ -222,7 +223,7 @@ void RelrEncoder::add(u64 addr) {
     base += bitmapBytes;
   }
   out.push(addr);
-  base = addr + 8;
+  base = addr + wordSize;
   hasBase = true;
 }
 
@@ -250,12 +251,8 @@ static bool moveRelr(Ctx &ctx) {
   return true;
 }
 
-bool yauld::encodeRelr(Ctx &ctx) {
-  if (moveRelr(ctx))
-    return false;
-  const u32 oldSize = ctx.relr.size;
-  ctx.relr.size = 0;
-  RelrEncoder encoder(ctx.relr);
+template <class Word> static void encodeRelativeParts(Ctx &ctx) {
+  RelrEncoder<Word> encoder(ctx.relr);
   for (const RelativePart &part : ctx.relativeParts)
     for (u32 i = part.first; i < part.last; ++i) {
       const RelativeWords &words = ctx.relativeWords[i];
@@ -264,6 +261,17 @@ bool yauld::encodeRelr(Ctx &ctx) {
         encoder.add(start + off);
     }
   encoder.finish();
+}
+
+bool yauld::encodeRelr(Ctx &ctx) {
+  if (moveRelr(ctx))
+    return false;
+  const u32 oldSize = ctx.relr.size;
+  ctx.relr.size = 0;
+  if (ctx.arch->elf.word == 8)
+    encodeRelativeParts<u64>(ctx);
+  else
+    encodeRelativeParts<u32>(ctx);
   // It must not shrink, or the addresses might never settle. Bitmaps without bits have no effect.
   if (ctx.relr.size < oldSize)
     log(ctx, ".relr.dyn needs " + std::to_string(oldSize - ctx.relr.size) + " padding word(s)");
@@ -331,22 +339,32 @@ void yauld::computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out) {
   }
 }
 
+// Whether the output has relocations as they are in memory
+static bool writesRelaAsInMemory(Ctx &ctx) { return ctx.arg.isRela && ctx.arch->elf.word == 8; }
+
 // Writes dynamic relocations, without the addends for -z rel.
 static void writeRels(Ctx &ctx, u8 *at, const Vec<Rela> &rels) {
-  ctx.out.prepare(at - ctx.out.buf, rels.size * dynRelSize(ctx));
-  if (ctx.arg.isRela) {
+  const u32 relSize = dynRelSize(ctx);
+  ctx.out.prepare(at - ctx.out.buf, rels.size * relSize);
+  if (writesRelaAsInMemory(ctx)) {
     memcpy(at, rels.data, rels.size * sizeof(Rela));
     return;
   }
   for (const Rela &rel : rels) {
-    memcpy(at, &rel, sizeof(Elf64_Rel));
-    at += sizeof(Elf64_Rel);
+    if (ctx.arch->elf.word == 8) {
+      memcpy(at, &rel, relSize);
+    } else {
+      write<Rel32>(at, {u32(rel.offset), rel.sym << 8 | rel.type});
+      if (ctx.arg.isRela)
+        write<u32>(at + sizeof(Rel32), rel.addend);
+    }
+    at += relSize;
   }
 }
 
 void yauld::writeRelative(Ctx &ctx, const RelativeWords &words) {
   u8 *at = synAt(ctx, SynRelaDyn) + u64(words.firstRela) * dynRelSize(ctx);
-  if (ctx.arg.isRela) {
+  if (writesRelaAsInMemory(ctx)) {
     ctx.out.prepare(at - ctx.out.buf, words.rela.size * sizeof(Rela));
     computeRelative(ctx, words, (Rela *)at);
     return;
@@ -387,9 +405,10 @@ void yauld::writeGot(Ctx &ctx) {
   if (!header)
     return;
   const u32 headerEntries = ctx.arch->gotHeaderEntries;
+  const u32 wordSize = ctx.arch->elf.word;
   if (headerEntries)
-    write<u64>(header, synAddr(ctx, SynDynamic));
-  u8 *got = header + 8 * headerEntries;
+    writeWord(ctx, header, synAddr(ctx, SynDynamic));
+  u8 *got = header + wordSize * headerEntries;
   for (u32 i = 0; i < ctx.gotEntries.size; ++i) {
     const GotEntry &entry = ctx.gotEntries[i];
     const u32 type = gotRelType(ctx, entry);
@@ -400,7 +419,7 @@ void yauld::writeGot(Ctx &ctx) {
     else
       hasContents = !type || ctx.arg.applyDynamicRelocs || (isRelative && ctx.arg.relrPack);
     if (hasContents)
-      write<u64>(got + 8 * i, gotValue(ctx, entry));
+      writeWord(ctx, got + wordSize * i, gotValue(ctx, entry));
   }
 }
 

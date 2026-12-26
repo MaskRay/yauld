@@ -198,7 +198,7 @@ u64 yauld::offsetOf(Ctx &ctx, const LinkerSym &sym) {
   if (sym.cls == programHeaders)
     return ctx.headerSize;
   if (sym.cls == elfHeader)
-    return sizeof(Ehdr);
+    return ctx.arch->elf.ehdr;
   return ctx.outs[ctx.outOfClass[sym.cls]].size;
 }
 

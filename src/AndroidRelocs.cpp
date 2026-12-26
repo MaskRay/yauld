@@ -18,8 +18,10 @@ using namespace yauld;
 namespace {
 class Encoder {
 public:
-  Encoder(string &out, bool hasAddends) : out(out), addendFlag(hasAddends ? RELOCATION_GROUP_HAS_ADDEND_FLAG : 0) {}
+  Encoder(Ctx &ctx, string &out)
+      : wordSize(ctx.arch->elf.word), out(out), addendFlag(ctx.arg.isRela ? RELOCATION_GROUP_HAS_ADDEND_FLAG : 0) {}
   void add(i64 value) { appendSLEB(out, value); }
+  void addInfo(const Rela &rel) { add(u64(rel.sym) << (wordSize == 8 ? 32 : 8) | rel.type); }
   void startGroup(size_t numRels, u32 flags, bool hasAddends = true) {
     add(numRels);
     add(flags | (hasAddends ? addendFlag : 0));
@@ -39,6 +41,8 @@ public:
   // After a group without addends, the previous addend counts as 0.
   void resetAddend() { addend = 0; }
 
+  const u32 wordSize;
+
 private:
   string &out;
   const u32 addendFlag; // 0 for -z rel
@@ -47,6 +51,7 @@ private:
 };
 } // namespace
 
+// The order of r_info
 static u64 infoOf(const Rela &rel) { return u64(rel.sym) << 32 | rel.type; }
 
 static bool isBefore(const Rela &a, const Rela &b) { return a.offset < b.offset; }
@@ -60,7 +65,7 @@ static void addAdjacent(Encoder &encoder, std::span<const Rela> rels) {
   encoder.addAddend(rels[0]);
 
   encoder.startGroup(rels.size() - 1, flags);
-  encoder.add(sizeof(u64));
+  encoder.add(encoder.wordSize);
   encoder.add(rels[0].type);
   for (const Rela &rel : rels.subspan(1))
     encoder.addAddend(rel);
@@ -75,7 +80,7 @@ static void encodeRelative(Ctx &ctx, Encoder &encoder, std::vector<Rela> &rels) 
   std::vector<Rela> others;
   for (auto first = rels.begin(); first != rels.end();) {
     auto last = first + 1;
-    while (last != rels.end() && last[-1].offset + sizeof(u64) == last->offset)
+    while (last != rels.end() && last[-1].offset + encoder.wordSize == last->offset)
       ++last;
     if (size_t(last - first) < minAdjacent)
       others.insert(others.end(), first, last);
@@ -109,7 +114,7 @@ static void encodeOthers(Encoder &encoder, Vec<Rela> &rels) {
       others.insert(others.end(), first, last);
     } else {
       encoder.startGroup(last - first, RELOCATION_GROUPED_BY_INFO_FLAG, /*hasAddends=*/false);
-      encoder.add(infoOf(*first));
+      encoder.addInfo(*first);
       std::for_each(first, last, [&](const Rela &rel) { encoder.addOffset(rel); });
       encoder.resetAddend();
     }
@@ -122,7 +127,7 @@ static void encodeOthers(Encoder &encoder, Vec<Rela> &rels) {
   encoder.startGroup(others.size(), 0);
   for (const Rela &rel : others) {
     encoder.addOffset(rel);
-    encoder.add(infoOf(rel));
+    encoder.addInfo(rel);
     encoder.addAddend(rel);
   }
 }
@@ -145,7 +150,7 @@ bool yauld::encodeAndroidRelocs(Ctx &ctx) {
 
   const size_t oldSize = ctx.androidRelocs.size();
   ctx.androidRelocs = "APS2";
-  Encoder encoder(ctx.androidRelocs, ctx.arg.isRela);
+  Encoder encoder(ctx, ctx.androidRelocs);
   encoder.add(relatives.size() + others.size);
   encoder.add(0);
   encodeRelative(ctx, encoder, relatives);

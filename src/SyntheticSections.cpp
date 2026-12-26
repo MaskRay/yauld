@@ -22,9 +22,6 @@
 
 using namespace yauld;
 
-constexpr u32 symSize = sizeof(ElfSym);
-constexpr u32 dynamicEntrySize = 16;
-
 // As in lld, these depend on the options only. That a section is not needed turns out later.
 void yauld::createSyntheticSections(Ctx &ctx) {
   ctx.synFile = addInternalObj(ctx, numSynthetics);
@@ -43,6 +40,8 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   constexpr u16 AW = SAlloc | SWrite;
   // The code of the linker has no data.
   const u16 AX = SAlloc | SExec | (ctx.arch->machineFlagIsCommon ? SMachine : 0);
+  const ElfFormat &elf = ctx.arch->elf;
+  const u8 wordAlign = elf.word == 8 ? 3 : 2;
   const Config &config = ctx.arg;
   const LinkerScript &script = *ctx.script;
   const bool isDynamic = ctx.hasDynsym;
@@ -60,26 +59,27 @@ void yauld::createSyntheticSections(Ctx &ctx) {
          SHT_NOTE, A, 2, 0);
   create(hasMemtag(ctx), SynMemtagGlobals, ".memtag.globals.dynamic", secTypeCode(SHT_AARCH64_MEMTAG_GLOBALS_DYNAMIC),
          A, 2, 0);
-  create(isDynamic, SynDynsym, ".dynsym", SHT_DYNSYM, A, 3, symSize);
+  create(isDynamic, SynDynsym, ".dynsym", SHT_DYNSYM, A, wordAlign, elf.sym);
   create(isDynamic, SynVersym, ".gnu.version", SHT_GNU_versym, A, 1, 2);
   create(isDynamic && config.versions.size() > 2, SynVerdef, ".gnu.version_d", SHT_GNU_verdef, A, 2, 0);
   create(isDynamic, SynVerneed, ".gnu.version_r", SHT_GNU_verneed, A, 2, 0);
-  create(isDynamic && config.gnuHash, SynGnuHash, ".gnu.hash", SHT_GNU_HASH, A, 3, 0);
+  create(isDynamic && config.gnuHash, SynGnuHash, ".gnu.hash", SHT_GNU_HASH, A, wordAlign, 0);
   create(isDynamic && config.sysvHash, SynHash, ".hash", SHT_HASH, A, 2, 4);
-  create(isDynamic, SynDynamic, ".dynamic", SHT_DYNAMIC, config.zRodynamic ? A : AW, 3, dynamicEntrySize);
+  create(isDynamic, SynDynamic, ".dynamic", SHT_DYNAMIC, config.zRodynamic ? A : AW, wordAlign, 2 * elf.word);
   create(isDynamic, SynDynstr, ".dynstr", SHT_STRTAB, A, 0, 0);
   const u32 packedType = config.isRela ? androidRelaCode : androidRelCode;
   const u32 relType = config.isRela ? SHT_RELA : SHT_REL;
   create(!config.relocatable, SynRelaDyn, config.isRela ? ".rela.dyn" : ".rel.dyn",
-         config.androidPack ? packedType : relType, A, 3, config.androidPack ? 1 : dynRelSize(ctx));
-  create(config.relrPack, SynRelrDyn, ".relr.dyn", config.androidRelrTags ? androidRelrCode : SHT_RELR, A, 3, 8);
+         config.androidPack ? packedType : relType, A, wordAlign, config.androidPack ? 1 : dynRelSize(ctx));
+  create(config.relrPack, SynRelrDyn, ".relr.dyn", config.androidRelrTags ? androidRelrCode : SHT_RELR, A, wordAlign,
+         elf.word);
   create(config.ehFrameHdr, SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 2, 0);
   create(!config.relocatable, SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 0, 0);
   create(!config.packageMetadata.empty(), SynPackageNote, ".note.package", SHT_NOTE, A, 2, 0);
-  create(true, SynGot, ".got", SHT_PROGBITS, AW, 3, 0);
-  create(true, SynGotPlt, ".got.plt", SHT_PROGBITS, AW, 3, 0);
+  create(true, SynGot, ".got", SHT_PROGBITS, AW, wordAlign, 0);
+  create(true, SynGotPlt, ".got.plt", SHT_PROGBITS, AW, wordAlign, 0);
   create(needsPadding, SynRelroPadding, ".relro_padding", SHT_NOBITS, AW, 0, 0);
-  create(true, SynRelaPlt, config.isRela ? ".rela.plt" : ".rel.plt", relType, A, 3, dynRelSize(ctx));
+  create(true, SynRelaPlt, config.isRela ? ".rela.plt" : ".rel.plt", relType, A, wordAlign, dynRelSize(ctx));
   create(true, SynPlt, ".plt", SHT_PROGBITS, AX, 4, 0);
   create(ctx.arch->pltSec, SynPltSec, ".plt.sec", SHT_PROGBITS, AX, 4, 0);
   create(true, SynIplt, ".iplt", SHT_PROGBITS, AX, 4, 0);
@@ -87,7 +87,7 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   create(config.debugNames, SynDebugNames, ".debug_names", SHT_PROGBITS, 0, 2, 0);
   create(config.gdbIndex, SynGdbIndex, ".gdb_index", SHT_PROGBITS, 0, 0, 0);
   create(config.relocatable, SynGnuStack, ".note.GNU-stack", SHT_PROGBITS, 0, 0, 0);
-  create(!config.stripAll, SynSymtab, ".symtab", SHT_SYMTAB, 0, 3, symSize);
+  create(!config.stripAll, SynSymtab, ".symtab", SHT_SYMTAB, 0, wordAlign, elf.sym);
   create(!config.stripAll, SynSymtabShndx, ".symtab_shndx", SHT_SYMTAB_SHNDX, 0, 2, 4);
   create(config.sectionHeader, SynShstrtab, ".shstrtab", SHT_STRTAB, 0, 0, 0);
   create(!config.stripAll, SynStrtab, ".strtab", SHT_STRTAB, 0, 0, 0);
@@ -172,7 +172,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynBuildId, config.buildId ? buildIdOffset + config.buildId->size() : 0);
   add(SynMemtagNote, memtagNoteSize);
   add(SynMemtagGlobals, 0, !ctx.taggedGlobals.empty());
-  add(SynDynsym, symSize * numDynsym);
+  add(SynDynsym, arch.elf.sym * numDynsym);
   add(SynVersym, 2 * numDynsym, ctx.verdef.size || ctx.verneed.size);
   add(SynVerdef, ctx.verdef.size);
   add(SynVerneed, ctx.verneed.size, ctx.verneed.size);
@@ -188,9 +188,9 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynEhFrame, ehFrameSize, hasEhFrame);
   add(SynPackageNote, 16 + alignTo(config.packageMetadata.size() + 1, 4));
   const bool hasGotBase = !arch.gotBaseInGotPlt && refersToGotBase(ctx);
-  add(SynGot, 8 * u64(arch.gotHeaderEntries + ctx.gotEntries.size),
+  add(SynGot, arch.elf.word * u64(arch.gotHeaderEntries + ctx.gotEntries.size),
       ctx.gotEntries.size || ctx.gotRelaxed || hasGotBase);
-  add(SynGotPlt, 8 * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
+  add(SynGotPlt, arch.elf.word * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
   add(SynRelaPlt, dynRelSize(ctx) * numPltRelocs, numPltRelocs);
   // The header of .plt or, with .plt.sec, that of the latter
   const bool usesHeader = numPlt || (config.zRetpolineplt && numIfuncs);
@@ -201,7 +201,7 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynDebugNames, sizeOfDebugNames(ctx), sizeOfDebugNames(ctx));
   add(SynGdbIndex, sizeOfGdbIndex(ctx), sizeOfGdbIndex(ctx));
   add(SynGnuStack, 0);
-  add(SynSymtab, symSize * u64(ctx.numSymtab));
+  add(SynSymtab, arch.elf.sym * u64(ctx.numSymtab));
   add(SynSymtabShndx, sizeof(u32) * u64(ctx.numSymtab), needsShndx);
   add(SynShstrtab, 0);
   add(SynStrtab, ctx.strtabSize);

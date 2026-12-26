@@ -19,6 +19,16 @@ using namespace yauld;
 
 static bool isInFile(u64 off, u64 size, u64 fileSize) { return off <= fileSize && size <= fileSize - off; }
 
+// Returns the entries of a table in a file or, if it is a 32-bit file, wider copies of them.
+template <class Entry, class Entry32> static const Entry *readTable(const u8 *data, u64 off, u64 numEntries) {
+  if (likely(data[EI_CLASS] == ELFCLASS64))
+    return (const Entry *)(data + off);
+  Entry *entries = alloc<Entry>(numEntries);
+  for (u64 i = 0; i < numEntries; ++i)
+    entries[i] = read<Entry32>(data + off + i * sizeof(Entry32));
+  return entries;
+}
+
 static const char *problem(const string &what) { return save(what).data(); }
 static const char *sectionProblem(const char *name, const string &what) {
   return problem(string(":(") + name + "): " + what);
@@ -248,7 +258,7 @@ private:
   void checkSection(const Shdr &shdr, Sec &sec, u32 type, const char *name);
   const char *addUnusualFlags(Sec &sec, u16 &flags, u64 shFlags, const char *name);
   bool isRoot(const Sec &sec, u32 type, const char *name);
-  const char *decompressAllocated();
+  const char *decompressSections();
   const char *readLinks();
   const char *linkRelocs(u32 header);
   const char *readGroup(u32 header);
@@ -266,7 +276,7 @@ private:
   u32 numSecs = firstSec;
   u32 numGroups = 0;
   u32 numMerges = 0;
-  u64 decompressedSize = 0; // of the compressed sections with SHF_ALLOC
+  u64 decompressedSize = 0; // of the sections for decompressSections()
   bool hasLinkOrder = false;
 };
 } // namespace
@@ -276,10 +286,11 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readSymtab(c
     return "more than one symbol table";
   if (!isInFile(shdr) || shdr.link >= file.numShdrs)
     return "invalid symbol table";
-  if (!shdr.info || shdr.info > shdr.size / sizeof(ElfSym))
+  const u64 numSyms = shdr.size / formatOf(file.data).sym;
+  if (!shdr.info || shdr.info > numSyms)
     return "invalid sh_info in symbol table";
-  file.syms = (const ElfSym *)(file.data + shdr.offset);
-  file.numSyms = shdr.size / sizeof(ElfSym);
+  file.syms = readTable<ElfSym, ElfSym32>(file.data, shdr.offset, numSyms);
+  file.numSyms = numSyms;
   file.firstGlobal = shdr.info;
   const Shdr &strtab = file.shdrs[shdr.link];
   file.strtab = stringTable(file.data, file.size, strtab);
@@ -296,7 +307,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readSymtabSh
     return nullptr;
   }
   const u64 numEntries = shdr.size / sizeof(u32);
-  const u64 numSyms = file.shdrs[shdr.link].size / sizeof(ElfSym);
+  const u64 numSyms = file.shdrs[shdr.link].size / formatOf(file.data).sym;
   if (numEntries != numSyms)
     error(ctx, file.name() + ": SHT_SYMTAB_SHNDX has " + std::to_string(numEntries) +
                    " entries, but the symbol table associated has " + std::to_string(numSyms));
@@ -355,6 +366,11 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readHeader(u
     }
     break;
   case SHT_REL:
+    if (ctx.arch->usesRel) {
+      if (CopyRelocs)
+        setUnsupported(file, "-r or --emit-relocs with SHT_REL");
+      return nullptr;
+    }
     // readCallGraphSections() and findTaggedSymbols() read these.
     if (!relocatable && shdr.info < file.numShdrs && isInFile(shdr) &&
         (file.shdrs[shdr.info].type == SHT_LLVM_CALL_GRAPH_PROFILE ||
@@ -474,9 +490,9 @@ void SectionDigester<CopyRelocs>::checkSection(const Shdr &shdr, Sec &sec, u32 t
 
 // Gives a section with SHF_COMPRESSED its size and alignment without compression.
 static const char *readCompressionHeader(ObjFile &file, Sec &sec, const char *name) {
-  if (sec.size < sizeof(Elf64_Chdr))
+  if (sec.size < formatOf(file.data).chdr)
     return sectionProblem(name, "corrupted compressed section");
-  const Elf64_Chdr header = read<Elf64_Chdr>(file.data + sec.off);
+  const Elf64_Chdr header = readChdr(file, sec.off);
   if (header.ch_type != ELFCOMPRESS_ZLIB && header.ch_type != ELFCOMPRESS_ZSTD)
     return sectionProblem(name, "unsupported compression type (" + std::to_string(header.ch_type) + ")");
   const u32 align = header.ch_addralign;
@@ -507,7 +523,7 @@ const char *SectionDigester<CopyRelocs>::addUnusualFlags(Sec &sec, u16 &flags, u
   if (const char *invalid = readCompressionHeader(file, sec, name))
     return invalid;
   flags |= SCompressed;
-  if (shFlags & SHF_ALLOC)
+  if (shFlags & SHF_ALLOC || ctx.arch->usesRel)
     decompressedSize += alignTo(sec.size, 16);
   else if (sec.osec == OEhFrame && !relocatable)
     setUnsupported(file, "SHF_COMPRESSED without SHF_ALLOC in .eh_frame");
@@ -590,8 +606,9 @@ const char *SectionDigester<CopyRelocs>::addSection(u32 header, u32 type, u64 sh
   return nullptr;
 }
 
-// What reads sections with SHF_ALLOC expects their contents in the file, so this appends them to a copy of it.
-template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::decompressAllocated() {
+// What reads sections with SHF_ALLOC, or addends in the contents, expects them in the file, so this appends them to a
+// copy of it.
+template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::decompressSections() {
   u64 off = alignTo(file.size, 16);
   if (off + decompressedSize > UINT32_MAX) {
     setUnsupported(file, "a file of 4 GiB or more with compressed sections that have SHF_ALLOC");
@@ -602,7 +619,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::decompressAl
   for (u32 header = 1; header < file.numShdrs; ++header) {
     const u32 secIndex = file.secIdx[header];
     Sec &sec = file.secs[secIndex];
-    if (secIndex < firstSec || !(sec.flags & SAlloc) || !(sec.flags & SCompressed))
+    if (secIndex < firstSec || !(sec.flags & SAlloc || ctx.arch->usesRel) || !(sec.flags & SCompressed))
       continue;
     if (const char *reason = decompress(file, header, copy + off))
       return sectionProblem(nameOf(file.shdrs[header]), string("decompress failed: ") + reason);
@@ -643,12 +660,13 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::linkRelocs(u
   }
   target.relOff = shdr.offset;
   target.numRel = shdr.size / sizeof(Rela);
-  if (shdr.type == SHT_CREL) {
-    const u64 count = countCrel({file.data + shdr.offset, shdr.size});
+  if (shdr.type != SHT_RELA) {
+    const u64 count = shdr.type == SHT_CREL ? countCrel({file.data + shdr.offset, shdr.size})
+                                            : shdr.size / formatOf(file.data).rel;
     if (count == malformedCrel)
       return "malformed SHT_CREL section";
     target.numRel = count;
-    file.hasCrel = true;
+    file.hasDecodedRels = true;
   }
 
   if (relaIndex) {
@@ -775,7 +793,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::run() {
       return invalid;
   file.numSecs = numSecs;
   if (decompressedSize)
-    if (const char *invalid = decompressAllocated())
+    if (const char *invalid = decompressSections())
       return invalid;
   file.state = alloc<atomic<u8>>(numSecs);
   file.state[discardedSec].store(Discarded, relaxed);
@@ -967,19 +985,22 @@ static const char *readSectionNames(Ctx &ctx, ObjFile &file, u32 header) {
 
 // Finds the tables of an object, then reads its sections and symbols.
 static const char *digest(Ctx &ctx, ObjFile &file) {
-  const Ehdr &ehdr = *(const Ehdr *)file.data;
+  const Ehdr ehdr = readEhdr(file.data);
+  const u32 shdrSize = formatOf(file.data).shdr;
   if (file.size > UINT32_MAX)
     return "a file of 4 GiB or more is not supported yet";
   if (!ehdr.shoff)
     return nullptr;
-  if (ehdr.shentsize != sizeof(Shdr) || !isInFile(ehdr.shoff, sizeof(Shdr), file.size))
+  if (ehdr.shentsize != shdrSize || !isInFile(ehdr.shoff, shdrSize, file.size))
     return "invalid section headers";
   file.relBase = file.data;
-  file.shdrs = (const Shdr *)(file.data + ehdr.shoff);
-  file.numShdrs = ehdr.shnum ? ehdr.shnum : file.shdrs[0].size;
-  const u32 namesHeader = ehdr.shstrndx == SHN_XINDEX ? u32(file.shdrs[0].link) : ehdr.shstrndx;
-  if (!isInFile(ehdr.shoff, u64(file.numShdrs) * sizeof(Shdr), file.size))
+  // The first header has the numbers that are too large for the ELF header.
+  const Shdr &first = *readTable<Shdr, Shdr32>(file.data, ehdr.shoff, 1);
+  file.numShdrs = ehdr.shnum ? ehdr.shnum : first.size;
+  const u32 namesHeader = ehdr.shstrndx == SHN_XINDEX ? u32(first.link) : ehdr.shstrndx;
+  if (!isInFile(ehdr.shoff, u64(file.numShdrs) * shdrSize, file.size))
     return "invalid section headers";
+  file.shdrs = readTable<Shdr, Shdr32>(file.data, ehdr.shoff, file.numShdrs);
   // The files of --just-symbols have no sections.
   if (!file.justSymbols)
     if (const char *invalid = readSectionNames(ctx, file, namesHeader))
@@ -1012,7 +1033,6 @@ private:
 
   Ctx &ctx;
   DsoFile &file;
-  const Shdr *shdrs = nullptr;
   u64 strtabSize = 0;
   const Shdr *verdef = nullptr;
   const Shdr *verneed = nullptr;
@@ -1022,27 +1042,28 @@ private:
 
 // Finds the symbol table and the sections for dynamic linking.
 const char *DsoDigester::findSections() {
-  const Ehdr &ehdr = *(const Ehdr *)file.data;
-  if (!isInFile(ehdr.shoff, u64(ehdr.shnum) * sizeof(Shdr), file.size))
+  const Ehdr ehdr = readEhdr(file.data);
+  if (!isInFile(ehdr.shoff, u64(ehdr.shnum) * formatOf(file.data).shdr, file.size))
     return "invalid section headers";
   if (ehdr.shoff && !ehdr.shnum)
     return "65280 or more section headers in a shared library are not supported yet";
-  shdrs = (const Shdr *)(file.data + ehdr.shoff);
-  for (const Shdr &shdr : std::span(shdrs, ehdr.shnum)) {
+  file.shdrs = readTable<Shdr, Shdr32>(file.data, ehdr.shoff, ehdr.shnum);
+  file.numShdrs = ehdr.shnum;
+  for (const Shdr &shdr : std::span(file.shdrs, file.numShdrs)) {
     if (shdr.type != SHT_NOBITS)
-      if (const char *invalid = arrayProblem(shdr, &shdr - shdrs, 1, file.size))
+      if (const char *invalid = arrayProblem(shdr, &shdr - file.shdrs, 1, file.size))
         return invalid;
     switch (shdr.type) {
     case SHT_DYNSYM:
-      file.syms = (const ElfSym *)(file.data + shdr.offset);
-      file.numSyms = shdr.size / sizeof(ElfSym);
+      file.numSyms = shdr.size / formatOf(file.data).sym;
+      file.syms = readTable<ElfSym, ElfSym32>(file.data, shdr.offset, file.numSyms);
       file.firstGlobal = shdr.info;
       if (!file.firstGlobal || file.firstGlobal > file.numSyms)
         return "invalid sh_info in symbol table";
-      if (shdr.link >= ehdr.shnum)
+      if (shdr.link >= file.numShdrs)
         return "invalid shared library";
-      strtabSize = shdrs[shdr.link].size;
-      file.strtab = stringTable(file.data, file.size, shdrs[shdr.link]);
+      strtabSize = file.shdrs[shdr.link].size;
+      file.strtab = stringTable(file.data, file.size, file.shdrs[shdr.link]);
       if (!file.strtab)
         return "invalid shared library";
       break;
@@ -1065,13 +1086,15 @@ const char *DsoDigester::findSections() {
 
 // Reads DT_NEEDED and DT_SONAME.
 const char *DsoDigester::readDynamic() {
-  constexpr u32 entrySize = 16;
-  if (const char *invalid = arrayProblem(*dynamic, dynamic - shdrs, entrySize, file.size))
+  const u32 wordSize = formatOf(file.data).word;
+  const u32 entrySize = 2 * wordSize;
+  auto readWord = [&](const u8 *at) { return wordSize == 4 ? read<u32>(at) : read<u64>(at); };
+  if (const char *invalid = arrayProblem(*dynamic, dynamic - file.shdrs, entrySize, file.size))
     return invalid;
   for (u64 off = 0; off < dynamic->size; off += entrySize) {
     const u8 *entry = file.data + dynamic->offset + off;
-    const u64 tag = read<u64>(entry);
-    const u64 value = read<u64>(entry + 8);
+    const u64 tag = readWord(entry);
+    const u64 value = readWord(entry + wordSize);
     if (tag != DT_NEEDED && tag != DT_SONAME)
       continue;
     if (value >= strtabSize)
@@ -1169,12 +1192,17 @@ void DsoDigester::readSymbols() {
   batch.flush();
 }
 
+std::span<const Phdr> yauld::phdrsOf(const DsoFile &file) {
+  const Ehdr ehdr = readEhdr(file.data);
+  return {readTable<Phdr, Phdr32>(file.data, ehdr.phoff, ehdr.phnum), ehdr.phnum};
+}
+
 // Reads the note of PT_GNU_PROPERTY. (lld: SharedFile::parseGnuAndFeatures)
 const char *DsoDigester::readFeatures() {
-  const Ehdr &ehdr = *(const Ehdr *)file.data;
-  if (!isInFile(ehdr.phoff, u64(ehdr.phnum) * sizeof(Phdr), file.size))
+  const Ehdr ehdr = readEhdr(file.data);
+  if (!isInFile(ehdr.phoff, u64(ehdr.phnum) * formatOf(file.data).phdr, file.size))
     return "invalid program headers";
-  for (const Phdr &phdr : std::span((const Phdr *)(file.data + ehdr.phoff), ehdr.phnum)) {
+  for (const Phdr &phdr : phdrsOf(file)) {
     if (phdr.type != PT_GNU_PROPERTY)
       continue;
     const u8 *note = file.data + phdr.offset;
@@ -1220,7 +1248,9 @@ template <class T> bool yauld::digestNow(Ctx &ctx, T &file) {
     return false;
   if constexpr (std::is_same_v<T, ObjFile>)
     mapThin(ctx, file);
-  const bool isCompatible = ctx.arch->accepts(*(const Ehdr *)file.data);
+  bool isCompatible = ctx.arch->accepts(*(const Ehdr *)file.data);
+  if constexpr (std::is_same_v<T, ObjFile>)
+    isCompatible |= file.isBinary;
   if (isCompatible)
     if (const char *invalid = digest(ctx, file))
       failFile(ctx, file, invalid);

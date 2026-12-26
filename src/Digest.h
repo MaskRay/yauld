@@ -2,10 +2,13 @@
 
 #pragma once
 #include "Link.h"
+#include <span>
 
 namespace yauld {
 // Returns false if another thread has claimed the file.
 template <class T> bool digestNow(Ctx &ctx, T &file);
+// Returns the program headers of a shared library.
+std::span<const Phdr> phdrsOf(const DsoFile &file);
 // Digests some file. Returns false if none is left.
 bool digestNext(Ctx &ctx);
 // Whether --gc-sections keeps sections with this name.

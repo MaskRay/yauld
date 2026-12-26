@@ -1,6 +1,6 @@
-//===- Crel.cpp - Compact relocations (SHT_CREL) --------------------------===//
+//===- Crel.cpp - Reading of relocation sections --------------------------===//
 //
-// A section starts with the ULEB128 number of relocations * 8 + a flag for addends * 4 + a shift for offsets. In each
+// SHT_CREL starts with the ULEB128 number of relocations * 8 + a flag for addends * 4 + a shift for offsets. In each
 // relocation, the first byte has flags for the members that differ from those of the previous one, and the low bits of
 // the difference of the offsets. The other bits follow as ULEB128 if bit 7 is set, then the differences of the members
 // as SLEB128.
@@ -68,15 +68,34 @@ bool yauld::decodeCrel(std::span<const u8> contents, Rela *out) {
   return true;
 }
 
+void yauld::copyRelocs(const ObjFile &file, const Shdr &shdr, std::span<Rela> out) {
+  const u8 *at = file.data + shdr.offset;
+  if (shdr.type == SHT_RELA) {
+    memcpy(out.data(), at, out.size_bytes());
+    return;
+  }
+  const ElfFormat &elf = formatOf(file.data);
+  for (Rela &rel : out) {
+    if (elf.elfClass == ELFCLASS32) {
+      const Rel32 in = read<Rel32>(at);
+      rel = {in.offset, in.info & 0xff, in.info >> 8, 0};
+    } else {
+      memcpy(&rel, at, elf.rel);
+      rel.addend = 0;
+    }
+    at += elf.rel;
+  }
+}
+
 std::vector<Rela> yauld::readRelocs(Ctx &ctx, const ObjFile &file, const Shdr &shdr) {
   if (shdr.offset > file.size || shdr.size > file.size - shdr.offset)
     failFile(ctx, file, "a section extends past the end of the file");
-  const std::span contents(file.data + shdr.offset, shdr.size);
-  if (shdr.type == SHT_RELA) {
-    std::vector<Rela> rels(shdr.size / sizeof(Rela));
-    memcpy(rels.data(), contents.data(), rels.size() * sizeof(Rela));
+  if (shdr.type != SHT_CREL) {
+    std::vector<Rela> rels(shdr.size / (shdr.type == SHT_REL ? formatOf(file.data).rel : sizeof(Rela)));
+    copyRelocs(file, shdr, rels);
     return rels;
   }
+  const std::span contents(file.data + shdr.offset, shdr.size);
   const u64 count = countCrel(contents);
   std::vector<Rela> rels(count == malformedCrel ? 0 : count);
   if (count == malformedCrel || !decodeCrel(contents, rels.data()))

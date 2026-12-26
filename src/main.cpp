@@ -94,7 +94,7 @@ static void layoutOutput(Ctx &ctx) {
     if (ctx.attributes)
       addAttributesPhdr(ctx);
   }
-  ctx.headerSize = hasHeaders ? sizeof(Ehdr) + ctx.phdrs.size() * sizeof(Phdr) : 0;
+  ctx.headerSize = hasHeaders ? ctx.arch->elf.ehdr + ctx.phdrs.size() * ctx.arch->elf.phdr : 0;
   // The addresses in .dynamic are not known yet, but its size and .dynstr are.
   if (ctx.hasDynsym) {
     layoutDynamic(ctx);

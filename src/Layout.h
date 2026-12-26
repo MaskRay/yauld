@@ -66,14 +66,14 @@ inline u64 pltEntryVA(Ctx &ctx, u32 slot) {
 // slot: that of the PLT entry
 inline u64 gotPltEntryVA(Ctx &ctx, u32 slot) {
   const u32 headerEntries = ctx.numGotPlt - ctx.pltSyms.size;
-  return synAddr(ctx, SynGotPlt) + sizeof(u64) * (headerEntries + u64(slot - 1));
+  return synAddr(ctx, SynGotPlt) + ctx.arch->elf.word * (headerEntries + u64(slot - 1));
 }
 // A flag of a GOT slot: it is a PLT slot, whose .got.plt entry serves as the GOT entry.
 constexpr u32 inGotPlt = 1u << 31;
 inline u64 gotEntryVA(Ctx &ctx, u32 slot) {
   if (slot & inGotPlt)
     return gotPltEntryVA(ctx, slot & ~inGotPlt);
-  return synAddr(ctx, SynGot) + sizeof(u64) * u64(ctx.arch->gotHeaderEntries + slot - 1);
+  return synAddr(ctx, SynGot) + ctx.arch->elf.word * u64(ctx.arch->gotHeaderEntries + slot - 1);
 }
 
 inline const Slots &slotsOf(Ctx &ctx, u32 id) { return ctx.slots[ctx.slotsOfSym[id]]; }

@@ -41,6 +41,7 @@ struct AArch64 final : Arch {
     copyRel = R_AARCH64_COPY;
     irelativeRel = R_AARCH64_IRELATIVE;
     abs32Rel = R_AARCH64_ABS32;
+    abs64Rel = R_AARCH64_ABS64;
     machineFlag = SHF_AARCH64_PURECODE;
     machineFlagIsCommon = true;
     maxPageSize = 65536;

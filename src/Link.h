@@ -91,7 +91,7 @@ inline u8 secTypeCode(u32 type) {
     return type | 0xe0;
   return type >> 8 == 0x6fff4c ? type | 0xc0 : type;
 }
-inline bool isRelocType(u32 type) { return type == SHT_RELA || type == SHT_CREL; }
+inline bool isRelocType(u32 type) { return type == SHT_RELA || type == SHT_CREL || type == SHT_REL; }
 
 // ObjFile::state bits
 enum : u8 {
@@ -190,7 +190,7 @@ struct RelaxedSection;
 // A relocatable object file, or a file of the linker
 struct ObjFile {
   const u8 *data;
-  const u8 *relBase; // what Sec::relOff is relative to: data, or the array of decodeCrels()
+  const u8 *relBase; // what Sec::relOff is relative to: data, or the array of decodeRelocs()
   u64 size;
   string_view path;
   string_view member; // name in the archive `path`, or empty
@@ -252,7 +252,7 @@ struct ObjFile {
   bool hasFile; // has an STT_FILE symbol
   bool hasDependentLibraries;
   bool needsExecStack;
-  bool hasCrel; // has relocations in SHT_CREL sections
+  bool hasDecodedRels; // decodeRelocs() has to run: not all relocations are in SHT_RELA sections
 
   // The local symbols in the output .symtab: their number, the index of the first one, and the offset and size of
   // their names in .strtab
@@ -298,6 +298,8 @@ struct DsoFile {
   bool asNeeded;
   u32 id;    // index in Ctx::dsos
   u32 order; // as in ObjFile
+  const Shdr *shdrs;
+  u32 numShdrs;
   const ElfSym *syms;
   const char *strtab;
   u32 numSyms;
