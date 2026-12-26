@@ -892,6 +892,7 @@ struct Ctx {
   u64 headerSize = 0;         // of the ELF header and the program headers
   u64 shdrOff = 0;
   u64 fileSize = 0;
+  bool hasRarePrefixes = false; // whether names of input sections have more prefixes to look for, see rarePrefix()
   u64 imageBase = 0;
   u64 entryVA = 0;
   u64 maxPageSize = 0;

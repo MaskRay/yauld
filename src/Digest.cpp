@@ -80,8 +80,8 @@ static bool hasPrefix(string_view name, string_view prefix) {
 template <size_t N> static bool isName(const char *name, const char (&other)[N]) { return !memcmp(name, other, N); }
 
 // The output section with -z keep-text-section-prefix and -z keep-data-section-prefix, or an empty string if they do
-// not affect the section (lld: LinkerScript::getOutputSectionName)
-static string_view keptPrefix(Ctx &ctx, string_view name) {
+// not affect the section. See Ctx::hasRarePrefixes. (lld: LinkerScript::getOutputSectionName)
+static string_view rarePrefix(Ctx &ctx, string_view name) {
   if (ctx.arg.zKeepTextPrefix)
     for (string_view prefix : {".text", ".ltext"}) {
       if (!hasPrefix(name, prefix))
@@ -107,10 +107,10 @@ static string_view keptPrefix(Ctx &ctx, string_view name) {
 
 // Returns the class of the output section for a section name. (lld: LinkerScript::getOutputSectionName)
 [[gnu::always_inline]] static inline u32 classify(Ctx &ctx, const char *name) {
-  if (unlikely(ctx.arg.zKeepTextPrefix || ctx.arg.zKeepDataPrefix)) {
-    const string_view kept = keptPrefix(ctx, name);
-    if (!kept.empty())
-      return internClass(ctx, kept);
+  if (unlikely(ctx.hasRarePrefixes)) {
+    const string_view prefix = rarePrefix(ctx, name);
+    if (!prefix.empty())
+      return internClass(ctx, prefix);
   }
   if (name[0] == '.')
     switch (name[1]) {
