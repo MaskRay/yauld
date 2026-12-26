@@ -282,7 +282,7 @@ void DebugNames::readNames(Ctx &ctx, u32 fileIndex, const DWARFDataExtractor &da
       name.hash = caseFoldingDjbHash(text);
 
       // An abbreviation code of 0 ends the entries of the name.
-      const u64 entryOffset = read<u32>(section.data() + parsed.Offsets.EntryOffsetsBase + u64(i) * 4);
+      const u64 entryOffset = read<u32>(ctx, section.data() + parsed.Offsets.EntryOffsetsBase + u64(i) * 4);
       u64 offset = parsed.Offsets.EntriesBase + entryOffset;
       while (offset < section.size() && section[offset]) {
         string error;
@@ -546,18 +546,19 @@ void yauld::relocateDebugNames(Ctx &ctx) {
 void DebugNames::writeHeader(Ctx &ctx, u8 *buf) const {
   const auto offs = offsets();
   const u32 fields[] = {
-      u32(header.UnitLength),       header.Version,     header.CompUnitCount, header.LocalTypeUnitCount,
+      u32(header.UnitLength),       /*version*/ 0,      header.CompUnitCount, header.LocalTypeUnitCount,
       header.ForeignTypeUnitCount,  header.BucketCount, header.NameCount,     header.AbbrevTableSize,
       header.AugmentationStringSize};
   static_assert(sizeof fields == fixedHeaderSize);
   ctx.out.prepare(buf - ctx.out.buf, offs.BucketsBase);
-  memcpy(buf, fields, sizeof fields);
+  writeArray(ctx, buf, fields, std::size(fields));
+  write<u16>(ctx, buf + 4, header.Version); // Two bytes of padding follow.
   header.AugmentationString.copy(reinterpret_cast<char *>(buf) + sizeof fields, string_view::npos);
 
   u8 *at = buf + offs.CUsBase;
   for (const InputFile &input : files)
     for (u32 unitOffset : input.unitOffsets) {
-      write<u32>(at, unitOffset);
+      write<u32>(ctx, at, unitOffset);
       at += 4;
     }
 
@@ -585,7 +586,7 @@ void DebugNames::writeEntries(Ctx &ctx, u8 *buf, u32 shard) const {
         const bool isParent = attributes[i].Index == DW_IDX_parent && attributes[i].Form == DW_FORM_ref4;
         if (isParent && entry->parent)
           value.value = entryOffsetOf(*entry->parent->owner) + entry->parent->offset;
-        memcpy(at, &value.value, value.size);
+        writeSized(at, value.value, value.size, ctx.arch->elf.isBigEndian);
         at += value.size;
       }
     }
@@ -608,7 +609,7 @@ void DebugNames::writeNameTables(Ctx &ctx, u8 *buf, u32 tableTask) const {
   for (u32 i = begin; i < end; ++i) {
     // The indices of names start at 1.
     const bool isEmpty = bucketStart[i] == bucketStart[i + 1];
-    write<u32>(buf + offs.BucketsBase + u64(i) * 4, isEmpty ? 0 : bucketStart[i] + 1);
+    write<u32>(ctx, buf + offs.BucketsBase + u64(i) * 4, isEmpty ? 0 : bucketStart[i] + 1);
   }
 
   std::vector<u32> next(bucketStart.begin() + begin, bucketStart.begin() + end);
@@ -619,9 +620,9 @@ void DebugNames::writeNameTables(Ctx &ctx, u8 *buf, u32 tableTask) const {
       if (i < begin || i >= end)
         continue;
       const u64 at = u64(next[i - begin]++) * 4;
-      write<u32>(buf + offs.HashesBase + at, name->hash);
-      write<u32>(buf + offs.StringOffsetsBase + at, name->stringOffset);
-      write<u32>(buf + offs.EntryOffsetsBase + at, entryOffsetOf(*name));
+      write<u32>(ctx, buf + offs.HashesBase + at, name->hash);
+      write<u32>(ctx, buf + offs.StringOffsetsBase + at, name->stringOffset);
+      write<u32>(ctx, buf + offs.EntryOffsetsBase + at, entryOffsetOf(*name));
     }
 }
 

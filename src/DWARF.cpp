@@ -428,7 +428,8 @@ const char *DWARFFormValue::getAsCString() const {
     return nullptr;
   }
   const DWARFObject &obj = C->getDWARFObj();
-  DWARFDataExtractor strData(Form == DW_FORM_line_strp ? obj.lineStrSection : obj.strSection);
+  DWARFDataExtractor strData(Form == DW_FORM_line_strp ? obj.lineStrSection : obj.strSection,
+                             isBigEndian(obj.file.data));
   return strData.getCStr(&offset);
 }
 
@@ -1487,7 +1488,7 @@ const DWARFAbbreviationDeclarationSet *DWARFContext::getAbbreviationDeclarationS
   auto [it, inserted] = AbbrDeclSets.try_emplace({offset, params.Version, params.AddrSize, params.Format});
   if (inserted && offset < DObj.abbrevSection.size()) {
     auto *set = new DWARFAbbreviationDeclarationSet;
-    if (set->extract(DWARFDataExtractor(DObj.abbrevSection), offset, params))
+    if (set->extract(DWARFDataExtractor(DObj.abbrevSection, isBigEndian(DObj.file.data)), offset, params))
       it->second = set;
   }
   return it->second;

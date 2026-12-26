@@ -10,13 +10,13 @@ static bool contains(const std::vector<string_view> &names, string_view name) {
 }
 
 template <class Pred> static const Arch *findIf(Pred pred) {
-  static const Arch *const arches[] = {getX86_64(), getAArch64(), getRISCV(), getARM()};
+  static const Arch *const arches[] = {getX86_64(), getAArch64(), getRISCV(), getARM(), getAArch64BE()};
   auto it = std::find_if(std::begin(arches), std::end(arches), pred);
   return it == std::end(arches) ? nullptr : *it;
 }
 
-const Arch *yauld::findArch(const Ehdr &ehdr) {
-  return findIf([&](const Arch *arch) { return arch->accepts(ehdr); });
+const Arch *yauld::findArch(const u8 *data) {
+  return findIf([&](const Arch *arch) { return arch->accepts(data); });
 }
 
 const Arch *yauld::findArch(string_view emulation) {

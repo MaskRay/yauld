@@ -93,9 +93,10 @@ struct DataError {
 class DataExtractor {
 protected:
   string_view Data;
+  bool IsBigEndian;
 
 public:
-  DataExtractor(string_view data) : Data(data) {}
+  DataExtractor(string_view data, bool isBigEndian) : Data(data), IsBigEndian(isBigEndian) {}
   string_view getData() const { return Data; }
   size_t size() const { return Data.size(); }
   bool isValidOffset(u64 offset) const { return Data.size() > offset; }
@@ -118,7 +119,7 @@ public:
     T val = 0;
     if ((err && *err) || !prepareRead(*off, sizeof(T), err))
       return val;
-    memcpy(&val, Data.data() + *off, sizeof(T));
+    val = read<T>(Data.data() + *off, IsBigEndian);
     *off += sizeof(T);
     return val;
   }
@@ -130,7 +131,7 @@ public:
     u64 val = 0;
     if ((err && *err) || !prepareRead(*off, byteSize, err))
       return val;
-    memcpy(&val, Data.data() + *off, std::min<u32>(byteSize, 8));
+    val = readSized(Data.data() + *off, std::min<u32>(byteSize, 8), IsBigEndian);
     *off += byteSize;
     return val;
   }
@@ -317,9 +318,9 @@ class DWARFDataExtractor : public DataExtractor {
   u8 AddressSize = 0;
 
 public:
-  DWARFDataExtractor(string_view data) : DataExtractor(data) {}
+  DWARFDataExtractor(string_view data, bool isBigEndian) : DataExtractor(data, isBigEndian) {}
   DWARFDataExtractor(const DWARFObject &obj, const DWARFSection &sec, u8 addressSize)
-      : DataExtractor(sec.Data), Obj(&obj), Section(&sec), AddressSize(addressSize) {}
+      : DataExtractor(sec.Data, isBigEndian(obj.file.data)), Obj(&obj), Section(&sec), AddressSize(addressSize) {}
   // Truncating constructor.
   DWARFDataExtractor(const DWARFDataExtractor &other, size_t length) : DWARFDataExtractor(other) {
     Data = Data.substr(0, length);

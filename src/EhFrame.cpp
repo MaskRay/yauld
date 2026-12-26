@@ -155,8 +155,7 @@ static CieKey keyOf(const ObjFile &file, const Sec &sec, const EhPiece &cie) {
   return {bytes, u64(file.id) << 32 | symIndex};
 }
 
-// Splits an .eh_frame section into CIEs and FDEs. (lld: EhInputSection::split)
-void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
+template <bool IsBigEndian> static void splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
   Sec &sec = *eh.sec;
   const u8 *data = file.data + sec.off;
   const Rela *rels = file.rels(&sec);
@@ -190,7 +189,7 @@ void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
   while (offset < sec.size) {
     if (sec.size - offset < 4)
       corrupt("CIE/FDE too small");
-    u64 size = read<u32>(data + offset);
+    u64 size = read<u32>(data + offset, IsBigEndian);
     // A terminator
     if (!size)
       break;
@@ -206,7 +205,7 @@ void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
     EhPiece piece{offset, u32(size), hasRel ? rel : noRel, 0, dead};
 
     // The second word is 0 in a CIE. In an FDE, it is the distance back to its CIE.
-    if (u32 id = read<u32>(data + offset + 4)) {
+    if (u32 id = read<u32>(data + offset + 4, IsBigEndian)) {
       const u32 cieOffset = offset + 4 - id;
       const EhPiece *cie =
           std::partition_point(eh.cies.begin(), eh.cies.end(), [=](auto &c) { return c.off < cieOffset; });
@@ -220,6 +219,14 @@ void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
     offset += size;
   }
   eh.end = offset;
+}
+
+// Splits an .eh_frame section into CIEs and FDEs. (lld: EhInputSection::split)
+void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
+  if (ctx.arch->elf.isBigEndian)
+    ::splitEh</*IsBigEndian=*/true>(ctx, file, eh);
+  else
+    ::splitEh</*IsBigEndian=*/false>(ctx, file, eh);
 }
 
 void yauld::layoutCies(Ctx &ctx) {
@@ -297,12 +304,13 @@ u64 yauld::ehOffset(const ObjFile &file, const Sec &sec, u64 off) {
 // Writing
 
 // Copies a CIE or FDE and relocates it.
+template <bool IsBigEndian>
 static void copyEhPiece(Ctx &ctx, const ObjFile &file, const Sec &sec, const EhPiece &piece) {
   u8 *at = synAt(ctx, SynEhFrame) + piece.out;
   ctx.out.prepare(at - ctx.out.buf, piece.size);
   memcpy(at, file.data + sec.off + piece.off, piece.size);
   // The size may include padding.
-  write<u32>(at, piece.size - 4);
+  write<u32>(at, piece.size - 4, IsBigEndian);
   if (piece.rel == noRel)
     return;
 
@@ -379,19 +387,18 @@ static void forEachFde(Ctx &ctx, const ObjFile &file, auto fn) {
   }
 }
 
-// Writes the CIEs and FDEs of a file, and its entries for .eh_frame_hdr to ctx.fdeEntries.
-void yauld::writeEhFrame(Ctx &ctx, u32 pos) {
+template <bool IsBigEndian> static void writeEhFrame(Ctx &ctx, u32 pos) {
   const ObjFile &file = *ctx.liveObjs[pos];
   for (const EhSec &eh : file.ehs)
     for (const EhPiece &cie : eh.cies)
       if (cie.out != dead)
-        copyEhPiece(ctx, file, *eh.sec, cie);
+        copyEhPiece<IsBigEndian>(ctx, file, *eh.sec, cie);
 
   u8 *ehFrame = synAt(ctx, SynEhFrame);
   FdeEntry *entry = ctx.fdeEntries + ctx.firstFde[pos];
   forEachFde(ctx, file, [&](const EhSec &eh, const EhPiece &fde, const WideFdeEntry &wide) {
-    copyEhPiece(ctx, file, *eh.sec, fde);
-    write<u32>(ehFrame + fde.out + 4, fde.out + 4 - eh.cies[fde.cie].cie);
+    copyEhPiece<IsBigEndian>(ctx, file, *eh.sec, fde);
+    write<u32>(ehFrame + fde.out + 4, fde.out + 4 - eh.cies[fde.cie].cie, IsBigEndian);
     if (ctx.isEhFrameHdrWide)
       return;
     if (unlikely(wide.pc != i32(wide.pc) && wide.pc != INT64_MAX))
@@ -399,6 +406,14 @@ void yauld::writeEhFrame(Ctx &ctx, u32 pos) {
     // writeEhFrameHdr() drops the entries of FDEs that cover nothing.
     *entry++ = {i32(std::min<i64>(wide.pc, INT32_MAX)), i32(wide.fde)};
   });
+}
+
+// Writes the CIEs and FDEs of a file, and its entries for .eh_frame_hdr to ctx.fdeEntries.
+void yauld::writeEhFrame(Ctx &ctx, u32 pos) {
+  if (ctx.arch->elf.isBigEndian)
+    ::writeEhFrame</*IsBigEndian=*/true>(ctx, pos);
+  else
+    ::writeEhFrame</*IsBigEndian=*/false>(ctx, pos);
 }
 
 bool yauld::updateEhFrameHdr(Ctx &ctx) {
@@ -473,9 +488,9 @@ static void writeWideEhFrameHdr(Ctx &ctx) {
   u8 *at = ctx.out.buf + off;
   ctx.out.prepare(off, size);
   write<u32>(at, 0x3c031c01); // version 1; DW_EH_PE_pcrel | sdata8, udata4, datarel | sdata8
-  write<u64>(at + 4, synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4);
-  write<u32>(at + 12, entries.size());
-  memcpy(at + 16, entries.data(), entriesSize);
+  write<u64>(ctx, at + 4, synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4);
+  write<u32>(ctx, at + 12, entries.size());
+  writeArray(ctx, at + 16, (const i64 *)entries.data(), entriesSize / sizeof(i64));
   ctx.out.fillGap(off + 16 + entriesSize, off + size);
 }
 
@@ -498,8 +513,8 @@ void yauld::writeEhFrameHdr(Ctx &ctx) {
   u8 *at = ctx.out.buf + off;
   ctx.out.prepare(off, size);
   write<u32>(at, 0x3b031b01); // version 1; DW_EH_PE_pcrel | sdata4, udata4, datarel | sdata4
-  write<u32>(at + 4, synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4);
-  write<u32>(at + 8, end - begin);
-  memcpy(at + 12, begin, entriesSize);
+  write<u32>(ctx, at + 4, synOut(ctx, SynEhFrame)->addr - synAddr(ctx, SynEhFrameHdr) - 4);
+  write<u32>(ctx, at + 8, end - begin);
+  writeArray(ctx, at + 12, (const i32 *)begin, entriesSize / sizeof(i32));
   ctx.out.fillGap(off + 12 + entriesSize, off + size);
 }

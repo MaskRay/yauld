@@ -145,8 +145,8 @@ static void createVerdef(Ctx &ctx) {
     verdef.vd_aux = sizeof(Elf64_Verdef);
     verdef.vd_next = id < numVersions ? verdefSize : 0;
     u8 *entry = ctx.verdef.data + verdefSize * (id - 1);
-    write<Elf64_Verdef>(entry, verdef);
-    write<Elf64_Verdaux>(entry + sizeof(Elf64_Verdef), {ctx.dynstr.add(str(name)), 0});
+    write<Elf64_Verdef>(ctx, entry, verdef);
+    write<Elf64_Verdaux>(ctx, entry + sizeof(Elf64_Verdef), {ctx.dynstr.add(str(name)), 0});
   }
 }
 
@@ -200,11 +200,11 @@ static void createVerneed(Ctx &ctx, const NeededVersions &needed, u32 &lastVersi
     header.vn_file = verneed.file;
     header.vn_aux = auxEntry - entry;
     header.vn_next = &verneed == &verneeds.back() ? 0 : sizeof(Elf64_Verneed);
-    write<Elf64_Verneed>(entry, header);
+    write<Elf64_Verneed>(ctx, entry, header);
     entry += sizeof(Elf64_Verneed);
     for (const Vernaux &version : verneed.versions) {
       const u32 next = &version == &verneed.versions.back() ? 0 : sizeof(Elf64_Vernaux);
-      write<Elf64_Vernaux>(auxEntry, {version.hash, version.flags, version.id, version.name, next});
+      write<Elf64_Vernaux>(ctx, auxEntry, {version.hash, version.flags, version.id, version.name, next});
       auxEntry += sizeof(Elf64_Vernaux);
     }
   }
@@ -297,6 +297,14 @@ template <class BloomWord> static void buildGnuHash(Ctx &ctx, const Vec<HashedSy
       if (firstBucket + i < numBuckets && buckets[firstBucket + i])
         hashes[next[i] - 1] |= 1;
   });
+}
+
+void yauld::writeGnuHash(Ctx &ctx, u8 *at) {
+  const std::span<const u32> words(ctx.gnuHash.data, ctx.gnuHash.size);
+  writeArray(ctx, at, words.data(), words.size());
+  // The words of the Bloom filter have the size of an address.
+  if (ctx.arch->elf.isBigEndian && ctx.arch->elf.word == 8)
+    writeArray(ctx, at + 16, (const u64 *)&words[4], words[2]);
 }
 
 // .hash has the numbers of buckets and symbols, the first symbol of each bucket, and the next one for each symbol.

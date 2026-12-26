@@ -176,7 +176,7 @@ void yauld::writeTaggedGlobals(Ctx &ctx) {
       if (!isTagged(ctx, file, rel.sym))
         continue;
       const bool isOutside = u64(rel.addend) >= sizeOf(ctx, file, rel.sym);
-      write<u64>(ctx.out.buf + secOff + rel.offset, isOutside ? -rel.addend : 0);
+      write<u64>(ctx, ctx.out.buf + secOff + rel.offset, isOutside ? -rel.addend : 0);
     }
   }
 }

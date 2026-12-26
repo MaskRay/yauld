@@ -342,7 +342,9 @@ void yauld::computeRelative(Ctx &ctx, const RelativeWords &words, Rela *out) {
 }
 
 // Whether the output has relocations as they are in memory
-static bool writesRelaAsInMemory(Ctx &ctx) { return ctx.arg.isRela && ctx.arch->elf.word == 8; }
+static bool writesRelaAsInMemory(Ctx &ctx) {
+  return ctx.arg.isRela && ctx.arch->elf.word == 8 && !ctx.arch->elf.isBigEndian;
+}
 
 // Writes dynamic relocations, without the addends for -z rel.
 static void writeRels(Ctx &ctx, u8 *at, const Vec<Rela> &rels) {
@@ -354,11 +356,11 @@ static void writeRels(Ctx &ctx, u8 *at, const Vec<Rela> &rels) {
   }
   for (const Rela &rel : rels) {
     if (ctx.arch->elf.word == 8) {
-      memcpy(at, &rel, relSize);
+      writeArray(ctx, at, (const u64 *)&rel, relSize / sizeof(u64));
     } else {
-      write<Rel32>(at, {u32(rel.offset), rel.sym << 8 | rel.type});
+      write<Rel32>(ctx, at, {u32(rel.offset), rel.sym << 8 | rel.type});
       if (ctx.arg.isRela)
-        write<u32>(at + sizeof(Rel32), rel.addend);
+        write<u32>(ctx, at + sizeof(Rel32), rel.addend);
     }
     at += relSize;
   }

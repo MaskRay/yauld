@@ -851,13 +851,23 @@ template <class Entry> static void writeDynamicSymbols(Ctx &ctx, u32 begin, u32 
     } else if (kindOf(ctx, id) != KDefined) {
       version = VER_NDX_LOCAL;
     }
-    write<u16>(versym + 2 * (i + 1), version);
+    write<u16>(ctx, versym + 2 * (i + 1), version);
   }
 }
 
 // Writes the entries of dynSyms[begin, end) to .dynsym and .gnu.version.
 void yauld::writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end) {
   withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeDynamicSymbols<Entry>(ctx, begin, end); });
+}
+
+// Gives .symtab or .dynsym the byte order of the target, at the end because some fields are set in several steps.
+void yauld::swapSymbols(Ctx &ctx, Synthetic synthetic) {
+  if (likely(!ctx.arch->elf.isBigEndian) || !synOut(ctx, synthetic))
+    return;
+  withEntryType(ctx, [&]<class Entry>(Entry *) {
+    const std::span entries((Entry *)synAt(ctx, synthetic), synSec(ctx, synthetic).size / sizeof(Entry));
+    parallelFor(ctx, entries.size(), [&](size_t i) { swapBytes(entries[i]); }, symChunkSize);
+  });
 }
 
 // Moves local symbols to where the order of lld has them.

@@ -129,8 +129,11 @@ struct Arch {
   virtual bool isJump(const u8 *loc) const { return false; }
   virtual bool isJumpRel(u32 type) const { return false; }
 
-  bool accepts(const Ehdr &ehdr) const {
-    return ehdr.ident[EI_CLASS] == elf.elfClass && ehdr.ident[EI_DATA] == ELFDATA2LSB && ehdr.machine == machine;
+  // data: an ELF file
+  bool accepts(const u8 *data) const {
+    static_assert(offsetof(Ehdr, machine) == offsetof(Ehdr32, machine));
+    return data[EI_CLASS] == elf.elfClass && isBigEndian(data) == elf.isBigEndian &&
+           read<u16>(data + offsetof(Ehdr, machine), elf.isBigEndian) == machine;
   }
   RelClass classOf(u32 type) const { return type < numClasses ? classes[type] : CUnknown; }
   bool usesPlt(u32 type) const {
@@ -168,12 +171,27 @@ struct Arch {
   virtual const Arch *withPltOf(const Config &config, u32 features) const { return this; }
 };
 
+// Accesses to data, and to ARM code, in the byte order of the target. Other code and .gdb_index are little-endian.
+template <class T> T read(Ctx &ctx, const void *p) { return read<T>(p, ctx.arch->elf.isBigEndian); }
+template <class T> void write(Ctx &ctx, void *p, std::type_identity_t<T> value) {
+  write<T>(p, value, ctx.arch->elf.isBigEndian);
+}
+template <class T> void writeArray(Ctx &ctx, u8 *at, const T *values, size_t numValues) {
+  if (likely(!ctx.arch->elf.isBigEndian)) {
+    if (numValues)
+      memcpy(at, values, numValues * sizeof(T));
+    return;
+  }
+  for (size_t i = 0; i < numValues; ++i)
+    write<T>(at + i * sizeof(T), values[i], /*isBigEndian=*/true);
+}
+
 // Writes an address or a similar number to the output.
 inline void writeWord(Ctx &ctx, u8 *at, u64 value) {
   if (ctx.arch->elf.word == 8)
-    write<u64>(at, value);
+    write<u64>(ctx, at, value);
   else
-    write<u32>(at, value);
+    write<u32>(ctx, at, value);
 }
 
 // Returns the flags of an output section with sections that have the flags a and b.
@@ -200,10 +218,11 @@ inline bool mergesToProgbits(Ctx &ctx, u32 type) {
 
 const Arch *getX86_64();
 const Arch *getAArch64();
+const Arch *getAArch64BE();
 const Arch *getRISCV();
 const Arch *getARM();
 // These return null if the target is not supported.
-const Arch *findArch(const Ehdr &ehdr);
+const Arch *findArch(const u8 *data);
 const Arch *findArch(string_view emulation);
 const Arch *findArchOfFormat(string_view outputFormat);
 } // namespace yauld

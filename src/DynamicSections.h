@@ -10,4 +10,5 @@ void layoutDynamicSymbols(Ctx &ctx, const FoundSymbols &found);
 void computeDynamic(Ctx &ctx);
 // Computes .dynamic and sets its size.
 void layoutDynamic(Ctx &ctx);
+void writeGnuHash(Ctx &ctx, u8 *at);
 } // namespace yauld

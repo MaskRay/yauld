@@ -107,7 +107,7 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
     return;
   hasMessage = false;
   const string place = file.place(&sec);
-  AttributeReader reader(contents, "riscv", knownAttributes);
+  AttributeReader reader(contents, /*isBigEndian=*/false, "riscv", knownAttributes);
   if (const string problem = reader.read(); !problem.empty()) {
     warn(ctx, place + ": " + problem);
     hasMessage = true;

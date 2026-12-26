@@ -70,17 +70,22 @@ bool yauld::decodeCrel(std::span<const u8> contents, Rela *out) {
 
 void yauld::copyRelocs(const ObjFile &file, const Shdr &shdr, std::span<Rela> out) {
   const u8 *at = file.data + shdr.offset;
+  const ElfFormat &elf = formatOf(file.data);
   if (shdr.type == SHT_RELA) {
     memcpy(out.data(), at, out.size_bytes());
+    if (elf.isBigEndian)
+      for (Rela &rel : out)
+        swapBytes(rel);
     return;
   }
-  const ElfFormat &elf = formatOf(file.data);
   for (Rela &rel : out) {
     if (elf.elfClass == ELFCLASS32) {
-      const Rel32 in = read<Rel32>(at);
+      const Rel32 in = read<Rel32>(at, elf.isBigEndian);
       rel = {in.offset, in.info & 0xff, in.info >> 8, 0};
     } else {
       memcpy(&rel, at, elf.rel);
+      if (elf.isBigEndian)
+        swapBytes(rel);
       rel.addend = 0;
     }
     at += elf.rel;

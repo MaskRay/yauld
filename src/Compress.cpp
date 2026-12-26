@@ -13,8 +13,8 @@ using namespace yauld;
 Elf64_Chdr yauld::readChdr(const ObjFile &file, u64 off) {
   const u8 *at = file.data + off;
   if (file.data[EI_CLASS] == ELFCLASS64)
-    return read<Elf64_Chdr>(at);
-  const Elf32_Chdr chdr = read<Elf32_Chdr>(at);
+    return read<Elf64_Chdr>(at, isBigEndian(file.data));
+  const Elf32_Chdr chdr = read<Elf32_Chdr>(at, isBigEndian(file.data));
   return {chdr.ch_type, 0, chdr.ch_size, chdr.ch_addralign};
 }
 
@@ -123,14 +123,11 @@ std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression
     if (status != Z_OK)
       errorOrWarn(ctx, "--compress-sections: deflateInit2 returned " + std::to_string(status));
 
-  string header;
-  if (ctx.arch->elf.elfClass == ELFCLASS32) {
-    const Elf32_Chdr chdr{compression.type, u32(data.size()), 1};
-    header.assign((const char *)&chdr, sizeof chdr);
-  } else {
-    const Elf64_Chdr chdr{compression.type, 0, data.size(), 1};
-    header.assign((const char *)&chdr, sizeof chdr);
-  }
+  string header(ctx.arch->elf.chdr, '\0');
+  if (ctx.arch->elf.elfClass == ELFCLASS32)
+    write<Elf32_Chdr>(ctx, header.data(), {compression.type, u32(data.size()), 1});
+  else
+    write<Elf64_Chdr>(ctx, header.data(), {compression.type, 0, data.size(), 1});
   if (isZlib)
     header += "\x78\x01"; // CMF and FLG
   parts[0] = save(header);
@@ -138,9 +135,9 @@ std::vector<string_view> yauld::compress(Ctx &ctx, string_view data, Compression
     uLong checksum = 1;
     for (size_t i = 0; i < numShards; ++i)
       checksum = adler32_combine(checksum, checksums[i], std::min(shardSize, data.size() - i * shardSize));
-    u32 *bigEndian = alloc<u32>();
-    *bigEndian = __builtin_bswap32(checksum);
-    parts.push_back({(char *)bigEndian, sizeof *bigEndian});
+    u32 *trailer = alloc<u32>();
+    write<u32>(trailer, checksum, /*isBigEndian=*/true);
+    parts.push_back({(char *)trailer, sizeof *trailer});
   }
 
   // Without a gain, the section remains as it is.

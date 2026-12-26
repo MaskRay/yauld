@@ -23,10 +23,17 @@ struct AArch64 final : Arch {
   // Whether PLT entries authenticate the address before they go there
   bool hasPac;
 
-  AArch64(bool hasBti, bool hasPac) : hasBti(hasBti), hasPac(hasPac) {
+  // isBigEndian: whether data is. Instructions are always little-endian.
+  AArch64(bool isBigEndian, bool hasBti, bool hasPac) : hasBti(hasBti), hasPac(hasPac) {
     machine = EM_AARCH64;
-    emulations = {"aarch64linux", "aarch64elf"};
-    outputFormats = {"elf64-littleaarch64", "elf64-aarch64"};
+    if (isBigEndian) {
+      elf = elf64be;
+      emulations = {"aarch64linuxb", "aarch64elfb"};
+      outputFormats = {"elf64-bigaarch64"};
+    } else {
+      emulations = {"aarch64linux", "aarch64elf"};
+      outputFormats = {"elf64-littleaarch64", "elf64-aarch64"};
+    }
     classes = AArch64Scan::classes.data();
     numClasses = AArch64Scan::classes.size();
     relaxesGot = AArch64Scan::relaxesGot;
@@ -89,12 +96,16 @@ private:
 } // namespace
 
 const Arch *yauld::getAArch64() {
-  static const AArch64 arch(/*hasBti=*/false, /*hasPac=*/false);
+  static const AArch64 arch(/*isBigEndian=*/false, /*hasBti=*/false, /*hasPac=*/false);
+  return &arch;
+}
+const Arch *yauld::getAArch64BE() {
+  static const AArch64 arch(/*isBigEndian=*/true, /*hasBti=*/false, /*hasPac=*/false);
   return &arch;
 }
 
 const Arch *AArch64::withPltOf(const Config &config, u32 features) const {
-  static const AArch64 arch(features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI, config.zPacPlt);
+  static const AArch64 arch(elf.isBigEndian, features & GNU_PROPERTY_AARCH64_FEATURE_1_BTI, config.zPacPlt);
   return &arch;
 }
 
@@ -125,7 +136,7 @@ static bool readAttributes(ObjFile &file, std::span<const u8> contents) {
   while (at != end) {
     if (end - at < minSize)
       return false;
-    const u32 size = read<u32>(at);
+    const u32 size = read<u32>(at, isBigEndian(file.data));
     if (size < minSize || size > u64(end - at))
       return false;
     const u8 *next = at + size;
@@ -246,23 +257,23 @@ void AArch64Place::store(u32 type, u64 value) const {
   case R_AARCH64_ABS64:
   case R_AARCH64_PREL64:
   case R_AARCH64_TLS_DTPREL64:
-    return write<u64>(loc, value);
+    return write<u64>(ctx, loc, value);
   case R_AARCH64_ABS32:
     checkEither(value, 32);
-    return write<u32>(loc, value);
+    return write<u32>(ctx, loc, value);
   case R_AARCH64_ABS16:
     checkEither(value, 16);
-    return write<u16>(loc, value);
+    return write<u16>(ctx, loc, value);
   case R_AARCH64_PREL32:
   case R_AARCH64_GOTPCREL32:
     checkSigned(value, 32);
-    return write<u32>(loc, value);
+    return write<u32>(ctx, loc, value);
   case R_AARCH64_PLT32:
     checkSigned(value, 32);
-    return write<u32>(loc, value);
+    return write<u32>(ctx, loc, value);
   case R_AARCH64_PREL16:
     checkSigned(value, 16);
-    return write<u16>(loc, value);
+    return write<u16>(ctx, loc, value);
 
   // Branches
   case R_AARCH64_JUMP26:
@@ -633,7 +644,7 @@ void Relocator::relaxTlsIe(const AArch64Place &place, i64 tpOffset) const {
     place.store(rel.type, isPage ? pageOf(value) - pageOf(pc) : value - pc);
     return;
   case CWord:
-    write<u64>(loc, resolved.hasDynRel && target.preempt ? rel.addend : value);
+    write<u64>(ctx, loc, resolved.hasDynRel && target.preempt ? rel.addend : value);
     return;
   case CGot: {
     const u64 entry = gotVA(ctx, file, rel.sym, GotAddress) + rel.addend;
@@ -712,7 +723,7 @@ void Relocator::run(const Rela *rel, const Rela *runEnd) {
       setImm12(loc, symbol + rel->addend);
     } else if (rel->type == R_AARCH64_ABS64 &&
                likely(!(symVA >> 62) && rel->offset + 8 <= sec.size && storesWords && !(pic && rel->offset & 1))) {
-      write<u64>(loc, symVA + rel->addend);
+      write<u64>(loc, symVA + rel->addend, arch.elf.isBigEndian);
     } else {
       if (rel->type == R_AARCH64_ADR_PREL_PG_HI21 || rel->type == R_AARCH64_ADR_GOT_PAGE) {
         const Rela *next = nextOf(rel);
@@ -808,6 +819,6 @@ void AArch64::writePlt(Ctx &ctx) const {
     const u16 flags = ctx.symFlags[ctx.pltSyms[i]].load(relaxed);
     const bool isLanding = flags & (NeedAddress | NeedCopy | NeedLanding);
     writeEntry(ctx, header + pltHeaderSize + pltEntrySize * u64(i), i + 1, isLanding);
-    write<u64>(synAt(ctx, SynGotPlt) + sizeof(u64) * (gotPltHeaderEntries + i), headerVA);
+    write<u64>(ctx, synAt(ctx, SynGotPlt) + sizeof(u64) * (gotPltHeaderEntries + i), headerVA);
   }
 }

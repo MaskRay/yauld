@@ -225,7 +225,8 @@ const Arch *ARM::withAttributesOf(Ctx &ctx) const {
   for (u32 pos = 0; pos < ctx.liveObjs.size; ++pos) {
     ObjFile &file = *ctx.liveObjs[pos];
     for (Sec *sec : found[pos]) {
-      AttributeReader reader({(const char *)file.data + sec->off, sec->size}, "aeabi", knownAttributes);
+      AttributeReader reader({(const char *)file.data + sec->off, sec->size}, elf.isBigEndian, "aeabi",
+                             knownAttributes);
       const string problem = reader.read();
       if (problem.empty()) {
         addInstructions(arch.features, reader.numbers);

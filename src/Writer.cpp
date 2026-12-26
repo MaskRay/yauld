@@ -11,6 +11,7 @@
 #include "Compress.h"
 #include "DebugNames.h"
 #include "DynRelocs.h"
+#include "DynamicSections.h"
 #include "EhFrame.h"
 #include "GdbIndex.h"
 #include "Layout.h"
@@ -43,10 +44,10 @@ using namespace yauld;
     return;
   }
   if (sec.type == SHT_GROUP) {
-    memcpy(at, file.data + sec.off, 4); // GRP_COMDAT
+    write<u32>(ctx, at, read<u32>(file.data + sec.off)); // GRP_COMDAT
     for (u32 member : membersInOutput(ctx, file, sec)) {
       at += 4;
-      write<u32>(at, member);
+      write<u32>(ctx, at, member);
     }
     return;
   }
@@ -158,15 +159,15 @@ static void writeShard(Ctx &ctx, const Merged &merged, const Shard &shard) {
 // Writes an entry of a table of the output. Entry32: its type in 32-bit files
 template <class Entry32, class Entry> static void writeEntry(Ctx &ctx, u8 *table, u64 index, const Entry &entry) {
   if (ctx.arch->elf.elfClass == ELFCLASS64)
-    ((Entry *)table)[index] = entry;
+    write<Entry>(ctx, table + index * sizeof(Entry), entry);
   else
-    ((Entry32 *)table)[index] = entry;
+    write<Entry32>(ctx, table + index * sizeof(Entry32), entry);
 }
 
 static void writeElfHeader(Ctx &ctx) {
   const ElfFormat &elf = ctx.arch->elf;
   // OutputFile::close() writes the magic number.
-  const u8 ident[16] = {0, 0, 0, 0, elf.elfClass, ELFDATA2LSB, EV_CURRENT};
+  const u8 ident[16] = {0, 0, 0, 0, elf.elfClass, u8(elf.isBigEndian ? ELFDATA2MSB : ELFDATA2LSB), EV_CURRENT};
   Ehdr header{};
   memcpy(header.ident, ident, sizeof ident);
   header.ident[EI_OSABI] = ctx.osabi;
@@ -377,14 +378,15 @@ static void fillGaps(Ctx &ctx) {
   }
 }
 
-static void writeNote(Ctx &ctx, Synthetic synthetic, u32 type, u32 name, string_view desc) {
+static void writeNote(Ctx &ctx, Synthetic synthetic, u32 type, const char (&name)[4], string_view desc) {
   u8 *at = synAt(ctx, synthetic);
   if (!at)
     return;
-  const u32 header[] = {4, u32(desc.size()), type, name};
-  static_assert(sizeof header == buildIdOffset);
-  memcpy(at, header, sizeof header);
-  memcpy(at + sizeof header, desc.data(), desc.size());
+  const u32 header[] = {sizeof name, u32(desc.size()), type};
+  static_assert(sizeof header + sizeof name == buildIdOffset);
+  writeArray(ctx, at, header, std::size(header));
+  memcpy(at + sizeof header, name, sizeof name);
+  memcpy(at + buildIdOffset, desc.data(), desc.size());
 }
 
 static void writeNotes(Ctx &ctx) {
@@ -395,19 +397,18 @@ static void writeNotes(Ctx &ctx) {
     constexpr char name[] = "Android";
     const u32 header[] = {sizeof name, sizeof value, NT_ANDROID_TYPE_MEMTAG};
     static_assert(sizeof header + sizeof name + sizeof value == memtagNoteSize);
-    memcpy(at, header, sizeof header);
+    writeArray(ctx, at, header, std::size(header));
     memcpy(at + sizeof header, name, sizeof name);
-    write<u32>(at + sizeof header + sizeof name, value);
+    write<u32>(ctx, at + sizeof header + sizeof name, value);
   }
-  // Names, as little-endian words
-  constexpr u32 gnu = 0x554e47;
-  constexpr u32 fdo = 0x4f4446;
   constexpr u32 FDO_PACKAGING_METADATA = 0xcafe1a7e;
   const string &package = ctx.arg.packageMetadata;
   const u32 property[] = {ctx.arch->featureAnd, 4, ctx.features, 0};
-  writeNote(ctx, SynBuildId, NT_GNU_BUILD_ID, gnu, ctx.arg.buildId.value_or(""));
-  writeNote(ctx, SynPackageNote, FDO_PACKAGING_METADATA, fdo, {package.c_str(), package.size() + 1});
-  writeNote(ctx, SynGnuProperty, NT_GNU_PROPERTY_TYPE_0, gnu, {(const char *)property, sizeof property});
+  u8 propertyDesc[sizeof property];
+  writeArray(ctx, propertyDesc, property, std::size(property));
+  writeNote(ctx, SynBuildId, NT_GNU_BUILD_ID, "GNU", ctx.arg.buildId.value_or(""));
+  writeNote(ctx, SynPackageNote, FDO_PACKAGING_METADATA, "FDO", {package.c_str(), package.size() + 1});
+  writeNote(ctx, SynGnuProperty, NT_GNU_PROPERTY_TYPE_0, "GNU", {(const char *)propertyDesc, sizeof propertyDesc});
 }
 
 // Writes .dynstr except for the names of the symbols.
@@ -445,14 +446,14 @@ static void writeSmall(Ctx &ctx) {
     copy(SynShstrtab, ctx.shstrtab.data.data(), ctx.shstrtab.data.size());
   copy(SynVerdef, ctx.verdef.data, ctx.verdef.size);
   copy(SynVerneed, ctx.verneed.data, ctx.verneed.size);
-  copy(SynGnuHash, ctx.gnuHash.data, 4 * ctx.gnuHash.size);
-  copy(SynHash, ctx.sysvHash.data, 4 * ctx.sysvHash.size);
+  if (u8 *at = synAt(ctx, SynGnuHash))
+    writeGnuHash(ctx, at);
+  if (u8 *at = synAt(ctx, SynHash))
+    writeArray(ctx, at, ctx.sysvHash.data, ctx.sysvHash.size);
   auto copyWords = [&](Synthetic synthetic, const u64 *words, size_t numWords) {
-    if (ctx.arch->elf.word == 8)
-      copy(synthetic, words, 8 * numWords);
-    else if (u8 *at = synAt(ctx, synthetic))
+    if (u8 *at = synAt(ctx, synthetic))
       for (size_t i = 0; i < numWords; ++i)
-        write<u32>(at + 4 * i, words[i]);
+        writeWord(ctx, at + ctx.arch->elf.word * i, words[i]);
   };
   copyWords(SynRelrDyn, ctx.relr.data, ctx.relr.size);
   copyWords(SynDynamic, (const u64 *)ctx.dynamicEntries.data, 2 * ctx.dynamicEntries.size);
@@ -654,7 +655,7 @@ static void writeData(Ctx &ctx, const OutSec &out) {
       continue;
     ctx.script->dotBase = absoluteBase; // As in lld, `.` has no value here.
     const u64 value = valueOf(ctx, data->expr());
-    memcpy(ctx.out.buf + out.off + data->offset, &value, data->size);
+    writeSized(ctx.out.buf + out.off + data->offset, value, data->size, ctx.arch->elf.isBigEndian);
   }
 }
 
@@ -726,6 +727,7 @@ static void encodeSymtab(Ctx &ctx) {
   writeSpecialSymbols(ctx);
   writePltSymbols(ctx);
   reorderLocals(ctx);
+  swapSymbols(ctx, SynSymtab);
   symtab.encoded = {{(char *)ctx.out.buf, symtab.size}};
   strtab.encoded = {{(char *)ctx.out.buf + symtab.size, strtab.size}};
   // writeOutput() has nothing more to write to them.
@@ -871,8 +873,10 @@ void yauld::writeOutput(Ctx &ctx) {
   writeTaggedGlobals(ctx);
   checkErrors(ctx);
   reorderLocals(ctx);
+  swapSymbols(ctx, SynSymtab);
+  swapSymbols(ctx, SynDynsym);
   if (!ctx.symtabShndx.empty())
-    memcpy(synAt(ctx, SynSymtabShndx), ctx.symtabShndx.data(), ctx.symtabShndx.size() * sizeof(u32));
+    writeArray(ctx, synAt(ctx, SynSymtabShndx), ctx.symtabShndx.data(), ctx.symtabShndx.size());
   phase(ctx, "write");
   if (ctx.arg.buildIdHash) {
     writeBuildId(ctx);

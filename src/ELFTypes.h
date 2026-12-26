@@ -3,6 +3,7 @@
 #pragma once
 #include "Support/Base.h"
 #include "llvm/BinaryFormat/ELF.h"
+#include <algorithm>
 #include <type_traits>
 
 namespace yauld {
@@ -119,18 +120,90 @@ struct [[gnu::packed]] Rel32 {
 static_assert(sizeof(Ehdr32) == 52 && sizeof(Shdr32) == 40 && sizeof(Phdr32) == 32 && sizeof(ElfSym32) == 16 &&
               sizeof(Rel32) == 8);
 
-// The sizes of the structures in a file
+// Reverses the bytes of a number, or of each field of a structure.
+template <class T>
+  requires std::is_integral_v<T>
+void swapBytes(T &value) {
+  if constexpr (sizeof(T) == 8)
+    value = __builtin_bswap64(value);
+  else if constexpr (sizeof(T) == 4)
+    value = __builtin_bswap32(value);
+  else if constexpr (sizeof(T) == 2)
+    value = __builtin_bswap16(value);
+}
+template <u32... Sizes, class T> void swapFields(T &structure) {
+  static_assert((Sizes + ...) == sizeof(T));
+  u8 *at = (u8 *)&structure;
+  ((std::reverse(at, at + Sizes), at += Sizes), ...);
+}
+inline void swapBytes(Ehdr &h) {
+  swapFields<1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 4, 8, 8, 8, 4, 2, 2, 2, 2, 2, 2>(h);
+}
+inline void swapBytes(Ehdr32 &h) {
+  swapFields<1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2>(h);
+}
+inline void swapBytes(Shdr &s) { swapFields<4, 4, 8, 8, 8, 8, 4, 4, 8, 8>(s); }
+inline void swapBytes(Shdr32 &s) { swapFields<4, 4, 4, 4, 4, 4, 4, 4, 4, 4>(s); }
+inline void swapBytes(Phdr &p) { swapFields<4, 4, 8, 8, 8, 8, 8, 8>(p); }
+inline void swapBytes(Phdr32 &p) { swapFields<4, 4, 4, 4, 4, 4, 4, 4>(p); }
+inline void swapBytes(ElfSym &s) { swapFields<4, 1, 1, 2, 8, 8>(s); }
+inline void swapBytes(ElfSym32 &s) { swapFields<4, 4, 4, 1, 1, 2>(s); }
+inline void swapBytes(Rela &r) { swapFields<8, 8, 8>(r); } // The type and the symbol are one number.
+inline void swapBytes(Rel32 &r) { swapFields<4, 4>(r); }
+inline void swapBytes(Elf64_Verdef &v) { swapFields<2, 2, 2, 2, 4, 4, 4>(v); }
+inline void swapBytes(Elf64_Verdaux &v) { swapFields<4, 4>(v); }
+inline void swapBytes(Elf64_Verneed &v) { swapFields<2, 2, 4, 4, 4>(v); }
+inline void swapBytes(Elf64_Vernaux &v) { swapFields<4, 2, 2, 4, 4>(v); }
+inline void swapBytes(Elf64_Chdr &c) { swapFields<4, 4, 8, 8>(c); }
+inline void swapBytes(Elf32_Chdr &c) { swapFields<4, 4, 4>(c); }
+
+// Accesses to a file in either byte order
+template <class T> T read(const void *p, bool isBigEndian) {
+  T value = read<T>(p);
+  if (unlikely(isBigEndian))
+    swapBytes(value);
+  return value;
+}
+template <class T> void write(void *p, std::type_identity_t<T> value, bool isBigEndian) {
+  if (unlikely(isBigEndian))
+    swapBytes(value);
+  write<T>(p, value);
+}
+// The same for a number of 1 to 8 bytes
+inline u64 readSized(const void *p, u32 size, bool isBigEndian) {
+  u64 value = 0;
+  memcpy(isBigEndian ? (u8 *)&value + sizeof value - size : (u8 *)&value, p, size);
+  return isBigEndian ? __builtin_bswap64(value) : value;
+}
+inline void writeSized(void *p, u64 value, u32 size, bool isBigEndian) {
+  if (isBigEndian)
+    value = __builtin_bswap64(value) >> (64 - 8 * size);
+  memcpy(p, &value, size);
+}
+
+// The byte order, and the sizes of the structures in a file
 struct ElfFormat {
   u8 elfClass;
+  bool isBigEndian;
   u32 word;
   u32 ehdr, phdr, shdr, sym;
   u32 rel, rela, chdr;
 };
-constexpr ElfFormat elf64 = {ELFCLASS64, 8, 64, 56, 64, 24, 16, 24, 24};
-constexpr ElfFormat elf32 = {ELFCLASS32, 4, 52, 32, 40, 16, 8, 12, 12};
-// data: a file, whose class is valid
-inline const ElfFormat &formatOf(const u8 *data) { return data[EI_CLASS] == ELFCLASS32 ? elf32 : elf64; }
-inline Ehdr readEhdr(const u8 *data) {
-  return data[EI_CLASS] == ELFCLASS32 ? Ehdr(read<Ehdr32>(data)) : read<Ehdr>(data);
+constexpr ElfFormat elf64 = {ELFCLASS64, false, 8, 64, 56, 64, 24, 16, 24, 24};
+constexpr ElfFormat elf64be = {ELFCLASS64, true, 8, 64, 56, 64, 24, 16, 24, 24};
+constexpr ElfFormat elf32 = {ELFCLASS32, false, 4, 52, 32, 40, 16, 8, 12, 12};
+constexpr ElfFormat elf32be = {ELFCLASS32, true, 4, 52, 32, 40, 16, 8, 12, 12};
+// data: a file, whose class and byte order are valid
+inline bool isBigEndian(const u8 *data) { return data[EI_DATA] == ELFDATA2MSB; }
+inline const ElfFormat &formatOf(const u8 *data) {
+  if (data[EI_CLASS] == ELFCLASS32)
+    return isBigEndian(data) ? elf32be : elf32;
+  return isBigEndian(data) ? elf64be : elf64;
 }
+inline Ehdr readEhdr(const u8 *data) {
+  return data[EI_CLASS] == ELFCLASS32 ? Ehdr(read<Ehdr32>(data, isBigEndian(data)))
+                                      : read<Ehdr>(data, isBigEndian(data));
+}
+// Whether the structures in the file are those above, so that they can be used in place
+inline bool isNative(const u8 *data) { return read<u16>(data + EI_CLASS) == (ELFCLASS64 | ELFDATA2LSB << 8); }
 } // namespace yauld

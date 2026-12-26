@@ -254,7 +254,7 @@ struct ObjFile {
   bool hasFile; // has an STT_FILE symbol
   bool hasDependentLibraries;
   bool needsExecStack;
-  bool hasDecodedRels; // decodeRelocs() has to run: not all relocations are in SHT_RELA sections
+  bool hasDecodedRels; // decodeRelocs() has to run: not all relocations can be used in place
 
   // The local symbols in the output .symtab: their number, the index of the first one, and the offset and size of
   // their names in .strtab

@@ -207,9 +207,7 @@ static bool isElf(Ctx &ctx, const string &name, const u8 *data, u64 size) {
 
 // Returns e_type for either byte order.
 static u16 elfType(const u8 *data) {
-  const u8 first = data[offsetof(Elf64_Ehdr, e_type)];
-  const u8 second = data[offsetof(Elf64_Ehdr, e_type) + 1];
-  return data[EI_DATA] == ELFDATA2MSB ? first << 8 | second : second << 8 | first;
+  return read<u16>(data + offsetof(Ehdr, type), isBigEndian(data));
 }
 
 static bool isObject(string_view contents) {
@@ -746,10 +744,9 @@ static void inferTarget(Ctx &ctx) {
     ctx.osabi = data[EI_OSABI];
     if (ctx.arch)
       continue;
-    const Ehdr &ehdr = *(const Ehdr *)data;
-    ctx.arch = findArch(ehdr);
+    ctx.arch = findArch(data);
     if (!ctx.arch)
-      unsupported(ctx, "the machine type " + std::to_string(ehdr.machine));
+      unsupported(ctx, "the machine type " + std::to_string(readEhdr(data).machine));
   }
 }
 

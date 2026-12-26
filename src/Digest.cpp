@@ -19,13 +19,17 @@ using namespace yauld;
 
 static bool isInFile(u64 off, u64 size, u64 fileSize) { return off <= fileSize && size <= fileSize - off; }
 
-// Returns the entries of a table in a file or, if it is a 32-bit file, wider copies of them.
-template <class Entry, class Entry32> static const Entry *readTable(const u8 *data, u64 off, u64 numEntries) {
-  if (likely(data[EI_CLASS] == ELFCLASS64))
+// Returns the entries of a table in a file or, if the linker cannot use them in place, copies that it can. Entry32: the
+// type in 32-bit files
+template <class Entry, class Entry32 = Entry>
+static const Entry *readTable(const u8 *data, u64 off, u64 numEntries) {
+  if (likely(isNative(data)) || (std::is_same_v<Entry, Entry32> && !isBigEndian(data)))
     return (const Entry *)(data + off);
   Entry *entries = alloc<Entry>(numEntries);
+  const bool is32 = data[EI_CLASS] == ELFCLASS32;
   for (u64 i = 0; i < numEntries; ++i)
-    entries[i] = read<Entry32>(data + off + i * sizeof(Entry32));
+    entries[i] = is32 ? Entry(read<Entry32>(data + off + i * sizeof(Entry32), isBigEndian(data)))
+                      : read<Entry>(data + off + i * sizeof(Entry), isBigEndian(data));
   return entries;
 }
 
@@ -192,15 +196,15 @@ static const char *readProperties(Ctx &ctx, T &file, std::span<const u8> propert
     const u8 *property = properties.data();
     if (properties.size() < headerSize)
       return propertyProblem(base, property, "program property is too short");
-    const u32 type = read<u32>(property);
-    const u32 dataSize = read<u32>(property + 4);
+    const u32 type = read<u32>(ctx, property);
+    const u32 dataSize = read<u32>(ctx, property + 4);
     const u64 size = headerSize + alignTo(u64(dataSize), 8);
     if (size > properties.size())
       return propertyProblem(base, property, "program property is too short");
     if (type == ctx.arch->featureAnd) {
       if (dataSize < 4)
         return propertyProblem(base, property, "FEATURE_1_AND entry is too short");
-      file.features |= read<u32>(property + headerSize);
+      file.features |= read<u32>(ctx, property + headerSize);
     }
     if constexpr (std::is_same_v<T, ObjFile>) {
       if (type == GNU_PROPERTY_AARCH64_FEATURE_PAUTH && ctx.arch->machine == EM_AARCH64)
@@ -215,8 +219,8 @@ static const char *readProperties(Ctx &ctx, T &file, std::span<const u8> propert
 
 constexpr u32 noteHeaderSize = 12;
 
-static bool isPropertyNote(const u8 *note) {
-  return read<u32>(note) == 4 && read<u32>(note + 8) == NT_GNU_PROPERTY_TYPE_0 &&
+static bool isPropertyNote(Ctx &ctx, const u8 *note) {
+  return read<u32>(ctx, note) == 4 && read<u32>(ctx, note + 8) == NT_GNU_PROPERTY_TYPE_0 &&
          !memcmp(note + noteHeaderSize, "GNU", 4);
 }
 
@@ -228,13 +232,13 @@ static const char *readGnuProperty(Ctx &ctx, ObjFile &file, std::span<const u8> 
   for (const u8 *note = begin; note != end;) {
     if (end - note < noteHeaderSize)
       return propertyProblem(begin, note, "data is too short");
-    const u32 nameSize = read<u32>(note);
-    const u32 descSize = read<u32>(note + 4);
+    const u32 nameSize = read<u32>(ctx, note);
+    const u32 descSize = read<u32>(ctx, note + 4);
     const u64 descOff = alignTo(u64(noteHeaderSize) + nameSize, align);
     const u64 size = alignTo(descOff + descSize, align);
     if (size > u64(end - note))
       return propertyProblem(begin, note, "data is too short");
-    if (isPropertyNote(note))
+    if (isPropertyNote(ctx, note))
       if (const char *problem = readProperties(ctx, file, {note + descOff, descSize}, begin))
         return problem;
     note += size;
@@ -316,7 +320,7 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readSymtabSh
     error(ctx, file.name() + ": SHT_SYMTAB_SHNDX has " + std::to_string(numEntries) +
                    " entries, but the symbol table associated has " + std::to_string(numSyms));
   else
-    file.shndxTable = (const u32 *)(file.data + shdr.offset);
+    file.shndxTable = readTable<u32>(file.data, shdr.offset, numEntries);
   return nullptr;
 }
 
@@ -686,6 +690,16 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::linkRelocs(u
   return nullptr;
 }
 
+// Converts the big-endian words of a section group in place, once for all of their readers.
+static void swapGroup(const ObjFile &file, const Shdr &shdr) {
+  if (!isInFile(shdr.offset, shdr.size, file.size))
+    return; // readGroup() reports it.
+  u8 *words = const_cast<u8 *>(file.data) + shdr.offset;
+  makeWritable(words, shdr.size);
+  for (u64 off = 0; off + sizeof(u32) <= shdr.size; off += sizeof(u32))
+    write<u32>(words + off, read<u32>(words + off), /*isBigEndian=*/true);
+}
+
 // Links the members of a section group for --gc-sections, and records the group. resolveSymbols() decides which group
 // with a signature is kept.
 template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(u32 header) {
@@ -738,10 +752,13 @@ template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readGroup(u3
 
 // Reads the sections that refer to other sections, once all of those exist.
 template <bool CopyRelocs> const char *SectionDigester<CopyRelocs>::readLinks() {
+  const bool hasSwappedGroups = isBigEndian(file.data);
   for (u32 header = 1; header < file.numShdrs; ++header) {
     const u32 type = file.shdrs[header].type;
     if (likely(type == SHT_PROGBITS))
       continue;
+    if (hasSwappedGroups && type == SHT_GROUP)
+      swapGroup(file, file.shdrs[header]);
     const char *invalid = nullptr;
     if (isRelocType(type))
       invalid = linkRelocs(header);
@@ -998,6 +1015,7 @@ static const char *digest(Ctx &ctx, ObjFile &file) {
   if (ehdr.shentsize != shdrSize || !isInFile(ehdr.shoff, shdrSize, file.size))
     return "invalid section headers";
   file.relBase = file.data;
+  file.hasDecodedRels = isBigEndian(file.data);
   // The first header has the numbers that are too large for the ELF header.
   const Shdr &first = *readTable<Shdr, Shdr32>(file.data, ehdr.shoff, 1);
   file.numShdrs = ehdr.shnum ? ehdr.shnum : first.size;
@@ -1041,6 +1059,7 @@ private:
   Ctx &ctx;
   DsoFile &file;
   u64 strtabSize = 0;
+  u64 numVersyms = 0;
   const Shdr *verdef = nullptr;
   const Shdr *verneed = nullptr;
   const Shdr *dynamic = nullptr;
@@ -1075,7 +1094,8 @@ const char *DsoDigester::findSections() {
         return "invalid shared library";
       break;
     case SHT_GNU_versym:
-      file.versym = (const u16 *)(file.data + shdr.offset);
+      numVersyms = shdr.size / sizeof(u16);
+      file.versym = readTable<u16>(file.data, shdr.offset, numVersyms);
       break;
     case SHT_GNU_verdef:
       verdef = &shdr;
@@ -1095,7 +1115,7 @@ const char *DsoDigester::findSections() {
 const char *DsoDigester::readDynamic() {
   const u32 wordSize = formatOf(file.data).word;
   const u32 entrySize = 2 * wordSize;
-  auto readWord = [&](const u8 *at) { return wordSize == 4 ? read<u32>(at) : read<u64>(at); };
+  auto readWord = [&](const u8 *at) { return wordSize == 4 ? read<u32>(ctx, at) : read<u64>(ctx, at); };
   if (const char *invalid = arrayProblem(*dynamic, dynamic - file.shdrs, entrySize, file.size))
     return invalid;
   for (u64 off = 0; off < dynamic->size; off += entrySize) {
@@ -1124,8 +1144,8 @@ static void setVersion(Vec<const char *> &versions, u32 index, const char *name)
 void DsoDigester::readVerdefs() {
   const u8 *entry = file.data + verdef->offset;
   for (u32 i = 0; i < verdef->info; ++i) {
-    const Elf64_Verdef version = read<Elf64_Verdef>(entry);
-    const u32 name = read<u32>(entry + version.vd_aux);
+    const Elf64_Verdef version = read<Elf64_Verdef>(ctx, entry);
+    const u32 name = read<u32>(ctx, entry + version.vd_aux);
     setVersion(file.verdefs, version.vd_ndx, file.strtab + name);
     entry += version.vd_next;
   }
@@ -1139,12 +1159,12 @@ void DsoDigester::readVerneeds() {
   for (u32 i = 0; i < verneed->info; ++i) {
     if (entry + sizeof(Elf64_Verneed) > end)
       fail(" has an invalid Verneed");
-    const Elf64_Verneed library = read<Elf64_Verneed>(entry);
+    const Elf64_Verneed library = read<Elf64_Verneed>(ctx, entry);
     const u8 *aux = entry + library.vn_aux;
     for (u32 k = 0; k < library.vn_cnt; ++k) {
       if (aux + sizeof(Elf64_Vernaux) > end)
         fail(" has an invalid Vernaux");
-      const Elf64_Vernaux version = read<Elf64_Vernaux>(aux);
+      const Elf64_Vernaux version = read<Elf64_Vernaux>(ctx, aux);
       if (version.vna_name >= strtabSize)
         fail(" has a Vernaux with an invalid vna_name");
       setVersion(file.verneeds, version.vna_other & versionMask, file.strtab + version.vna_name);
@@ -1215,10 +1235,10 @@ const char *DsoDigester::readFeatures() {
     const u8 *note = file.data + phdr.offset;
     if (!isInFile(phdr.offset, noteHeaderSize + sizeof("GNU"), file.size))
       return "invalid shared library";
-    if (!isPropertyNote(note))
+    if (!isPropertyNote(ctx, note))
       continue;
     const u64 descOff = alignTo(noteHeaderSize + sizeof("GNU"), std::max<u64>(phdr.align, 1));
-    const u32 descSize = read<u32>(note + 4);
+    const u32 descSize = read<u32>(ctx, note + 4);
     if (!isInFile(phdr.offset + descOff, descSize, file.size))
       return "invalid shared library";
     if (const char *problem = readProperties(ctx, file, {note + descOff, descSize}, file.data))
@@ -1232,6 +1252,8 @@ const char *DsoDigester::run() {
     return invalid;
   if (file.versym && !file.numSyms)
     fatal(ctx, "SHT_GNU_versym should be associated with symbol table");
+  if (file.versym && numVersyms < file.numSyms)
+    return "invalid shared library";
   if (dynamic)
     if (const char *invalid = readDynamic())
       return invalid;
@@ -1255,7 +1277,7 @@ template <class T> bool yauld::digestNow(Ctx &ctx, T &file) {
     return false;
   if constexpr (std::is_same_v<T, ObjFile>)
     mapThin(ctx, file);
-  bool isCompatible = ctx.arch->accepts(*(const Ehdr *)file.data);
+  bool isCompatible = ctx.arch->accepts(file.data);
   if constexpr (std::is_same_v<T, ObjFile>)
     isCompatible |= file.isBinary;
   if (isCompatible)

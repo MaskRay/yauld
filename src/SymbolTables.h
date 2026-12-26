@@ -77,5 +77,6 @@ void writePltSymbols(Ctx &ctx);
 void writeSpecialSymbols(Ctx &ctx);
 void writeDynamicNames(Ctx &ctx, u32 index);
 void writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end);
+void swapSymbols(Ctx &ctx, Synthetic synthetic);
 void reorderLocals(Ctx &ctx);
 } // namespace yauld

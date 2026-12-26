@@ -617,11 +617,11 @@ public:
   NonAllocRelocator(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at)
       : ctx(ctx), arch(*ctx.arch), file(file), sec(sec), at(at), tombstone(tombstoneIn(ctx, file, sec)) {}
   // Relocatable: is Config::relocatable. Most relocations then only go to the output.
-  template <bool Relocatable> void run();
+  template <bool Relocatable, bool IsBigEndian> void run();
 
 private:
   bool isFolded(u32 symIndex) const;
-  bool relocateToString(const Rela &rel, u8 *loc);
+  template <bool IsBigEndian> bool relocateToString(const Rela &rel, u8 *loc);
   u64 symVAOf(const Rela &rel) const;
   bool relocateUleb128(const Rela *rel);
   void relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool isDead);
@@ -652,7 +652,7 @@ bool NonAllocRelocator::isFolded(u32 symIndex) const {
 }
 
 // Relocates a 32-bit reference to a piece of a merged section. Returns false if this is none, or if it is not in range.
-bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
+template <bool IsBigEndian> bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
   if (rel.sym != stringSym) {
     const ElfSym &sym = file.syms[rel.sym];
     const Sec &target = file.secs[file.secOf(sym)];
@@ -669,7 +669,7 @@ bool NonAllocRelocator::relocateToString(const Rela &rel, u8 *loc) {
   const u64 value = stringsVA + piece.out + (offset - piece.off);
   if (value > UINT32_MAX)
     return false;
-  write<u32>(loc, value);
+  write<u32>(loc, value, IsBigEndian);
   return true;
 }
 
@@ -739,7 +739,7 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
   arch.store(ctx, file, sec, rel, loc, value);
 }
 
-template <bool Relocatable> void NonAllocRelocator::run() {
+template <bool Relocatable, bool IsBigEndian> void NonAllocRelocator::run() {
   // The address of a folded function is that of another one, but breakpoints on it should work.
   const bool seesFolding = ctx.folded.size && tombstone && className(ctx, sec.osec) != ".debug_line";
   const Rela *end = file.rels(&sec) + sec.numRel;
@@ -754,16 +754,16 @@ template <bool Relocatable> void NonAllocRelocator::run() {
     const bool hasFlags = symVA >> 62;
     if (likely(!Relocatable && !hasFlags && rel.offset + 8 <= sec.size && !isDead)) {
       if (rel.type == arch.abs64Rel) {
-        write<u64>(loc, value);
+        write<u64>(loc, value, IsBigEndian);
         continue;
       }
       if (rel.type == arch.abs32Rel && value <= UINT32_MAX) {
-        write<u32>(loc, value);
+        write<u32>(loc, value, IsBigEndian);
         continue;
       }
     }
     const bool mayBeString = !Relocatable && symVA == slowVA && rel.type == arch.abs32Rel;
-    if (mayBeString && rel.offset + 4 <= sec.size && relocateToString(rel, loc))
+    if (mayBeString && rel.offset + 4 <= sec.size && relocateToString<IsBigEndian>(rel, loc))
       continue;
     if (arch.classOf(rel.type) == CUlebSet) {
       // As in lld, the rest of the section stays as it is after an error.
@@ -779,7 +779,9 @@ template <bool Relocatable> void NonAllocRelocator::run() {
 void yauld::relocateNonAlloc(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at) {
   NonAllocRelocator relocator(ctx, file, sec, at);
   if (ctx.arg.relocatable)
-    relocator.run</*Relocatable=*/true>();
+    relocator.run</*Relocatable=*/true, /*IsBigEndian=*/false>(); // It stores nothing itself.
+  else if (ctx.arch->elf.isBigEndian)
+    relocator.run</*Relocatable=*/false, /*IsBigEndian=*/true>();
   else
-    relocator.run</*Relocatable=*/false>();
+    relocator.run</*Relocatable=*/false, /*IsBigEndian=*/false>();
 }

@@ -24,8 +24,8 @@ struct KnownAttribute {
 class AttributeReader {
 public:
   // vendor: the only one whose attributes count
-  AttributeReader(string_view contents, const char *vendor, std::span<const KnownAttribute> known)
-      : vendor(vendor), known(known), data(contents) {}
+  AttributeReader(string_view contents, bool isBigEndian, const char *vendor, std::span<const KnownAttribute> known)
+      : vendor(vendor), known(known), data(contents, isBigEndian) {}
   // Returns an error message, or an empty string.
   string read();
 

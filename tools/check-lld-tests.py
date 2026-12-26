@@ -22,7 +22,8 @@ KNOWN = {
     "linkerscript/discard-plt.s": "",  # calls the PLT that it discards
     "time-trace.s": "--time-trace=-",  # prints times
 }
-MACHINES = (40, 62, 183, 243)  # EM_ARM, EM_X86_64, EM_AARCH64, EM_RISCV
+# (EI_DATA, e_machine): x86-64, ARM, AArch64 and RISC-V, of which two can be big-endian
+MACHINES = ((1, 62), (1, 40), (2, 40), (1, 183), (2, 183), (1, 243))
 BAD = ("DIFFERENT", "DIFFERENT REPLACED", "WRONGLY ACCEPTED", "WRONGLY REJECTED", "CRASHED")
 
 
@@ -50,8 +51,14 @@ def link(ld, args, out):
             data = f.read()
         os.unlink(out)
         if "--build-id=uuid" in args:  # random bytes
-            data = re.sub(rb"(\x04\0{3}\x10\0{3}\x03\0{3}GNU\0).{16}", rb"\1", data, count=1, flags=re.S)
+            data = re.sub(rb"((?:\x04\0{3}\x10\0{3}\x03\0{3}|\0{3}\x04\0{3}\x10\0{3}\x03)GNU\0).{16}", rb"\1", data,
+                          count=1, flags=re.S)
     return status, msg.replace(os.path.basename(ld).encode() + b": ", b"").decode(errors="replace"), data
+
+
+def machine_of(data):
+    order = data[5:6]
+    return ord(order), int.from_bytes(data[18:20], "big" if order == b"\2" else "little")
 
 
 def compare(conf, args, out):
@@ -79,8 +86,8 @@ def compare(conf, args, out):
             f.write(b"\xff" * (len(want[2] or b"") + 4096))
         if link(conf["linker"], args, out) != want:
             kind = "DIFFERENT REPLACED"
-    return {"kind": kind, "machine": (want[2] or b"")[5:6] == b"\1" and want[2][18] in MACHINES, "want": want[1][:5000], "got": got[1][:5000],
-            "status": want[0]}
+    return {"kind": kind, "machine": len(want[2] or b"") > 20 and machine_of(want[2]) in MACHINES,
+            "want": want[1][:5000], "got": got[1][:5000], "status": want[0]}
 
 
 def wrapper():

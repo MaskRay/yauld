@@ -967,7 +967,7 @@ void ThunkCreator::write(Thunk &thunk, u8 *at) {
   case Thunk::AbsLong:
     yauld::write<u32>(at, 0x58000050); // ldr x16, 8
     yauld::write<u32>(at + 4, branchToRegister);
-    yauld::write<u64>(at + 8, destination);
+    yauld::write<u64>(ctx, at + 8, destination);
     return;
   case Thunk::AbsXOLong:
     store(0, 0xd2800010, R_AARCH64_MOVW_UABS_G0_NC, destination); // movz x16, S

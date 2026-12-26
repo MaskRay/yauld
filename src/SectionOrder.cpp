@@ -301,7 +301,7 @@ static void readCallGraphSections(Ctx &ctx, CallGraph &graph) {
       const Sec *from = getSection(ctx, *file, rels[i * 2].sym);
       const Sec *to = getSection(ctx, *file, rels[i * 2 + 1].sym);
       if (from && to)
-        graph.addCall(from, to, read<u64>(file->data + shdr.offset + i * 8));
+        graph.addCall(from, to, read<u64>(ctx, file->data + shdr.offset + i * 8));
     }
   }
 }

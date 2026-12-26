@@ -53,9 +53,16 @@ local8:
 """
 M32 = "# for i386\n"
 CREL = "# with SHT_CREL\n"
-A64 = "# for aarch64\n"  # The first file of a case has it for all files.
-RV64 = "# for riscv64\n"  # The same
-ARM = "# for arm\n"  # The same
+# The first file of a case has one of these for all files.
+A64 = "# for aarch64\n"
+A64BE = "# for aarch64_be\n"
+RV64 = "# for riscv64\n"
+ARM = "# for arm\n"
+C = "// C\n"  # A file with this is C code, and gets compressed debug information.
+DEBUG = C + "struct S { int x; } s;\nint f(struct S *p) { return p->x; }\n"
+TARGETS = {A64: ["--target=aarch64-linux-gnu"], A64BE: ["--target=aarch64_be-linux-gnu"],
+           RV64: ["--target=riscv64-linux-gnu", "-mno-relax", "-mno-default-build-attributes"],
+           ARM: ["--target=armv7a-linux-gnueabihf"]}
 RV = RV64 + ".option norelax\n"
 G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
@@ -789,6 +796,73 @@ OPTIONS = {  # the files, and the command lines that link them
         f"1.o {o} --section-start=.ARM.exidx=0x100000 --section-start=.far={a}" for a in ("0x400feffc", "0x400ff000")
         for o in ("", "--noinhibit-exec")]),
     "arm-ifunc-rela": ([ARM + ".globl _start, ifn\n.type ifn, %gnu_indirect_function\n_start: bl ifn\nifn: bx lr\n"], ["-pie -z rela 1.o"]),
+    # What the linker reads or writes in the byte order of the target
+    "aarch64-big-endian": ([A64BE + """.globl _start, ifn, far, hid
+.hidden hid
+.type ifn, %gnu_indirect_function
+_start:
+.cfi_startproc
+bl sofn
+bl far
+bl ifn
+ldr x0, :got:soobj
+ldr x0, :got:hid
+ret
+.cfi_endproc
+ifn: ret
+.section .far,"ax"
+far: bl _start
+.irp s, a, b, c
+.section .text.\\s,"ax"
+\\s: nop
+.endr
+.cg_profile a, b, 2
+.cg_profile a, c, 256
+.aeabi_subsection aeabi_feature_and_bits, optional, uleb128
+.aeabi_attribute 1, 1
+.section .data.x,"aw"
+.word 0
+.reloc .-4, R_AARCH64_ABS32, abs
+.hword hid-., 0
+.reloc .-2, R_AARCH64_ABS16, abs
+.data
+hid: .xword _start, soobj, .data.x-.
+.word .data.x-., %pltpcrel(sofn), %gotpcrel(soobj)
+.globl abs
+.hidden abs
+abs = 5
+.section .tdata,"awT"
+tls: .xword 1
+.section .debug_str,"MS",@progbits,1
+.asciz "abc"
+.asciz "bc"
+.section .debug_x,"",@progbits
+.xword _start
+.xword 0
+.reloc .-8, R_AARCH64_TLS_DTPREL64, tls
+.word .debug_str+4
+""", A64_PROPERTY.format(2) + """.section .text.g,"axG",@progbits,g,comdat
+g: ret
+.section .debug_g,"G",@progbits,g,comdat
+.xword g
+.memtag tagged
+.type tagged, %object
+.data
+.p2align 4
+tagged: .zero 16
+.size tagged, 16
+.xword tagged+16
+""", A64_SO + A64_PROPERTY.format(2)], [
+        "1.o lib2.so --hash-style=both --package-metadata={} --build-id=0x12", "1.o 2.o lib2.so -pie -T t",
+        "2.o -pie -z memtag-mode=sync --android-memtag-note --dynamic-linker=/x",
+        "1.o lib2.so -shared --version-script=v -z nopack-relative-relocs -z rel --compress-debug-sections=zlib",
+        "1.o lib2.so --compress-sections=.symtab=zlib -T w", "-r 2.o 2.o"], {
+            "lib2.ver": "V1 { sofn; }; V2 { soobj; } V1;", "v": "W1 { _start; }; W2 { far; } W1;",
+            "t": "SECTIONS { .text 0x10000 : { *(.text) } .data 0x30000 : { *(.data) BYTE(1) SHORT(2) LONG(3) QUAD(_start) } .far 0x20000000 : { *(.far) } }",
+            # .eh_frame_hdr needs 64-bit fields.
+            "w": "SECTIONS { .eh_frame_hdr 0x10000 : { *(.eh_frame_hdr) } .far : { *(.far) } .eh_frame 0x900000000 : { *(.eh_frame) } .text : { *(.text) } }"}),
+    "big-endian-debug": ([A64BE + ".globl _start\n_start: ret\n", DEBUG], [
+        "1.o 2.o 2.o --debug-names -z muldefs", "1.o 2.o --debug-names --gdb-index --compress-debug-sections=zlib"]),
     # An extension of the third file lacks a version, the fourth one has unknown attributes, and the last one disagrees with
     # the first ones.
     "riscv-attributes": ([RV64 + ".globl _start\n_start: ret\n" + attributes("\4\20\5rv64i2p1_m2p0_c2p0_zcb1p0\0\6\0\16\2") + '.section .z,""\n.byte 1\n',
@@ -3310,14 +3384,11 @@ def check(a, name, files, lines, scripts={}):
     lib2.so has the last file, linked with the version script lib2.ver and the name `soname` if there are such scripts."""
     allSame, report = True, []
     with tempfile.TemporaryDirectory() as d:
-        target = ["--target=aarch64-linux-gnu"] if files[0].startswith(A64) else ["-m64"]
-        if files[0].startswith(RV64):
-            target = ["--target=riscv64-linux-gnu", "-mno-relax", "-mno-default-build-attributes"]
-        if files[0].startswith(ARM):
-            target = ["--target=armv7a-linux-gnueabihf"]
+        target = next((target for header, target in TARGETS.items() if files[0].startswith(header)), ["-m64"])
         for i, text in enumerate(["", *files]):
             crel = ["-Wa,--crel,--allow-experimental-crel"] if a.crel or CREL in text else []
-            subprocess.run([a.cc, *(["-m32"] if text.startswith(M32) else target), *crel, "-c", "-x", "assembler", "-", "-o",
+            language = ["c", "-O1", "-g", "-gpubnames", "-gz"] if text.startswith(C) else ["assembler"]
+            subprocess.run([a.cc, *(["-m32"] if text.startswith(M32) else target), *crel, "-c", "-x", *language, "-", "-o",
                             f"{d}/{i}.o"], input=text, text=True, check=True)
             if "# PATCH " in text:
                 patch(f"{d}/{i}.o", text.split("# PATCH ")[1])

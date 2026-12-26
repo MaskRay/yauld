@@ -112,7 +112,7 @@ void yauld::copyRelocs(Ctx &ctx, const ObjFile &file, const Sec &relSec, u8 *at)
                               /*isWarning=*/true);
                        }
                      }
-                     write<Rela>(at, rel);
+                     write<Rela>(ctx, at, rel);
                      at += sizeof(Rela);
                    });
 }
