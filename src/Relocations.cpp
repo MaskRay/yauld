@@ -736,7 +736,11 @@ void NonAllocRelocator::relocateSlowly(const Rela &rel, u8 *loc, u64 symVA, bool
       return;
     value -= offsetOf(ctx, sec) + rel.offset;
   }
-  arch.store(ctx, file, sec, rel, loc, value);
+  // Mostly tombstones in debug information
+  if (rel.type == arch.abs64Rel && rel.offset + 8 <= sec.size)
+    write<u64>(ctx, loc, value);
+  else
+    arch.store(ctx, file, sec, rel, loc, value);
 }
 
 template <bool Relocatable, bool IsBigEndian> void NonAllocRelocator::run() {
