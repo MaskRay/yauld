@@ -78,6 +78,7 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   create(!config.packageMetadata.empty(), SynPackageNote, ".note.package", SHT_NOTE, A, 2, 0);
   create(true, SynGot, ".got", SHT_PROGBITS, AW, wordAlign, 0);
   create(true, SynGotPlt, ".got.plt", SHT_PROGBITS, AW, wordAlign, 0);
+  create(true, SynIgotPlt, ".got.plt", SHT_PROGBITS, AW, wordAlign, 0);
   create(needsPadding, SynRelroPadding, ".relro_padding", SHT_NOBITS, AW, 0, 0);
   create(true, SynRelaPlt, config.isRela ? ".rela.plt" : ".rel.plt", relType, A, wordAlign, dynRelSize(ctx));
   create(true, SynPlt, ".plt", SHT_PROGBITS, AX, 4, 0);
@@ -190,7 +191,8 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   const bool hasGotBase = !arch.gotBaseInGotPlt && refersToGotBase(ctx);
   add(SynGot, arch.elf.word * u64(arch.gotHeaderEntries + ctx.gotEntries.size),
       ctx.gotEntries.size || ctx.gotRelaxed || hasGotBase);
-  add(SynGotPlt, arch.elf.word * (ctx.numGotPlt + numIfuncs), ctx.numGotPlt || numIfuncs);
+  add(SynGotPlt, arch.elf.word * ctx.numGotPlt, ctx.numGotPlt);
+  add(SynIgotPlt, arch.elf.word * numIfuncs, numIfuncs);
   add(SynRelaPlt, dynRelSize(ctx) * numPltRelocs, numPltRelocs);
   // The header of .plt or, with .plt.sec, that of the latter
   const bool usesHeader = numPlt || (config.zRetpolineplt && numIfuncs);
@@ -236,8 +238,9 @@ void yauld::linkSyntheticSections(Ctx &ctx) {
   setInfo(SynVerneed, ctx.numVerneed);
   setInfo(SynSymtab, ctx.numLocalSyms);
   OutSec *relaPlt = synOut(ctx, SynRelaPlt);
-  if (relaPlt && synOut(ctx, SynGotPlt)) {
-    relaPlt->info = ctx.syn[SynGotPlt].out + 1;
+  const OutSec *gotPlt = outOf(ctx, synSec(ctx, SynGotPlt).osec);
+  if (relaPlt && gotPlt) {
+    relaPlt->info = gotPlt - ctx.outs.data() + 1;
     relaPlt->flags |= SHF_INFO_LINK;
   }
 }

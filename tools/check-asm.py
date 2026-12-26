@@ -2136,7 +2136,8 @@ mov g@gotpcrel(%rip), %rax
         f"--threads=1 {o} {f}" for o in ("-static", "-pie", "-no-pie --gc-sections", "-shared", "-shared -Bsymbolic", "-pie --export-dynamic -z now",
                              "-pie --apply-dynamic-relocs -z nopack-relative-relocs", "-static --apply-dynamic-relocs",
                              "-pie --gc-sections --export-dynamic", "-static -z nopack-relative-relocs")
-        for f in ("1.o lib2.so", "2.o 3.o", "4.o lib2.so", "1.o 2.o 6.o", "5.o 2.o")]),
+        for f in ("1.o lib2.so", "2.o 3.o", "4.o lib2.so", "1.o 2.o 6.o", "5.o 2.o")] + [
+        f"1.o lib2.so {o}" for o in ("--unique -z now -Map=-", "--shuffle-sections=.got.plt=-1 -Map=-")]),
     "versions": ([START + functions(*"foo1 foo2 foo3 a ab abc _Z1fv _Z1gi _ZN2ns1hEv dyn1 dyn2 plain".split()) + """
 .symver foo1,foo@v1
 .symver foo2,foo@@v2

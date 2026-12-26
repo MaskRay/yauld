@@ -155,15 +155,6 @@ static void writeSynthetic(Ctx &ctx, Text &text, Synthetic syn, u32 align) {
     writeEhPieces(ctx, text);
     return;
   }
-  if (syn == SynGotPlt) {
-    // lld has a second section for ifuncs.
-    const u64 size = 8 * ctx.numGotPlt;
-    if (ctx.numGotPlt)
-      addSection(0, size);
-    if (ctx.ifuncs.size)
-      addSection(size, 8 * ctx.ifuncs.size);
-    return;
-  }
   addSection(0, synSec(ctx, syn).size);
 
   // Below a PLT are the functions whose address is that of their entry.

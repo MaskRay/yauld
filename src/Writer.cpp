@@ -453,7 +453,7 @@ static void writeSmall(Ctx &ctx) {
   writeResolverSymbols(ctx);
   if (ctx.arg.applyDynamicRelocs)
     for (const Ifunc &ifunc : ctx.ifuncs)
-      writeWord(ctx, synAt(ctx, SynGotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynGotPlt)), ifunc.resolver);
+      writeWord(ctx, synAt(ctx, SynIgotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynIgotPlt)), ifunc.resolver);
 
   ctx.arch->writePlt(ctx);
   writeRelaPlt(ctx);

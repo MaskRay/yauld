@@ -473,6 +473,7 @@ enum Synthetic {
   SynPackageNote,
   SynGot,
   SynGotPlt,
+  SynIgotPlt, // the entries of ifuncs
   SynRelroPadding,
   SynRelaPlt,
   SynPlt,
@@ -916,7 +917,7 @@ struct Ctx {
   u32 numResolvers = 0;
   u32 firstResolver = 0;
   u32 resolverNames = 0;
-  u32 numGotPlt = 0; // entries of .got.plt for the dynamic linker: the header and pltSyms
+  u32 numGotPlt = 0; // entries of SynGotPlt: the header and those of pltSyms
   Vec<DynSym> dynSyms;
   Vec<DynNames> dynNames;
   StringTable dynstr;

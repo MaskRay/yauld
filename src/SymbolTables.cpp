@@ -354,9 +354,6 @@ static void allocateGotAndPlt(Ctx &ctx, const FoundSymbols &found) {
     allocateSlots(ctx, 0, need.local, sym.type() == STT_GNU_IFUNC, need.flags, need.slots);
   }
 
-  // lld has a .got.plt for them that is not merged with the other one, nor RELRO with -z now.
-  if (ctx.arg.unique && ctx.ifuncs.size && (ctx.pltSyms.size || ctx.arg.zNow))
-    unsupported(ctx, "--unique with ifuncs and other symbols in .got.plt, or -z now");
   // The PLT entries of ifuncs follow the others.
   for (u32 i = 0; i < ctx.ifuncs.size; ++i) {
     Ifunc &ifunc = ctx.ifuncs[i];

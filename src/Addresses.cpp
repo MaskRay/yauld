@@ -211,6 +211,9 @@ static void placeSynthetics(Ctx &ctx) {
     SynPlace &place = ctx.syn[i];
     if (place.out >= 0)
       place.va = ctx.outs[place.out].addr + ctx.synFile->secOff[firstSec + i];
+    // As in lld, what refers to a section that is not needed gets the output section that would have it.
+    else if (const OutSec *out = outOf(ctx, synSec(ctx, Synthetic(i)).osec))
+      place.va = out->addr;
   }
 }
 

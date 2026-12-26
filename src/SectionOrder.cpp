@@ -584,12 +584,9 @@ private:
   void addInputSections();
   void addSyntheticSections();
   void shuffle(const GlobPattern &pattern, u32 seed);
-  size_t positionOf(const Sec *sec) const;
 
   Ctx &ctx;
   std::vector<Candidate> candidates;
-  // lld has a .got.plt for ifuncs that follows the other one. Here they are one section.
-  bool hasIfuncGotPlt = false;
 };
 } // namespace
 
@@ -621,14 +618,9 @@ void Shuffler::addInputSections() {
 
 void Shuffler::addSyntheticSections() {
   const ObjFile &file = *ctx.synFile;
-  hasIfuncGotPlt = ctx.numGotPlt && ctx.ifuncs.size;
-  for (u32 i = firstSec; i < file.numSecs; ++i) {
-    if (!(file.state[i].load(relaxed) & Live))
-      continue;
-    addSection(file, i, file.names[i]);
-    if (hasIfuncGotPlt && i == firstSec + SynGotPlt)
-      candidates.push_back({nullptr, file.names[i]});
-  }
+  for (u32 i = firstSec; i < file.numSecs; ++i)
+    if (file.state[i].load(relaxed) & Live)
+      addSection(file, i, file.names[i]);
 }
 
 // Changes the order of the sections that match, among their positions.
@@ -656,19 +648,12 @@ void Shuffler::shuffle(const GlobPattern &pattern, u32 seed) {
       candidate = matched[next++];
 }
 
-size_t Shuffler::positionOf(const Sec *sec) const {
-  auto it = std::find_if(candidates.begin(), candidates.end(), [&](const Candidate &c) { return c.sec == sec; });
-  return it - candidates.begin();
-}
-
 // lld: maybeShuffle
 void Shuffler::run(Priorities &priorities) {
   addInputSections();
   addSyntheticSections();
   for (const auto &[pattern, seed] : ctx.arg.shuffleSections)
     shuffle(pattern, seed);
-  if (hasIfuncGotPlt && positionOf(nullptr) < positionOf(&synSec(ctx, SynGotPlt)))
-    unsupported(ctx, "a --shuffle-sections seed that puts the .got.plt entries of ifuncs first");
 
   // The priorities so far are negative, so these sections follow.
   int priority = 0;
