@@ -50,8 +50,11 @@ arm-errata | 5 refused
 arm-exidx | 18 refused
 arm-ifunc | 6 refused
 arm-misc | 26 refused
+arm-reloc-unknown | 1 refused
 arm-thunk | 10 refused
 arm-tls | 13 refused
+bad-options | 3 refused
+bad-options | a.o -o %o --error-limit=0 --symbol-ordering-file=no1 --call-graph-ordering-file=no2 --retain-symbols-file=no3 --warn-backrefs-exclude='[' --version-script=no6 --export-dynamic-symbol-list=no5 --dynamic-list=no4 --call-graph-profile-sort=zz --compress-debug-sections=zz -z memtag-mode=zz -z foo -z bar=1 -z max-page-size=x -z stack-size=x --unknown-opt --gc-sectoins --color-diagnostics=xx -O x | messages
 bb-jumps | 30 refused
 cfi-jump-table | 26 refused
 class-unreferenced | 6 refused
@@ -64,6 +67,7 @@ crel-x86 | 4 refused
 crel-x86 | bad1.o -o %o | messages
 crel-x86 | bad2.o -o %o | messages
 crel-x86 | bad3.o -o %o | messages
+crel-x86 | bad4.o -o %o | messages
 debug-index-locals | gia.o -o %o --gdb-index | exit status, messages, output
 debug-index-locals | dnalloc.o dnb.o -o %o --debug-names | exit status, messages, output
 discard-constraint | 1 refused
@@ -80,7 +84,7 @@ errorloc-dwarf | a.o -o %o | messages
 errorloc-dwarf | a.o -o %o -pie | messages
 group-invalid | name.o -o %o -r | messages
 group-invalid | deplibs1.o -o %o | messages
-i386 | 99 refused
+i386 | 100 refused
 icf-rel | 7 refused
 incompatible-emulation | 5 refused
 just-symbols | 2 refused
