@@ -5,15 +5,13 @@
 // https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#attributes
 
 #include "RISCVAttributes.h"
-#include "DWARF.h"
+#include "BuildAttributes.h"
 #include "InputFiles.h"
 #include "Support/RISCVISAInfo.h"
 
 using namespace yauld;
 
 namespace {
-enum : u8 { FormatVersion = 'A' };
-enum Scope : u8 { FileScope = 1, SectionScope = 2, SymbolScope = 3 };
 enum AttributeTag : u32 {
   StackAlign = 4,
   ArchString = 5,
@@ -24,28 +22,14 @@ enum AttributeTag : u32 {
   AtomicAbi = 14,
 };
 enum AtomicAbiValue : u32 { AnyAbi, A6C, A6S, A7 };
-
-// The attributes of a section. Of several with a tag, the first one counts.
-struct Attributes {
-  DenseMap<u32, u32> numbers;
-  std::optional<string_view> arch;
-};
-
-// Reads a section. What precedes an error counts. (lld: ELFCompactAttrParser)
-class AttributeReader {
-public:
-  explicit AttributeReader(string_view contents) : data(contents) {}
-  // Returns an error message, or an empty string.
-  string read();
-  Attributes attributes;
-
-private:
-  string readSubsection(u32 size);
-  string readAttributes(u32 size);
-
-  dwarf::DataExtractor data;
-  dwarf::DataError error;
-  u64 offset = 0;
+constexpr KnownAttribute knownAttributes[] = {
+    {StackAlign},
+    {ArchString, KnownAttribute::String},
+    {UnalignedAccess, KnownAttribute::Number, 2, "Unaligned_access"},
+    {PrivSpec},
+    {PrivSpecMinor},
+    {PrivSpecRevision},
+    {AtomicAbi},
 };
 
 class AttributeMerger {
@@ -70,90 +54,6 @@ private:
   bool hasMessage = false;
 };
 } // namespace
-
-// Reading
-
-string AttributeReader::readAttributes(u32 size) {
-  const u64 end = offset + size;
-  while (offset < end) {
-    const u64 tagOffset = offset;
-    const u64 tag = data.getULEB128(&offset, &error);
-    switch (tag) {
-    case ArchString: {
-      const string_view arch = data.getCStrRef(&offset, &error);
-      if (!attributes.arch)
-        attributes.arch = arch;
-      continue;
-    }
-    case StackAlign:
-    case UnalignedAccess:
-    case PrivSpec:
-    case PrivSpecMinor:
-    case PrivSpecRevision:
-    case AtomicAbi: {
-      const u64 value = data.getULEB128(&offset, &error);
-      attributes.numbers.try_emplace(tag, value);
-      if (tag == UnalignedAccess && value > 1)
-        return "unknown Unaligned_access value: " + std::to_string(value);
-      continue;
-    }
-    }
-
-    // From 32 on, a tag may be unknown. An odd one has a string.
-    if (tag < 32)
-      return "invalid tag " + hex(tag) + " at offset " + hex(tagOffset);
-    if (tag % 2)
-      data.getCStrRef(&offset, &error);
-    else
-      data.getULEB128(&offset, &error);
-  }
-  return "";
-}
-
-string AttributeReader::readSubsection(u32 size) {
-  const u64 end = offset - sizeof(size) + size;
-  const string vendor(data.getCStrRef(&offset, &error));
-  if (strcasecmp(vendor.c_str(), "riscv")) {
-    offset = end;
-    return "";
-  }
-  while (offset < end) {
-    const u8 scope = data.getU8(&offset, &error);
-    const u32 scopeSize = data.getU32(&offset, &error);
-    if (error)
-      return error.message();
-    constexpr u32 headerSize = sizeof(scope) + sizeof(scopeSize);
-    const string place = " at offset " + hex(offset - headerSize);
-    if (scopeSize < headerSize)
-      return "invalid attribute size " + std::to_string(scopeSize) + place;
-    if (scope < FileScope || scope > SymbolScope)
-      return "unrecognized tag " + hex(scope) + place;
-    // Skip the indices of the sections or symbols.
-    if (scope != FileScope)
-      while (data.getULEB128(&offset, &error)) {
-      }
-    if (const string problem = readAttributes(scopeSize - headerSize); !problem.empty())
-      return problem;
-  }
-  return "";
-}
-
-string AttributeReader::read() {
-  const u8 version = data.getU8(&offset, &error);
-  if (version != FormatVersion)
-    return dwarf::format("unrecognized format-version: 0x%X", version);
-  while (offset != data.size()) {
-    const u64 start = offset;
-    const u32 size = data.getU32(&offset, &error);
-    if (error)
-      return error.message();
-    if (size < sizeof(size) || start + size > data.size())
-      return dwarf::format("invalid section length %u at offset 0x%lX", size, start);
-    if (const string problem = readSubsection(size); !problem.empty())
-      return problem;
-  }
-  return error.message();
-}
 
 // Merging
 
@@ -207,7 +107,7 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
     return;
   hasMessage = false;
   const string place = file.place(&sec);
-  AttributeReader reader(contents);
+  AttributeReader reader(contents, "riscv", knownAttributes);
   if (const string problem = reader.read(); !problem.empty()) {
     warn(ctx, place + ": " + problem);
     hasMessage = true;
@@ -215,8 +115,8 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
 
   // In the order of the messages of lld
   auto numberOf = [&](AttributeTag tag) -> std::optional<u32> {
-    const auto it = reader.attributes.numbers.find(tag);
-    if (it == reader.attributes.numbers.end())
+    const auto it = reader.numbers.find(tag);
+    if (it == reader.numbers.end())
       return std::nullopt;
     return it->second;
   };
@@ -228,8 +128,8 @@ void AttributeMerger::add(const ObjFile &file, const Sec &sec) {
       report(place + " has stack_align=" + std::to_string(*value) + " but " + firstStackAlign +
              " has stack_align=" + std::to_string(it->second));
   }
-  if (reader.attributes.arch)
-    mergeArch(place, *reader.attributes.arch);
+  if (const auto it = reader.strings.find(ArchString); it != reader.strings.end())
+    mergeArch(place, it->second);
   if (const std::optional<u32> value = numberOf(UnalignedAccess))
     numbers[UnalignedAccess] |= *value;
   // Files that disagree leave no attribute.
@@ -268,7 +168,7 @@ string AttributeMerger::finish() {
   subsection += char(FileScope);
   appendU32(subsection, sizeof(u8) + sizeof(u32) + list.size());
   subsection += list;
-  string contents(1, char(FormatVersion));
+  string contents(1, char(attributesVersion));
   appendU32(contents, sizeof(u32) + subsection.size());
   return contents + subsection;
 }
