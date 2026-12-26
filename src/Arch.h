@@ -30,7 +30,8 @@ enum RelClass : u8 {
   CTlsDescCall,
   CTlsGdOnly, // the GOT entries for __tls_get_addr, also in an executable
   CTlsGd,
-  CTlsLd,    // with CTlsGd, the relocation of the call to __tls_get_addr follows
+  CTlsLd,     // with CTlsGd, the relocation of the call to __tls_get_addr follows
+  CTlsLdOnly, // the same, also in an executable, without that relocation
   CHint,     // matters for relaxation only
   CRelax,    // allows to relax the relocation before it
   CTlsDebug, // the offset in the TLS segment, only in sections without SHF_ALLOC
@@ -103,6 +104,14 @@ struct Arch {
   u32 pltEntrySize;
   // If this is not 0, entries jump to the header, also those in .iplt.
   u32 pltSecHeaderSize;
+  // Local symbols that tell code from data, of the header of .plt and of the entries of .plt and .iplt. As in lld, only
+  // ARM has them.
+  struct MappingSymbol {
+    string_view name;
+    u32 offset;
+  };
+  std::vector<MappingSymbol> pltHeaderSymbols;
+  std::vector<MappingSymbol> pltEntrySymbols;
 
   // For --branch-to-branch, which has no effect without isBranch()
 
@@ -129,7 +138,7 @@ struct Arch {
     return cls == CPlt || cls == CPltAddress || cls == CGotBasePlt;
   }
   virtual string relocName(u32 type) const = 0;
-  // With usesRel, sets the addends of the relocations of a section.
+  // With usesRel, sets the addends of the relocations of a section, and replaces the types that options define.
   virtual void readAddends(Ctx &ctx, std::span<const u8> contents, std::span<Rela> rels) const {}
   // Whether the instruction at a CGotRelaxed relocation can use the address of a symbol that is not preemptible.
   bool (*relaxesGot)(bool pic, const u8 *loc, const Rela &rel);
@@ -153,6 +162,8 @@ struct Arch {
   // Writes .plt, .plt.sec, .iplt and .got.plt.
   virtual void writePlt(Ctx &ctx) const = 0;
 
+  // Returns the target with the instructions that the build attributes of the files allow.
+  virtual const Arch *withAttributesOf(Ctx &ctx) const { return this; }
   // Returns the target with the kind of PLT that the options and Ctx::features ask for.
   virtual const Arch *withPltOf(const Config &config, u32 features) const { return this; }
 };
@@ -190,6 +201,7 @@ inline bool mergesToProgbits(Ctx &ctx, u32 type) {
 const Arch *getX86_64();
 const Arch *getAArch64();
 const Arch *getRISCV();
+const Arch *getARM();
 // These return null if the target is not supported.
 const Arch *findArch(const Ehdr &ehdr);
 const Arch *findArch(string_view emulation);

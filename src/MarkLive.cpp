@@ -146,7 +146,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
   bool hasRelative = false;
   u64 farAddends = 0; // has a bit above the lower ones if an addend is far
   for (; rel != end; ++rel) {
-    if constexpr (Scan::usesThunks)
+    if constexpr (Scan::checksFarAddends)
       farAddends |= u64(rel->addend) + farAddend;
     const RelClass cls = rel->type < Scan::classes.size() ? Scan::classes[rel->type] : CUnknown;
     if (cls == CNone || (Scan::hasRelaxRel && cls == CRelax)) {
@@ -196,7 +196,7 @@ template <class Scan, bool Gc, bool Pic> static void scan(Ctx &ctx, Sec *sec, Ve
       }
     } else {
       const ElfSym &sym = file.syms[rel->sym];
-      if constexpr (Scan::usesThunks)
+      if constexpr (Scan::checksFarAddends)
         farAddends |= sym.value + farAddend;
       const u32 target = file.secOf(sym);
       if (target >= firstSec) {

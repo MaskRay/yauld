@@ -772,7 +772,7 @@ void yauld::readFiles(Ctx &ctx, std::vector<Arg> &args) {
     inferTarget(ctx);
   if (!ctx.arch)
     fatal(ctx, "target emulation unknown: -m or at least one .o file required");
-  ctx.hasRarePrefixes = ctx.arg.zKeepTextPrefix || ctx.arg.zKeepDataPrefix;
+  ctx.hasRarePrefixes = ctx.arch->machine == EM_ARM || ctx.arg.zKeepTextPrefix || ctx.arg.zKeepDataPrefix;
 
   allocSymbols(ctx);
   // One bucket for each KiB of input

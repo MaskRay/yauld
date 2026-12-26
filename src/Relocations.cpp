@@ -52,7 +52,7 @@ Target yauld::targetOf(Ctx &ctx, const ObjFile &file, u32 symIndex) {
   Target target{};
   const ElfSym &sym = file.syms[symIndex];
   const u32 secIndex = file.secOf(sym);
-  const bool isLive = file.state[secIndex].load(relaxed) & Live;
+  const bool isLive = file.state[secIndex].load(relaxed) & InOutput;
   target.undef = sym.shndx == SHN_UNDEF || (secIndex != noSec && !isLive);
   target.absolute = secIndex < firstSec || target.undef;
   target.tls = sym.type() == STT_TLS;
@@ -390,6 +390,9 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       // Then the call to __tls_get_addr, which is the next relocation, disappears.
       if (cls == CTlsGd && !shared)
         ++i;
+      break;
+    case CTlsLdOnly:
+      setFlag(ctx.needsTlsLd);
       break;
     case CTlsLd:
       if (shared)

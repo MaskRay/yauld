@@ -196,7 +196,7 @@ private:
 } // namespace
 
 void PhdrCreator::addHeaders() {
-  add(PT_PHDR, PF_R, OutPhdr::ProgramHeaders).align = 8;
+  add(PT_PHDR, PF_R, OutPhdr::ProgramHeaders).align = ctx.arch->elf.word;
   // .interp may come from an input section, as in libc.so.6.
   int interp = numOuts - 1;
   while (interp >= 0 && ctx.outs[interp].name != ".interp")
@@ -329,13 +329,13 @@ void PhdrCreator::run() {
 
 void yauld::createPhdrs(Ctx &ctx) { PhdrCreator(ctx).run(); }
 
-// Adds PT_RISCV_ATTRIBUTES, also to the segments of PHDRS. (lld: Writer::addPhdrForSection)
-void yauld::addAttributesPhdr(Ctx &ctx) {
-  const auto it = std::find_if(ctx.outs.begin(), ctx.outs.end(),
-                               [](const OutSec &out) { return out.type == SHT_RISCV_ATTRIBUTES; });
+// lld: Writer::addPhdrForSection
+void yauld::addPhdrForType(Ctx &ctx, u32 sectionType, u32 type) {
+  const auto it =
+      std::find_if(ctx.outs.begin(), ctx.outs.end(), [&](const OutSec &out) { return out.type == sectionType; });
   if (it == ctx.outs.end())
     return;
-  OutPhdr &phdr = ctx.phdrs.emplace_back(OutPhdr{PT_RISCV_ATTRIBUTES, PF_R, 1, OutPhdr::Empty, OutPhdr::Empty});
+  OutPhdr &phdr = ctx.phdrs.emplace_back(OutPhdr{type, PF_R, 1, OutPhdr::Empty, OutPhdr::Empty});
   extend(ctx, phdr, it - ctx.outs.begin());
 }
 
@@ -548,8 +548,13 @@ static bool checkOverlap(Ctx &ctx, const char *what, std::vector<SectionStart> &
 
 // lld: Writer::checkSections
 void yauld::checkSections(Ctx &ctx) {
+  const bool is64 = ctx.arch->elf.word == 8;
+  auto exceeds = [&](const OutSec &out) {
+    const u64 end = out.addr + out.size;
+    return end < out.addr || (!is64 && end > 1ull << 32);
+  };
   for (const OutSec &out : ctx.outs)
-    if (ctx.arg.checkSections && isAlloc(out) && out.addr + out.size < out.addr)
+    if (ctx.arg.checkSections && isAlloc(out) && exceeds(out))
       errorOrWarn(ctx, "section " + str(out.name) + " at " + hex(out.addr) + " of size " + hex(out.size) +
                            " exceeds available address space");
 

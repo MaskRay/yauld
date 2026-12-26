@@ -30,13 +30,15 @@ using CopyOrder = DenseMap<u32, u32>;
 
 // Some lines of the map.
 struct Text {
+  int addressWidth;
   string text;
   // The load address minus the address
   u64 lmaOffset = 0;
 
   void addLine(u64 va, u64 size, u64 align, const char *indent, string_view what) {
     char buf[80];
-    const int length = snprintf(buf, sizeof buf, "%16lx %16lx %8lx %5lu %s", va, va + lmaOffset, size, align, indent);
+    const int length = snprintf(buf, sizeof buf, "%*lx %*lx %8lx %5lu %s", addressWidth, va, addressWidth,
+                                va + lmaOffset, size, align, indent);
     text.append(buf, length);
     text += what;
     text += '\n';
@@ -258,8 +260,9 @@ static void writeMap(Ctx &ctx, FILE *file) {
     Text text;
   };
   std::vector<Part> parts;
+  const int addressWidth = 2 * ctx.arch->elf.word;
   auto addPart = [&](const OutSec &out, const RunRef *run) -> Text & {
-    parts.push_back({&out, run, {"", loadAddress(ctx, out) - out.addr}});
+    parts.push_back({&out, run, {addressWidth, "", loadAddress(ctx, out) - out.addr}});
     return parts.back().text;
   };
   const OutSec *lastOut = nullptr;
@@ -269,7 +272,7 @@ static void writeMap(Ctx &ctx, FILE *file) {
       return;
     // The load address is that of the last output section, or 0 before the first one.
     if (!lastOut)
-      parts.push_back({nullptr, nullptr, {"", -assignment.addr}});
+      parts.push_back({nullptr, nullptr, {addressWidth, "", -assignment.addr}});
     Text &text = lastOut ? addPart(*lastOut, nullptr) : parts.back().text;
     text.addLine(assignment.addr, assignment.size, 1, indent, assignment.text);
   };
@@ -301,7 +304,7 @@ static void writeMap(Ctx &ctx, FILE *file) {
       writeRun(ctx, part.text, *part.out, *part.run, symbols, order);
   };
   parallelFor(ctx, parts.size(), writePart, 16);
-  fputs("             VMA              LMA     Size Align Out     In      Symbol\n", file);
+  fprintf(file, "%*s %*s     Size Align Out     In      Symbol\n", addressWidth, "VMA", addressWidth, "LMA");
   for (const Part &part : parts)
     fwrite(part.text.text.data(), 1, part.text.text.size(), file);
 }

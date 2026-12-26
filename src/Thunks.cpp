@@ -6,6 +6,7 @@
 // decides where thunks are. (lld: ThunkCreator, AArch64Thunk)
 
 #include "Thunks.h"
+#include "Arch/ARM.h"
 #include "LinkerScript.h"
 #include "OutputSections.h"
 #include "Relocations.h"
@@ -44,24 +45,76 @@ static u32 pltSlotOf(Ctx &ctx, const Destination &destination) {
 // lld: Thunk::getDestVA
 static u64 destinationVA(Ctx &ctx, const Destination &destination) {
   if (const u32 slot = pltSlotOf(ctx, destination))
-    return pltEntryVA(ctx, slot);
-  const Rela rel{0, R_AARCH64_CALL26, destination.sym, destination.addend};
+    return pltEntryVA(ctx, slot) + (ctx.arch->machine == EM_ARM && hasThumbPlt(ctx));
+  const Rela rel{0, /*type=*/0, destination.sym, destination.addend};
   return targetVA(ctx, *destination.file, rel, valueOf(ctx, destination));
 }
 
-// lld: AArch64::needsThunk
-[[gnu::always_inline]] static inline bool needsThunk(Ctx &ctx, u64 range, u64 src, const Destination &destination) {
-  const u64 value = valueOf(ctx, destination);
-  if (likely(!(value & (slowVA | pcOnlyVA))))
-    return !isInRange(range, src, value + destination.addend);
-  if (!pltSlotOf(ctx, destination)) {
-    const Target target = targetOf(ctx, *destination.file, destination.sym);
-    // The branch goes to the next instruction.
-    if (target.undef || (target.id && kindOf(ctx, target.id) == KShared))
-      return false;
-  }
-  return !isInRange(range, src, destinationVA(ctx, destination));
+// Whether a branch to the symbol goes to the next instruction, because it has no address
+static bool isUndefined(Ctx &ctx, const Destination &destination) {
+  const Target target = targetOf(ctx, *destination.file, destination.sym);
+  return target.undef || (target.id && kindOf(ctx, target.id) == KShared);
 }
+
+namespace {
+// The branches of a target, for templates, so that no virtual call is needed for each relocation
+
+struct AArch64Branches {
+  // Whether branches with the same destination can have the same thunk
+  static constexpr bool canShare = true;
+  static bool isBranch(u32 type) {
+    return type == R_AARCH64_CALL26 || type == R_AARCH64_JUMP26 || type == R_AARCH64_PLT32;
+  }
+  // What the addend of a branch to the symbol itself makes up for
+  static u32 pcBias(u32 type) { return 0; }
+  static bool reaches(u32 type, u64 reach, u64 src, u64 dst) { return isInRange(reach, src, dst); }
+  static bool canGoTo(Ctx &ctx, u32 type, const Thunk &thunk) { return true; }
+  // The address that branches to the thunk go to
+  static u64 entryOf(const Thunk &thunk, u64 address) { return address; }
+
+  // lld: AArch64::needsThunk
+  [[gnu::always_inline]] static bool needsThunk(Ctx &ctx, u32 type, u64 reach, u64 src,
+                                                const Destination &destination) {
+    const u64 value = valueOf(ctx, destination);
+    if (likely(!(value & (slowVA | pcOnlyVA))))
+      return !isInRange(reach, src, value + destination.addend);
+    if (!pltSlotOf(ctx, destination) && isUndefined(ctx, destination))
+      return false;
+    return !isInRange(reach, src, destinationVA(ctx, destination));
+  }
+};
+
+struct ARMBranches {
+  static constexpr bool canShare = false; // Those of different types can need different thunks.
+  static bool isBranch(u32 type) {
+    return isThumbBranch(type) || type == R_ARM_CALL || type == R_ARM_JUMP24 || type == R_ARM_PLT32 ||
+           type == R_ARM_PC24;
+  }
+  static u32 pcBias(u32 type) { return pcBiasOf(type); }
+
+  // lld: ARM::inBranchRange
+  static bool reaches(u32 type, u64 reach, u64 src, u64 dst) {
+    // blx from Thumb code to ARM code is relative to its address rounded down to a multiple of 4.
+    src &= dst & 1 ? ~0ull : ~3ull;
+    const i64 distance = i32((dst & ~1ull) - pcBias(type) - src);
+    return -i64(reach) <= distance && distance < i64(reach);
+  }
+  static bool canGoTo(Ctx &ctx, u32 type, const Thunk &thunk) {
+    return !needsInterworking(ctx, type, thunk.armCode->isThumb(), /*isFunction=*/true);
+  }
+  static u64 entryOf(const Thunk &thunk, u64 address) { return address + thunk.armCode->isThumb(); }
+
+  // lld: ARM::needsThunk
+  static bool needsThunk(Ctx &ctx, u32 type, u64 reach, u64 src, const Destination &destination) {
+    const bool usesPlt = pltSlotOf(ctx, destination);
+    if (!usesPlt && isUndefined(ctx, destination))
+      return false;
+    const u64 dst = destinationVA(ctx, destination);
+    const bool isFunction = usesPlt || isArmFunction(ctx, *destination.file, destination.sym);
+    return needsInterworking(ctx, type, dst, isFunction) || !reaches(type, reach, src, dst);
+  }
+};
+} // namespace
 
 // Whether a linker script or an option assigns the address, so that it can move by any distance
 static bool isAssigned(Ctx &ctx, const Destination &destination) {
@@ -130,10 +183,27 @@ bool ThunkCreator::isLandingPad(const Destination &destination) {
   }
 }
 
+bool ThunkCreator::isShortArm(Thunk &thunk) {
+  const ARMLongThunk &code = *thunk.armCode;
+  const u64 destination = destinationVA(ctx, thunk.destination);
+  const u32 type = code.shortBranch;
+  const bool isSameSet = bool(destination & 1) == code.isThumb();
+  thunk.mayBeShort = type && isSameSet &&
+                     ARMBranches::reaches(type, ctx.arch->branchRange(type), addressOfThunk(thunk), destination);
+  if (!thunk.mayBeShort && code.hasAddress()) {
+    if (code.isThumb() && code.words.size() > 1)
+      addSymbol(thunk, ThunkSym::ArmCode);
+    addSymbol(thunk, ThunkSym::Data);
+  }
+  return thunk.mayBeShort;
+}
+
 // Decides whether one instruction is enough. This depends on the present addresses. (lld: getMayUseShortThunk)
 bool ThunkCreator::isShort(Thunk &thunk) {
   if (!thunk.mayBeShort)
     return false;
+  if (thunk.kind == Thunk::ARMLong)
+    return isShortArm(thunk);
   const u64 distance = destinationVA(ctx, thunk.destination) - addressOfThunk(thunk);
   if (thunk.kind == Thunk::LandingPad) {
     // The destination follows if this is the last thunk of the section. Its address may be from before this section
@@ -164,12 +234,17 @@ u32 ThunkCreator::sizeOf(Thunk &thunk) {
   case Thunk::LandingPad:
   case Thunk::ErratumPatch:
     return 8;
+  case Thunk::ARMLong:
+    return thunk.armCode->size();
   }
 }
 
 string ThunkCreator::nameOf(const ThunkSym &sym) {
+  const ARMLongThunk *armCode = sym.thunk->armCode;
   if (sym.kind == ThunkSym::Code)
-    return "$x";
+    return !armCode ? "$x" : armCode->isThumb() ? "$t" : "$a";
+  if (sym.kind == ThunkSym::ArmCode)
+    return "$a";
   if (sym.kind == ThunkSym::Data)
     return "$d";
   if (sym.thunk->patch)
@@ -181,7 +256,7 @@ string ThunkCreator::nameOf(const ThunkSym &sym) {
   const string_view name = destination.sym < file.firstGlobal
                                ? rawName(ctx, file, destination.sym)
                                : symName(ctx, file.symId[destination.sym - file.firstGlobal]);
-  return prefixes[sym.thunk->kind] + str(name);
+  return (armCode ? armCode->prefix : prefixes[sym.thunk->kind]) + str(name);
 }
 
 void ThunkCreator::addSymbol(Thunk &thunk, ThunkSym::Kind kind) {
@@ -196,28 +271,39 @@ void ThunkCreator::addThunk(ThunkSection &section, Thunk &thunk) {
   addSymbol(thunk, ThunkSym::Function);
   thunk.sym = syms.size(); // The first symbol of the file is the null one.
   addSymbol(thunk, ThunkSym::Code);
-  if (thunk.kind == Thunk::AbsLong)
+  // Decide whether there are more symbols, which have to follow these.
+  if (thunk.kind == Thunk::AbsLong || (thunk.armCode && thunk.armCode->hasAddress()))
     isShort(thunk);
 }
 
 // Returns a thunk that a branch in the output section reaches, or null.
-Thunk *ThunkCreator::findThunk(const std::vector<Thunk *> &candidates, const OutSec &out, u64 reach, u64 src) {
+template <class Branches>
+Thunk *ThunkCreator::findThunk(const std::vector<Thunk *> &candidates, const OutSec &out, u32 type, u64 src) {
+  const u64 reach = ctx.arch->branchRange(type);
   for (Thunk *thunk : candidates) {
     // Another section of an OVERLAY may not be in memory.
     const OutSec *thunkOut = thunk->section->out;
     if (thunkOut != &out && thunkOut->desc->inOverlay)
       continue;
-    if (isInRange(reach, src, addressOfThunk(*thunk)))
+    if (Branches::canGoTo(ctx, type, *thunk) &&
+        Branches::reaches(type, reach, src, Branches::entryOf(*thunk, addressOfThunk(*thunk))))
       return thunk;
   }
   return nullptr;
 }
 
 // out: the output section of the branch
-Thunk *ThunkCreator::createThunk(const OutSec &out, const Destination &destination) {
+// type: that of its relocation
+Thunk *ThunkCreator::createThunk(const OutSec &out, u32 type, const Destination &destination) {
   Thunk &thunk = *thunks.emplace_back(new Thunk{});
   thunk.destination = destination;
-  if (ctx.arg.pic || ctx.arg.picVeneer)
+  if (ctx.arch->machine == EM_ARM) {
+    const bool toThumb = destinationVA(ctx, destination) & 1;
+    thunk.kind = Thunk::ARMLong;
+    thunk.pcBias = pcBiasOf(type);
+    thunk.armCode = &longThunkFor(ctx, type, toThumb, out, *destination.file, destination.sym);
+    thunk.p2align = thunk.armCode->isThumb() ? 1 : 2;
+  } else if (ctx.arg.pic || ctx.arg.picVeneer)
     thunk.kind = Thunk::Adrp;
   else
     thunk.kind = out.flags & SHF_AARCH64_PURECODE ? Thunk::AbsXOLong : Thunk::AbsLong;
@@ -302,17 +388,18 @@ void ThunkCreator::createInitialSections(Range &range) {
 }
 
 // Returns a section that the branch reaches. addend: that of its destination (lld: getISDThunkSec)
-ThunkSection *ThunkCreator::sectionInReach(const Need &need, i64 addend) {
+template <class Branches> ThunkSection *ThunkCreator::sectionInReach(const Need &need, i64 addend) {
   Range &range = *need.part->range;
   const ObjFile &file = *need.part->run.file;
   const Branch &branch = *need.branch;
   const Sec &sec = file.secs[branch.sec];
   const u64 src = need.src;
   const u64 reach = ctx.arch->branchRange(branch.type);
+  auto reaches = [&](u64 dst) { return Branches::reaches(branch.type, reach, src, dst); };
   for (ThunkSection *section : range.sections) {
     const u64 start = startOf(*section);
     const u64 end = start + section->sizeInOutput();
-    if (isInRange(reach, src, src > end ? start : end))
+    if (reaches(src > end - Branches::pcBias(branch.type) ? start : end))
       return section;
   }
 
@@ -320,9 +407,9 @@ ThunkSection *ThunkCreator::sectionInReach(const Need &need, i64 addend) {
   const u64 outAddr = range.out->addr;
   const u64 secOffset = file.secOff[branch.sec];
   u64 offset = secOffset;
-  if (!isInRange(reach, src, outAddr + offset + addend)) {
+  if (!reaches(outAddr + offset + addend)) {
     offset += sec.size;
-    if (!isInRange(reach, src, outAddr + offset + addend))
+    if (!reaches(outAddr + offset + addend))
       fatal(ctx, "InputSection too large for range extension thunk " +
                      placeOf(ctx, file, &sec, src - (outAddr << (secOffset % 64)))); // as in lld
   }
@@ -357,8 +444,11 @@ ThunkSection *ThunkCreator::sectionBefore(const Sec &sec) {
 void ThunkCreator::sortByDestination(ThunkSection &section) {
   const u64 start = startOf(section);
   std::vector<std::pair<u64, Thunk *>> keys;
-  for (Thunk *thunk : section.thunks)
-    keys.push_back({destinationVA(ctx, thunk->destination), thunk});
+  for (Thunk *thunk : section.thunks) {
+    // lld includes the addend of the relocation here, which makes up for the pc on ARM.
+    const u32 bias = thunk->armCode && !pltSlotOf(ctx, thunk->destination) ? thunk->pcBias : 0;
+    keys.push_back({destinationVA(ctx, thunk->destination) - bias, thunk});
+  }
   const auto forward =
       std::stable_partition(keys.begin(), keys.end(), [&](const auto &key) { return key.first <= start; });
   std::stable_sort(forward, keys.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
@@ -561,7 +651,7 @@ bool ThunkCreator::needsScan() {
 Destination ThunkCreator::destinationOf(const Redirect &redirect) const {
   return {ctx.objs[redirect.file], redirect.rela.sym, redirect.rela.addend};
 }
-Destination ThunkCreator::destinationOf(const ObjFile &file, const Branch &branch) const {
+template <class Branches> Destination ThunkCreator::destinationOf(const ObjFile &file, const Branch &branch) const {
   if (branch.thunk)
     return branch.thunk->destination;
   const Sec &sec = file.secs[branch.sec];
@@ -570,11 +660,11 @@ Destination ThunkCreator::destinationOf(const ObjFile &file, const Branch &branc
       if (redirect.index == branch.rel)
         return destinationOf(redirect);
   const Rela &rel = file.rels(&sec)[branch.rel];
-  return {&file, rel.sym, rel.addend};
+  return {&file, rel.sym, rel.addend + Branches::pcBias(rel.type)};
 }
 
 // Adds the branches that need a thunk now or may do so later.
-void ThunkCreator::findBranches(Part &part) {
+template <class Branches> void ThunkCreator::findBranches(Part &part) {
   const ObjFile &file = *part.run.file;
   const std::vector<Branch> old = std::move(part.branches);
   part.branches.clear();
@@ -589,9 +679,8 @@ void ThunkCreator::findBranches(Part &part) {
     const u64 va = part.range->out->addr + file.secOff[secIndex];
     const Rela *rels = file.rels(&sec);
     for (u32 i = 0; i < sec.numRel; ++i) {
-      // Avoid a virtual call for each relocation.
       const u32 type = rels[i].type;
-      if (type != R_AARCH64_CALL26 && type != R_AARCH64_JUMP26 && type != R_AARCH64_PLT32)
+      if (!Branches::isBranch(type))
         continue;
       const u64 reach = ctx.arch->branchRange(type);
       if (known != old.end() && known->sec == secIndex && known->rel == i) {
@@ -602,8 +691,10 @@ void ThunkCreator::findBranches(Part &part) {
         redirects = redirects.subspan(1);
       const bool isRedirected = !redirects.empty() && redirects[0].index == i;
       const Destination destination =
-          isRedirected ? destinationOf(redirects[0]) : Destination{&file, rels[i].sym, rels[i].addend};
-      if (isAssigned(ctx, destination) || needsThunk(ctx, reach - margin, va + rels[i].offset, destination))
+          isRedirected ? destinationOf(redirects[0])
+                       : Destination{&file, rels[i].sym, rels[i].addend + Branches::pcBias(type)};
+      if (isAssigned(ctx, destination) ||
+          Branches::needsThunk(ctx, type, reach - margin, va + rels[i].offset, destination))
         part.branches.push_back({secIndex, i, rels[i].offset, type});
     }
   });
@@ -667,6 +758,7 @@ ThunkCreator::Reached ThunkCreator::sectionsInReach(std::span<const Extent> exte
 
 // Finds out which branches need a thunk. Branches with the same destination that reach the same sections of thunks get
 // the same thunk as the first of them, unless there are new sections by then. canShare: assume that there are none
+template <class Branches>
 void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool isScan, bool canShare) {
   struct Entry {
     const void *symbol;
@@ -682,17 +774,18 @@ void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size
   batch.mayAddSection = false;
   for (Part &part : batch.parts) {
     if (isScan)
-      findBranches(part);
+      findBranches<Branches>(part);
     const ObjFile &file = *part.run.file;
     for (Branch &branch : part.branches) {
       const u64 src = part.range->out->addr + file.secOff[branch.sec] + branch.offset;
       const u64 reach = ctx.arch->branchRange(branch.type);
       // lld: normalizeExistingThunk
-      if (branch.goesToThunk && isInRange(reach, src, addressOfThunk(*branch.thunk)))
+      if (branch.goesToThunk &&
+          Branches::reaches(branch.type, reach, src, Branches::entryOf(*branch.thunk, addressOfThunk(*branch.thunk))))
         continue;
       branch.goesToThunk = false;
-      const Destination destination = destinationOf(file, branch);
-      if (!needsThunk(ctx, reach, src, destination))
+      const Destination destination = destinationOf<Branches>(file, branch);
+      if (!Branches::needsThunk(ctx, branch.type, reach, src, destination))
         continue;
 
       const Reached reached = canShare ? sectionsInReach(extents, numOwn, reach, src) : Reached{};
@@ -717,14 +810,14 @@ void ThunkCreator::findNeeds(Batch &batch, std::span<const Extent> extents, size
 }
 
 // Makes the branches go to a thunk that have to, or away from one that is out of range by now.
-void ThunkCreator::redirectBranches(Range &range, bool isScan) {
+template <class Branches> void ThunkCreator::redirectBranches(Range &range, bool isScan) {
   std::vector<Batch> &batches = range.batches;
   const std::vector<Extent> extents = extentsFor(range);
   auto findAllNeeds = [&](bool scans, bool canShare) {
     parallelFor(ctx, batches.size(),
-                [&](size_t i) { findNeeds(batches[i], extents, range.sections.size(), scans, canShare); });
+                [&](size_t i) { findNeeds<Branches>(batches[i], extents, range.sections.size(), scans, canShare); });
   };
-  const bool canShare = extents.size() <= maxExtents;
+  const bool canShare = Branches::canShare && extents.size() <= maxExtents;
   findAllNeeds(isScan, canShare);
   if (canShare && std::any_of(batches.begin(), batches.end(), [](const Batch &batch) { return batch.mayAddSection; }))
     findAllNeeds(/*scans=*/false, /*canShare=*/false);
@@ -733,13 +826,13 @@ void ThunkCreator::redirectBranches(Range &range, bool isScan) {
   for (Batch &batch : batches)
     for (Need &need : batch.needs) {
       std::vector<Thunk *> &candidates = thunksOf[need.key];
-      need.thunk = findThunk(candidates, *range.out, ctx.arch->branchRange(need.branch->type), need.src);
+      need.thunk = findThunk<Branches>(candidates, *range.out, need.branch->type, need.src);
       if (need.thunk)
         continue;
-      const Destination destination = destinationOf(*need.part->run.file, *need.branch);
-      need.thunk = createThunk(*range.out, destination);
+      const Destination destination = destinationOf<Branches>(*need.part->run.file, *need.branch);
+      need.thunk = createThunk(*range.out, need.branch->type, destination);
       candidates.push_back(need.thunk);
-      addThunk(*sectionInReach(need, destination.addend), *need.thunk);
+      addThunk(*sectionInReach<Branches>(need, destination.addend), *need.thunk);
     }
 
   parallelFor(ctx, batches.size(), [&](size_t i) {
@@ -772,7 +865,10 @@ bool ThunkCreator::run() {
   bool isChanged = addLandingPads();
   const bool isScan = needsScan();
   for (Range &range : ranges) {
-    redirectBranches(range, isScan);
+    if (ctx.arch->machine == EM_ARM)
+      redirectBranches<ARMBranches>(range, isScan);
+    else
+      redirectBranches<AArch64Branches>(range, isScan);
     for (ThunkSection *section : range.sections) {
       if (pass == 0)
         sortByDestination(*section);
@@ -800,7 +896,35 @@ void ThunkCreator::resizeSymtab() {
   resizeSynthetic(ctx, SynStrtab, ctx.strtabSize + namesSize);
 }
 
+void ThunkCreator::writeArm(Thunk &thunk, u8 *at) {
+  const ObjFile &file = *ctx.thunkFile;
+  const Sec &sec = file.secs[thunk.section->index];
+  const ARMLongThunk &code = *thunk.armCode;
+  const u64 start = addressOfThunk(thunk);
+  const u64 destination = destinationVA(ctx, thunk.destination);
+  auto store = [&](u32 offset, u32 type, u64 value) {
+    const Rela rel{thunk.offset + offset, type, thunk.sym, 0};
+    ctx.arch->store(ctx, file, sec, rel, at + offset, value);
+  };
+  if (isShort(thunk)) {
+    // b.w S or b S
+    yauld::write<u32>(at, code.isThumb() ? 0xb000f000 : 0xea000000);
+    store(0, code.shortBranch, destination - start - pcBiasOf(code.shortBranch));
+    return;
+  }
+  const u64 value = code.base ? destination - start - code.base : destination;
+  // Not memcpy(), which does not allow the null pointer of an empty list
+  u8 *words = std::copy_n((const u8 *)code.halfwords.begin(), code.halfwords.size() * sizeof(u16), at);
+  std::copy_n((const u8 *)code.words.begin(), code.words.size() * sizeof(u32), words);
+  if (code.hasAddress())
+    yauld::write<u32>(at + code.size() - sizeof(u32), value);
+  for (const ARMLongThunk::Fixup &fixup : code.fixups)
+    store(fixup.offset, fixup.type, value);
+}
+
 void ThunkCreator::write(Thunk &thunk, u8 *at) {
+  if (thunk.armCode)
+    return writeArm(thunk, at);
   const ObjFile &file = *ctx.thunkFile;
   const Sec &sec = file.secs[thunk.section->index];
   auto store = [&](u32 offset, u32 instruction, u32 type, u64 value) {
@@ -862,6 +986,7 @@ void ThunkCreator::write(Thunk &thunk, u8 *at) {
   }
   case Thunk::LandingPad:
   case Thunk::ErratumPatch:
+  case Thunk::ARMLong:
     return;
   }
 }
@@ -883,7 +1008,8 @@ void ThunkCreator::setRedirects() {
         if (!branch.goesToThunk)
           continue;
         Sec &sec = file.secs[branch.sec];
-        const Rela rel{branch.offset, branch.type, branch.thunk->sym, 0};
+        const i64 addend = ctx.arch->machine == EM_ARM ? -i64(pcBiasOf(branch.type)) : 0;
+        const Rela rel{branch.offset, branch.type, branch.thunk->sym, addend};
         redirects.push_back({branch.sec, branch.rel, ctx.thunkFile->id, rel});
         sec.flags |= SRedirected;
       }
@@ -928,6 +1054,21 @@ void ThunkCreator::addSectionStarts() {
   }
 }
 
+u32 ThunkCreator::offsetInThunk(const ThunkSym &sym) {
+  const ARMLongThunk *armCode = sym.thunk->armCode;
+  switch (sym.kind) {
+  case ThunkSym::Function:
+    return armCode && armCode->isThumb();
+  case ThunkSym::ArmCode:
+    return 2 * armCode->halfwords.size();
+  case ThunkSym::Data:
+    return armCode ? armCode->size() - 4 : 8;
+  case ThunkSym::Code:
+  case ThunkSym::Section:
+    return 0;
+  }
+}
+
 void ThunkCreator::finish() {
   if (syms.empty())
     return;
@@ -968,7 +1109,7 @@ void ThunkCreator::finish() {
     entry.name = namePos;
     entry.info = sym.kind == ThunkSym::Function ? STT_FUNC : STT_NOTYPE;
     entry.shndx = SHN_XINDEX;
-    entry.value = sym.thunk->offset + (sym.kind == ThunkSym::Data ? 8 : 0);
+    entry.value = sym.thunk->offset + offsetInThunk(sym);
     entry.size = sym.kind == ThunkSym::Function ? sym.thunk->size : 0;
     shndxTable[i] = sym.thunk->section->index;
     file.localLen[i] = name.size();

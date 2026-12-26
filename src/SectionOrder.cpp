@@ -590,12 +590,13 @@ private:
 };
 } // namespace
 
-// lld shuffles neither .eh_frame nor mergeable sections, but dead sections count, unless --gdb-index removes them.
+// lld shuffles neither .eh_frame nor .ARM.exidx nor mergeable sections, but dead sections count, unless --gdb-index
+// removes them.
 void Shuffler::addSection(const ObjFile &file, u32 secIndex, string_view name) {
   if (secIndex < firstSec)
     return;
   const u8 state = file.state[secIndex].load(relaxed);
-  if (state & Discarded || (ctx.arg.gdbIndex && !(state & Live)))
+  if (state & (Discarded | InExidx) || (ctx.arg.gdbIndex && !(state & Live)))
     return;
   const Sec &sec = file.secs[secIndex];
   if (sec.flags & (SEh | SPieces) || sec.osec == OStripped)

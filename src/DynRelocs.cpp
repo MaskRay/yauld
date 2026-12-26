@@ -300,6 +300,8 @@ u64 yauld::countDynRelocs(Ctx &ctx) {
 static u64 gotValue(Ctx &ctx, const GotEntry &entry) {
   const bool isModuleId = entry.use == GotTlsLd || (entry.use == GotTlsGd && !entry.second);
   const bool isPreemptible = ctx.symFlags[entry.id].load(relaxed) & Preempt;
+  if (entry.use == GotTlsLd && entry.second)
+    return 0; // the offset that __tls_get_addr is to add
   if (isModuleId && !isPreemptible && !ctx.arg.shared)
     return 1; // that of the executable
   if (isModuleId || isPreemptible)

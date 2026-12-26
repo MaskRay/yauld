@@ -6,6 +6,7 @@
 
 #include "Writer.h"
 #include "Arch.h"
+#include "ArmExidx.h"
 #include "BuildId.h"
 #include "Compress.h"
 #include "DebugNames.h"
@@ -225,6 +226,13 @@ static Phdr programHeader(Ctx &ctx, const OutPhdr &out, int headerLoad) {
       phdr.memsz = phdr.filesz;
     }
   }
+  // An output section may have more than the table.
+  if (out.type == PT_ARM_EXIDX && synOut(ctx, SynArmExidx)) {
+    phdr.offset = ctx.syn[SynArmExidx].off;
+    phdr.vaddr = synAddr(ctx, SynArmExidx);
+    phdr.filesz = phdr.memsz = synSec(ctx, SynArmExidx).size;
+    phdr.align = ctx.arch->elf.word;
+  }
   if (out.type == PT_GNU_STACK && ctx.script->phdrs.empty())
     phdr.memsz = ctx.arg.stackSize;
 
@@ -356,6 +364,7 @@ static void fillGaps(Ctx &ctx) {
       break;
     case SynDynstr:
     case SynEhFrameHdr:
+    case SynArmExidx:
     case SynRelaDyn:
     case SynDebugNames:
     case SynGdbIndex:
@@ -450,10 +459,12 @@ static void writeSmall(Ctx &ctx) {
   writeSpecialSymbols(ctx);
   writeGot(ctx);
   writeDynRelocs(ctx);
-  writeResolverSymbols(ctx);
+  writePltSymbols(ctx);
   if (ctx.arg.applyDynamicRelocs)
-    for (const Ifunc &ifunc : ctx.ifuncs)
-      writeWord(ctx, synAt(ctx, SynIgotPlt) + (gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynIgotPlt)), ifunc.resolver);
+    for (const Ifunc &ifunc : ctx.ifuncs) {
+      const u64 offset = gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynIgotPlt);
+      writeWord(ctx, synAt(ctx, SynIgotPlt) + offset, ifunc.resolver);
+    }
 
   ctx.arch->writePlt(ctx);
   writeRelaPlt(ctx);
@@ -472,6 +483,8 @@ struct Task {
     Encoded,
     // .eh_frame of the files [begin, end) of ctx.liveObjs
     Eh,
+    // [begin, end) of ctx.exidxEntries
+    Exidx,
     // The local symbols of the files [begin, end) of ctx.liveObjs
     Locals,
     // ctx.symChunks[index]
@@ -602,6 +615,10 @@ static Vec<Task> makeTasks(Ctx &ctx) {
         size += eh.sec->size;
       return size;
     });
+  constexpr u32 numExidxEntries = smallTask / 8; // of a task
+  for (u32 begin = 0; begin < ctx.exidxEntries.size(); begin += numExidxEntries)
+    tasks.push({ctx.syn[SynArmExidx].off + ctx.exidxEntries[begin].off, Task::Exidx, 0, begin,
+                std::min<u64>(ctx.exidxEntries.size(), begin + numExidxEntries)});
   addSymtabTasks(ctx, tasks);
   for (u32 begin = 0; begin < ctx.dynSyms.size; begin += symChunkSize)
     tasks.push({ctx.syn[SynDynsym].off + u64(begin) * ctx.arch->elf.sym, Task::DynSyms, 0, begin,
@@ -706,7 +723,7 @@ static void encodeSymtab(Ctx &ctx) {
   addSymtabTasks(ctx, tasks);
   parallelFor(ctx, tasks.size, [&](size_t i) { writeContents(ctx, tasks[i]); });
   writeSpecialSymbols(ctx);
-  writeResolverSymbols(ctx);
+  writePltSymbols(ctx);
   reorderLocals(ctx);
   symtab.encoded = {{(char *)ctx.out.buf, symtab.size}};
   strtab.encoded = {{(char *)ctx.out.buf + symtab.size, strtab.size}};
@@ -776,7 +793,8 @@ void yauld::compressSections(Ctx &ctx) {
 // If SECTIONS moves the location counter back, a size may be below zero.
 static void checkFileSize(Ctx &ctx) {
   auto isTooLarge = [&](const OutSec &out) { return out.type != SHT_NOBITS && out.size > ctx.fileSize; };
-  if (ctx.fileSize <= INT64_MAX && std::none_of(ctx.outs.begin(), ctx.outs.end(), isTooLarge))
+  const u64 maxSize = ctx.arch->elf.word == 8 ? INT64_MAX : UINT32_MAX;
+  if (ctx.fileSize <= maxSize && std::none_of(ctx.outs.begin(), ctx.outs.end(), isTooLarge))
     return;
   string msg = "output file too large: " + std::to_string(ctx.fileSize) + " bytes\nsection sizes:\n";
   for (const OutSec &out : ctx.outs)
@@ -836,6 +854,9 @@ void yauld::writeOutput(Ctx &ctx) {
       for (u32 pos = task.begin; pos < task.end; ++pos)
         writeEhFrame(ctx, pos);
       finishEhTask();
+      break;
+    case Task::Exidx:
+      writeArmExidx(ctx, task.begin, task.end);
       break;
     case Task::Relative:
       for (u32 k = task.begin; k < task.end; ++k)

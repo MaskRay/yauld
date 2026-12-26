@@ -7,7 +7,7 @@
 
 namespace yauld {
 struct X86_64Scan {
-  static constexpr bool usesThunks = false;
+  static constexpr bool checksFarAddends = false;
   static constexpr bool hasRelaxRel = false; // relocations of class CRelax
   static constexpr auto classes = [] {
     std::array<RelClass, 51> c;
@@ -51,7 +51,7 @@ struct X86_64Scan {
 };
 
 struct AArch64Scan {
-  static constexpr bool usesThunks = true;
+  static constexpr bool checksFarAddends = true;
   static constexpr bool hasRelaxRel = false;
   static constexpr auto classes = [] {
     std::array<RelClass, R_AARCH64_TLS_DTPREL64 + 1> c;
@@ -67,7 +67,7 @@ struct AArch64Scan {
 };
 
 struct RISCVScan {
-  static constexpr bool usesThunks = false;
+  static constexpr bool checksFarAddends = false;
   static constexpr bool hasRelaxRel = true;
   static constexpr auto classes = [] {
     std::array<RelClass, R_RISCV_VENDOR + 1> c;
@@ -80,12 +80,28 @@ struct RISCVScan {
   static bool relaxesGot(bool pic, const u8 *loc, const Rela &rel) { return false; }
 };
 
+struct ARMScan {
+  static constexpr bool checksFarAddends = false;
+  static constexpr bool hasRelaxRel = false;
+  static constexpr auto classes = [] {
+    std::array<RelClass, R_ARM_THM_ALU_ABS_G3 + 1> c;
+    c.fill(CUnknown);
+#define RELOC(name, relClass, ...) c[name] = relClass;
+#include "ARM.inc"
+#undef RELOC
+    return c;
+  }();
+  static bool relaxesGot(bool pic, const u8 *loc, const Rela &rel) { return false; }
+};
+
 // Calls fn with the Scan struct of the target.
 template <class F> void withScan(const Arch &arch, F fn) {
   if (arch.machine == EM_AARCH64)
     fn(AArch64Scan());
   else if (arch.machine == EM_RISCV)
     fn(RISCVScan());
+  else if (arch.machine == EM_ARM)
+    fn(ARMScan());
   else
     fn(X86_64Scan());
 }

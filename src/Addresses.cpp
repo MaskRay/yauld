@@ -6,6 +6,7 @@
 #include "Addresses.h"
 #include "AndroidRelocs.h"
 #include "Arch.h"
+#include "ArmExidx.h"
 #include "Diagnostics.h"
 #include "DynRelocs.h"
 #include "DynamicSections.h"
@@ -363,6 +364,7 @@ void yauld::finalizeAddresses(Ctx &ctx) {
   if (ctx.arg.relocatable && ctx.arch->machine == EM_RISCV)
     aligns.run();
   assignAddresses(ctx);
+  layoutArmExidx(ctx);
   if (ctx.hasLinkOrder)
     resolveLinkOrder(ctx);
   if (ctx.arg.relocatable) {

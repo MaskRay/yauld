@@ -16,11 +16,13 @@ VARIANTS = {
 }
 # Links whose output differs for a reason
 KNOWN = {
+    "arm-combined-dynrel-ifunc.s": "--script",  # the offset in the GOT of the ifunc is -4
+    "arm-thumb-plt-reloc.s": "-shared",  # blx to the PLT, although no file tells that the processor has it
     "gnu-ifunc-plt.s": "--shuffle-sections=*=0",  # a random order
     "linkerscript/discard-plt.s": "",  # calls the PLT that it discards
     "time-trace.s": "--time-trace=-",  # prints times
 }
-MACHINES = (62, 183, 243)  # EM_X86_64, EM_AARCH64, EM_RISCV
+MACHINES = (40, 62, 183, 243)  # EM_ARM, EM_X86_64, EM_AARCH64, EM_RISCV
 BAD = ("DIFFERENT", "DIFFERENT REPLACED", "WRONGLY ACCEPTED", "WRONGLY REJECTED", "CRASHED")
 
 
@@ -77,7 +79,7 @@ def compare(conf, args, out):
             f.write(b"\xff" * (len(want[2] or b"") + 4096))
         if link(conf["linker"], args, out) != want:
             kind = "DIFFERENT REPLACED"
-    return {"kind": kind, "machine": (want[2] or b"")[4:6] == b"\2\1" and want[2][18] in MACHINES, "want": want[1][:5000], "got": got[1][:5000],
+    return {"kind": kind, "machine": (want[2] or b"")[5:6] == b"\1" and want[2][18] in MACHINES, "want": want[1][:5000], "got": got[1][:5000],
             "status": want[0]}
 
 

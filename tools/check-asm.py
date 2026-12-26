@@ -55,6 +55,7 @@ M32 = "# for i386\n"
 CREL = "# with SHT_CREL\n"
 A64 = "# for aarch64\n"  # The first file of a case has it for all files.
 RV64 = "# for riscv64\n"  # The same
+ARM = "# for arm\n"  # The same
 RV = RV64 + ".option norelax\n"
 G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
@@ -778,6 +779,15 @@ OPTIONS = {  # the files, and the command lines that link them
                           [f"-r {files} {o}" for files in ("1.o 2.o 1.o 3.o 4.o", "1.o 5.o 3.o 1.o 2.o 4.o", "2.o 5.o 5.o 3.o 6.o", "5.o", "7.o 8.o") for o in (
                               "", "--no-relax", "-Map=/dev/stdout", "-T r.lds", "--sort-section=alignment", "--gc-sections -e foo")], {
                               "r.lds": "SECTIONS { .text : { *(.text) a = .; *(.text.b) BYTE(1) *(.text.c) b = .; } =0x1234 .fill : { *(.data) . += 10; } =0x12345678 }"}),
+    # .text, which follows .far, ends at 4 GiB, or past it.
+    "arm-address-space": ([ARM + ".globl _start\n_start: bl f\n.section .far,\"ax\"\nf: .space 0x10000\n"], [
+        f"1.o {o} --section-start=.far={a}" for a in ("0xfffefffc", "0xffff0000")
+        for o in ("", "--noinhibit-exec", "--no-check-sections")]),
+    # The end of the code is too far away for the last entry, or just not.
+    "arm-exidx-end": ([ARM + ".globl _start\n_start: .fnstart\nbx lr\n.cantunwind\n.fnend\n"
+                       ".section .far,\"ax\"\nbx lr\n.space 0x1000\n"], [
+        f"1.o {o} --section-start=.ARM.exidx=0x100000 --section-start=.far={a}" for a in ("0x400feffc", "0x400ff000")
+        for o in ("", "--noinhibit-exec")]),
     # An extension of the third file lacks a version, the fourth one has unknown attributes, and the last one disagrees with
     # the first ones.
     "riscv-attributes": ([RV64 + ".globl _start\n_start: ret\n" + attributes("\4\20\5rv64i2p1_m2p0_c2p0_zcb1p0\0\6\0\16\2") + '.section .z,""\n.byte 1\n',
@@ -3302,6 +3312,8 @@ def check(a, name, files, lines, scripts={}):
         target = ["--target=aarch64-linux-gnu"] if files[0].startswith(A64) else ["-m64"]
         if files[0].startswith(RV64):
             target = ["--target=riscv64-linux-gnu", "-mno-relax", "-mno-default-build-attributes"]
+        if files[0].startswith(ARM):
+            target = ["--target=armv7a-linux-gnueabihf"]
         for i, text in enumerate(["", *files]):
             crel = ["-Wa,--crel,--allow-experimental-crel"] if a.crel or CREL in text else []
             subprocess.run([a.cc, *(["-m32"] if text.startswith(M32) else target), *crel, "-c", "-x", "assembler", "-", "-o",

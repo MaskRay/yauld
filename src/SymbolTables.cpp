@@ -57,7 +57,7 @@ static void demoteSymbol(Ctx &ctx, u32 id) {
   const u32 oldKind = state & KindMask;
   if (oldKind == KDefined) {
     const Sec *sec = ctx.symSec[id];
-    if (sec && !(ctx.objs[sec->file]->stateOf(sec) & Live)) {
+    if (sec && !(ctx.objs[sec->file]->stateOf(sec) & InOutput)) {
       state = (state & ~(KindMask | UsedInObj)) | KUndef;
       if (state & Weak)
         state &= ~BindingMask;
@@ -97,6 +97,7 @@ static bool localInSymtab(const ObjFile &file, u32 symIndex) {
   const u32 secIndex = file.secOf(sym);
   if (secIndex < firstSec)
     return secIndex == noSec;
+  // This excludes InExidx: a mapping symbol may be in an entry that the output does not have.
   if (!(file.state[secIndex].load(relaxed) & Live))
     return false;
   const Sec &sec = file.secs[secIndex];
@@ -402,6 +403,22 @@ static void addSectionSyms(Ctx &ctx) {
     }
 }
 
+// Calls fn with the section, the offset and the name of each mapping symbol of the PLT.
+static void forEachPltSymbol(Ctx &ctx, auto fn) {
+  const Arch &arch = *ctx.arch;
+  if (arch.pltEntrySymbols.empty())
+    return;
+  if (ctx.pltSyms.size)
+    for (const Arch::MappingSymbol &sym : arch.pltHeaderSymbols)
+      fn(SynPlt, sym.offset, sym.name);
+  for (u32 i = 0; i < ctx.pltSyms.size; ++i)
+    for (const Arch::MappingSymbol &sym : arch.pltEntrySymbols)
+      fn(SynPlt, arch.pltHeaderSize + arch.pltEntrySize * u64(i) + sym.offset, sym.name);
+  for (u32 i = 0; i < ctx.ifuncs.size; ++i)
+    for (const Arch::MappingSymbol &sym : arch.pltEntrySymbols)
+      fn(SynIplt, arch.pltEntrySize * u64(i) + sym.offset, sym.name);
+}
+
 // Gives all symbols indices in .symtab, and their names offsets in .strtab.
 static void layoutSymtab(Ctx &ctx) {
   u32 index = 1;
@@ -424,6 +441,11 @@ static void layoutSymtab(Ctx &ctx) {
   for (const Ifunc &ifunc : ctx.ifuncs)
     if (ifunc.isCanonical)
       namePos += nameOfIfunc(ctx, ifunc).size() + 1;
+  forEachPltSymbol(ctx, [&](Synthetic, u64, string_view name) {
+    ++ctx.numPltSymbols;
+    namePos += name.size() + 1;
+  });
+  index += ctx.numPltSymbols;
 
   u32 numLocalized = 0;
   for (const SymChunk &chunk : ctx.symChunks)
@@ -470,6 +492,8 @@ static void orderLocals(Ctx &ctx) {
   for (const Ifunc &ifunc : ctx.ifuncs)
     if (ifunc.isCanonical)
       add(fileOfIfunc(ctx, ifunc).id, 1);
+  if (ctx.numPltSymbols)
+    add(0, ctx.numPltSymbols);
   if (!ctx.hasFileSym)
     for (u32 id : ctx.symVector) {
       if (symtabPart(ctx, id) != Localized)
@@ -531,7 +555,7 @@ static void indexSymbols(Ctx &ctx) {
 }
 
 void yauld::finishLocalSymbols(Ctx &ctx) {
-  if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers || ctx.arg.copyRelocs))
+  if (!ctx.arg.stripAll && (!ctx.hasFileSym || ctx.numResolvers || ctx.numPltSymbols || ctx.arg.copyRelocs))
     orderLocals(ctx);
   if (ctx.arg.copyRelocs)
     indexSymbols(ctx);
@@ -738,7 +762,7 @@ void yauld::writeGlobals(Ctx &ctx, u32 chunkIndex) {
   withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeGlobals<Entry>(ctx, chunkIndex); });
 }
 
-template <class Entry> static void writeResolverSymbols(Ctx &ctx) {
+template <class Entry> static void writePltSymbols(Ctx &ctx) {
   Entry *entry = (Entry *)synAt(ctx, SynSymtab) + ctx.firstResolver;
   char *strtab = (char *)synAt(ctx, SynStrtab);
   u32 namePos = ctx.resolverNames;
@@ -757,12 +781,20 @@ template <class Entry> static void writeResolverSymbols(Ctx &ctx) {
     strtab[namePos + name.size()] = 0;
     namePos += name.size() + 1;
   }
+  forEachPltSymbol(ctx, [&](Synthetic syn, u64 offset, string_view name) {
+    ctx.out.prepare((u8 *)entry - ctx.out.buf, sizeof(Entry));
+    ctx.out.prepare((u8 *)strtab + namePos - ctx.out.buf, name.size() + 1);
+    const u32 nameOff = addName(strtab, namePos, name);
+    *entry = ElfSym{nameOff, STT_NOTYPE, 0, 0, synAddr(ctx, syn) + offset, 0};
+    setSymtabShndx(ctx, *entry++, ctx.syn[syn].out + 1);
+  });
 }
 
-// Writes the second symbols of ifuncs whose symbols have the addresses of PLT entries: those of the resolvers.
-void yauld::writeResolverSymbols(Ctx &ctx) {
+// Writes the second symbols of ifuncs whose symbols have the addresses of PLT entries, those of the resolvers, and the
+// mapping symbols of the PLT.
+void yauld::writePltSymbols(Ctx &ctx) {
   if (synOut(ctx, SynSymtab))
-    withEntryType(ctx, [&]<class Entry>(Entry *) { ::writeResolverSymbols<Entry>(ctx); });
+    withEntryType(ctx, [&]<class Entry>(Entry *) { ::writePltSymbols<Entry>(ctx); });
 }
 
 template <class Entry> static void writeSpecialSymbols(Ctx &ctx) {

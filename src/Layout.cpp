@@ -82,6 +82,12 @@ void yauld::addSymbolsOfSections(Ctx &ctx) {
     if (out.cls >= numKnownClasses && isCIdentifier(out.name))
       addRange("__start_" + str(out.name), "__stop_" + str(out.name), ctx.arg.startStopVisibility, out.cls);
 
+  if (ctx.arch->machine == EM_ARM) {
+    // Without descriptions, the section comes later.
+    const int exidx = ctx.script->hasDescriptions ? classOfName(ctx, ".ARM.exidx") : synSec(ctx, SynArmExidx).osec;
+    if (exidx != absoluteBase)
+      addRange("__exidx_start", "__exidx_end", STV_HIDDEN, exidx);
+  }
   if (synSec(ctx, SynDynamic).type) {
     const u32 id = insertSymbol(ctx, "_DYNAMIC");
     if (define(ctx, "_DYNAMIC", STV_HIDDEN, LinkerSym::Dynamic))
@@ -257,7 +263,7 @@ static void assignFileValues(Ctx &ctx, ObjFile &file, const std::vector<u64> &cl
       const bool isAbsolute = secIndex == noSec && sym.shndx != SHN_UNDEF;
       return isAbsolute ? absoluteValue(ctx, file, sym) : pcOnlyVA;
     }
-    if (!(file.state[secIndex].load(relaxed) & Live))
+    if (!(file.state[secIndex].load(relaxed) & InOutput))
       return pcOnlyVA;
     const Sec &sec = file.secs[secIndex];
     if (unlikely(stripDebug) && sec.osec == OStripped)

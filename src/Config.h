@@ -188,11 +188,16 @@ struct Config {
   // What to do about files without a feature
   enum Report { NoReport, Warning, Error };
   Report zCetReport = NoReport;
-  // For machines that are not supported
+  // For ARM. The first four are not supported.
   bool cmseImplib = false;
   bool outImplib = false;
   bool fixCortexA8 = false;
   bool be8 = false;
+  bool mergeExidx = true;
+  // The relocation types that R_ARM_TARGET1 and R_ARM_TARGET2 stand for
+  u32 target1 = 0;
+  u32 target2 = 0;
+  // For machines that are not supported
   bool tocOptimize = false;
   bool pcrelOptimize = false;
   bool relaxGp = false;

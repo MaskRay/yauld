@@ -73,7 +73,7 @@ inline u32 symtabIndex(Ctx &ctx, const ObjFile &file, u32 symIndex) {
 // Writes the local symbols of a file, and the global ones in Ctx::symChunks[chunkIndex].
 void writeLocals(Ctx &ctx, const ObjFile &file);
 void writeGlobals(Ctx &ctx, u32 chunkIndex);
-void writeResolverSymbols(Ctx &ctx);
+void writePltSymbols(Ctx &ctx);
 void writeSpecialSymbols(Ctx &ctx);
 void writeDynamicNames(Ctx &ctx, u32 index);
 void writeDynamicSymbols(Ctx &ctx, u32 begin, u32 end);

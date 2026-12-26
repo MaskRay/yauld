@@ -242,7 +242,7 @@ template <class F> static void forEachSection(ObjFile &file, F fn) {
       return;
     const u8 state = file.state[secIndex].load(relaxed);
     const bool isEhRelocs = isRelocs(file, sec) && file.secs[sec.relOff].flags & SEh;
-    if (state & Live || (isEhRelocs && !(state & Discarded)))
+    if (state & InOutput || (isEhRelocs && !(state & Discarded)))
       fn(secIndex, name);
   };
   if (!file.shdrs) {
@@ -387,7 +387,8 @@ void Matcher::processOutput(OutputDesc &out) {
   const std::vector<Match> *matches = matchesOfPattern.data() + firstPattern;
   forEachOf<InputDesc>(out.commands, [&](InputDesc &in) {
     for (const Match &match : orderMatches(ctx, in, matches)) {
-      if (isDropped(match))
+      // Only /DISCARD/ matters for those with entries for .ARM.exidx.
+      if (isDropped(match) || match.file->state[match.secIndex].load(relaxed) & InExidx)
         continue;
       match.section().osec = out.cls;
       in.sections.push_back({match.file, 0, match.secIndex, match.secIndex});
@@ -1066,7 +1067,7 @@ static void rebuildOutputs(Ctx &ctx) {
       for (RunRef &run : in.sections) {
         const ObjFile &file = *run.file;
         const Sec &sec = file.secs[run.first];
-        if (sec.flags & SLinkOrder)
+        if (sec.flags & SLinkOrder && file.shdrs)
           run.linkedTo = file.secIdx[file.shdrs[file.headerOf(&sec)].link];
         runs.push(run);
       }
@@ -1252,12 +1253,13 @@ void yauld::checkExecuteOnly(Ctx &ctx) {
 
   if (!ctx.arg.zExecuteOnlyReport)
     return;
+  const char *flagName = ctx.arch->machine == EM_ARM ? "SHF_ARM_PURECODE" : "SHF_AARCH64_PURECODE";
   for (const OutSec &out : ctx.outs)
     if (phdrFlags(out) == (PF_R | PF_X))
       forEachSection(out, [&](const ObjFile &file, const Sec &sec) {
         // Those of the linker do not matter.
         if (file.data && !(sec.flags & (SPieces | SEh | SMachine)))
           reportMissing(ctx, ctx.arg.zExecuteOnlyReport,
-                        "-z execute-only-report: " + file.place(&sec) + " does not have SHF_AARCH64_PURECODE flag set");
+                        "-z execute-only-report: " + file.place(&sec) + " does not have " + flagName + " flag set");
       });
 }

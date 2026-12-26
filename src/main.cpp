@@ -2,6 +2,7 @@
 
 #include "Addresses.h"
 #include "Arch.h"
+#include "ArmExidx.h"
 #include "Binding.h"
 #include "BranchToBranch.h"
 #include "DebugNames.h"
@@ -61,6 +62,7 @@ static void layoutOutput(Ctx &ctx) {
     mergeDebugNames(ctx);
   if (ctx.arg.gdbIndex)
     createGdbIndex(ctx);
+  collectArmExidx(ctx);
   layoutInputSections(ctx);
 
   if (!ctx.arg.relocatable)
@@ -91,8 +93,10 @@ static void layoutOutput(Ctx &ctx) {
       createPhdrs(ctx);
     else
       createDescribedPhdrs(ctx);
+    if (ctx.arch->machine == EM_ARM)
+      addPhdrForType(ctx, SHT_ARM_EXIDX, PT_ARM_EXIDX);
     if (ctx.attributes)
-      addAttributesPhdr(ctx);
+      addPhdrForType(ctx, SHT_RISCV_ATTRIBUTES, PT_RISCV_ATTRIBUTES);
   }
   ctx.headerSize = hasHeaders ? ctx.arch->elf.ehdr + ctx.phdrs.size() * ctx.arch->elf.phdr : 0;
   // The addresses in .dynamic are not known yet, but its size and .dynstr are.
@@ -152,6 +156,7 @@ int main(int argc, char **argv) {
   // Find the definition of each symbol, which decides about the archive members and section groups that are needed.
   resolveSymbols(ctx);
   phase(ctx, "resolve");
+  ctx.arch = ctx.arch->withAttributesOf(ctx);
   bindSymbols(ctx);
   if (!ctx.arg.dependencyFile.empty())
     ctx.dependencyFile = openReport(ctx, ctx.arg.dependencyFile);

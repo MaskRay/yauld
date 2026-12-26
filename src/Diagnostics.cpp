@@ -285,7 +285,7 @@ Speller::Speller(Ctx &ctx, const ObjFile &file, string_view name) : ctx(ctx), fi
     if (sym.shndx == SHN_UNDEF || !sym.name)
       continue;
     const u32 secIndex = file.secOf(sym);
-    if (secIndex == noSec || file.state[secIndex].load(relaxed) & Live)
+    if (secIndex == noSec || file.state[secIndex].load(relaxed) & InOutput)
       locals.try_emplace(file.strtab + sym.name, i);
   }
 }

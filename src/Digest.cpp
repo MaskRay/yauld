@@ -89,9 +89,13 @@ static bool hasPrefix(string_view name, string_view prefix) {
 }
 template <size_t N> static bool isName(const char *name, const char (&other)[N]) { return !memcmp(name, other, N); }
 
-// The output section with -z keep-text-section-prefix and -z keep-data-section-prefix, or an empty string if they do
-// not affect the section. See Ctx::hasRarePrefixes. (lld: LinkerScript::getOutputSectionName)
+// The output section due to the target, -z keep-text-section-prefix or -z keep-data-section-prefix, or an empty string
+// if they do not affect the section. See Ctx::hasRarePrefixes. (lld: LinkerScript::getOutputSectionName)
 static string_view rarePrefix(Ctx &ctx, string_view name) {
+  if (ctx.arch->machine == EM_ARM)
+    for (string_view prefix : {".ARM.exidx", ".ARM.extab"})
+      if (hasPrefix(name, prefix))
+        return prefix;
   if (ctx.arg.zKeepTextPrefix)
     for (string_view prefix : {".text", ".ltext"}) {
       if (!hasPrefix(name, prefix))
@@ -1001,6 +1005,9 @@ static const char *digest(Ctx &ctx, ObjFile &file) {
   if (!isInFile(ehdr.shoff, u64(file.numShdrs) * shdrSize, file.size))
     return "invalid section headers";
   file.shdrs = readTable<Shdr, Shdr32>(file.data, ehdr.shoff, file.numShdrs);
+  auto isRela = [](const Shdr &shdr) { return shdr.type == SHT_RELA; };
+  if (shdrSize == sizeof(Shdr32) && std::any_of(file.shdrs, file.shdrs + file.numShdrs, isRela))
+    setUnsupported(file, "SHT_RELA in a 32-bit file");
   // The files of --just-symbols have no sections.
   if (!file.justSymbols)
     if (const char *invalid = readSectionNames(ctx, file, namesHeader))

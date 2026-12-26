@@ -370,8 +370,6 @@ static constexpr OptId noEffect[] = {
     OPT_plugin,
     OPT_check_dynamic_relocations,
     OPT_no_check_dynamic_relocations,
-    OPT_merge_exidx_entries,
-    OPT_no_merge_exidx_entries,
     OPT_mmap_output_file,
     OPT_no_mmap_output_file,
     OPT_no_android_memtag_note,
@@ -379,8 +377,6 @@ static constexpr OptId noEffect[] = {
     OPT_no_warn_ifunc_textrel,
     // For other machines
     OPT_power10_stubs_eq,
-    OPT_target1_abs,
-    OPT_target1_rel,
     // LTO, which is not supported
     OPT_disable_verify,
     OPT_lto_aa_pipeline,
@@ -814,7 +810,7 @@ static void readLtoOptions(Ctx &ctx, const OptArgList &args) {
   ctx.arg.fatLtoObjects = args.flag(OPT_fat_lto_objects, OPT_no_fat_lto_objects, false);
 }
 
-// Reads the options of machines that are not supported, which checkOptions() reports.
+// Reads options of ARM, and those of machines that are not supported, which checkOptions() reports.
 static void readOtherTargetOptions(Ctx &ctx, const OptArgList &args) {
   Config &config = ctx.arg;
   config.cmseImplib = args.has(OPT_cmse_implib);
@@ -829,9 +825,14 @@ static void readOtherTargetOptions(Ctx &ctx, const OptArgList &args) {
   readZEnum(ctx, args, "zicfiss", config.hasZicfiss, {{"always", 1}, {"never", 1}, {"implicit", 0}});
   integerOf(ctx, args, OPT_mips_got_size, 0);
   args.hasZ("hazardplt");
+
+  config.mergeExidx = args.flag(OPT_merge_exidx_entries, OPT_no_merge_exidx_entries, true);
+  config.target1 = args.flag(OPT_target1_rel, OPT_target1_abs, false) ? R_ARM_REL32 : R_ARM_ABS32;
   const OptArg *target2 = args.last({OPT_target2});
-  if (target2 && target2->value != "rel" && target2->value != "abs" && target2->value != "got-rel")
-    error(ctx, "unknown --target2 option: " + target2->value);
+  const string value = target2 ? target2->value : "got-rel";
+  config.target2 = value == "rel" ? R_ARM_REL32 : value == "abs" ? R_ARM_ABS32 : R_ARM_GOT_PREL;
+  if (config.target2 == R_ARM_GOT_PREL && value != "got-rel")
+    error(ctx, "unknown --target2 option: " + value);
 }
 
 // lld: getMemtagMode
@@ -1064,7 +1065,7 @@ static void readEmulation(Ctx &ctx, const OptArgList &args) {
   }
   // The names that lld knows besides those of Arch::emulations. (lld: parseEmulation)
   constexpr string_view otherNames =
-      " aarch64elfb aarch64linuxb armelf armelf_linux_eabi armelfb armelfb_linux_eabi elf32_x86_64 elf32btsmip "
+      " aarch64elfb aarch64linuxb armelfb armelfb_linux_eabi elf32_x86_64 elf32btsmip "
       "elf32btsmipn32 elf32ltsmip elf32ltsmipn32 elf32lriscv elf32ppc elf32ppclinux elf32lppc elf32lppclinux "
       "elf32loongarch elf64btsmip elf64ltsmip elf64ppc elf64lppc elf_i386 elf_iamcu elf64_sparc msp430elf "
       "elf64_amdgpu elf64loongarch elf64_s390 hexagonelf ";

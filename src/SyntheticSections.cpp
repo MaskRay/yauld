@@ -4,6 +4,7 @@
 
 #include "SyntheticSections.h"
 #include "Arch.h"
+#include "ArmExidx.h"
 #include "BuildId.h"
 #include "DebugNames.h"
 #include "DynRelocs.h"
@@ -38,8 +39,8 @@ void yauld::createSyntheticSections(Ctx &ctx) {
   };
   constexpr u16 A = SAlloc;
   constexpr u16 AW = SAlloc | SWrite;
-  // The code of the linker has no data.
-  const u16 AX = SAlloc | SExec | (ctx.arch->machineFlagIsCommon ? SMachine : 0);
+  // PLT entries have no data on AArch64.
+  const u16 AX = SAlloc | SExec | (ctx.arch->machine == EM_AARCH64 ? SMachine : 0);
   const ElfFormat &elf = ctx.arch->elf;
   const u8 wordAlign = elf.word == 8 ? 3 : 2;
   const Config &config = ctx.arg;
@@ -75,10 +76,12 @@ void yauld::createSyntheticSections(Ctx &ctx) {
          elf.word);
   create(config.ehFrameHdr, SynEhFrameHdr, ".eh_frame_hdr", SHT_PROGBITS, A, 2, 0);
   create(!config.relocatable, SynEhFrame, ".eh_frame", SHT_PROGBITS, A, 0, 0);
+  create(ctx.arch->machine == EM_ARM && !config.relocatable, SynArmExidx, ".ARM.exidx", secTypeCode(SHT_ARM_EXIDX),
+         A | SLinkOrder, 2, 0);
   create(!config.packageMetadata.empty(), SynPackageNote, ".note.package", SHT_NOTE, A, 2, 0);
   create(true, SynGot, ".got", SHT_PROGBITS, AW, wordAlign, 0);
   create(true, SynGotPlt, ".got.plt", SHT_PROGBITS, AW, wordAlign, 0);
-  create(true, SynIgotPlt, ".got.plt", SHT_PROGBITS, AW, wordAlign, 0);
+  create(true, SynIgotPlt, ctx.arch->machine == EM_ARM ? ".got" : ".got.plt", SHT_PROGBITS, AW, wordAlign, 0);
   create(needsPadding, SynRelroPadding, ".relro_padding", SHT_NOBITS, AW, 0, 0);
   create(true, SynRelaPlt, config.isRela ? ".rela.plt" : ".rel.plt", relType, A, wordAlign, dynRelSize(ctx));
   create(true, SynPlt, ".plt", SHT_PROGBITS, AX, 4, 0);
@@ -187,6 +190,8 @@ void yauld::addSyntheticSections(Ctx &ctx, u64 ehFrameSize) {
   add(SynRelrDyn, 0, config.pic && (ctx.hasRelr || ctx.gotRelaxed));
   add(SynEhFrameHdr, 12 + 8 * u64(ctx.numFdes), hasEhFrame);
   add(SynEhFrame, ehFrameSize, hasEhFrame);
+  const u64 exidxSize = estimateArmExidx(ctx);
+  add(SynArmExidx, exidxSize, exidxSize);
   add(SynPackageNote, 16 + alignTo(config.packageMetadata.size() + 1, 4));
   const bool hasGotBase = !arch.gotBaseInGotPlt && refersToGotBase(ctx);
   add(SynGot, arch.elf.word * u64(arch.gotHeaderEntries + ctx.gotEntries.size),

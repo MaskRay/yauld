@@ -119,11 +119,12 @@ void yauld::checkOptions(Ctx &ctx) {
   const bool isAArch64 = ctx.arch->machine == EM_AARCH64;
   const bool isRISCV = ctx.arch->machine == EM_RISCV;
   const bool isX86 = ctx.arch->machine == EM_X86_64;
+  const bool isARM = ctx.arch->machine == EM_ARM;
   const std::pair<bool, const char *> wrongOptions[] = {
-      {config.cmseImplib, "--cmse-implib is only supported on ARM targets"},
-      {config.outImplib, "--out-implib is only supported on ARM targets"},
-      {config.fixCortexA8, "--fix-cortex-a8 is only supported on ARM targets"},
-      {config.be8, "--be8 is only supported on ARM targets"},
+      {!isARM && config.cmseImplib, "--cmse-implib is only supported on ARM targets"},
+      {!isARM && config.outImplib, "--out-implib is only supported on ARM targets"},
+      {!isARM && config.fixCortexA8, "--fix-cortex-a8 is only supported on ARM targets"},
+      {!isARM && config.be8, "--be8 is only supported on ARM targets"},
       {!isAArch64 && config.executeOnly, "--execute-only is only supported on AArch64 targets"},
       {!isAArch64 && config.fixCortexA53Errata843419, "--fix-cortex-a53-843419 is only supported on AArch64"},
       {!isAArch64 && config.zPacPlt, "-z pac-plt only supported on AArch64"},
@@ -133,7 +134,7 @@ void yauld::checkOptions(Ctx &ctx) {
       {!isAArch64 && config.zGcsReport, "-z gcs-report only supported on AArch64"},
       {!isAArch64 && config.zGcsReportDynamic, "-z gcs-report-dynamic only supported on AArch64"},
       {!isAArch64 && config.zGcs != Config::GcsImplicit, "-z gcs only supported on AArch64"},
-      {!isAArch64 && config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
+      {!isAArch64 && !isARM && config.zExecuteOnlyReport, "-z execute-only-report only supported on AArch64 and ARM"},
       {config.tocOptimize, "--toc-optimize is only supported on PowerPC64 targets"},
       {config.pcrelOptimize, "--pcrel-optimize is only supported on PowerPC64 targets"},
       {!isRISCV && config.relaxGp, "--relax-gp is only supported on RISC-V targets"},
@@ -149,6 +150,12 @@ void yauld::checkOptions(Ctx &ctx) {
   for (const auto &[isGiven, message] : wrongOptions)
     if (isGiven)
       error(ctx, message);
+  if (isARM && (config.cmseImplib || config.outImplib))
+    unsupported(ctx, "--cmse-implib and --out-implib");
+  if (isARM && config.fixCortexA8)
+    unsupported(ctx, "--fix-cortex-a8");
+  if (isARM && config.be8)
+    unsupported(ctx, "--be8");
   if (config.pie && config.shared)
     error(ctx, "-shared and -pie may not be used together");
   if (!config.shared && !config.filters.empty())

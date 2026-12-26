@@ -5,6 +5,7 @@
 #include <memory>
 
 namespace yauld {
+struct ARMLongThunk;
 struct InputDesc;
 struct ThunkSection;
 struct Patch;
@@ -33,6 +34,7 @@ struct Thunk {
     Adrp,       // position-independent
     LandingPad, // a BTI instruction before the destination, for the indirect branches of the others
     ErratumPatch,
+    ARMLong,
   };
   Kind kind;
   // Whether one instruction may do. Once it does not, the thunk stays long.
@@ -42,11 +44,13 @@ struct Thunk {
   u8 p2align = 2;
   u32 size = 0;
   u32 sym = 0; // its function symbol, an index in Ctx::thunkFile
+  u32 pcBias = 0; // of the branch that it is made for
   Destination destination;
   ThunkSection *section = nullptr;
   u64 offset = 0; // in the section
   const Thunk *landingPad = nullptr;
-  const Patch *patch = nullptr; // of ErratumPatch, which has no destination
+  const Patch *patch = nullptr;          // of ErratumPatch, which has no destination
+  const ARMLongThunk *armCode = nullptr; // of ARMLong
 };
 
 // Has an instruction of an input section, for --fix-cortex-a53-843419
@@ -149,7 +153,7 @@ private:
   };
   // A symbol of a thunk
   struct ThunkSym {
-    enum Kind : u8 { Function, Code, Data, Section };
+    enum Kind : u8 { Function, Code, ArmCode, Data, Section }; // ArmCode: after Thumb code
     Thunk *thunk;
     Kind kind;
     // For Section, the start of an input section that has no section symbol
@@ -174,22 +178,24 @@ private:
   void findRanges();
   void createInitialSections(Range &range);
   Destination destinationOf(const Redirect &redirect) const;
-  Destination destinationOf(const ObjFile &file, const Branch &branch) const;
+  template <class Branches> Destination destinationOf(const ObjFile &file, const Branch &branch) const;
   bool needsScan();
   void createBatches(Range &range, std::span<Part> partsOfRange);
-  void findBranches(Part &part);
+  template <class Branches> void findBranches(Part &part);
   std::vector<Extent> extentsFor(const Range &range) const;
   static Reached sectionsInReach(std::span<const Extent> extents, size_t numOwn, u64 reach, u64 src);
+  template <class Branches>
   void findNeeds(Batch &batch, std::span<const Extent> extents, size_t numOwn, bool isScan, bool canShare);
-  void redirectBranches(Range &range, bool isScan);
+  template <class Branches> void redirectBranches(Range &range, bool isScan);
   void setRedirects();
   bool addLandingPads();
 
-  Thunk *findThunk(const std::vector<Thunk *> &candidates, const OutSec &out, u64 reach, u64 src);
-  Thunk *createThunk(const OutSec &out, const Destination &destination);
+  template <class Branches>
+  Thunk *findThunk(const std::vector<Thunk *> &candidates, const OutSec &out, u32 type, u64 src);
+  Thunk *createThunk(const OutSec &out, u32 type, const Destination &destination);
   void addThunk(ThunkSection &section, Thunk &thunk);
   ThunkSection *createSection(Range &range, u64 offset);
-  ThunkSection *sectionInReach(const Need &need, i64 addend);
+  template <class Branches> ThunkSection *sectionInReach(const Need &need, i64 addend);
   ThunkSection *sectionBefore(const Sec &sec);
   bool assignOffsets(ThunkSection &section);
   void sortByDestination(ThunkSection &section);
@@ -207,12 +213,15 @@ private:
   Key keyOf(const Destination &destination);
   bool isLandingPad(const Destination &destination);
   bool isShort(Thunk &thunk);
+  bool isShortArm(Thunk &thunk);
   u32 sizeOf(Thunk &thunk);
   void addSymbol(Thunk &thunk, ThunkSym::Kind kind);
   string nameOf(const ThunkSym &sym);
+  static u32 offsetInThunk(const ThunkSym &sym);
   u64 startOf(const ThunkSection &section) const;
   u64 addressOfThunk(const Thunk &thunk) const { return startOf(*thunk.section) + thunk.offset; }
   void write(Thunk &thunk, u8 *at);
+  void writeArm(Thunk &thunk, u8 *at);
   void write(const Patch &patch, u8 *at);
   void addSectionStarts();
 

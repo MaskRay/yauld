@@ -84,7 +84,7 @@ inline u32 secTypeOfCode(u8 code) {
   return 0x6fff4c00 | (code & 31);
 }
 // Returns the code of a type that is not in Ctx::otherTypes.
-inline u8 secTypeCode(u32 type) {
+constexpr u8 secTypeCode(u32 type) {
   if (type == SHT_CREL)
     return crelCode;
   if (type >= SHT_LOPROC)
@@ -100,6 +100,8 @@ enum : u8 {
   Orphan = 4,     // still without an output section, while matchSections() runs
   KeepUnique = 8, // not to be folded
   Folded = 16,    // equal to an earlier section, whose place it has if it is Live
+  InExidx = 32,   // in the place of Live: has entries for .ARM.exidx, which the linker makes
+  InOutput = Live | InExidx,
 };
 
 // Indices into ObjFile::secs that name no section: symbols in them are absolute or undefined.
@@ -470,6 +472,7 @@ enum Synthetic {
   SynRelrDyn,
   SynEhFrameHdr,
   SynEhFrame,
+  SynArmExidx,
   SynPackageNote,
   SynGot,
   SynGotPlt,
@@ -496,6 +499,14 @@ struct SynPlace {
   u64 va = 0;
   u64 off = 0;             // in the file
   u8 *discarded = nullptr; // what to write to if SECTIONS discards it
+};
+
+// Entries of .ARM.exidx for one section with code
+struct ExidxEntry {
+  ObjFile *file;
+  u32 code;  // index in ObjFile::secs
+  u32 table; // that of the section with the entries; 0: there is none, so that the code cannot be unwound
+  u32 off;   // in .ARM.exidx
 };
 
 struct OutputDesc;
@@ -851,7 +862,8 @@ struct Ctx {
   atomic<bool> definesShared{false}; // the scan needs a copy relocation or a canonical PLT entry
   atomic<bool> needsGotBase{false};
   bool hasOldValues = false;        // symVA and localVA are from before the last change of addresses.
-  atomic<bool> hasFarBranch{false}; // A branch may leave the output sections: it needs thunks at any image size.
+  // Whether a branch may need a thunk at any image size, e.g. as it leaves the output sections
+  atomic<bool> hasFarBranch{false};
   atomic<bool> gotRelaxed{false};   // some CGotRelaxed relocation does not use its GOT slot
   atomic<bool> hasStartStop{false}; // some file has ObjFile::startStop
   atomic<bool> hasLinkOrder{false}; // some section has SHF_LINK_ORDER
@@ -907,6 +919,8 @@ struct Ctx {
   Vec<GotEntry> gotEntries;
   DenseSet<u64> taggedSyms; // see findTaggedSymbols()
   std::vector<TaggedGlobal> taggedGlobals;
+  std::vector<ExidxEntry> exidxEntries;
+  ExidxEntry exidxEnd{};     // for the code at the highest address
   Sec *attributes = nullptr; // in the place of all .riscv.attributes sections, with these contents
   string attributeContents;
   DenseSet<const Rela *> usesGot; // the CGotRelaxed relocations that restoreGotLoads() has found
@@ -917,6 +931,7 @@ struct Ctx {
   u32 numResolvers = 0;
   u32 firstResolver = 0;
   u32 resolverNames = 0;
+  u32 numPltSymbols = 0; // see Arch::pltEntrySymbols. They follow those of resolvers.
   u32 numGotPlt = 0; // entries of SynGotPlt: the header and those of pltSyms
   Vec<DynSym> dynSyms;
   Vec<DynNames> dynNames;

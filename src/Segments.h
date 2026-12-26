@@ -13,7 +13,8 @@ bool isRelro(Ctx &ctx, const OutSec &out);
 
 // Creates the segments without PHDRS.
 void createPhdrs(Ctx &ctx);
-void addAttributesPhdr(Ctx &ctx);
+// Adds a segment for the first output section of a type, also to those of PHDRS.
+void addPhdrForType(Ctx &ctx, u32 sectionType, u32 type);
 // PT_PHDR and the addresses keep the space for the program headers.
 void removeEmptyLoads(Ctx &ctx);
 // Returns the PF_* for an output section.
