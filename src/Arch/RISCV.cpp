@@ -74,7 +74,8 @@ string RISCV::relocName(u32 type) const {
 
 bool RISCV::isDebugRel(u32 type) const {
   const RelClass cls = classOf(type);
-  return type == R_RISCV_32 || type == R_RISCV_64 || type == R_RISCV_32_PCREL || cls == CDiff || cls == CUlebSub;
+  return type == R_RISCV_32 || type == R_RISCV_64 || type == R_RISCV_32_PCREL || cls == CDiff || cls == CUlebSet ||
+         cls == CUlebSub;
 }
 
 // lld: RISCV::calcEFlags

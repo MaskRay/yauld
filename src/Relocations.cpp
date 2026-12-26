@@ -117,6 +117,13 @@ void yauld::rangeError(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela
 
 // Scanning
 
+// An invalid relocation has no effect: with --noinhibit-exec, errors are warnings, and others go to the map.
+static void ignoreReloc(Ctx &ctx, const Rela &rel) {
+  if (ctx.arg.copyRelocs && ctx.e.noinhibitExec)
+    unsupported(ctx, "--noinhibit-exec for an invalid relocation with --emit-relocs");
+  overwrite(&rel.type, 0u);
+}
+
 namespace {
 // Makes all decisions that the loop in scan() leaves open, and reports errors. (lld: RelocScan)
 struct ExactScanner {
@@ -160,13 +167,7 @@ void ExactScanner::scanRange(Sec *sec, u32 first, u32 last) {
       continue;
 
     const DiagKey key = scanKey(file, sec, i);
-    // An invalid relocation has no effect: with --noinhibit-exec, errors are warnings, and others go to the map.
-    auto ignore = [&] {
-      if (!ctx.arg.copyRelocs)
-        overwrite(&rel.type, 0u);
-      else if (ctx.e.noinhibitExec)
-        unsupported(ctx, "--noinhibit-exec for an invalid relocation with --emit-relocs");
-    };
+    auto ignore = [&] { ignoreReloc(ctx, rel); };
     if (cls == CUnsupported)
       unsupported(ctx, locationOf(ctx, file, sec, rel.offset) + ": relocation " + ctx.arch->relocName(rel.type));
     if (cls == CRelax)
@@ -558,14 +559,26 @@ static bool isDefined(Ctx &ctx, const Target &target) {
   return !target.undef && (!target.id || kindOf(ctx, target.id) == KDefined);
 }
 
-// Returns the class of a relocation in a section without SHF_ALLOC. CUnknown: is an error there
+// Returns the class of a relocation in .eh_frame or a section without SHF_ALLOC. CUnknown: is an error there
 static RelClass classInNonAlloc(const Arch &arch, u32 type) {
   const RelClass cls = arch.classOf(type);
   if (cls == CNone || !arch.isDebugRel(type))
     return cls == CNone ? CNone : CUnknown;
   const bool isKnown = isAbsolute(cls) || cls == CSize || cls == CPc || cls == CGotBasePc || cls == CGotBaseRel ||
-                       cls == CDiff || cls == CUlebSub;
+                       cls == CDiff || cls == CUlebSet || cls == CUlebSub;
   return isKnown ? cls : CUnknown;
+}
+
+bool yauld::checkEhReloc(Ctx &ctx, const ObjFile &file, const Sec &sec, u32 index) {
+  const Rela &rel = file.rels(&sec)[index];
+  if (classInNonAlloc(*ctx.arch, rel.type) != CUnknown)
+    return true;
+  if (rel.sym >= file.numSyms)
+    fatal(ctx, file.name() + ": invalid symbol index");
+  diag(ctx, scanKey(file, &sec, index),
+       "unknown relocation (" + std::to_string(rel.type) + ") against symbol " + symbolName(ctx, file, rel.sym));
+  ignoreReloc(ctx, rel);
+  return false;
 }
 
 static void reportUnknown(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, const u8 *loc) {

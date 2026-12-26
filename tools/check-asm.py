@@ -945,6 +945,11 @@ OPTIONS = {  # the files, and the command lines that link them
         "nop\n.reloc _start, R_AARCH64_CALL26, far\n.set far, g+0x9000000", "bl abs")] + [A64 + ".globl abs\nabs = 0x20000000\n"],
         [f"{o} {i}.o" for o in ("", "-pie") for i in range(1, 6)] + [
         f"{o} 6.o" for o in ("--defsym abs=0x20000000", "-pie --defsym abs=g+0x9000000", "-T t", "7.o", "-pie 7.o")], {"t": "SECTIONS { .text : { *(.text*) } abs = . + 0x10000000; }"}),
+    # Types that are only for code, against local and global symbols, also in the FDE of a dropped function
+    "eh-frame-types": ([START + "l: ret\n" + '.section .text.dead,"ax"\ndead: ret\n.section .eh_frame,"a",@unwind\nc: .long 16, 0\n.byte 1\n.asciz "zR"\n.byte 1, 1, 30, 1, 27, 0, 0, 0\n' +
+        "".join(f".long 24, . - c, {function} - ., 1, 0\n.reloc ., R_X86_64_{kind}, {symbol}\n.quad 0\n" for function, kind, symbol in (
+            ("l", "PC32", "l"), ("l", "PLT32", "l"), ("l", "GOTPCREL", "_start"), ("dead", "TPOFF32", "l"))), START],
+        ["1.o", "1.o --gc-sections", "1.o --icf=all --emit-relocs", "1.o -r", "1.o --noinhibit-exec"]),
     # What the output has if files lack a property, which files those are, and the PLT. The shared library lib2.so has all.
     "aarch64-features": ([A64_DEFS + "bl sofn\nbl ifn\nadrp x0, sofn\n.data\n.quad ifn\n"] + [A64_PROPERTY.format(bits) for bits in (7, 1, 4)] + [A64_SO + A64_PROPERTY.format(7)], [
         *(f"{o} {f}" for o in ("-z force-bti", "-z pac-plt", "-z pac-plt -z force-bti", "-z pac-plt -z nopac-plt", "-z gcs=always", "-z gcs=never", "-z gcs=never -z gcs=implicit",

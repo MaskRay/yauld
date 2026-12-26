@@ -25,6 +25,8 @@ inline DiagKey scanKey(const ObjFile &file, const Sec *sec, u32 rel) {
   return {phase << 32 | file.pos, u64(file.indexOf(sec)) << 32 | rel};
 }
 void scanExact(Ctx &ctx);
+// Reports a relocation of an .eh_frame section if its type is not for data. Returns whether it is valid.
+bool checkEhReloc(Ctx &ctx, const ObjFile &file, const Sec &sec, u32 index);
 // Relocates the contents at `at` of a section without SHF_ALLOC.
 void relocateNonAlloc(Ctx &ctx, const ObjFile &file, const Sec &sec, u8 *at);
 

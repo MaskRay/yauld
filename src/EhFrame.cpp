@@ -11,7 +11,9 @@
 #include "Layout.h"
 #include "LinkerScript.h"
 #include "OutputSections.h"
+#include "Relocations.h"
 #include <algorithm>
+#include <bitset>
 
 using namespace yauld;
 
@@ -164,6 +166,15 @@ void yauld::splitEh(Ctx &ctx, ObjFile &file, EhSec &eh) {
         string("corrupted .eh_frame: ") + problem + "\n>>> defined in " + placeOf(ctx, file, &sec, offset);
     fatal(ctx, withoutRecovery(ctx, msg));
   };
+  // As in lld, this includes the relocations of dropped functions.
+  std::bitset<1024> isValid; // by type
+  for (u32 i = 0; i < sec.numRel; ++i) {
+    const u32 type = rels[i].type;
+    if (type < isValid.size() && isValid[type])
+      continue;
+    if (checkEhReloc(ctx, file, sec, i) && type < isValid.size())
+      isValid.set(type);
+  }
   // The output of -r may have them in another order.
   auto precedes = [](const Rela &a, const Rela &b) { return a.offset < b.offset; };
   if (unlikely(!std::is_sorted(rels, rels + sec.numRel, precedes))) {

@@ -9,7 +9,6 @@ aarch64-eh | a.o abs.o so.so -o %o -pie -z notext | messages
 aarch64-eh | a.o abs.o so.so -o %o -shared -z notext --apply-dynamic-relocs | messages
 aarch64-eh | a.o abs.o so.so -o %o -shared -z notext --pack-dyn-relocs=android | messages
 aarch64-err | 3 refused
-aarch64-err | unk2.o -o %o | messages
 aarch64-erratum | 5 refused
 aarch64-erratum | e.o e2.o near.o -o %o --fix-cortex-a53-843419 -Ttext=0x210000 --gc-sections -e _start | messages
 aarch64-funcinit | 7 refused
