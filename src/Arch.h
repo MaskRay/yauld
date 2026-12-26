@@ -221,6 +221,7 @@ const Arch *getAArch64();
 const Arch *getAArch64BE();
 const Arch *getRISCV();
 const Arch *getARM();
+const Arch *getARMBE();
 // These return null if the target is not supported.
 const Arch *findArch(const u8 *data);
 const Arch *findArch(string_view emulation);

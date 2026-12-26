@@ -58,11 +58,12 @@ A64 = "# for aarch64\n"
 A64BE = "# for aarch64_be\n"
 RV64 = "# for riscv64\n"
 ARM = "# for arm\n"
+ARMBE = "# for armeb\n"
 C = "// C\n"  # A file with this is C code, and gets compressed debug information.
 DEBUG = C + "struct S { int x; } s;\nint f(struct S *p) { return p->x; }\n"
 TARGETS = {A64: ["--target=aarch64-linux-gnu"], A64BE: ["--target=aarch64_be-linux-gnu"],
            RV64: ["--target=riscv64-linux-gnu", "-mno-relax", "-mno-default-build-attributes"],
-           ARM: ["--target=armv7a-linux-gnueabihf"]}
+           ARM: ["--target=armv7a-linux-gnueabihf"], ARMBE: ["--target=armebv7a-linux-gnueabihf"]}
 RV = RV64 + ".option norelax\n"
 G = '.section .gcc_except_table.g,"aG",@progbits,g,comdat\n.weak g\ng: .long 0\n'
 HIDDEN = ".globl {0}\n.hidden {0}\n{0}: nop\n"
@@ -863,6 +864,34 @@ tagged: .zero 16
             "w": "SECTIONS { .eh_frame_hdr 0x10000 : { *(.eh_frame_hdr) } .far : { *(.far) } .eh_frame 0x900000000 : { *(.eh_frame) } .text : { *(.text) } }"}),
     "big-endian-debug": ([A64BE + ".globl _start\n_start: ret\n", DEBUG], [
         "1.o 2.o 2.o --debug-names -z muldefs", "1.o 2.o --debug-names --gdb-index --compress-debug-sections=zlib"]),
+    "arm-big-endian": ([ARMBE + """.globl _start, ifn, far, thumb
+.type ifn, %gnu_indirect_function
+.type sofn, %function
+.type far, %function
+_start:
+.fnstart
+bl sofn
+bl ifn
+bl far
+blx _start
+.reloc ., R_ARM_ALU_PC_G0, thumb
+add r0, pc, #4
+.word soobj(GOT), 5
+.fnend
+.thumb
+.thumb_func
+ifn: bl far
+.thumb_func
+thumb: blx thumb
+bl _start+4
+.section .text.far,"ax",%progbits
+.arm
+far: bl ifn
+.data
+.word _start, soobj, ifn
+""", DEBUG, ".globl sofn, soobj\n.type sofn, %function\nsofn: bx lr\n.data\n.type soobj, %object\nsoobj: .word 5\n.size soobj, 4\n"], [
+        f"1.o lib2.so {o}{be8}" for o in ("", "-pie -z rela 2.o --compress-debug-sections=zlib")
+        for be8 in ("", " --be8")]),
     # An extension of the third file lacks a version, the fourth one has unknown attributes, and the last one disagrees with
     # the first ones.
     "riscv-attributes": ([RV64 + ".globl _start\n_start: ret\n" + attributes("\4\20\5rv64i2p1_m2p0_c2p0_zcb1p0\0\6\0\16\2") + '.section .z,""\n.byte 1\n',

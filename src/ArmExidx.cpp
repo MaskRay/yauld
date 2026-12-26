@@ -84,7 +84,10 @@ static u64 codeAddress(Ctx &ctx, const ExidxEntry &entry) {
 // Returns the second word of the entry at an offset in a section. That of a reference to .ARM.extab is 0: the
 // relocation is still to be applied.
 static u32 unwindWord(const ExidxEntry &entry, u32 off) {
-  return entry.table ? read<u32>(entry.file->data + entry.file->secs[entry.table].off + off + 4) : cantUnwind;
+  if (!entry.table)
+    return cantUnwind;
+  const u8 *data = entry.file->data;
+  return read<u32>(data + entry.file->secs[entry.table].off + off + 4, isBigEndian(data));
 }
 static u32 tableSize(const ExidxEntry &entry) { return entry.table ? entry.file->secs[entry.table].size : entrySize; }
 
@@ -154,8 +157,8 @@ void yauld::writeArmExidx(Ctx &ctx, u32 begin, u32 end) {
            "<internal>:(.ARM.exidx+" + hex(off) + "): relocation R_ARM_PREL31 out of range: " +
                std::to_string(distance) + " is not in [" + std::to_string(-maxDistance) + ", " +
                std::to_string(maxDistance - 1) + "]");
-    write<u32>(table + off, distance & 0x7fffffff);
-    write<u32>(table + off + 4, cantUnwind);
+    write<u32>(ctx, table + off, distance & 0x7fffffff);
+    write<u32>(ctx, table + off + 4, cantUnwind);
   };
   for (const ExidxEntry &entry : std::span(entries).subspan(begin, end - begin)) {
     if (!entry.table) {

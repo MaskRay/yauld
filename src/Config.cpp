@@ -154,8 +154,6 @@ void yauld::checkOptions(Ctx &ctx) {
     unsupported(ctx, "--cmse-implib and --out-implib");
   if (isARM && config.fixCortexA8)
     unsupported(ctx, "--fix-cortex-a8");
-  if (isARM && config.be8)
-    unsupported(ctx, "--be8");
   if (config.pie && config.shared)
     error(ctx, "-shared and -pie may not be used together");
   if (!config.shared && !config.filters.empty())

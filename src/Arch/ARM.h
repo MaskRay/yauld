@@ -1,4 +1,4 @@
-//===- ARM.h - What thunks need to know about ARM ---------------*- C++ -*-===//
+//===- ARM.h - What other files need to know about ARM -----------*- C++ -*-===//
 
 #pragma once
 #include "../Link.h"
@@ -30,6 +30,8 @@ inline bool isThumbBranch(u32 type) {
 // Returns how far the program counter is ahead of the branch.
 inline u32 pcBiasOf(u32 type) { return isThumbBranch(type) ? 4 : 8; }
 
+// For --be8, makes the code of all input sections and thunks in the output little-endian.
+void swapCode(Ctx &ctx);
 bool hasThumbPlt(const Ctx &ctx);
 // Whether the symbol is a function, whose address tells its instruction set
 bool isArmFunction(Ctx &ctx, const ObjFile &file, u32 sym);

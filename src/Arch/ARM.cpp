@@ -16,6 +16,7 @@
 #include "../SymbolTables.h"
 #include "RelocValue.h"
 #include "Scan.h"
+#include <algorithm>
 #include <bit>
 
 using namespace yauld;
@@ -35,12 +36,19 @@ struct Features {
 struct ARM final : Arch {
   Features features;
 
-  ARM() {
+  // isBigEndian: whether the input is, code and data. For the code of the output, that depends on --be8.
+  explicit ARM(bool isBigEndian) {
     machine = EM_ARM;
-    elf = elf32;
     usesRel = true;
-    emulations = {"armelf_linux_eabi", "armelf"};
-    outputFormats = {"elf32-littlearm"};
+    if (isBigEndian) {
+      elf = elf32be;
+      emulations = {"armelfb_linux_eabi", "armelfb"};
+      outputFormats = {"elf32-bigarm"};
+    } else {
+      elf = elf32;
+      emulations = {"armelf_linux_eabi", "armelf"};
+      outputFormats = {"elf32-littlearm"};
+    }
     classes = ARMScan::classes.data();
     numClasses = ARMScan::classes.size();
     relaxesGot = ARMScan::relaxesGot;
@@ -107,7 +115,11 @@ private:
 } // namespace
 
 const Arch *yauld::getARM() {
-  static const ARM arch;
+  static const ARM arch(/*isBigEndian=*/false);
+  return &arch;
+}
+const Arch *yauld::getARMBE() {
+  static const ARM arch(/*isBigEndian=*/true);
   return &arch;
 }
 
@@ -212,7 +224,7 @@ static void addFloatAbi(Ctx &ctx, const ObjFile &file, Features &features, const
 
 // Reads the sections with attributes. The output has the first one: some dynamic loaders need one.
 const Arch *ARM::withAttributesOf(Ctx &ctx) const {
-  static ARM arch;
+  static ARM arch(elf.isBigEndian);
   std::vector<std::vector<Sec *>> found(ctx.liveObjs.size);
   parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
     ObjFile &file = *ctx.liveObjs[pos];
@@ -249,15 +261,19 @@ const Arch *ARM::withAttributesOf(Ctx &ctx) const {
   return &arch;
 }
 
+// Whether the output has little-endian code with big-endian data
+static bool hasSwappedCode(const Ctx &ctx) { return ctx.arg.be8 && ctx.arch->elf.isBigEndian; }
+
 u32 ARM::elfFlags(Ctx &ctx) const {
+  const u32 version = EF_ARM_EABI_VER5 | (hasSwappedCode(ctx) ? EF_ARM_BE8 : 0);
   switch (features.floatAbi) {
   case Features::AnyAbi:
   case Features::Soft:
-    return EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_SOFT;
+    return version | EF_ARM_ABI_FLOAT_SOFT;
   case Features::Hard:
-    return EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD;
+    return version | EF_ARM_ABI_FLOAT_HARD;
   case Features::ToolChain:
-    return EF_ARM_EABI_VER5;
+    return version;
   }
 }
 
@@ -336,11 +352,11 @@ static bool isStaticBaseRel(u32 type) {
 static i64 signExtend(u64 value, u32 bits) { return i64(value << (64 - bits)) >> (64 - bits); }
 
 // Returns the addend that the contents have. (lld: ARM::getImplicitAddend)
-static i64 readAddend(const u8 *loc, Field field, bool hasJ1J2) {
+static i64 readAddend(const u8 *loc, Field field, bool hasJ1J2, bool isBigEndian) {
   // An instruction of Thumb code consists of halfwords.
-  const u32 hi = read<u16>(loc);
-  const u32 lo = sizeOf(field) == 4 ? read<u16>(loc + 2) : 0;
-  const u32 word = lo << 16 | hi;
+  const u32 hi = read<u16>(loc, isBigEndian);
+  const u32 lo = sizeOf(field) == 4 ? read<u16>(loc + 2, isBigEndian) : 0;
+  const u32 word = isBigEndian ? hi << 16 | lo : lo << 16 | hi;
   auto withSign = [](bool isPositive, i64 value) { return isPositive ? value : -value; };
   switch (field) {
   case None:
@@ -407,7 +423,7 @@ void ARM::readAddends(Ctx &ctx, std::span<const u8> contents, std::span<Rela> re
     const Field field = relocTypeOf(rel.type).field;
     // relocate() reports those past the end.
     if (rel.offset + sizeOf(field) <= contents.size())
-      rel.addend = readAddend(contents.data() + rel.offset, field, features.hasJ1J2);
+      rel.addend = readAddend(contents.data() + rel.offset, field, features.hasJ1J2, elf.isBigEndian);
   }
 }
 
@@ -478,7 +494,7 @@ void ARMPlace::storeAlu(i64 value, u32 group, bool isChecked) const {
     diag(ctx, {u64(loc - ctx.out.buf)},
          locationOf(ctx, file, &sec, rel.offset) + ": unencodeable immediate " + std::to_string(offset) +
              " for relocation " + ctx.arch->relocName(rel.type));
-  write<u32>(loc, (read<u32>(loc) & 0xff3ff000) | opcode | rotation | (immediate & 0xff));
+  write<u32>(ctx, loc, (read<u32>(ctx, loc) & 0xff3ff000) | opcode | rotation | (immediate & 0xff));
 }
 
 // Returns the offset of an instruction that loads data, and the bit that tells that it is not negative.
@@ -492,15 +508,15 @@ std::pair<u32, u32> ARMPlace::loadOffset(i64 value, u32 group, u32 bits) const {
 // lld: ARM::relocate
 void ARMPlace::store(const ARM &arch, i64 value) const {
   const auto [field, group] = relocTypeOf(rel.type);
-  auto setBits = [&](u32 mask, u32 bits) { write<u32>(loc, (read<u32>(loc) & ~mask) | bits); };
+  auto setBits = [&](u32 mask, u32 bits) { write<u32>(ctx, loc, (read<u32>(ctx, loc) & ~mask) | bits); };
   auto setHalf = [&](u32 offset, u32 mask, u32 bits) {
-    write<u16>(loc + offset, (read<u16>(loc + offset) & ~mask) | bits);
+    write<u16>(ctx, loc + offset, (read<u16>(ctx, loc + offset) & ~mask) | bits);
   };
   switch (field) {
   case None:
     return;
   case Word:
-    return write<u32>(loc, value);
+    return write<u32>(ctx, loc, value);
   case Prel31:
     checkSigned(value, 31);
     return setBits(0x7fffffff, value & 0x7fffffff);
@@ -508,13 +524,13 @@ void ARMPlace::store(const ARM &arch, i64 value) const {
   case ArmCall: {
     // bl stays in the instruction set, blx changes it. For a function, the linker chooses.
     const bool isThumb = value & 1;
-    const bool isBlx = (read<u32>(loc) & 0xfe000000) == 0xfa000000;
+    const bool isBlx = (read<u32>(ctx, loc) & 0xfe000000) == 0xfa000000;
     const bool canChoose = isFunction();
     if (!canChoose && isBlx != isThumb)
       warnAboutState();
     if (canChoose ? isThumb : isBlx) {
       checkSigned(value, 26);
-      return write<u32>(loc, 0xfa000000 | (value & 2) << 23 | (value >> 2 & 0xffffff));
+      return write<u32>(ctx, loc, 0xfa000000 | (value & 2) << 23 | (value >> 2 & 0xffffff));
     }
     setBits(0xff000000, 0xeb000000);
   }
@@ -548,10 +564,10 @@ void ARMPlace::store(const ARM &arch, i64 value) const {
     // S:J2:J1:imm6:imm11:0
     checkSigned(value, 21);
     setHalf(0, 0x43f, (value >> 10 & 0x400) | (value >> 12 & 0x3f));
-    return write<u16>(loc + 2, 0x8000 | (value >> 8 & 0x800) | (value >> 5 & 0x2000) | (value >> 1 & 0x7ff));
+    return write<u16>(ctx, loc + 2, 0x8000 | (value >> 8 & 0x800) | (value >> 5 & 0x2000) | (value >> 1 & 0x7ff));
   case ThmCall: {
     const bool isThumb = value & 1 || arch.hasThumbPlt();
-    const bool isBlx = !(read<u16>(loc + 2) & 0x1000);
+    const bool isBlx = !(read<u16>(ctx, loc + 2) & 0x1000);
     const bool canChoose = isFunction() || slotsOf(ctx, file, rel.sym).plt;
     if (!canChoose && isBlx == isThumb)
       warnAboutState();
@@ -564,7 +580,7 @@ void ARMPlace::store(const ARM &arch, i64 value) const {
     }
     if (!arch.features.hasJ1J2) {
       checkSigned(value, 23);
-      write<u16>(loc, 0xf000 | (value >> 12 & 0x7ff));
+      write<u16>(ctx, loc, 0xf000 | (value >> 12 & 0x7ff));
       return setHalf(2, 0x2fff, 0x2800 | (value >> 1 & 0x7ff));
     }
   }
@@ -575,7 +591,7 @@ void ARMPlace::store(const ARM &arch, i64 value) const {
     const u32 sign = value >> 24 & 1;
     const u32 j1 = (value >> 23 & 1) ^ sign ^ 1;
     const u32 j2 = (value >> 22 & 1) ^ sign ^ 1;
-    write<u16>(loc, 0xf000 | sign << 10 | (value >> 12 & 0x3ff));
+    write<u16>(ctx, loc, 0xf000 | sign << 10 | (value >> 12 & 0x3ff));
     return setHalf(2, 0x2fff, j1 << 13 | j2 << 11 | (value >> 1 & 0x7ff));
   }
   case ThmMovt:
@@ -583,7 +599,7 @@ void ARMPlace::store(const ARM &arch, i64 value) const {
     [[fallthrough]];
   case ThmMovw:
     // imm4:i:imm3:imm8
-    write<u16>(loc, (field == ThmMovw ? 0xf240 : 0xf2c0) | (value >> 1 & 0x400) | (value >> 12 & 0xf));
+    write<u16>(ctx, loc, (field == ThmMovw ? 0xf240 : 0xf2c0) | (value >> 1 & 0x400) | (value >> 12 & 0xf));
     return setHalf(2, 0x70ff, (value << 4 & 0x7000) | (value & 0xff));
   case ThmAluAbs:
     return setHalf(0, 0xff, value >> (8 * group) & 0xff);
@@ -706,6 +722,53 @@ void ARM::store(Ctx &ctx, const ObjFile &file, const Sec &sec, const Rela &rel, 
   checkEnd(ctx, sec, rel, sizeOf(relocTypeOf(rel.type).field));
   // As in lld, R_ARM_SBREL32 is the address of the symbol here, although it is relative to the static base.
   ARMPlace{ctx, file, sec, rel, loc}.store(*this, signExtend(value, 32));
+}
+
+// --be8
+
+// Reverses the bytes of each instruction in [at, end), or of each halfword of Thumb code.
+static void swapCode(u8 *at, u8 *end, bool isThumb) {
+  const u32 width = isThumb ? 2 : 4;
+  for (; at + width <= end; at += width)
+    std::reverse(at, at + width);
+}
+
+// The mapping symbols $a, $t and $d tell where ARM code, Thumb code and data start. (lld: convertArmInstructionstoBE8)
+void yauld::swapCode(Ctx &ctx) {
+  if (!hasSwappedCode(ctx))
+    return;
+  struct MappingSym {
+    u32 sec;
+    u32 offset;
+    char kind;
+  };
+  parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
+    const ObjFile &file = *ctx.liveObjs[pos];
+    std::vector<MappingSym> syms;
+    for (u32 i = 1; i < file.firstGlobal; ++i) {
+      const ElfSym &sym = file.syms[i];
+      const char *name = file.strtab + sym.name;
+      const u32 secIndex = file.secOf(sym);
+      const bool isMapping =
+          name[0] == '$' && (name[1] == 'a' || name[1] == 't' || name[1] == 'd') && (!name[2] || name[2] == '.');
+      if (isMapping && secIndex >= firstSec && file.secs[secIndex].flags & SExec && hasPlace(ctx, file, secIndex))
+        syms.push_back({secIndex, u32(sym.value), name[1]});
+    }
+    std::stable_sort(syms.begin(), syms.end(), [](const MappingSym &a, const MappingSym &b) {
+      return std::pair(a.sec, a.offset) < std::pair(b.sec, b.offset);
+    });
+    for (size_t i = 0; i < syms.size(); ++i) {
+      const auto [secIndex, offset, kind] = syms[i];
+      const Sec &sec = file.secs[secIndex];
+      const OutSec &out = *outOf(ctx, sec.osec);
+      u32 end = sec.size;
+      if (i + 1 < syms.size() && syms[i + 1].sec == secIndex)
+        end = std::min(end, syms[i + 1].offset);
+      u8 *contents = ctx.out.buf + out.off + file.secOff[secIndex];
+      if (kind != 'd' && offset < end && !(sec.flags & SPieces) && out.type != SHT_NOBITS)
+        ::swapCode(contents + offset, contents + end, /*isThumb=*/kind == 't');
+    }
+  });
 }
 
 // Thunks
@@ -950,11 +1013,11 @@ const ARMLongThunk &yauld::longThunkFor(Ctx &ctx, u32 type, bool toThumb, const 
 
 // PLT
 
-static void writeWords(u8 *at, std::initializer_list<u32> words) {
-  memcpy(at, words.begin(), words.size() * sizeof(u32));
+static void writeWords(Ctx &ctx, u8 *at, std::initializer_list<u32> words) {
+  writeArray(ctx, at, words.begin(), words.size());
 }
-static void writeHalves(u8 *at, std::initializer_list<u16> halves) {
-  memcpy(at, halves.begin(), halves.size() * sizeof(u16));
+static void writeHalves(Ctx &ctx, u8 *at, std::initializer_list<u16> halves) {
+  writeArray(ctx, at, halves.begin(), halves.size());
 }
 constexpr u32 trapWord = 0xd4d4d4d4;
 
@@ -974,40 +1037,40 @@ void ARM::setPltSymbols() {
 
 // Writes the code that goes to the function of the dynamic linker that binds lazily, whose address is the third word of
 // .got.plt. lr has the address of that word then. (lld: ARM::writePltHeader)
-static void writePltHeader(u8 *at, u64 va, u64 gotPlt, bool isThumb) {
+static void writePltHeader(Ctx &ctx, u8 *at, u64 va, u64 gotPlt, bool isThumb) {
   if (isThumb) {
     // push {lr}; ldr.w lr, [pc, #8]; add lr, pc; ldr pc, [lr, #8]!
-    writeHalves(at, {0xb500, 0xf8df, 0xe008, 0x44fe, 0xf85e, 0xff08});
-    writeWords(at + 12, {u32(gotPlt - va - 16), trapWord, trapWord, trapWord, trapWord});
+    writeHalves(ctx, at, {0xb500, 0xf8df, 0xe008, 0x44fe, 0xf85e, 0xff08});
+    writeWords(ctx, at + 12, {u32(gotPlt - va - 16), trapWord, trapWord, trapWord, trapWord});
     return;
   }
   const u64 offset = gotPlt - va - 4;
   if (isInReach(offset))
-    writeWords(at, {
-                       0xe52de004,                               // str lr, [sp, #-4]!
-                       0xe28fe600 | u32(offset >> 20 & 0xff),    // add lr, pc, #0x0NN00000
-                       0xe28eea00 | u32(offset >> 12 & 0xff),    // add lr, lr, #0x000NN000
-                       0xe5bef000 | u32(offset & 0xfff),         // ldr pc, [lr, #0x00000NNN]!
-                       trapWord,
-                       trapWord,
-                       trapWord,
-                       trapWord,
-                   });
+    writeWords(ctx, at, {
+                            0xe52de004,                               // str lr, [sp, #-4]!
+                            0xe28fe600 | u32(offset >> 20 & 0xff),    // add lr, pc, #0x0NN00000
+                            0xe28eea00 | u32(offset >> 12 & 0xff),    // add lr, lr, #0x000NN000
+                            0xe5bef000 | u32(offset & 0xfff),         // ldr pc, [lr, #0x00000NNN]!
+                            trapWord,
+                            trapWord,
+                            trapWord,
+                            trapWord,
+                        });
   else
-    writeWords(at, {
-                       0xe52de004, // str lr, [sp, #-4]!
-                       0xe59fe004, // ldr lr, [pc, #4]
-                       0xe08fe00e, // add lr, pc, lr
-                       0xe5bef008, // ldr pc, [lr, #8]!
-                       u32(gotPlt - va - 16),
-                       trapWord,
-                       trapWord,
-                       trapWord,
-                   });
+    writeWords(ctx, at, {
+                            0xe52de004, // str lr, [sp, #-4]!
+                            0xe59fe004, // ldr lr, [pc, #4]
+                            0xe08fe00e, // add lr, pc, lr
+                            0xe5bef008, // ldr pc, [lr, #8]!
+                            u32(gotPlt - va - 16),
+                            trapWord,
+                            trapWord,
+                            trapWord,
+                        });
 }
 
 // Writes a jump to the address in the slot, whose address ip has then. (lld: ARM::writePlt)
-static void writePltEntry(u8 *at, u64 va, u64 slot, bool isThumb) {
+static void writePltEntry(Ctx &ctx, u8 *at, u64 va, u64 slot, bool isThumb) {
   if (isThumb) {
     const u32 offset = slot - va - 12;
     auto halves = [](u32 opcode, u32 imm) {
@@ -1016,41 +1079,50 @@ static void writePltEntry(u8 *at, u64 va, u64 slot, bool isThumb) {
     const auto [movw0, movw1] = halves(0xf240, offset & 0xffff);
     const auto [movt0, movt1] = halves(0xf2c0, offset >> 16);
     // movw ip, offset; movt ip, offset; add ip, pc; ldr.w pc, [ip]; b to the instruction before
-    writeHalves(at, {movw0, movw1, movt0, movt1, 0x44fc, 0xf8dc, 0xf000, 0xe7fc});
+    writeHalves(ctx, at, {movw0, movw1, movt0, movt1, 0x44fc, 0xf8dc, 0xf000, 0xe7fc});
     return;
   }
   const u64 offset = slot - va - 8;
   if (isInReach(offset))
-    writeWords(at, {
-                       0xe28fc600 | u32(offset >> 20 & 0xff), // add ip, pc, #0x0NN00000
-                       0xe28cca00 | u32(offset >> 12 & 0xff), // add ip, ip, #0x000NN000
-                       0xe5bcf000 | u32(offset & 0xfff),      // ldr pc, [ip, #0x00000NNN]!
-                       trapWord,
-                   });
+    writeWords(ctx, at, {
+                            0xe28fc600 | u32(offset >> 20 & 0xff), // add ip, pc, #0x0NN00000
+                            0xe28cca00 | u32(offset >> 12 & 0xff), // add ip, ip, #0x000NN000
+                            0xe5bcf000 | u32(offset & 0xfff),      // ldr pc, [ip, #0x00000NNN]!
+                            trapWord,
+                        });
   else
-    writeWords(at, {
-                       0xe59fc004, // ldr ip, [pc, #4]
-                       0xe08cc00f, // add ip, ip, pc
-                       0xe59cf000, // ldr pc, [ip]
-                       u32(slot - va - 12),
-                   });
+    writeWords(ctx, at, {
+                            0xe59fc004, // ldr ip, [pc, #4]
+                            0xe08cc00f, // add ip, ip, pc
+                            0xe59cf000, // ldr pc, [ip]
+                            u32(slot - va - 12),
+                        });
 }
 
 void ARM::writePlt(Ctx &ctx) const {
   const bool isThumb = hasThumbPlt();
+  // The code of the header or of an entry ends where the second symbol, $d, is.
+  auto swapForBe8 = [&](u8 *at, u32 size, const std::vector<MappingSymbol> &symbols) {
+    if (hasSwappedCode(ctx))
+      ::swapCode(at, at + (symbols.size() > 1 ? symbols[1].offset : size), isThumb);
+  };
   for (u32 i = 0; i < ctx.ifuncs.size; ++i) {
     const u32 slot = ctx.ifuncs[i].plt;
     u8 *at = synAt(ctx, SynIplt) + pltEntrySize * u64(i);
-    writePltEntry(at, pltEntryVA(ctx, slot), gotPltEntryVA(ctx, slot), isThumb);
+    writePltEntry(ctx, at, pltEntryVA(ctx, slot), gotPltEntryVA(ctx, slot), isThumb);
+    swapForBe8(at, pltEntrySize, pltEntrySymbols);
   }
   u8 *header = synAt(ctx, SynPlt);
   if (!header)
     return;
   const u64 headerVA = synAddr(ctx, SynPlt);
-  writePltHeader(header, headerVA, synAddr(ctx, SynGotPlt), isThumb);
+  writePltHeader(ctx, header, headerVA, synAddr(ctx, SynGotPlt), isThumb);
+  swapForBe8(header, pltHeaderSize, pltHeaderSymbols);
   for (u32 slot = 1; slot <= ctx.pltSyms.size; ++slot) {
     const u64 slotVA = gotPltEntryVA(ctx, slot);
-    writePltEntry(header + (pltEntryVA(ctx, slot) - headerVA), pltEntryVA(ctx, slot), slotVA, isThumb);
-    write<u32>(synAt(ctx, SynGotPlt) + (slotVA - synAddr(ctx, SynGotPlt)), headerVA);
+    u8 *at = header + (pltEntryVA(ctx, slot) - headerVA);
+    writePltEntry(ctx, at, pltEntryVA(ctx, slot), slotVA, isThumb);
+    swapForBe8(at, pltEntrySize, pltEntrySymbols);
+    write<u32>(ctx, synAt(ctx, SynGotPlt) + (slotVA - synAddr(ctx, SynGotPlt)), headerVA);
   }
 }

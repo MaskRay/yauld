@@ -1065,7 +1065,7 @@ static void readEmulation(Ctx &ctx, const OptArgList &args) {
   }
   // The names that lld knows besides those of Arch::emulations. (lld: parseEmulation)
   constexpr string_view otherNames =
-      " armelfb armelfb_linux_eabi elf32_x86_64 elf32btsmip elf32btsmipn32 elf32ltsmip elf32ltsmipn32 "
+      " elf32_x86_64 elf32btsmip elf32btsmipn32 elf32ltsmip elf32ltsmipn32 "
       "elf32lriscv elf32ppc elf32ppclinux elf32lppc elf32lppclinux elf32loongarch elf64btsmip elf64ltsmip elf64ppc "
       "elf64lppc elf_i386 elf_iamcu elf64_sparc msp430elf elf64_amdgpu elf64loongarch elf64_s390 hexagonelf ";
   ctx.arch = findArch(name);

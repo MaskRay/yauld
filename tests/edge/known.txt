@@ -43,25 +43,29 @@ archive-twice | main.o junk.a junkcut.a junkcut.a a.a -o %o -t | messages
 archive-twice | main.o junk.a corrupt.a junk.a -o %o | messages
 archive-twice | dep.o main.o junk.a -o %o -t --print-archive-stats=- --why-extract=- | messages
 archive-twice | junkmid.a dep.o main.o junkmid.a -o %o -t --print-archive-stats=- | messages
-arm-attrs | 5 refused
+arm-attrs | 2 refused
 arm-attrs | bad6.o hard.o -o %o | messages
 arm-cmse | 7 refused
-arm-dyn | 5 refused
+arm-dyn | 3 refused
 arm-errata | 5 refused
-arm-exidx | 6 refused
+arm-exidx | 5 refused
 arm-exidx | fn.o -o %o -T far.lds | messages
 arm-exidx | fn.o -o %o -T far.lds --noinhibit-exec | messages
 arm-exidx | fn.o undef.o -o %o | messages
 arm-exidx | fn.o undef.o -o %o --noinhibit-exec | messages
 arm-ifunc | t.o -o %o | output
 arm-ifunc | t.o -o %o -pie | output
-arm-misc | 12 refused
+arm-misc | 11 refused
 arm-reloc-unknown | 1 refused
-arm-thunk | 6 refused
+arm-thunk | 2 refused
 arm-thunk | v7.o -o %o -T far.lds | output
+arm-thunk | v7.be.o -o %o -T far.lds --be8 --pic-veneer | output
 arm-thunk | v4t.o -o %o -T far.lds | output
 arm-thunk | v4t.o -o %o -T far.lds --pie | output
-arm-tls | 4 refused
+arm-thunk | v4t.be.o -o %o -T far.lds --be8 | output
+arm-thunk | v4t.be.o -o %o -T far.lds --be8 --pie | output
+arm-thunk | v5.be.o -o %o -T far.lds --be8 | output
+arm-tls | 2 refused
 bad-options | 3 refused
 bad-options | a.o -o %o --error-limit=0 --symbol-ordering-file=no1 --call-graph-ordering-file=no2 --retain-symbols-file=no3 --warn-backrefs-exclude='[' --version-script=no6 --export-dynamic-symbol-list=no5 --dynamic-list=no4 --call-graph-profile-sort=zz --compress-debug-sections=zz -z memtag-mode=zz -z foo -z bar=1 -z max-page-size=x -z stack-size=x --unknown-opt --gc-sectoins --color-diagnostics=xx -O x | messages
 bb-jumps | 30 refused

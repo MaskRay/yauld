@@ -907,17 +907,19 @@ void ThunkCreator::writeArm(Thunk &thunk, u8 *at) {
     ctx.arch->store(ctx, file, sec, rel, at + offset, value);
   };
   if (isShort(thunk)) {
-    // b.w S or b S
-    yauld::write<u32>(at, code.isThumb() ? 0xb000f000 : 0xea000000);
+    constexpr u16 thumbBranch[] = {0xf000, 0xb000}; // b.w S
+    if (code.isThumb())
+      writeArray(ctx, at, thumbBranch, std::size(thumbBranch));
+    else
+      yauld::write<u32>(ctx, at, 0xea000000); // b S
     store(0, code.shortBranch, destination - start - pcBiasOf(code.shortBranch));
     return;
   }
   const u64 value = code.base ? destination - start - code.base : destination;
-  // Not memcpy(), which does not allow the null pointer of an empty list
-  u8 *words = std::copy_n((const u8 *)code.halfwords.begin(), code.halfwords.size() * sizeof(u16), at);
-  std::copy_n((const u8 *)code.words.begin(), code.words.size() * sizeof(u32), words);
+  writeArray(ctx, at, code.halfwords.begin(), code.halfwords.size());
+  writeArray(ctx, at + code.halfwords.size() * sizeof(u16), code.words.begin(), code.words.size());
   if (code.hasAddress())
-    yauld::write<u32>(at + code.size() - sizeof(u32), value);
+    yauld::write<u32>(ctx, at + code.size() - sizeof(u32), value);
   for (const ARMLongThunk::Fixup &fixup : code.fixups)
     store(fixup.offset, fixup.type, value);
 }

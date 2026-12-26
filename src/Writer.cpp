@@ -6,6 +6,7 @@
 
 #include "Writer.h"
 #include "Arch.h"
+#include "Arch/ARM.h"
 #include "ArmExidx.h"
 #include "BuildId.h"
 #include "Compress.h"
@@ -868,6 +869,7 @@ void yauld::writeOutput(Ctx &ctx) {
     }
   });
 
+  swapCode(ctx);
   for (const OutSec &out : ctx.outs)
     writeData(ctx, out);
   writeTaggedGlobals(ctx);
