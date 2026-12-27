@@ -9,7 +9,12 @@
 namespace yauld {
 using namespace llvm::ELF;
 
-// ELF structures as they are in a file: unaligned.
+// ELF structures as they are in a file: unaligned. Those of 32-bit files are widened to these when they are read, and
+// narrowed when they are written, so that nothing in between depends on the size of a word.
+struct Ehdr32;
+struct Shdr32;
+struct Phdr32;
+struct ElfSym32;
 struct [[gnu::packed]] Ehdr {
   u8 ident[16];
   u16 type, machine;
@@ -17,16 +22,19 @@ struct [[gnu::packed]] Ehdr {
   u64 entry, phoff, shoff;
   u32 flags;
   u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+  operator Ehdr32() const;
 };
 struct [[gnu::packed]] Shdr {
   u32 name, type;
   u64 flags, addr, offset, size;
   u32 link, info;
   u64 addralign, entsize;
+  operator Shdr32() const;
 };
 struct [[gnu::packed]] Phdr {
   u32 type, flags;
   u64 offset, vaddr, paddr, filesz, memsz, align;
+  operator Phdr32() const;
 };
 struct [[gnu::packed]] ElfSym {
   u32 name;
@@ -35,6 +43,7 @@ struct [[gnu::packed]] ElfSym {
   u64 value, size;
   u8 type() const { return info & 15; }
   u8 binding() const { return info >> 4; }
+  operator ElfSym32() const;
 };
 struct [[gnu::packed]] Rela {
   u64 offset;
@@ -61,8 +70,6 @@ struct Elf64_Vernaux {
 static_assert(sizeof(Ehdr) == 64 && sizeof(Shdr) == 64 && sizeof(Phdr) == 56 && sizeof(ElfSym) == 24 &&
               sizeof(Rela) == 24);
 
-// The structures of 32-bit files. Input is widened to those above when it is read, and output is narrowed when it is
-// written, so that nothing in between depends on the size of a word.
 struct [[gnu::packed]] Ehdr32 {
   u8 ident[16];
   u16 type, machine;
@@ -70,14 +77,6 @@ struct [[gnu::packed]] Ehdr32 {
   u32 entry, phoff, shoff;
   u32 flags;
   u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
-
-  Ehdr32() = default;
-  Ehdr32(const Ehdr &h)
-      : type(h.type), machine(h.machine), version(h.version), entry(h.entry), phoff(h.phoff), shoff(h.shoff),
-        flags(h.flags), ehsize(h.ehsize), phentsize(h.phentsize), phnum(h.phnum), shentsize(h.shentsize),
-        shnum(h.shnum), shstrndx(h.shstrndx) {
-    memcpy(ident, h.ident, sizeof ident);
-  }
   operator Ehdr() const {
     Ehdr h{{},    type,      machine, version,   entry, phoff,   shoff,
            flags, ehsize, phentsize, phnum,   shentsize, shnum, shstrndx};
@@ -87,36 +86,35 @@ struct [[gnu::packed]] Ehdr32 {
 };
 struct [[gnu::packed]] Shdr32 {
   u32 name, type, flags, addr, offset, size, link, info, addralign, entsize;
-
-  Shdr32() = default;
-  Shdr32(const Shdr &h)
-      : name(h.name), type(h.type), flags(h.flags), addr(h.addr), offset(h.offset), size(h.size), link(h.link),
-        info(h.info), addralign(h.addralign), entsize(h.entsize) {}
   operator Shdr() const { return {name, type, flags, addr, offset, size, link, info, addralign, entsize}; }
 };
 struct [[gnu::packed]] Phdr32 {
   u32 type, offset, vaddr, paddr, filesz, memsz, flags, align;
-
-  Phdr32() = default;
-  Phdr32(const Phdr &h)
-      : type(h.type), offset(h.offset), vaddr(h.vaddr), paddr(h.paddr), filesz(h.filesz), memsz(h.memsz),
-        flags(h.flags), align(h.align) {}
   operator Phdr() const { return {type, flags, offset, vaddr, paddr, filesz, memsz, align}; }
 };
 struct [[gnu::packed]] ElfSym32 {
   u32 name, value, size;
   u8 info, other;
   u16 shndx;
-
-  ElfSym32() = default;
-  ElfSym32(const ElfSym &s)
-      : name(s.name), value(s.value), size(s.size), info(s.info), other(s.other), shndx(s.shndx) {}
   operator ElfSym() const { return {name, info, other, shndx, value, size}; }
 };
 struct [[gnu::packed]] Rel32 {
   u32 offset;
   u32 info; // the type in the lowest 8 bits, and the symbol
 };
+inline Ehdr::operator Ehdr32() const {
+  Ehdr32 h{{},     type,      machine, version,   u32(entry), u32(phoff), u32(shoff), flags,
+           ehsize, phentsize, phnum,   shentsize, shnum,      shstrndx};
+  memcpy(h.ident, ident, sizeof ident);
+  return h;
+}
+inline Shdr::operator Shdr32() const {
+  return {name, type, u32(flags), u32(addr), u32(offset), u32(size), link, info, u32(addralign), u32(entsize)};
+}
+inline Phdr::operator Phdr32() const {
+  return {type, u32(offset), u32(vaddr), u32(paddr), u32(filesz), u32(memsz), flags, u32(align)};
+}
+inline ElfSym::operator ElfSym32() const { return {name, u32(value), u32(size), info, other, shndx}; }
 static_assert(sizeof(Ehdr32) == 52 && sizeof(Shdr32) == 40 && sizeof(Phdr32) == 32 && sizeof(ElfSym32) == 16 &&
               sizeof(Rel32) == 8);
 
@@ -131,8 +129,14 @@ void swapBytes(T &value) {
   else if constexpr (sizeof(T) == 2)
     value = __builtin_bswap16(value);
 }
+// Initializes only a field of Size bytes.
+template <u32 Size> struct FieldOfSize {
+  template <class T>
+    requires(sizeof(T) == Size)
+  operator T() const;
+};
 template <u32... Sizes, class T> void swapFields(T &structure) {
-  static_assert((Sizes + ...) == sizeof(T));
+  static_assert((Sizes + ...) == sizeof(T) && requires { T{FieldOfSize<Sizes>()...}; });
   u8 *at = (u8 *)&structure;
   ((std::reverse(at, at + Sizes), at += Sizes), ...);
 }
@@ -148,7 +152,12 @@ inline void swapBytes(Phdr &p) { swapFields<4, 4, 8, 8, 8, 8, 8, 8>(p); }
 inline void swapBytes(Phdr32 &p) { swapFields<4, 4, 4, 4, 4, 4, 4, 4>(p); }
 inline void swapBytes(ElfSym &s) { swapFields<4, 1, 1, 2, 8, 8>(s); }
 inline void swapBytes(ElfSym32 &s) { swapFields<4, 4, 4, 1, 1, 2>(s); }
-inline void swapBytes(Rela &r) { swapFields<8, 8, 8>(r); } // The type and the symbol are one number.
+inline void swapBytes(Rela &r) {
+  struct [[gnu::packed]] Numbers {
+    u64 offset, info, addend; // info: the type and the symbol
+  };
+  swapFields<8, 8, 8>((Numbers &)r);
+}
 inline void swapBytes(Rel32 &r) { swapFields<4, 4>(r); }
 inline void swapBytes(Elf64_Verdef &v) { swapFields<2, 2, 2, 2, 4, 4, 4>(v); }
 inline void swapBytes(Elf64_Verdaux &v) { swapFields<4, 4>(v); }
