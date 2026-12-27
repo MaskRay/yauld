@@ -144,6 +144,12 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
   handleSignals(ctx);
   if (ftruncate(fd, size))
     failedTo(ctx, "cannot set the size of");
+  constexpr u32 tmpfsMagic = 0x01021994; // TMPFS_MAGIC
+  struct statfs fs;
+  const bool isTmpfs = !fstatfs(fd, &fs) && fs.f_type == tmpfsMagic;
+  // Allocate all blocks at once, as that is faster than for each page that is written. tmpfs would clear them here.
+  if (!overwriting && !isTmpfs && fallocate(fd, 0, 0, size) && errno == ENOSPC)
+    failedTo(ctx, "cannot set the size of");
 
   // Reserve more address space than needed, to map the file at a multiple of the block size.
   void *reserved = mmap(nullptr, size + blockSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -155,9 +161,7 @@ void OutputFile::open(Ctx &ctx, u64 newSize) {
     failedTo(ctx, "cannot map");
 
 #if !defined(YAULD_ASAN) && !defined(YAULD_TSAN)
-  constexpr u32 tmpfsMagic = 0x01021994; // TMPFS_MAGIC
-  struct statfs fs;
-  if (fstatfs(fd, &fs) || fs.f_type != tmpfsMagic)
+  if (!isTmpfs)
     return;
   // Leave some huge pages for others.
   constexpr u64 numSpareBlocks = 128;
