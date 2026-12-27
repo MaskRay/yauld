@@ -213,6 +213,13 @@ inline Ehdr readEhdr(const u8 *data) {
   return data[EI_CLASS] == ELFCLASS32 ? Ehdr(read<Ehdr32>(data, isBigEndian(data)))
                                       : read<Ehdr>(data, isBigEndian(data));
 }
+#ifdef COPY_TABLES
+constexpr bool copiesTables = true;
+#else
+constexpr bool copiesTables = false;
+#endif
 // Whether the structures in the file are those above, so that they can be used in place
-inline bool isNative(const u8 *data) { return read<u16>(data + EI_CLASS) == (ELFCLASS64 | ELFDATA2LSB << 8); }
+inline bool isNative(const u8 *data) {
+  return !copiesTables && read<u16>(data + EI_CLASS) == (ELFCLASS64 | ELFDATA2LSB << 8);
+}
 } // namespace yauld

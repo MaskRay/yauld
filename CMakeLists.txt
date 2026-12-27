@@ -16,6 +16,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_FLAGS_RELEASE "-O3")
 set(CMAKE_C_FLAGS_RELEASE "-O3")
 set(SANITIZE "" CACHE STRING "Sanitizers, for example address,undefined or thread")
+option(COPY_TABLES "Test the paths of big-endian and 32-bit files with all files: use no table of a file in place")
 
 # llvm/lib/Demangle, unmodified
 file(GLOB DEMANGLE third_party/llvm/lib/Demangle/*.cpp)
@@ -40,6 +41,9 @@ target_include_directories(yauld SYSTEM PRIVATE ${ZSTD_INCLUDE_DIR})
 target_link_libraries(yauld PRIVATE blake3 ZLIB::ZLIB ${ZSTD_LIBRARY})
 target_compile_options(yauld PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra
   -Wno-unused-parameter -Wno-missing-field-initializers)
+if(COPY_TABLES)
+  target_compile_definitions(yauld PRIVATE COPY_TABLES)
+endif()
 if(SANITIZE)
   target_compile_options(yauld PRIVATE -O1 -g -fsanitize=${SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer)
   target_link_options(yauld PRIVATE -fsanitize=${SANITIZE})

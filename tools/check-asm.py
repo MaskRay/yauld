@@ -857,7 +857,8 @@ tagged: .zero 16
         "1.o lib2.so --hash-style=both --package-metadata={} --build-id=0x12", "1.o 2.o lib2.so -pie -T t",
         "2.o -pie -z memtag-mode=sync --android-memtag-note --dynamic-linker=/x",
         "1.o lib2.so -shared --version-script=v -z nopack-relative-relocs -z rel --compress-debug-sections=zlib",
-        "1.o lib2.so --compress-sections=.symtab=zlib -T w", "-r 2.o 2.o"], {
+        "1.o lib2.so --compress-sections=.symtab=zlib -T w", "-r 2.o 2.o",
+        "-shared 1.o lib2.so -o lib3.so", "-pie 2.o lib3.so"], {  # lib3.so has a .gnu.version_r.
             "lib2.ver": "V1 { sofn; }; V2 { soobj; } V1;", "v": "W1 { _start; }; W2 { far; } W1;",
             "t": "SECTIONS { .text 0x10000 : { *(.text) } .data 0x30000 : { *(.data) BYTE(1) SHORT(2) LONG(3) QUAD(_start) } .far 0x20000000 : { *(.far) } }",
             # .eh_frame_hdr needs 64-bit fields.

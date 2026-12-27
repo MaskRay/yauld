@@ -23,7 +23,7 @@ static bool isInFile(u64 off, u64 size, u64 fileSize) { return off <= fileSize &
 // type in 32-bit files
 template <class Entry, class Entry32 = Entry>
 static const Entry *readTable(const u8 *data, u64 off, u64 numEntries) {
-  if (likely(isNative(data)) || (std::is_same_v<Entry, Entry32> && !isBigEndian(data)))
+  if (likely(isNative(data)) || (!copiesTables && std::is_same_v<Entry, Entry32> && !isBigEndian(data)))
     return (const Entry *)(data + off);
   Entry *entries = alloc<Entry>(numEntries);
   const bool is32 = data[EI_CLASS] == ELFCLASS32;
@@ -1015,7 +1015,7 @@ static const char *digest(Ctx &ctx, ObjFile &file) {
   if (ehdr.shentsize != shdrSize || !isInFile(ehdr.shoff, shdrSize, file.size))
     return "invalid section headers";
   file.relBase = file.data;
-  file.hasDecodedRels = isBigEndian(file.data);
+  file.hasDecodedRels = copiesTables || isBigEndian(file.data);
   // The first header has the numbers that are too large for the ELF header.
   const Shdr &first = *readTable<Shdr, Shdr32>(file.data, ehdr.shoff, 1);
   file.numShdrs = ehdr.shnum ? ehdr.shnum : first.size;
