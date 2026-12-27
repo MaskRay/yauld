@@ -64,15 +64,18 @@ def check(a, name, root):
     for args in re.findall(r"^# (?:LINK|XFAIL-LINK|EXEC): (.*)$", header, flags=re.M):
         want = None
         result = ""
+        outputs = set()
         for threads in "1", "8":
             if not want or fixed == "same":
                 want = link(a.reference, args, cwd, threads if fixed == "same" else fixed)
             got = link(a.linker, args, cwd, threads)
-            result = ", ".join(part for part, x, y in zip(PARTS, want, got) if x != y)
-            if result:
-                if got[0] == 1 and b"not supported yet" in got[1]:
-                    result = "refused"
+            outputs.add(got[2])
+            result = result or ", ".join(part for part, x, y in zip(PARTS, want, got) if x != y)
+            if got[0] == 1 and b"not supported yet" in got[1]:
+                result = "refused"
                 break
+        if len(outputs) > 1 and fixed != "same":
+            result += ", depends on --threads"
         results.append((args, result))
     return results
 

@@ -437,8 +437,14 @@ void yauld::writeDynRelocs(Ctx &ctx) {
     }
     return;
   }
+  // The sort below leaves relocations of the same place in an order that depends on the one before, so start from that
+  // of the input. The threads have found those of a section one after another.
+  std::stable_sort(ctx.dynRelocs.begin(), ctx.dynRelocs.end(), [&](const DynReloc &a, const DynReloc &b) {
+    if (a.sec->file == b.sec->file)
+      return a.sec < b.sec;
+    return ctx.objs[a.sec->file]->pos < ctx.objs[b.sec->file]->pos;
+  });
   Vec<Rela> rela = computeOtherDynRelocs(ctx);
-
   std::sort(rela.begin(), rela.end(),
             [](const Rela &a, const Rela &b) { return a.sym != b.sym ? a.sym < b.sym : a.offset < b.offset; });
   for (const Ifunc &ifunc : ctx.ifuncs)
