@@ -460,7 +460,8 @@ static void writeSmall(Ctx &ctx) {
   writeGot(ctx);
   writeDynRelocs(ctx);
   writePltSymbols(ctx);
-  if (ctx.arg.applyDynamicRelocs)
+  // On ARM, the words have the addresses of the resolvers even with -z rela, as in lld.
+  if (ctx.arg.applyDynamicRelocs || ctx.arch->usesRel)
     for (const Ifunc &ifunc : ctx.ifuncs) {
       const u64 offset = gotPltEntryVA(ctx, ifunc.plt) - synAddr(ctx, SynIgotPlt);
       writeWord(ctx, synAt(ctx, SynIgotPlt) + offset, ifunc.resolver);

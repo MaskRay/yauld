@@ -788,6 +788,7 @@ OPTIONS = {  # the files, and the command lines that link them
                        ".section .far,\"ax\"\nbx lr\n.space 0x1000\n"], [
         f"1.o {o} --section-start=.ARM.exidx=0x100000 --section-start=.far={a}" for a in ("0x400feffc", "0x400ff000")
         for o in ("", "--noinhibit-exec")]),
+    "arm-ifunc-rela": ([ARM + ".globl _start, ifn\n.type ifn, %gnu_indirect_function\n_start: bl ifn\nifn: bx lr\n"], ["-pie -z rela 1.o"]),
     # An extension of the third file lacks a version, the fourth one has unknown attributes, and the last one disagrees with
     # the first ones.
     "riscv-attributes": ([RV64 + ".globl _start\n_start: ret\n" + attributes("\4\20\5rv64i2p1_m2p0_c2p0_zcb1p0\0\6\0\16\2") + '.section .z,""\n.byte 1\n',
