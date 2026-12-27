@@ -487,18 +487,20 @@ void yauld::scanExact(Ctx &ctx) {
   // Sections or symbols have changed since the scan, so look at every live section again.
   if (ctx.rescan) {
     ctx.tagged.each([](Vec<Sec *> &list) { list.size = 0; });
-    for (ObjFile *file : ctx.liveObjs)
-      for (u32 i = firstSec; i < file->numSecs; ++i) {
-        const Sec &sec = file->secs[i];
-        const bool isLive = file->state[i].load(relaxed) & Live;
+    parallelFor(ctx, ctx.liveObjs.size, [&](size_t pos) {
+      ObjFile &file = *ctx.liveObjs[pos];
+      Vec<Sec *> &tagged = *ctx.tagged;
+      for (u32 i = firstSec; i < file.numSecs; ++i) {
+        const Sec &sec = file.secs[i];
+        const bool isLive = file.state[i].load(relaxed) & Live;
         if (isLive && sec.numRel && (sec.flags & (SAlloc | SEh)) == SAlloc)
-          (*ctx.tagged).push(&file->secs[i]);
+          tagged.push(&file.secs[i]);
       }
+    });
   }
   // Forget what the fast loop has found. --tag-all-sections checks that loop: the output must not change.
   if (ctx.arg.tagAll || ctx.rescan) {
-    for (u32 id : ctx.symVector)
-      ctx.symFlags[id].fetch_and(~NeedMask, relaxed);
+    parallelForSymbols(ctx, [&](u32 id) { ctx.symFlags[id].fetch_and(~NeedMask, relaxed); });
     ctx.relative.each([](Vec<Sec *> &list) { list.size = 0; });
     ctx.gotRelaxed = false;
   }

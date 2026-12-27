@@ -380,10 +380,12 @@ static void assignLinkerValues(Ctx &ctx, const std::vector<u64> &classAddr) {
 // Sets symVA and localVA of all symbols, once output sections have their addresses.
 void yauld::assignValues(Ctx &ctx) {
   ctx.hasOldValues = false;
-  for (const auto &[sec, kept] : ctx.folded) {
+  auto placeFolded = [&](size_t i) {
+    const auto &[sec, kept] = ctx.folded[i];
     ObjFile &file = *ctx.objs[sec->file];
     file.secOff[file.indexOf(sec)] = offsetOf(ctx, *kept);
-  }
+  };
+  parallelFor(ctx, ctx.folded.size, placeFolded, /*grain=*/256);
   std::vector<u64> classAddr(ctx.outOfClass.size());
   for (u32 cls = 0; cls < classAddr.size(); ++cls)
     if (const OutSec *out = outOf(ctx, cls))
