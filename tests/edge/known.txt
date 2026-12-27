@@ -66,6 +66,14 @@ arm-thunk | v4t.be.o -o %o -T far.lds --be8 | output
 arm-thunk | v4t.be.o -o %o -T far.lds --be8 --pie | output
 arm-thunk | v5.be.o -o %o -T far.lds --be8 | output
 arm-tls | 2 refused
+aux-file-full | a.o -o %o -Map=/dev/full | messages
+aux-file-full | a.o -o %o --cref -Map=/dev/full | messages
+aux-file-full | a.o -o %o --dependency-file=/dev/full | messages
+aux-file-full | a.o -o %o --time-trace=/dev/full | messages
+aux-file-full | a.o -o %o --why-extract=/dev/full | messages
+aux-file-full | a.o -o %o --gc-sections --print-gc-sections=/dev/full | messages
+aux-file-full | a.o -o %o --print-archive-stats=/dev/full | messages
+aux-file-full | a.o -o %o -M > /dev/full | messages
 bad-options | 3 refused
 bad-options | a.o -o %o --error-limit=0 --symbol-ordering-file=no1 --call-graph-ordering-file=no2 --retain-symbols-file=no3 --warn-backrefs-exclude='[' --version-script=no6 --export-dynamic-symbol-list=no5 --dynamic-list=no4 --call-graph-profile-sort=zz --compress-debug-sections=zz -z memtag-mode=zz -z foo -z bar=1 -z max-page-size=x -z stack-size=x --unknown-opt --gc-sectoins --color-diagnostics=xx -O x | messages
 bb-jumps | 30 refused
@@ -112,6 +120,7 @@ merge-debug-str | a.o bad.o b.o badeh.o -o %o | messages
 merge-debug-str | a.o ma.o mb.o -o %o | output
 merge-debug-str | a.o mb.o ma.o b.o -o %o --compress-debug-sections=zlib | output
 merge-section-symbol | 12 refused
+nobits-dynrel | 1 refused
 ordering | 4 refused
 ordering | syn.o so.so -o %o --symbol-ordering-file lds.txt | messages
 ordering | syn.o so.o -o %o --symbol-ordering-file lds.txt -shared -Bsymbolic -z notext --version-script so.ver | messages
