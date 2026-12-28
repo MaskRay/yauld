@@ -133,9 +133,15 @@ bool GlobPattern::matchMiddle(string_view text) const {
     }
     if (!segmentBegin)
       return false;
-    // Try the segment after the last '*' one character later.
+    // Try the segment after the last '*' at the next place that has its first character.
+    ++savedS;
+    if (segmentBegin != patEnd && !strchr("?[\\", *segmentBegin)) {
+      savedS = (const char *)memchr(savedS, *segmentBegin, textEnd - savedS);
+      if (!savedS)
+        return false;
+    }
     pat = segmentBegin;
-    s = ++savedS;
+    s = savedS;
     bracket = savedBracket;
   }
   // The rest of the pattern must match an empty string.
