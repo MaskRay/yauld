@@ -460,7 +460,6 @@ static void writeSmall(Ctx &ctx) {
   copyWords(SynDynamic, (const u64 *)ctx.dynamicEntries.data, 2 * ctx.dynamicEntries.size);
   writeSpecialSymbols(ctx);
   writeGot(ctx);
-  writeDynRelocs(ctx);
   writePltSymbols(ctx);
   // On ARM, the words have the addresses of the resolvers even with -z rela, as in lld.
   if (ctx.arg.applyDynamicRelocs || ctx.arch->usesRel)
@@ -816,7 +815,7 @@ void yauld::writeOutput(Ctx &ctx) {
   const Vec<Task> tasks = makeTasks(ctx);
   ctx.fdeEntries = alloc<FdeEntry>(ctx.numFdes);
 
-  // The last one of writeSmall() and the tasks for .eh_frame writes .eh_frame_hdr.
+  // The last one of the tasks for .eh_frame writes .eh_frame_hdr. The first task counts, too: there may be no others.
   atomic<u32> numEhLeft{1};
   for (const Task &task : tasks)
     if (task.kind == Task::Eh)
@@ -826,13 +825,17 @@ void yauld::writeOutput(Ctx &ctx) {
       writeEhFrameHdr(ctx);
   };
 
-  parallelFor(ctx, tasks.size + 1, [&](size_t i) {
+  parallelFor(ctx, tasks.size + 2, [&](size_t i) {
     if (i == 0) {
-      writeSmall(ctx);
       finishEhTask();
+      writeSmall(ctx);
       return;
     }
-    const Task &task = tasks[i - 1];
+    if (i == 1) {
+      writeDynRelocs(ctx);
+      return;
+    }
+    const Task &task = tasks[i - 2];
     switch (task.kind) {
     case Task::Range:
     case Task::Shards:
