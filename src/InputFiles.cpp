@@ -29,7 +29,6 @@ static bool isBitcode(string_view contents) {
 }
 
 void yauld::mapFile(Mapped &file) {
-  constexpr u64 maxReadSize = 32768;
   constexpr u32 padding = 16;
   const int fd = open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
   struct stat st;
@@ -40,8 +39,12 @@ void yauld::mapFile(Mapped &file) {
   file.size = st.st_size;
   if (S_ISDIR(st.st_mode)) {
     file.error = EISDIR;
-  } else if (file.size <= maxReadSize || !S_ISREG(st.st_mode)) {
-    // For small files, this is faster than mmap(), which contends on a lock of the process.
+  } else if (S_ISREG(st.st_mode) && file.size) {
+    void *contents = mmap(nullptr, file.size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (contents == MAP_FAILED)
+      file.error = errno;
+    file.data = (const u8 *)contents;
+  } else {
     u8 *contents = alloc<u8>(file.size + padding);
     u64 numRead = 0;
     while (numRead < file.size) {
@@ -52,11 +55,6 @@ void yauld::mapFile(Mapped &file) {
     }
     file.data = contents;
     file.size = numRead;
-  } else {
-    void *contents = mmap(nullptr, file.size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (contents == MAP_FAILED)
-      file.error = errno;
-    file.data = (const u8 *)contents;
   }
   close(fd);
 }
