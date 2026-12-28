@@ -12,6 +12,8 @@ public:
   // Returns an error message, or an empty string. The text must outlive the pattern.
   string parse(string_view text);
   bool match(string_view s) const;
+  // Returns a text that each string that matches contains, or an empty one: what follows a '*' after the prefix.
+  string_view requiredText() const;
 
 private:
   // A character class

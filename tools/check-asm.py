@@ -1800,10 +1800,11 @@ string: .asciz "string"
         f"--threads=1 {o} {f}" for o in ("-pie", "-no-pie", "-shared", "-no-pie --no-relax")
         for f in ("1.o", "2.o", "3.o", "1.o 2.o lib2.so")]),
     # Patterns whose text after a * also occurs before the place that matches
-    "globs": ([functions(*("".join(s) for n in range(1, 7) for s in itertools.product("ab", repeat=n)))],
+    "globs": ([functions(*("".join(s) for n in range(1, 7) for s in itertools.product("ab", repeat=n)), "_ZN3abc3defEv")],
               ["-shared --version-script=v 1.o"],
               {"v": "".join(f"v{i} {{ {p}; }};\n" for i, p in enumerate(
-                  ("*ab*", "*a?b*b", "a*bb[a]*", "*[b]ba*aa", "*a\\ab*a", "*aba", "b*aab*ab")))}),
+                  ("*ab*", "*a?b*b", "a*bb[a]*", "*[b]ba*aa", "*a\\ab*a", "*aba", "b*aab*ab", "*abb*",
+                   'extern "C++" { *c::d*; }', "a*baab*", "; ".join(f"*c{i}c*" for i in range(64))))) }),
     # foo is the other version of a copied symbol
     "copy-version": ([START + "mov a(%rip), %eax\nmov foo@gotpcrel(%rip), %rax\n", ".type a,@object\n.type foo1,@object\n"
                       ".type foo2,@object\n.size a,4\n.size foo1,4\n.size foo2,4\n.globl a, foo1, foo2\n.symver foo1,foo@v1\n"

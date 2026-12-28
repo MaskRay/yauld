@@ -91,6 +91,10 @@ bool GlobPattern::match(string_view s) const {
   return middle == "*" || matchMiddle(s.substr(prefixSize, s.size() - prefixSize - suffixSize));
 }
 
+string_view GlobPattern::requiredText() const {
+  return middle.starts_with('*') ? middle.substr(1, middle.find_first_of("*?[\\", 1) - 1) : "";
+}
+
 // Splits the pattern at '*' and matches each segment at its first occurrence past the previous match.
 bool GlobPattern::matchMiddle(string_view text) const {
   const char *pat = middle.data();

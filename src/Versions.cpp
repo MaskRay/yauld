@@ -139,16 +139,45 @@ template <class F> void Versioner::forEachMatch(const std::vector<Matcher> &matc
     return;
   // Demangling is slow.
   const bool hasCpp = std::any_of(matchers.begin(), matchers.end(), [](const Matcher &m) { return m.isCpp; });
+
+  // One pass over a name finds which matchers are worth a try. Each has a bit, which it may share with others.
+  auto bitOf = [](size_t matcher) { return 1ull << matcher % 64; };
+  constexpr u32 textSize = 3;
+  constexpr u32 tableBits = 12;
+  auto slotOf = [](const char *text) {
+    return (u8(text[0]) | u8(text[1]) << 8 | u8(text[2]) << 16) * 0x9e3779b1 >> (32 - tableBits);
+  };
+  std::vector<u64> byText; // the matchers whose requiredText() starts with these characters
+  u64 others = 0;
+  for (size_t i = 0; i < matchers.size(); ++i) {
+    const string_view text = matchers[i].glob.requiredText();
+    if (text.size() < textSize) {
+      others |= bitOf(i);
+      continue;
+    }
+    byText.resize(1 << tableBits);
+    byText[slotOf(text.data())] |= bitOf(i);
+  }
+  auto candidatesFor = [&](string_view name) {
+    u64 candidates = others;
+    for (size_t end = textSize; !byText.empty() && end <= name.size(); ++end)
+      candidates |= byText[slotOf(&name[end - textSize])];
+    return candidates;
+  };
+
   parallelForSymbols(ctx, [&](u32 id) {
     if (!canHaveVersion(id))
       return;
     const string_view name = fullName(ctx, id);
     const string cppName = hasCpp ? demangleForVersion(name) : "";
-    for (const Matcher &matcher : matchers)
-      if (matcher.glob.match(matcher.isCpp ? string_view(cppName) : name)) {
+    const u64 candidates = candidatesFor(name) | candidatesFor(cppName);
+    for (size_t i = 0; i < matchers.size(); ++i) {
+      const Matcher &matcher = matchers[i];
+      if (candidates & bitOf(i) && matcher.glob.match(matcher.isCpp ? string_view(cppName) : name)) {
         fn(id, matcher.version);
         return;
       }
+    }
   });
 }
 
