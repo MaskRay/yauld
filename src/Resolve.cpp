@@ -708,6 +708,9 @@ static void resolveItem(Ctx &ctx, const InputItem &item) {
 
 // Resolves the files up to those that dependent libraries add.
 static void resolveItems(Ctx &ctx, size_t first, size_t last) {
+  // The object of a large LTO unit would be the last to finish if its turn came late. The size of a member of a thin
+  // archive is not known yet.
+  auto isSmaller = [](const ObjFile *a, const ObjFile *b) { return a->thin || (!b->thin && a->size < b->size); };
   parallelRun(ctx, [&] {
     const bool isMainThread = !threadId;
     if (isMainThread) {
@@ -715,6 +718,8 @@ static void resolveItems(Ctx &ctx, size_t first, size_t last) {
         resolveItem(ctx, ctx.items[i]);
       return;
     }
+    if (threadId == 1 && ctx.objs.size() > 1)
+      digestNow(ctx, **std::max_element(ctx.objs.begin() + 1, ctx.objs.end(), isSmaller));
     while (digestNext(ctx))
       ;
   });
