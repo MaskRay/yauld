@@ -452,7 +452,16 @@ void yauld::markLive(Ctx &ctx) {
     return !name.starts_with("__") && name != "_DYNAMIC";
   };
 
-  PerThread<Vec<u32>> exported;
+  // Marks the definition of a symbol for --gc-sections.
+  auto addRoot = [&](u32 id, Vec<Sec *> &roots) {
+    Sec *sec = id ? ctx.symSec[id] : nullptr;
+    if (!sec)
+      return;
+    ObjFile &file = *ctx.objs[sec->file];
+    const u64 offset = sec->flags & SPieces ? elfSym(ctx, id).value : 0;
+    markTarget(file, file.indexOf(sec), offset, /*bySection=*/false, roots);
+  };
+  PerThread<Vec<Sec *>> exportedRoots;
   parallelForSymbols(ctx, [&](u32 id) {
     u32 state = ctx.symState[id];
     const u32 kind = state & KindMask;
@@ -468,7 +477,7 @@ void yauld::markLive(Ctx &ctx) {
       if (!(state & Exported))
         return;
       if (ctx.arg.gcSections)
-        (*exported).push(id);
+        addRoot(id, *exportedRoots);
       if (ctx.arg.shared && hasDefaultVisibility && isInterposable(ctx, id))
         ctx.symFlags[id].store(Preempt, relaxed);
     } else if (hasDefaultVisibility && mayBeDynamic(id, state)) {
@@ -478,24 +487,13 @@ void yauld::markLive(Ctx &ctx) {
 
   if (ctx.arg.gcSections) {
     Marker marker{ctx, {}, {}, {}};
-    auto addRoot = [&](u32 id) {
-      Sec *sec = id ? ctx.symSec[id] : nullptr;
-      if (!sec)
-        return;
-      ObjFile &file = *ctx.objs[sec->file];
-      const u64 offset = sec->flags & SPieces ? elfSym(ctx, id).value : 0;
-      markTarget(file, file.indexOf(sec), offset, /*bySection=*/false, marker.roots);
-    };
-    exported.each([&](Vec<u32> &list) {
-      for (u32 id : list)
-        addRoot(id);
-    });
+    gather(exportedRoots, marker.roots);
     for (const string *name : {&ctx.arg.entry, &ctx.arg.init, &ctx.arg.fini})
-      addRoot(findSymbol(ctx, *name));
+      addRoot(findSymbol(ctx, *name), marker.roots);
     for (const string &name : ctx.arg.undefined)
-      addRoot(findSymbol(ctx, name));
+      addRoot(findSymbol(ctx, name), marker.roots);
     for (string_view name : ctx.script->referencedSymbols)
-      addRoot(findSymbol(ctx, name));
+      addRoot(findSymbol(ctx, name), marker.roots);
 
     // A reference to __start_foo or __stop_foo keeps the sections foo.
     for (u32 pos = 0; ctx.hasStartStop && pos < ctx.liveObjs.size; ++pos) {
