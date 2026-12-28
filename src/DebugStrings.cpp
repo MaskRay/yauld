@@ -2,7 +2,8 @@
 
 // Debug strings are many, and most are equal to another one. One pass over the sections finds the strings and looks
 // them up in a table that all threads share. The output has them in the order of the table, that is, of their hashes.
-// lld has them in another order.
+// lld has them in another order. Strings with the same hash count as equal, and are not compared: for a billion
+// different strings, the probability that two have the same 80 bits is below one in a million.
 
 #define XXH_INLINE_ALL
 #include "MergeSections.h"
@@ -20,17 +21,19 @@ namespace {
 // slots are in use.
 class DebugStringTable {
 public:
+  struct Slot {
+    atomic<u64> hash; // the lower half; 0: the slot is not in use
+    const u8 *string; // set by the thread that has set the hash
+  };
+
   DebugStringTable(u64 numSlots)
-      : slots(alloc<atomic<u64>>(numSlots + numExtraSlots)), sizes(alloc<u32>(numSlots + numExtraSlots)),
-        numSlots(numSlots), shift(64 - std::countr_zero(numSlots)) {}
-  u32 homeOf(u64 hash) const { return hash >> shift; }
-  // Returns the address of a string and 16 bits of its hash above it, or 0.
-  u64 valueAt(u32 slot) const { return slots[slot].load(relaxed); }
-  static const char *stringOf(u64 value) { return (const char *)(value & addressMask); }
-  void prefetchSlot(u64 hash) const { prefetch(&slots[homeOf(hash)]); }
-  void prefetchString(u64 hash) const { prefetch(stringOf(valueAt(homeOf(hash)))); }
+      : slots(alloc<Slot>(numSlots + numExtraSlots)), sizes(alloc<u32>(numSlots + numExtraSlots)), numSlots(numSlots),
+        shift(64 - std::countr_zero(numSlots)) {}
+  u64 hashAt(u32 slot) const { return slots[slot].hash.load(relaxed); }
+  const u8 *stringAt(u32 slot) const { return slots[slot].string; }
+  void prefetchSlot(XXH128_hash_t hash) const { prefetch(&slots[homeOf(hash)]); }
   // Returns the slot of the string.
-  u32 insert(u64 hash, const u8 *string, u32 size);
+  u32 insert(XXH128_hash_t hash, const u8 *string, u32 size);
   // Returns the sizes of the strings by slot. The caller may replace them once all strings are inserted.
   u32 *sizesOfSlots() const { return sizes; }
   // Whether the strings need a larger table. Once all are inserted, this does not depend on the order either.
@@ -46,12 +49,13 @@ public:
   static constexpr u32 minSlots = 1 << 16;
 
 private:
-  static constexpr u64 addressMask = (1ull << 48) - 1;
+  u32 homeOf(XXH128_hash_t hash) const { return hash.high64 >> shift; }
+
   // For strings that find no slot before the end
   static constexpr u32 numExtraSlots = 4096;
 
-  atomic<u64> *slots; // see valueAt()
-  u32 *sizes;         // with the byte of 0
+  Slot *slots;
+  u32 *sizes; // with the byte of 0
   u64 numSlots;
   u32 shift;
   atomic<u64> numStrings{0};
@@ -74,20 +78,12 @@ private:
 };
 } // namespace
 
-// Whether a string is equal to one with a known size. memcmp(), which is faster, may read past the end of a shorter
-// string, so the bytes must be in the page where that starts.
-static bool isEqual(const char *a, const u8 *b, u32 size) {
-  constexpr u32 pageSize = 4096;
-  if (likely((uintptr_t)a % pageSize + size <= pageSize))
-    return !memcmp(a, b, size);
-  return !strcmp(a, (const char *)b);
-}
-
-u32 DebugStringTable::insert(u64 hash, const u8 *string, u32 size) {
-  const u64 tag = hash << 48;
+u32 DebugStringTable::insert(XXH128_hash_t hash, const u8 *string, u32 size) {
+  const u64 wanted = std::max<u64>(hash.low64, 1);
   for (u32 slot = homeOf(hash); slot < numSlots + numExtraSlots; ++slot) {
-    u64 value = valueAt(slot);
-    if (!value && slots[slot].compare_exchange_strong(value, tag | (u64)string, relaxed)) {
+    u64 found = hashAt(slot);
+    if (!found && slots[slot].hash.compare_exchange_strong(found, wanted, relaxed)) {
+      slots[slot].string = string;
       sizes[slot] = size;
       // Even if every thread has that many, there are unused slots.
       constexpr u32 maxUncounted = minSlots / 4 / maxThreads;
@@ -95,7 +91,7 @@ u32 DebugStringTable::insert(u64 hash, const u8 *string, u32 size) {
         count();
       return slot;
     }
-    if (!((value ^ tag) >> 48) && isEqual(stringOf(value), string, size))
+    if (found == wanted)
       return slot;
   }
   numStrings.store(numSlots, relaxed);
@@ -106,8 +102,8 @@ u32 DebugStringTable::partBegin(u32 part, u32 numParts) const {
   if (part == numParts)
     return numSlots + numExtraSlots;
   u32 slot = numSlots * part / numParts;
-  if (slot && valueAt(slot - 1))
-    while (valueAt(slot))
+  if (slot && hashAt(slot - 1))
+    while (hashAt(slot))
       ++slot;
   return slot;
 }
@@ -128,14 +124,14 @@ static u64 nullsIn(const u8 *data, u32 size) {
 
 // Splits a section into strings and inserts them. Merge::Piece::out has their slots until run() replaces them.
 void DebugStringMerger::insertSection(DebugStringTable &table, Merge &member) {
-  // A string waits for its slot, and then for the string there, to arrive in the cache.
+  // A string waits for its slot to arrive in the cache.
   struct Waiting {
-    u64 hash;
+    XXH128_hash_t hash;
     u32 offset;
     u32 size;
   };
   constexpr u32 distance = 8;
-  Waiting waiting[2 * distance];
+  Waiting waiting[distance];
 
   const u8 *data = member.data;
   const u32 size = member.sec->size;
@@ -143,7 +139,7 @@ void DebugStringMerger::insertSection(DebugStringTable &table, Merge &member) {
   pieces.size = 0;
   u32 numInserted = 0;
   auto insertWaiting = [&]() __attribute__((always_inline)) {
-    const Waiting &string = waiting[numInserted % (2 * distance)];
+    const Waiting &string = waiting[numInserted % distance];
     pieces[numInserted++].out = table.insert(string.hash, data + string.offset, string.size);
   };
 
@@ -154,14 +150,12 @@ void DebugStringMerger::insertSection(DebugStringTable &table, Merge &member) {
     member.buckets[block / blockSize] = pieces.size;
     for (u64 nulls = nullsIn(data + block, size - block); nulls; nulls &= nulls - 1) {
       const u32 end = block + std::countr_zero(nulls) + 1;
-      const u64 hash = XXH3_64bits(data + start, end - start - 1);
+      const XXH128_hash_t hash = XXH3_128bits(data + start, end - start - 1);
       const u32 piece = pieces.size;
       if (piece >= distance)
-        table.prefetchString(waiting[(piece - distance) % (2 * distance)].hash);
-      if (piece >= 2 * distance)
         insertWaiting();
       table.prefetchSlot(hash);
-      waiting[piece % (2 * distance)] = {hash, start, end - start};
+      waiting[piece % distance] = {hash, start, end - start};
       pieces.push({start, 0});
       start = end;
     }
@@ -177,29 +171,18 @@ void DebugStringMerger::insertSection(DebugStringTable &table, Merge &member) {
 
 // Gives the strings in the slots [begin, end) offsets in the shard.
 void DebugStringMerger::placeStrings(const DebugStringTable &table, u32 begin, u32 end, Shard &shard) {
-  struct String {
-    u64 value;
-    u32 slot;
-    u32 size;
-  };
-  Vec<String> run;
+  Vec<u32> run;
   for (u32 slot = begin; slot < end; ++slot) {
     run.size = 0;
-    for (; slot < end && table.valueAt(slot); ++slot)
-      run.push({table.valueAt(slot), slot, outOfSlot[slot]});
+    for (; slot < end && table.hashAt(slot); ++slot)
+      run.push(slot);
     // Which string of a run is in which slot depends on the threads.
     if (run.size > 1)
-      std::sort(run.begin(), run.end(), [](const String &a, const String &b) {
-        const u64 tagA = a.value >> 48;
-        const u64 tagB = b.value >> 48;
-        if (tagA != tagB)
-          return tagA < tagB;
-        return strcmp(DebugStringTable::stringOf(a.value), DebugStringTable::stringOf(b.value)) < 0;
-      });
-    for (const String &string : run) {
-      outOfSlot[string.slot] = shard.size;
-      shard.pieces.push({(const u8 *)DebugStringTable::stringOf(string.value), string.size, u32(shard.size)});
-      shard.size += string.size;
+      std::sort(run.begin(), run.end(), [&](u32 a, u32 b) { return table.hashAt(a) < table.hashAt(b); });
+    for (u32 used : run) {
+      const u32 size = std::exchange(outOfSlot[used], shard.size);
+      shard.pieces.push({table.stringAt(used), size, u32(shard.size)});
+      shard.size += size;
     }
   }
 }
