@@ -46,8 +46,10 @@ template <class T> struct alignas(64) PerThread {
 
 // Appends the lists of all threads to `to`.
 template <class T> void gather(PerThread<Vec<T>> &from, Vec<T> &to) {
+  u32 size = to.size;
+  from.each([&](Vec<T> &list) { size += list.size; });
+  to.reserve(size);
   from.each([&](Vec<T> &list) {
-    to.reserve(to.size + list.size);
     for (T &element : list)
       to.push(element);
   });
