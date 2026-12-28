@@ -191,7 +191,7 @@ void DebugStringMerger::run() {
   u64 numBytes = 0;
   for (const Merge *member : merged.members)
     numBytes += member->sec->size;
-  constexpr u32 bytesPerSlot = 128;
+  constexpr u32 bytesPerSlot = 256;
   u64 numSlots = std::bit_ceil(std::max<u64>(numBytes / bytesPerSlot, DebugStringTable::minSlots));
   std::optional<DebugStringTable> table;
   for (;; numSlots *= 4) {
