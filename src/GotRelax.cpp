@@ -34,8 +34,14 @@ static std::vector<const Rela *> findUnreachable(Ctx &ctx, const ObjFile &file, 
   std::vector<const Rela *> found;
   const u8 *contents = file.data + sec.off;
   const u64 va = ctx.outs[ctx.outOfClass[sec.osec]].addr + offsetOf(ctx, sec);
-  for (const Rela &rel : std::span(file.rels(&sec), sec.numRel)) {
-    if (ctx.arch->classOf(rel.type) != CGotRelaxed || ctx.usesGot.contains(&rel))
+  const std::span rels(file.rels(&sec), sec.numRel);
+  for (size_t i = 0; i < rels.size(); ++i) {
+    const Rela &rel = rels[i];
+    const u32 cls = ctx.arch->classOf(rel.type);
+    // As in the scan: without -shared, the call to __tls_get_addr, which is the next relocation, has disappeared.
+    if ((cls == CTlsGd || cls == CTlsLd) && !ctx.arg.shared)
+      ++i;
+    if (cls != CGotRelaxed || ctx.usesGot.contains(&rel))
       continue;
     const Target target = targetOf(ctx, file, rel.sym);
     const u8 *loc = contents + rel.offset;
