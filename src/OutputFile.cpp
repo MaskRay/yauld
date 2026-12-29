@@ -236,15 +236,16 @@ void OutputFile::close(Ctx &ctx) {
   return 0;
 }
 
-// Exits without waiting until the kernel has freed the memory: a helper process shares it and frees it later.
-void yauld::exitFast() {
+// Exits without waiting until the kernel has freed the memory, unless --no-fork is given: a helper process shares it and
+// frees it later.
+void yauld::exitFast(Ctx &ctx) {
   fflush(stdout);
 #if !defined(YAULD_ASAN) && !defined(YAULD_TSAN)
   constexpr size_t stackSize = 16384;
   int *pipeFds = alloc<int>(2);
   char *stack = alloc<char>(stackSize);
   char *stackTop = (char *)alignTo((u64)stack, 16) + stackSize - 16;
-  if (!pipe2(pipeFds, O_CLOEXEC))
+  if (ctx.arg.fork && !pipe2(pipeFds, O_CLOEXEC))
     clone(waitForLinker, stackTop, CLONE_VM, pipeFds);
 #endif
   _exit(0);

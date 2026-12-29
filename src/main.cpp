@@ -180,5 +180,5 @@ int main(int argc, char **argv) {
   writeOutput(ctx);
   if (ctx.arg.timeTrace)
     writeTimeTrace(ctx);
-  exitFast();
+  exitFast(ctx);
 }

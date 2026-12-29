@@ -14,9 +14,10 @@ records = json.loads(
     subprocess.check_output([tblgen, "-dump-json", "-I", f"{llvm}/llvm/include", f"{llvm}/lld/ELF/Options.td"])
 )
 options = [records[n] for n in records["!instanceof"]["Option"] if records[n]["Prefixes"]]
-# An option of yauld, for its tests.
-options.append(dict(records["trace"], Name="tag-all-sections", Prefixes=["--"], HelpText=None,
-                    **{"!name": "tag_all_sections"}))
+# Options of yauld. They have no help: --help prints what lld's does.
+for name, prefixes in ("tag-all-sections", ["--"]), ("fork", ["--", "-"]), ("no-fork", ["--", "-"]):
+    options.append(dict(records["trace"], Name=name, Prefixes=prefixes, HelpText=None,
+                        **{"!name": name.replace("-", "_")}))
 
 
 def compare(a, b):

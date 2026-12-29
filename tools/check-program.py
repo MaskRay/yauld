@@ -4,7 +4,7 @@
 LINKER must accept MUST_LINK. It may say "not supported yet" for the MATRIX of compilers and options.
 
 usage: check-program.py [--linker build/yauld] [--reference LD.LLD] [--cc CLANG++] [--gcc G++]"""
-import argparse, concurrent.futures, filecmp, itertools, os, subprocess, tempfile
+import argparse, concurrent.futures, ctypes, filecmp, itertools, os, subprocess, tempfile
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tests/program")
 AARCH64_SYSROOT = "/usr/aarch64-linux-gnu"
@@ -110,6 +110,21 @@ def check_full_disk(a, d):
         return f"left {r.stdout.split()}: {r.stderr}"
 
 
+def check_fork(a, d):
+    """The last of --fork and --no-fork decides if LINKER leaves a process behind, which frees its memory."""
+    ctypes.CDLL(None).prctl(36, 1)  # PR_SET_CHILD_SUBREAPER: this process becomes the parent of what is left behind.
+    for options, expected in ([], 1), (["--no-fork"], 0), (["--no-fork", "--fork"], 1):
+        r = run(os.path.abspath(a.linker), *options, "-shared", d + "/large.o", "-o", d + "/large.so")
+        left = 0
+        try:
+            while os.waitpid(-1, 0x40000000):  # __WALL
+                left += 1
+        except ChildProcessError:
+            pass
+        if r.returncode or left != expected:
+            return f"{options} left {left} processes: {r.stderr}"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--linker", default="build/yauld")
@@ -124,8 +139,8 @@ def main():
                            check=True)
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             results = list(pool.map(lambda n: check(a, d, n), MUST_LINK | MATRIX))
-        results.append(check_full_disk(a, d))
-    for name, error in zip([*(MUST_LINK | MATRIX), "full-disk"], results):
+        results += check_full_disk(a, d), check_fork(a, d)
+    for name, error in zip([*(MUST_LINK | MATRIX), "full-disk", "fork"], results):
         print(f"{name:20} {error or 'identical'}")
     raise SystemExit(any(r not in (None, "refused", "rejected by both") for r in results))
 

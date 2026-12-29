@@ -860,6 +860,7 @@ static void readReportOptions(Ctx &ctx, const OptArgList &args) {
     config.printGcSections = arg->id == OPT_print_gc_sections ? "-" : arg->value;
   ctx.e.vsDiagnostics = args.has(OPT_visual_studio_diagnostics_format);
   config.trace = args.has(OPT_trace);
+  config.fork = args.flag(OPT_fork, OPT_no_fork, true);
   config.printMemoryUsage = args.has(OPT_print_memory_usage);
   config.undefinedVersion = args.flag(OPT_undefined_version, OPT_no_undefined_version, false);
   config.allowMultipleDefinition = args.flag(OPT_allow_multiple_definition, OPT_no_allow_multiple_definition, false);

@@ -251,6 +251,7 @@ struct Config {
 
   int threads = 0;
   bool time = false;               // YAULD_TIME
+  bool fork = true;                // a helper process frees the memory after the exit
   std::optional<string> timeTrace; // --time-trace, empty: next to the output
   bool fatLtoObjects = false;      // .llvm.lto matters
   u64 timeTraceGranularity = 500;  // shorter phases are left out

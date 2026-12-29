@@ -59,5 +59,5 @@ private:
   atomic<bool> stopCollapsing{false};
 };
 
-[[noreturn]] void exitFast();
+[[noreturn]] void exitFast(Ctx &ctx);
 } // namespace yauld
